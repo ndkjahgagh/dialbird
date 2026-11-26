@@ -993,17 +993,6 @@ class SyncRepository(
                         )
                         continue
                     }
-                    if (!StreamUrlResolver.isCredentialSafeTransport(url, credentialed = false)) {
-                        results.add(
-                            ExtraEpgResult(
-                                id = src.id,
-                                etag = src.etag,
-                                programCount = existingCount,
-                                error = msg(R.string.err_sync_epg_url_https, "Use HTTPS for authenticated EPG URLs"),
-                            )
-                        )
-                        continue
-                    }
                     if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty()) {
                         results.add(
                             ExtraEpgResult(

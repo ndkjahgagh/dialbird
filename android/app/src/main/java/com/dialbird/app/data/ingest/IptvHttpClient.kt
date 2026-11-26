@@ -275,8 +275,14 @@ class IptvHttpClient(
         private fun checkTransport(request: Request, activeSecrets: Collection<String>, downgraded: Boolean = false) {
             if (request.url.isHttps) return
             val hasPrivateHeaders = request.headers.names().any { it.lowercase(Locale.ROOT) !in PUBLIC_HTTP_HEADERS }
-            if (!StreamUrlResolver.isCredentialSafeTransport(request.url.toString(), hasPrivateHeaders, activeSecrets)) {
-                throw CredentialTransportException(downgraded)
+            if (downgraded) {
+                if (!StreamUrlResolver.isCredentialSafeTransport(request.url.toString(), hasPrivateHeaders, activeSecrets)) {
+                    throw CredentialTransportException(downgraded = true)
+                }
+                return
+            }
+            if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(request.url.toString())) {
+                throw CredentialTransportException(downgraded = false)
             }
         }
 

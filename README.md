@@ -8,7 +8,7 @@ No companion server or user account is required: all playlist ingestion, XMLTV g
 
 ---
 
-## Key Features (`v2.5.1`)
+## Key Features (`v2.5.2`)
 
 - **100% Standalone Play Store App (`com.dialbird.app`)**
   - Direct on-device **M3U/M3U8** (remote URL or local document), **Xtream Codes** (`player_api.php` with optional custom XMLTV override), **Stalker Portal**, **HDHomeRun OTA Network Tuner** (LAN UDP discovery + `/discover.json` + `/lineup.json`, DRM channels skipped, strict private-LAN guard), and **Extra XMLTV EPG** ingestion with HTTP 304 conditional caching, 90s IPv4 DNS caching, and atomic Room catalog swaps.
@@ -65,11 +65,11 @@ In source setup or encrypted LAN QR pairing, select **Stalker Portal**, enter th
 
 ## Build & Release Output
 
-Dialbird `v2.5.1` (`com.dialbird.app`, `versionCode = 251`, `minSdk = 29`, `targetSdk = 36`) is built and verified locally on Windows via [`android/build-local.ps1`](android/build-local.ps1):
+Dialbird `v2.5.2` (`com.dialbird.app`, `versionCode = 252`, `minSdk = 29`, `targetSdk = 36`) is built and verified locally on Windows via [`android/build-local.ps1`](android/build-local.ps1):
 
 | Artifact | Path | Purpose |
 | :--- | :--- | :--- |
-| **Play Store App Bundle** | `dist/Dialbird-2.5.1.aab` | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
-| **Release APK** | `dist/Dialbird-2.5.1.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
+| **Play Store App Bundle** | `dist/Dialbird-2.5.2.aab` | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
+| **Release APK** | `dist/Dialbird-2.5.2.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for package and design details, [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for local build and verification steps, and [docs/PLAY_STORE_SUBMISSION.md](docs/PLAY_STORE_SUBMISSION.md) for ready-to-paste Google Play Console listing copy, Data Safety mapping, and domain swap instructions.

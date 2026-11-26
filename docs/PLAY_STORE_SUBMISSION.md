@@ -1,6 +1,6 @@
-# Dialbird — Google Play Console Submission Kit (`v2.5.1`)
+# Dialbird — Google Play Console Submission Kit (`v2.5.2`)
 
-Ready-to-paste store metadata, Policy & Data Safety declarations, IARC Content Rating responses, Android TV / Leanback compliance checks, and pre-release domain swap instructions for **Dialbird** (`com.dialbird.app`, `versionCode = 251`, `versionName = "2.5.1"`).
+Ready-to-paste store metadata, Policy & Data Safety declarations, IARC Content Rating responses, Android TV / Leanback compliance checks, and pre-release domain swap instructions for **Dialbird** (`com.dialbird.app`, `versionCode = 252`, `versionName = "2.5.2"`).
 
 ---
 

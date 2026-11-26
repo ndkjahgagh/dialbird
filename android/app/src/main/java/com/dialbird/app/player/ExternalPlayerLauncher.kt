@@ -32,7 +32,7 @@ object ExternalPlayerLauncher {
         val uri = runCatching { request.url.toUri() }.getOrNull() ?: return Result.INVALID_STREAM
         val scheme = uri.scheme?.lowercase().orEmpty()
         if (scheme != "http" && scheme != "https") return Result.INVALID_STREAM
-        if (!StreamUrlResolver.isCredentialSafeTransport(request.url, request.headers.isNotEmpty())) {
+        if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(request.url)) {
             return Result.INSECURE_CREDENTIALS
         }
 

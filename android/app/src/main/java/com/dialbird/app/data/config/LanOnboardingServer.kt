@@ -380,10 +380,7 @@ class LanOnboardingServer(
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeEpgUrl)}}""")
                         return
                     }
-                    val requiresHttps = (sType != SourceType.M3U_PLAYLIST && sType != SourceType.HDHOMERUN) || sub.exportHeaderValue.isNotBlank()
-                    if (!StreamUrlResolver.isCredentialSafeTransport(primaryUrl, requiresHttps) ||
-                        (cleanBackupUrl.isNotEmpty() && !StreamUrlResolver.isCredentialSafeTransport(cleanBackupUrl, true)) ||
-                        (sub.epgUrl.isNotBlank() && !StreamUrlResolver.isCredentialSafeTransport(sub.epgUrl, sub.exportHeaderValue.isNotBlank()))) {
+                    if (sType == SourceType.STALKER && !StreamUrlResolver.isCredentialSafeTransport(primaryUrl, true)) {
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errHttpsRequired)}}""")
                         return
                     }

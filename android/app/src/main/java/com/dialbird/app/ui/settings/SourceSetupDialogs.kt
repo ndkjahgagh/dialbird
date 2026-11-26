@@ -755,7 +755,8 @@ fun SourceEditorDialog(
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val hasCleartextHttp = when (sourceType) {
                     SourceType.M3U_PLAYLIST -> listOf(playlistUrl, xmltvUrl).any { it.trim().startsWith("http://", ignoreCase = true) }
-                    SourceType.XTREAM, SourceType.STALKER, SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
+                    SourceType.XTREAM -> listOf(xtreamBase, xtreamBackup, xmltvUrl).any { it.trim().startsWith("http://", ignoreCase = true) }
+                    SourceType.STALKER, SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                 }
                 if (!sideActions && hasCleartextHttp) {
                     Text(
@@ -795,19 +796,18 @@ fun SourceEditorDialog(
                             return@PlexActionPill
                         }
                         if (sourceType == SourceType.XTREAM) {
-                            val base = xtreamBase.trim()
-                            if (!StreamUrlResolver.isCredentialSafeTransport(base, credentialed = true) || !StreamUrlResolver.isSafeHttpUrl(base) || xtreamUser.isBlank() || xtreamPass.isBlank()) {
+                            val base = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBase)
+                            if (!StreamUrlResolver.isSafeHttpUrl(base) || xtreamUser.isBlank() || xtreamPass.isBlank()) {
                                 validationError = loc.getString(R.string.source_err_xtream_fields)
                                 return@PlexActionPill
                             }
                             val backupNorm = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBackup)
-                            if (xtreamBackup.isNotBlank() && (!StreamUrlResolver.isCredentialSafeTransport(backupNorm, credentialed = true) || !StreamUrlResolver.isSafeHttpUrl(backupNorm))) {
+                            if (xtreamBackup.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(backupNorm)) {
                                 validationError = loc.getString(R.string.source_err_xtream_backup)
                                 return@PlexActionPill
                             }
-                            if (xmltvUrl.isNotBlank() && (!StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim()) ||
-                                    !StreamUrlResolver.isCredentialSafeTransport(xmltvUrl.trim(), credentialed = false))) {
-                                validationError = loc.getString(R.string.source_err_xmltv_https)
+                            if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
+                                validationError = loc.getString(R.string.source_err_xmltv_http)
                                 return@PlexActionPill
                             }
                         } else if (sourceType == SourceType.STALKER) {
@@ -815,9 +815,9 @@ fun SourceEditorDialog(
                                 validationError = loc.getString(R.string.source_err_stalker_fields)
                                 return@PlexActionPill
                             }
-                            if (portalUser.isBlank() != portalPassword.isBlank() || (xmltvUrl.isNotBlank() &&
-                                    (!StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim()) ||
-                                        !StreamUrlResolver.isCredentialSafeTransport(xmltvUrl.trim(), credentialed = false)))) {
+                            if (portalUser.isBlank() != portalPassword.isBlank() ||
+                                (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim()))
+                            ) {
                                 validationError = loc.getString(R.string.source_err_stalker_optional)
                                 return@PlexActionPill
                             }
@@ -827,8 +827,7 @@ fun SourceEditorDialog(
                                 validationError = loc.getString(R.string.source_hdhr_err_lan_host)
                                 return@PlexActionPill
                             }
-                            if (xmltvUrl.isNotBlank() && (!StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim()) ||
-                                    !StreamUrlResolver.isCredentialSafeTransport(xmltvUrl.trim(), credentialed = false))) {
+                            if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
                                 validationError = loc.getString(R.string.source_err_xmltv_http)
                                 return@PlexActionPill
                             }
@@ -845,11 +844,6 @@ fun SourceEditorDialog(
                             val sanitizedHeaderVal = StreamUrlResolver.sanitizeHeaderValue(authHeaderValue)
                             if (authHeaderValue.isNotBlank() && sanitizedHeaderVal.isEmpty()) {
                                 validationError = loc.getString(R.string.source_err_header_value)
-                                return@PlexActionPill
-                            }
-                            val remoteInputs = listOfNotNull(playlistUrl.trim().takeUnless { localDocument }, xmltvUrl.trim().takeIf { it.isNotEmpty() })
-                            if (remoteInputs.any { !StreamUrlResolver.isCredentialSafeTransport(it, credentialed = sanitizedHeaderVal.isNotBlank()) }) {
-                                validationError = loc.getString(R.string.source_err_https_creds)
                                 return@PlexActionPill
                             }
                             if (authHeaderName.isNotBlank() && !StreamUrlResolver.isValidCustomHeaderName(authHeaderName.trim())) {

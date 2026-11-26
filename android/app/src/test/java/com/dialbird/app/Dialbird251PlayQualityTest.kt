@@ -81,4 +81,41 @@ class Dialbird251PlayQualityTest {
         assertEquals(1120f, PlayQualityPolicies.largeScreenContentMaxWidthDp(isTvDevice = false, windowWidthDp = 1280f)!!, 0.01f)
         assertEquals(1120f, PlayQualityPolicies.largeScreenContentMaxWidthDp(isTvDevice = false, windowWidthDp = 1600f)!!, 0.01f)
     }
+
+    @Test
+    fun httpProviderAllowedWhileBlockingHttpsSecretLeaksSsrfAndPlaceholders() {
+        val httpXtream = com.dialbird.app.data.config.SourceSecrets(
+            xtreamBaseUrl = "http://panel.example.com:80",
+            xtreamBackupBaseUrl = "http://mirror.example.com:80",
+            xtreamUsername = "httpUser99",
+            xtreamPassword = "httpPass99",
+        )
+        val httpsXtream = com.dialbird.app.data.config.SourceSecrets(
+            xtreamBaseUrl = "https://secure.example.com",
+            xtreamUsername = "httpsOnlyUser",
+            xtreamPassword = "httpsOnlyPass",
+        )
+        assertTrue(com.dialbird.app.data.config.StreamUrlResolver.isSourceConfiguredOverHttp(httpXtream))
+        assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSourceConfiguredOverHttp(httpsXtream))
+
+        com.dialbird.app.data.config.StreamUrlResolver.updateActiveConfiguredSecrets(listOf(httpXtream, httpsXtream))
+        try {
+            val httpsOnly = com.dialbird.app.data.config.StreamUrlResolver.httpsOnlyConfiguredSecrets()
+            assertTrue("httpsOnlyPass" in httpsOnly)
+            assertFalse("httpPass99" in httpsOnly)
+
+            // Explicitly configured HTTP Xtream API & stream URLs pass
+            assertTrue(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://panel.example.com:80/player_api.php?username=httpUser99&password=httpPass99"))
+            assertTrue(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://mirror.example.com:80/live/httpUser99/httpPass99/1234.ts"))
+
+            // Cross-source leak of HTTPS-only secret onto HTTP is STILL blocked
+            assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://evil.example.com/live/httpsOnlyUser/httpsOnlyPass/1.ts"))
+            // SSRF & unexpanded placeholders are STILL blocked
+            assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://127.0.0.1:8080/live/1.ts"))
+            assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://169.254.169.254/latest/meta-data"))
+            assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://panel.example.com/live/{XU}/{XP}/1.ts"))
+        } finally {
+            com.dialbird.app.data.config.StreamUrlResolver.updateActiveConfiguredSecrets(emptyList())
+        }
+    }
 }

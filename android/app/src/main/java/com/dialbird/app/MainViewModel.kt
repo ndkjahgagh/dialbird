@@ -2978,9 +2978,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (cleanUrl.isEmpty() || !StreamUrlResolver.isSafeHttpUrl(cleanUrl)) {
             return str(R.string.err_epg_url_invalid)
         }
-        if (!StreamUrlResolver.isCredentialSafeTransport(cleanUrl, credentialed = false)) {
-            return str(R.string.err_epg_url_https_creds)
-        }
         val cleanName = name.trim().take(64).ifBlank {
             cleanUrl.toHttpUrlOrNull()?.host ?: str(R.string.settings_extra_epg_default_name)
         }
@@ -4574,12 +4571,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (_uiState.value.singlePlayer.errorMessage == null) showToast(str(R.string.err_external_url_resolve))
                 return@launch
             }
-            if (!StreamUrlResolver.isCredentialSafeTransport(
-                    resolved.first.url,
-                    StreamUrlResolver.hasPrivateHeaders(resolved.first.headers),
-                    StreamUrlResolver.activeConfiguredSecrets(),
-                )
-            ) {
+            if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(resolved.first.url)) {
                 ExternalPlayerLauncher.Result.INSECURE_CREDENTIALS.resolveMessage(getApplication())?.let(::showToast)
                 return@launch
             }
@@ -4593,12 +4585,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val req = withContext(Dispatchers.IO) { runCatching { liveRequest(channel)?.materialize() }.getOrNull() }
                 ?: return@launch showToast(str(R.string.err_unable_open_channel))
-            if (!StreamUrlResolver.isCredentialSafeTransport(
-                    req.url,
-                    StreamUrlResolver.hasPrivateHeaders(req.headers),
-                    StreamUrlResolver.activeConfiguredSecrets(),
-                )
-            ) {
+            if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(req.url)) {
                 ExternalPlayerLauncher.Result.INSECURE_CREDENTIALS.resolveMessage(getApplication())?.let(::showToast)
                 return@launch
             }
@@ -5995,10 +5982,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 str(R.string.err_backup_invalid_extra_epg_id)
             }
             if (epg.epgUrl.isNotBlank()) {
-                require(
-                    StreamUrlResolver.isSafeHttpUrl(epg.epgUrl) &&
-                        StreamUrlResolver.isCredentialSafeTransport(epg.epgUrl, credentialed = false),
-                ) {
+                require(StreamUrlResolver.isSafeHttpUrl(epg.epgUrl)) {
                     str(R.string.err_backup_unsafe_extra_epg_url)
                 }
                 require(payload.includesCredentials || !ConfigBackupCodec.urlMayContainCredentials(epg.epgUrl)) {
@@ -6033,26 +6017,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         str(R.string.err_backup_select_local_doc)
                     }
                 } else if (sec.playlistUrl.isNotBlank()) {
-                    require(StreamUrlResolver.isSafeHttpUrl(sec.playlistUrl) &&
-                        StreamUrlResolver.isCredentialSafeTransport(sec.playlistUrl, credentialed = hasCustomHeader)) {
+                    require(StreamUrlResolver.isSafeHttpUrl(sec.playlistUrl)) {
                         str(R.string.err_backup_unsafe_playlist_url)
                     }
                 }
                 if (sec.epgUrl.isNotBlank()) {
-                    require(StreamUrlResolver.isSafeHttpUrl(sec.epgUrl) &&
-                        StreamUrlResolver.isCredentialSafeTransport(sec.epgUrl, credentialed = hasCustomHeader)) {
+                    require(StreamUrlResolver.isSafeHttpUrl(sec.epgUrl)) {
                         str(R.string.err_backup_unsafe_epg_url)
                     }
                 }
                 if (sec.xtreamBaseUrl.isNotBlank()) {
-                    require(StreamUrlResolver.isSafeHttpUrl(sec.xtreamBaseUrl) &&
-                        StreamUrlResolver.isCredentialSafeTransport(sec.xtreamBaseUrl, credentialed = true)) {
+                    require(StreamUrlResolver.isSafeHttpUrl(sec.xtreamBaseUrl)) {
                         str(R.string.err_backup_unsafe_xtream_url)
                     }
                 }
                 if (sec.xtreamBackupBaseUrl.isNotBlank()) {
-                    require(StreamUrlResolver.isSafeHttpUrl(sec.xtreamBackupBaseUrl) &&
-                        StreamUrlResolver.isCredentialSafeTransport(sec.xtreamBackupBaseUrl, credentialed = true)) {
+                    require(StreamUrlResolver.isSafeHttpUrl(sec.xtreamBackupBaseUrl)) {
                         str(R.string.err_backup_unsafe_xtream_backup_url)
                     }
                 }

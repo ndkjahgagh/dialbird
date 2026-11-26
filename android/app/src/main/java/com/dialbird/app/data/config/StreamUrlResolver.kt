@@ -110,6 +110,7 @@ object StreamUrlResolver {
 
     private val MAC_ADDR_RE = Regex("""^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$""", RegexOption.IGNORE_CASE)
     private val activeConfiguredSecretsRef = AtomicReference<Set<String>>(emptySet())
+    private val httpsOnlyConfiguredSecretsRef = AtomicReference<Set<String>>(emptySet())
 
     private val QUERY_SECRET_RE = Regex(
         """(?i)([?&](?:token|apikey|api_key|pass|password|auth|key)=)([^&#]+)""",
@@ -560,15 +561,61 @@ object StreamUrlResolver {
         return out
     }
 
+    /** Returns true if the user explicitly configured this source with an http:// endpoint. */
+    fun isSourceConfiguredOverHttp(secrets: SourceSecrets): Boolean =
+        listOf(
+            secrets.xtreamBaseUrl,
+            secrets.xtreamBackupBaseUrl,
+            secrets.playlistUrl,
+            secrets.epgUrl,
+        ).any { it.trim().startsWith("http://", ignoreCase = true) }
+
     fun updateActiveConfiguredSecrets(allSecrets: Collection<SourceSecrets>) {
         val combined = LinkedHashSet<String>()
+        val httpSecrets = LinkedHashSet<String>()
+        val httpsSecrets = LinkedHashSet<String>()
         for (s in allSecrets) {
-            combined.addAll(extractKnownSecrets(s))
+            val extracted = extractKnownSecrets(s)
+            combined.addAll(extracted)
+            if (isSourceConfiguredOverHttp(s)) {
+                httpSecrets.addAll(extracted)
+            } else {
+                httpsSecrets.addAll(extracted)
+            }
         }
+        httpsSecrets.removeAll(httpSecrets)
         activeConfiguredSecretsRef.set(combined)
+        httpsOnlyConfiguredSecretsRef.set(httpsSecrets)
     }
 
     fun activeConfiguredSecrets(): Set<String> = activeConfiguredSecretsRef.get()
+
+    fun httpsOnlyConfiguredSecrets(): Set<String> = httpsOnlyConfiguredSecretsRef.get()
+
+    /**
+     * Validates an explicit user-configured playback or provider URL:
+     * - Always requires a safe http:// or https:// non-SSRF URL.
+     * - Always allows https://.
+     * - Allows explicit http:// providers while still blocking unexpanded credential placeholders
+     *   and preventing secrets from HTTPS-only sources from leaking over cleartext HTTP.
+     */
+    fun isSafePlaybackOrProviderTransport(
+        raw: String,
+        httpsOnlySecrets: Collection<String> = httpsOnlyConfiguredSecrets(),
+    ): Boolean {
+        if (!isSafeHttpUrl(raw)) return false
+        val url = raw.toHttpUrlOrNull() ?: return false
+        if (url.isHttps) return true
+        if (PLACEHOLDER_TOKEN in raw || PLACEHOLDER_XTREAM_USER in raw ||
+            PLACEHOLDER_XTREAM_PASS in raw || PLACEHOLDER_BASIC_AUTH in raw
+        ) {
+            return false
+        }
+        if (containsKnownSecret(url, httpsOnlySecrets)) {
+            return false
+        }
+        return true
+    }
 
     fun containsKnownSecret(url: HttpUrl, knownSecrets: Collection<String>): Boolean {
         if (knownSecrets.isEmpty()) return false
@@ -944,9 +991,12 @@ object StreamUrlResolver {
             PLACEHOLDER_XTREAM_USER in raw ||
             PLACEHOLDER_XTREAM_PASS in raw ||
             PLACEHOLDER_BASIC_AUTH in raw
-        // Never interpolate stored master secrets into a non-HTTPS URL; leave placeholders intact
-        // so transport enforcement (IptvHttpClient / ExternalPlayerLauncher) rejects them cleanly.
-        if (hasSecretPlaceholder && !raw.trimStart().startsWith("https://", ignoreCase = true)) {
+        // Never interpolate secrets from an HTTPS-configured source into a non-HTTPS URL; leave
+        // placeholders intact so transport enforcement rejects silent cleartext leaks cleanly.
+        if (hasSecretPlaceholder &&
+            !raw.trimStart().startsWith("https://", ignoreCase = true) &&
+            !isSourceConfiguredOverHttp(secrets)
+        ) {
             return raw
         }
         var out = raw
