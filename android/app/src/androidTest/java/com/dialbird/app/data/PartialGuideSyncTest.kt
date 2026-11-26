@@ -1,0 +1,74 @@
+package com.dialbird.app.data
+
+import androidx.room.Room
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.SyncRepository
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+
+@RunWith(AndroidJUnit4::class)
+class PartialGuideSyncTest {
+    @Test fun partialFeedRetryKeepsBothPreviouslyPublishedSchedules() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, DialbirdDatabase::class.java).build()
+        val now = Instant.now()
+        val format = DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneOffset.UTC)
+        val start = format.format(now.minusSeconds(60)) + " +0000"
+        val end = format.format(now.plusSeconds(3600)) + " +0000"
+        var revision = "old"
+        var failB = false
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val name = req.url.encodedPath.substringAfterLast('/')
+            val status = if (name == "b" && failB) 503 else 200
+            val body = if (name == "playlist") {
+                """#EXTM3U x-tvg-url="https://fixture.example/a,https://fixture.example/b"
+                    |#EXTINF:-1 tvg-id="a" group-title="Sports",Sports A
+                    |https://fixture.example/live/a
+                    |#EXTINF:-1 tvg-id="b" group-title="Sports",Sports B
+                    |https://fixture.example/live/b
+                """.trimMargin()
+            } else """<tv><programme channel="$name" start="$start" stop="$end"><title>$name $revision</title></programme></tv>"""
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(status).message("fixture").body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val secrets = InMemorySecretStore()
+            secrets.setSecrets("fixture", SourceSecrets(playlistUrl = "https://fixture.example/playlist"))
+            db.playlistSourceDao().upsert(PlaylistSourceEntity("fixture", "Fixture", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
+            val repo = SyncRepository(db, secrets, IptvHttpClient(http))
+            suspend fun titles() = db.epgProgramDao().getAllProgramsInWindow(now.epochSecond - 600, now.epochSecond + 4000).map { it.title }.sorted()
+            assertNull(repo.syncSingleSource("fixture"))
+            assertEquals(listOf("a old", "b old"), titles())
+            val publishedRevision = SyncRepository.epgRevision.value
+            revision = "new"
+            failB = true
+            assertNotNull(repo.syncSingleSource("fixture"))
+            assertEquals(listOf("a old", "b old"), titles())
+            assertEquals(publishedRevision, SyncRepository.epgRevision.value)
+            failB = false
+            assertNull(repo.syncSingleSource("fixture"))
+            assertEquals(listOf("a new", "b new"), titles())
+            assertTrue(SyncRepository.epgRevision.value > publishedRevision)
+            repo.setSourceEnabled("fixture", false)
+            assertEquals(false, db.playlistSourceDao().getById("fixture")?.enabled)
+            repo.deleteSource("fixture")
+            repo.setSourceEnabled("fixture", true)
+            assertNull(db.playlistSourceDao().getById("fixture"))
+            assertTrue(titles().isEmpty())
+        } finally { db.close() }
+    }
+}

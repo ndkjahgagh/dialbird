@@ -1,0 +1,35 @@
+# Android / Gradle build outputs & local config
+.gradle/
+.kotlin/
+build/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+local.properties
+android/local.properties
+android/.idea/
+*.iml
+
+# Built release binaries (kept locally in dist/, never committed to Git)
+dist/*.apk
+dist/*.aab
+*.apk
+*.aab
+
+# Secrets, keystores, and signing config (NEVER commit)
+secrets.env
+*.env.local
+*.jks
+*.keystore
+*.p12
+keystore.properties
+*.key
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+*.swp
+*.swo

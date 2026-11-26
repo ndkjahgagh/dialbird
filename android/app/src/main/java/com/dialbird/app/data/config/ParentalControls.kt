@@ -1,0 +1,152 @@
+package com.dialbird.app.data.config
+
+import android.content.Context
+import com.dialbird.app.R
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.i18n.AppLocaleContext
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
+
+internal interface ParentalUserMessageException
+
+internal class ParentalLockoutException(message: String) :
+    IllegalStateException(message),
+    ParentalUserMessageException
+
+internal class ParentalPinFormatException(message: String) :
+    IllegalArgumentException(message),
+    ParentalUserMessageException
+
+data class ParentRules(
+    val enabled: Boolean = false,
+    val unlocked: Boolean = false,
+    val channels: Set<String> = emptySet(),
+    val groups: Set<String> = emptySet(),
+    val lockReplays: Boolean = false,
+) {
+    val restricted get() = enabled && !unlocked
+    fun blocks(id: String, group: String, identity: String) =
+        restricted && (id in channels || group in groups || (identity.isNotEmpty() && "feed:$identity" in channels))
+    fun allows(channel: ChannelEntity) = !blocks(channel.channelId, channel.bucket, channel.canonicalKey)
+}
+
+internal class ParentalControls(
+    context: Context,
+    private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
+    private val wall: () -> Long = System::currentTimeMillis,
+    private val bootCount: () -> Int = {
+        android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+    },
+) {
+    private val appContext = context.applicationContext ?: context
+    private val prefs = context.getSharedPreferences("dialbird_parental", Context.MODE_PRIVATE)
+    private fun localized() = AppLocaleContext.wrap(appContext)
+    fun rules(unlocked: Boolean = false) = ParentRules(prefs.contains("verifier"), unlocked,
+        prefs.getStringSet("channels", emptySet()).orEmpty().toSet(), prefs.getStringSet("groups", emptySet()).orEmpty().toSet(),
+        prefs.getBoolean("replays", false))
+
+    @Synchronized fun setPin(pin: String) {
+        if (prefs.contains("verifier")) {
+            throw ParentalLockoutException(localized().getString(R.string.parental_already_enabled))
+        }
+        if (!pin.matches(Regex("[0-9]{4,8}"))) {
+            throw ParentalPinFormatException(localized().getString(R.string.parental_pin_digit_requirement))
+        }
+        val salt = ByteArray(16).also(SecureRandom()::nextBytes)
+        check(prefs.edit().putString("salt", encode(salt)).putString("verifier", encode(derive(pin, salt)))
+            .remove("attempts").remove("retry").remove("retryElapsed").remove("retryBoot")
+            .remove("lockoutLevel").remove("lockoutDurationMs").commit())
+    }
+
+    @Synchronized fun verify(pin: String): Boolean {
+        val now = wall()
+        val uptime = elapsed()
+        val boot = bootCount()
+        val retryEnd = prefs.getLong("retryElapsed", 0L)
+        val sameBoot = prefs.getInt("retryBoot", -2) == boot
+        val activeLockoutMs = prefs.getLong("lockoutDurationMs", LOCKOUT_DURATIONS_MS[0])
+            .coerceIn(LOCKOUT_DURATIONS_MS[0], MAX_LOCKOUT_MS)
+        val wait = when {
+            retryEnd == 0L -> (prefs.getLong("retry", 0L) - now).coerceIn(0L, activeLockoutMs)
+            sameBoot -> retryEnd - uptime
+            else -> activeLockoutMs - uptime
+        }
+        if (wait > 0L) {
+            // Migrate a legacy wall-clock delay or bind a cross-boot lockout to THIS boot only.
+            if (retryEnd == 0L || !sameBoot) {
+                val boundedEnd = if (retryEnd == 0L) uptime + wait else activeLockoutMs
+                check(prefs.edit().putLong("retryElapsed", boundedEnd).putInt("retryBoot", boot).commit())
+            }
+            val secs = ((wait + 999L) / 1000L).toInt().coerceAtLeast(1)
+            throw ParentalLockoutException(
+                localized().resources.getQuantityString(R.plurals.parental_try_again_seconds, secs, secs)
+            )
+        } else if (retryEnd != 0L && !sameBoot) {
+            check(prefs.edit().putLong("retryElapsed", 0L).putLong("retry", 0L).putInt("retryBoot", boot).commit())
+        }
+        val salt = prefs.getString("salt", null) ?: return false
+        val hash = prefs.getString("verifier", null) ?: return false
+        val matches = pin.matches(Regex("[0-9]{4,8}")) && MessageDigest.isEqual(
+            Base64.getDecoder().decode(hash), derive(pin, Base64.getDecoder().decode(salt)))
+        if (matches) {
+            // Reset attempts and escalating lockout level ONLY on valid PIN verification.
+            check(
+                prefs.edit()
+                    .putInt("attempts", 0)
+                    .putInt("lockoutLevel", 0)
+                    .putLong("lockoutDurationMs", 0L)
+                    .putLong("retry", 0L)
+                    .putLong("retryElapsed", 0L)
+                    .putInt("retryBoot", boot)
+                    .commit()
+            )
+            return true
+        }
+        val count = prefs.getInt("attempts", 0) + 1
+        if (count >= 5) {
+            val nextLevel = (prefs.getInt("lockoutLevel", 0) + 1).coerceAtMost(LOCKOUT_DURATIONS_MS.size)
+            val durationMs = LOCKOUT_DURATIONS_MS[nextLevel - 1]
+            check(
+                prefs.edit()
+                    .putInt("attempts", 0)
+                    .putInt("lockoutLevel", nextLevel)
+                    .putLong("lockoutDurationMs", durationMs)
+                    .putLong("retry", now + durationMs)
+                    .putLong("retryElapsed", uptime + durationMs)
+                    .putInt("retryBoot", boot)
+                    .commit()
+            )
+        } else {
+            check(
+                prefs.edit()
+                    .putInt("attempts", count)
+                    .putLong("retry", 0L)
+                    .putLong("retryElapsed", 0L)
+                    .putInt("retryBoot", boot)
+                    .commit()
+            )
+        }
+        return false
+    }
+
+    fun save(rules: ParentRules) {
+        prefs.edit().putStringSet("channels", rules.channels).putStringSet("groups", rules.groups)
+            .putBoolean("replays", rules.lockReplays).apply()
+    }
+    fun disable() { check(prefs.edit().clear().commit()) }
+
+    private fun encode(data: ByteArray) = Base64.getEncoder().encodeToString(data)
+    private fun derive(pin: String, salt: ByteArray): ByteArray {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, 210_000, 256)
+        return try { SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded }
+        finally { spec.clearPassword() }
+    }
+
+    companion object {
+        private val LOCKOUT_DURATIONS_MS = longArrayOf(60_000L, 5 * 60_000L, 30 * 60_000L)
+        private val MAX_LOCKOUT_MS = LOCKOUT_DURATIONS_MS.last()
+    }
+}

@@ -1,0 +1,1650 @@
+package com.dialbird.app.data.config
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.recording.ProviderQuota
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.UUID
+
+@Serializable
+data class WebSourceSubmission(
+    val name: String = "",
+    val preset: String = "xtream",
+    val portalUrl: String = "",
+    val portalMac: String = "",
+    val portalUser: String = "",
+    val portalPassword: String = "",
+    val playlistUrl: String = "",
+    val epgUrl: String = "",
+    val exportHeaderName: String = "",
+    val exportHeaderValue: String = "",
+    val xtreamBaseUrl: String = "",
+    val xtreamBackupBaseUrl: String = "",
+    val xtreamUsername: String = "",
+    val xtreamPassword: String = "",
+    val classificationMode: String = "RAW_PROVIDER_SMART_FILTER",
+    val maxConnections: Int = 1,
+    val includeUnmatchedGroups: Boolean = false,
+    val includeSportsReplayVod: Boolean = false,
+    val userAgent: String = "",
+)
+
+data class PinCheckResult(
+    val ok: Boolean,
+    val httpStatus: Int = 200,
+    val errorCode: String = "",
+    val message: String = "",
+)
+
+/**
+ * Ephemeral LAN-only HTTPS server for TV playlist onboarding from a phone or PC browser.
+ * Binds to the selected LAN interface, enforces Host validation,
+ * per-peer PIN rate-limiting, concurrency caps, and 10-minute auto-expiry.
+ */
+class LanOnboardingServer(
+    private val onAddSource: suspend (PlaylistSourceEntity, SourceSecrets) -> String,
+    private val onImportBackupJson: suspend (String) -> String,
+    private val onTimeoutStop: () -> Unit = {},
+    private val defaultLangTag: String = "en",
+) {
+    private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+    private val rng = SecureRandom()
+    private val workerSemaphore = Semaphore(8)
+    private val pinAttemptsByPeer = HashMap<String, PeerPinState>()
+    private var totalFailedPinAttempts = 0
+
+    @Volatile
+    private var activeDefaultLang: String = normalizeLanguageTag(defaultLangTag) ?: "en"
+
+    private data class PeerPinState(var failedAttempts: Int = 0, var lockoutUntilMs: Long = 0L)
+
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+    @Volatile var certificateFingerprint: String = ""
+        private set
+    private var acceptJob: Job? = null
+    private var timeoutJob: Job? = null
+
+    @Volatile
+    var boundHostIp: String = ""
+        private set
+
+    @Volatile
+    var boundPort: Int = DEFAULT_PORT
+        private set
+
+    @Volatile
+    var activePin: String = ""
+        private set
+
+    @Volatile
+    var isRunning: Boolean = false
+        private set
+
+    fun setDefaultLanguage(langTag: String) {
+        activeDefaultLang = normalizeLanguageTag(langTag) ?: "en"
+    }
+
+    @Synchronized
+    fun start(
+        scope: CoroutineScope,
+        port: Int = DEFAULT_PORT,
+        bindHostIp: String? = null,
+        langTag: String? = null,
+    ): Int {
+        stop(notifyTimeout = false)
+        if (!langTag.isNullOrBlank()) {
+            activeDefaultLang = normalizeLanguageTag(langTag) ?: activeDefaultLang
+        }
+        activePin = String.format(Locale.US, "%06d", rng.nextInt(1_000_000))
+        synchronized(pinAttemptsByPeer) {
+            pinAttemptsByPeer.clear()
+            totalFailedPinAttempts = 0
+        }
+
+        val cleanIp = bindHostIp?.trim().orEmpty()
+        if (cleanIp.isEmpty() || cleanIp == "0.0.0.0" || cleanIp == "127.0.0.1" || cleanIp == "::1") {
+            throw IllegalStateException("No non-loopback LAN address available for QR setup")
+        }
+        val targetAddr = InetAddress.getByName(cleanIp)
+        if (targetAddr.isLoopbackAddress || targetAddr.isAnyLocalAddress) {
+            throw IllegalStateException("Refusing to bind LAN onboarding server to loopback/any-local address")
+        }
+
+        val (ss, fingerprint) = PairingTls.createServer()
+        ss.reuseAddress = true
+        certificateFingerprint = fingerprint
+        try {
+            try {
+                ss.bind(InetSocketAddress(targetAddr, port))
+            } catch (_: Exception) {
+                // Retry on an ephemeral port on the SAME LAN interface rather than falling back to loopback
+                ss.bind(InetSocketAddress(targetAddr, 0))
+            }
+        } catch (bindErr: Exception) {
+            runCatching { ss.close() }
+            throw bindErr
+        }
+        boundHostIp = ss.inetAddress?.hostAddress ?: cleanIp
+        boundPort = ss.localPort
+        serverSocket = ss
+        isRunning = true
+
+        acceptJob = scope.launch(Dispatchers.IO) {
+            while (isActive && !ss.isClosed) {
+                val client = runCatching { ss.accept() }.getOrNull() ?: break
+                if (!workerSemaphore.tryAcquire()) {
+                    runCatching { client.close() }
+                    continue
+                }
+                launch(Dispatchers.IO) {
+                    try {
+                        handleClient(client)
+                    } catch (_: IOException) {
+                        // Browsers can close their first handshake while showing the certificate prompt.
+                    } finally {
+                        workerSemaphore.release()
+                    }
+                }
+            }
+        }
+        timeoutJob = scope.launch(Dispatchers.IO) {
+            delay(10 * 60_000L)
+            stop(notifyTimeout = true)
+        }
+        return ss.localPort
+    }
+
+    @Synchronized
+    fun stop(notifyTimeout: Boolean = false) {
+        val wasRunning = isRunning
+        isRunning = false
+        timeoutJob?.cancel()
+        timeoutJob = null
+        acceptJob?.cancel()
+        acceptJob = null
+        runCatching { serverSocket?.close() }
+        serverSocket = null
+        if (wasRunning && notifyTimeout) {
+            onTimeoutStop()
+        }
+    }
+
+    private suspend fun handleClient(socket: Socket) {
+        socket.use { s ->
+            val deadlineNanos = System.nanoTime() + REQUEST_READ_DEADLINE_MS * 1_000_000L
+            s.soTimeout = REQUEST_READ_DEADLINE_MS.toInt()
+            val out = s.getOutputStream()
+            val remote = s.inetAddress
+            val defaultStrings = stringsFor(activeDefaultLang)
+            if (!isAllowedLanAddress(remote)) {
+                writeResponse(out, 403, "application/json", """{"ok":false,"error":${jsonEscape(defaultStrings.errLanOnly)}}""")
+                return
+            }
+
+            val input = BufferedInputStream(s.getInputStream(), 8192)
+            val req = readHttpRequest(s, input, deadlineNanos) ?: return
+            if (req.statusErrorCode != 0) {
+                writeResponse(
+                    out,
+                    req.statusErrorCode,
+                    "application/json",
+                    """{"ok":false,"error":${jsonEscape(req.statusErrorMessage)}}""",
+                )
+                return
+            }
+            val lang = negotiateLanguage(
+                query = req.query,
+                acceptLanguage = req.headers["accept-language"],
+                fallbackTag = activeDefaultLang,
+                headerOverride = req.headers["x-setup-lang"],
+            )
+            val strings = stringsFor(lang)
+            if (!isAllowedHostHeader(req.headers["host"], s.localAddress?.hostAddress)) {
+                writeResponse(out, 403, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidHost)}}""")
+                return
+            }
+            if (req.method == "POST" && !isAllowedOriginHeader(req.headers["origin"], s.localAddress?.hostAddress, s.localPort)) {
+                writeResponse(out, 403, "application/json", """{"ok":false,"error":"Invalid Origin header"}""")
+                return
+            }
+
+            val peerKey = remote?.hostAddress ?: "unknown"
+            when {
+                req.method == "GET" && (req.path == "/" || req.path.startsWith("/?")) -> {
+                    writeResponse(out, 200, "text/html; charset=utf-8", buildSetupHtml(lang))
+                }
+                req.method == "POST" && req.path == "/api/source" -> {
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang)
+                    if (!pinCheck.ok) {
+                        writeResponse(
+                            out,
+                            pinCheck.httpStatus,
+                            "application/json",
+                            """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
+                        )
+                        return
+                    }
+                    if (req.body.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
+                        writeResponse(out, 413, "application/json", """{"ok":false,"error":"Payload exceeds 2 MiB limit"}""")
+                        return
+                    }
+                    val sub = runCatching { json.decodeFromString<WebSourceSubmission>(req.body) }.getOrNull()
+                    if (sub == null) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errMalformedJson)}}""")
+                        return
+                    }
+                    val lengthError = validateSubmissionFieldLengths(sub)
+                    if (lengthError != null) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(lengthError)}}""")
+                        return
+                    }
+                    val sType = when (sub.preset.lowercase(Locale.US)) {
+                        "xtream" -> SourceType.XTREAM
+                        "m3u" -> SourceType.M3U_PLAYLIST
+                        "stalker" -> SourceType.STALKER
+                        else -> {
+                            writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsupportedType)}}""")
+                            return
+                        }
+                    }
+                    val primaryUrl = when (sType) {
+                        SourceType.XTREAM -> StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBaseUrl)
+                        SourceType.M3U_PLAYLIST -> sub.playlistUrl.trim()
+                        SourceType.STALKER -> sub.portalUrl.trim()
+                    }
+                    if (sType == SourceType.STALKER && (runCatching { com.dialbird.app.data.ingest.StalkerPortal.endpoints(primaryUrl) }.isFailure ||
+                        !com.dialbird.app.data.ingest.StalkerPortal.validMac(sub.portalMac.trim()) ||
+                        sub.portalUser.isBlank() != sub.portalPassword.isBlank())) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidStalker)}}""")
+                        return
+                    }
+                    if (!StreamUrlResolver.isSafeHttpUrl(primaryUrl)) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeUrl)}}""")
+                        return
+                    }
+                    if (sType == SourceType.XTREAM && (sub.xtreamUsername.isBlank() || sub.xtreamPassword.isBlank())) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errXtreamCredsRequired)}}""")
+                        return
+                    }
+                    val cleanBackupUrl = StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBackupBaseUrl).takeIf { sType == SourceType.XTREAM }.orEmpty()
+                    if (sType == SourceType.XTREAM && cleanBackupUrl.isNotEmpty() && !StreamUrlResolver.isSafeHttpUrl(cleanBackupUrl)) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeBackupUrl)}}""")
+                        return
+                    }
+                    if (sub.epgUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(sub.epgUrl)) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeEpgUrl)}}""")
+                        return
+                    }
+                    val requiresHttps = sType != SourceType.M3U_PLAYLIST || sub.exportHeaderValue.isNotBlank()
+                    if (!StreamUrlResolver.isCredentialSafeTransport(primaryUrl, requiresHttps) ||
+                        (cleanBackupUrl.isNotEmpty() && !StreamUrlResolver.isCredentialSafeTransport(cleanBackupUrl, true)) ||
+                        (sub.epgUrl.isNotBlank() && !StreamUrlResolver.isCredentialSafeTransport(sub.epgUrl, sub.exportHeaderValue.isNotBlank()))) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errHttpsRequired)}}""")
+                        return
+                    }
+                    val headerName = sub.exportHeaderName.trim()
+                    if (headerName.isNotEmpty() && !StreamUrlResolver.isValidCustomHeaderName(headerName)) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidHeaderName)}}""")
+                        return
+                    }
+
+                    val sourceId = "src_" + UUID.randomUUID().toString().replace("-", "").take(10)
+                    val cMode = ClassificationMode.fromString(sub.classificationMode)
+                    val entity = PlaylistSourceEntity(
+                        id = sourceId,
+                        name = sub.name.trim().ifBlank {
+                            when (sType) { SourceType.XTREAM -> "Xtream Provider"; SourceType.STALKER -> "Stalker Portal"; SourceType.M3U_PLAYLIST -> "IPTV Playlist" }
+                        },
+                        sourceType = sType.name,
+                        classificationMode = cMode.name,
+                        priority = if (cMode == ClassificationMode.CURATED_PASSTHROUGH) 0 else 10,
+                        maxConnections = if (sType == SourceType.XTREAM) 1 else sub.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT),
+                        includeUnmatchedGroups = sub.includeUnmatchedGroups || cMode == ClassificationMode.CURATED_PASSTHROUGH,
+                        includeSportsReplayVod = sub.includeSportsReplayVod,
+                        userAgent = StreamUrlResolver.sanitizeHeaderValue(sub.userAgent),
+                        enabled = true,
+                    )
+                    val secrets = SourceSecrets(
+                        configuredMaxConnections = sub.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT),
+                        portalUrl = primaryUrl.takeIf { sType == SourceType.STALKER }.orEmpty(),
+                        portalMac = sub.portalMac.trim().takeIf { sType == SourceType.STALKER }.orEmpty(),
+                        portalUser = sub.portalUser.trim().takeIf { sType == SourceType.STALKER }.orEmpty(),
+                        portalPassword = sub.portalPassword.takeIf { sType == SourceType.STALKER }.orEmpty(),
+                        playlistUrl = primaryUrl.takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                        epgUrl = sub.epgUrl.trim(),
+                        xtreamBaseUrl = primaryUrl.takeIf { sType == SourceType.XTREAM }.orEmpty(),
+                        xtreamBackupBaseUrl = cleanBackupUrl,
+                        xtreamUsername = sub.xtreamUsername.trim().takeIf { sType == SourceType.XTREAM }.orEmpty(),
+                        xtreamPassword = sub.xtreamPassword.takeIf { sType == SourceType.XTREAM }.orEmpty(),
+                        exportHeaderName = headerName.takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                        exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(sub.exportHeaderValue).takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                    )
+                    val msg = try {
+                        onAddSource(entity, secrets)
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        writeResponse(out, 503, "application/json", """{"ok":false,"error":${jsonEscape(strings.errSaveFailed)}}""")
+                        return
+                    }
+                    writeResponse(out, 200, "application/json", """{"ok":true,"message":${jsonEscape(msg)}}""")
+                }
+                req.method == "POST" && req.path == "/api/restore" -> {
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang)
+                    if (!pinCheck.ok) {
+                        writeResponse(
+                            out,
+                            pinCheck.httpStatus,
+                            "application/json",
+                            """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
+                        )
+                        return
+                    }
+                    if (req.body.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
+                        writeResponse(out, 413, "application/json", """{"ok":false,"error":"Payload exceeds 2 MiB limit"}""")
+                        return
+                    }
+                    val result = runCatching { onImportBackupJson(req.body) }
+                    if (result.isSuccess) {
+                        writeResponse(out, 200, "application/json", """{"ok":true,"message":${jsonEscape(result.getOrDefault(strings.jsRestored))}}""")
+                    } else {
+                        val detail = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: strings.errInvalidBackup
+                        val errMsg = "${strings.errRestoreFailedPrefix}$detail"
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(errMsg)}}""")
+                    }
+                }
+                else -> {
+                    writeResponse(out, 404, "text/plain", "Not found")
+                }
+            }
+        }
+    }
+
+    private fun isAllowedHostHeader(rawHostHeader: String?, localSocketIp: String?): Boolean {
+        val hdr = rawHostHeader?.trim()?.lowercase(Locale.US) ?: return false
+        val expectedHost = (localSocketIp ?: boundHostIp).trim().lowercase(Locale.US)
+        val withoutPort = if (hdr.startsWith("[") && "]" in hdr) {
+            hdr.substringAfter("[").substringBefore("]")
+        } else {
+            hdr.substringBefore(':')
+        }
+        return withoutPort == expectedHost || (boundHostIp.isNotEmpty() && withoutPort == boundHostIp.lowercase(Locale.US))
+    }
+
+    internal fun isAllowedOriginHeader(
+        rawOriginHeader: String?,
+        localSocketIp: String?,
+        localPort: Int = boundPort,
+    ): Boolean {
+        if (rawOriginHeader == null) return true
+        val origin = rawOriginHeader.trim()
+        if (origin.isEmpty()) return false
+        val afterScheme = origin.substringAfter("://", "")
+        if (!origin.startsWith("https://", ignoreCase = true) || afterScheme.isEmpty()) return false
+        if (afterScheme.any { it == '/' || it == '?' || it == '#' || it == '@' }) return false
+        val parsed = origin.toHttpUrlOrNull() ?: return false
+        if (!parsed.isHttps || parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) return false
+        val expectedPort = localPort.takeIf { it > 0 } ?: boundPort
+        if (parsed.port != expectedPort) return false
+        val originHost = parsed.host.trim().removePrefix("[").removeSuffix("]").lowercase(Locale.US)
+        val expectedHost = (localSocketIp ?: boundHostIp).trim().removePrefix("[").removeSuffix("]").lowercase(Locale.US)
+        val boundHost = boundHostIp.trim().removePrefix("[").removeSuffix("]").lowercase(Locale.US)
+        return originHost == expectedHost || (boundHost.isNotEmpty() && originHost == boundHost)
+    }
+
+    internal fun validateSubmissionFieldLengths(sub: WebSourceSubmission): String? {
+        if (sub.name.trim().length > MAX_NAME_LENGTH) return "Source name exceeds $MAX_NAME_LENGTH characters"
+        val urlFields = listOf(
+            sub.portalUrl,
+            sub.playlistUrl,
+            sub.epgUrl,
+            sub.xtreamBaseUrl,
+            sub.xtreamBackupBaseUrl,
+        )
+        if (urlFields.any { it.trim().length > MAX_URL_LENGTH }) {
+            return "URL exceeds $MAX_URL_LENGTH character limit"
+        }
+        val headerAndCredFields = listOf(
+            sub.exportHeaderName,
+            sub.exportHeaderValue,
+            sub.userAgent,
+            sub.xtreamUsername,
+            sub.xtreamPassword,
+            sub.portalUser,
+            sub.portalPassword,
+            sub.portalMac,
+            sub.classificationMode,
+            sub.preset,
+        )
+        if (headerAndCredFields.any { it.trim().length > MAX_HEADER_LENGTH }) {
+            return "Header or credential field exceeds $MAX_HEADER_LENGTH character limit"
+        }
+        return null
+    }
+
+    fun verifyPinResult(peerKey: String, supplied: String, lang: String = activeDefaultLang): PinCheckResult {
+        val strings = stringsFor(lang)
+        var shouldStopSession = false
+        val result = synchronized(pinAttemptsByPeer) {
+            val nowMs = System.currentTimeMillis()
+            if (pinAttemptsByPeer.size >= 128 && peerKey !in pinAttemptsByPeer) {
+                pinAttemptsByPeer.entries.removeIf { (_, s) ->
+                    (s.lockoutUntilMs in 1L..nowMs) || (s.lockoutUntilMs == 0L && s.failedAttempts == 0)
+                }
+                if (pinAttemptsByPeer.size >= 128) {
+                    return@synchronized PinCheckResult(
+                        ok = false,
+                        httpStatus = 429,
+                        errorCode = "PIN_LOCKED_TOO_MANY_PEERS",
+                        message = strings.errPinLockedPeers,
+                    )
+                }
+            }
+            val state = pinAttemptsByPeer.getOrPut(peerKey) { PeerPinState() }
+            if (nowMs < state.lockoutUntilMs) {
+                return@synchronized PinCheckResult(
+                    ok = false,
+                    httpStatus = 429,
+                    errorCode = "PIN_LOCKED_COOLDOWN",
+                    message = strings.errPinLockedCooldown,
+                )
+            }
+            val expected = activePin.toByteArray(Charsets.US_ASCII)
+            val actual = supplied.trim().toByteArray(Charsets.US_ASCII)
+            if (expected.isNotEmpty() && MessageDigest.isEqual(expected, actual)) {
+                state.failedAttempts = 0
+                return@synchronized PinCheckResult(ok = true, httpStatus = 200)
+            }
+            state.failedAttempts++
+            totalFailedPinAttempts++
+            if (totalFailedPinAttempts >= 15) {
+                shouldStopSession = true
+                return@synchronized PinCheckResult(
+                    ok = false,
+                    httpStatus = 429,
+                    errorCode = "PIN_LOCKED_SESSION",
+                    message = strings.errPinLockedSession,
+                )
+            }
+            if (state.failedAttempts >= 5) {
+                state.lockoutUntilMs = nowMs + 60_000L
+                state.failedAttempts = 0
+                return@synchronized PinCheckResult(
+                    ok = false,
+                    httpStatus = 429,
+                    errorCode = "PIN_LOCKED_COOLDOWN",
+                    message = strings.errPinLockedAttempts,
+                )
+            }
+            PinCheckResult(
+                ok = false,
+                httpStatus = 403,
+                errorCode = "PIN_INVALID",
+                message = strings.errPinInvalid,
+            )
+        }
+        if (shouldStopSession) {
+            stop(notifyTimeout = true)
+        }
+        return result
+    }
+
+    private fun isAllowedLanAddress(addr: InetAddress?): Boolean {
+        if (addr == null) return false
+        if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
+        // Support RFC 4193 IPv6 ULA (fc00::/7)
+        if (addr is Inet6Address) {
+            val b0 = addr.address[0].toInt() and 0xFE
+            if (b0 == 0xFC) return true
+        }
+        return false
+    }
+
+    private data class ParsedHttpReq(
+        val method: String = "",
+        val path: String = "",
+        val query: String = "",
+        val headers: Map<String, String> = emptyMap(),
+        val body: String = "",
+        val statusErrorCode: Int = 0,
+        val statusErrorMessage: String = "",
+    )
+
+    private fun applyRemainingTimeout(socket: Socket, deadlineNanos: Long) {
+        val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+        if (remainingMs <= 0L) {
+            throw SocketTimeoutException("Request read deadline exceeded")
+        }
+        socket.soTimeout = remainingMs.coerceIn(1L, REQUEST_READ_DEADLINE_MS).toInt()
+    }
+
+    private fun readHttpRequest(socket: Socket, input: BufferedInputStream, deadlineNanos: Long): ParsedHttpReq? {
+        return try {
+            val headerBuf = ByteArrayOutputStream()
+            var prev4 = 0
+            var count = 0
+            var foundEnd = false
+            while (count < MAX_HEADER_BYTES) {
+                if (System.nanoTime() >= deadlineNanos) {
+                    return ParsedHttpReq(statusErrorCode = 408, statusErrorMessage = "Request timed out")
+                }
+                if (input.available() == 0) {
+                    applyRemainingTimeout(socket, deadlineNanos)
+                }
+                val b = input.read()
+                if (b < 0) return null
+                headerBuf.write(b)
+                count++
+                prev4 = ((prev4 shl 8) or (b and 0xFF))
+                if (prev4 == 0x0D0A0D0A) {
+                    foundEnd = true
+                    break
+                }
+            }
+            if (!foundEnd) {
+                return ParsedHttpReq(statusErrorCode = 431, statusErrorMessage = "Request headers too large")
+            }
+            val rawHeaders = headerBuf.toString("UTF-8")
+            val lines = rawHeaders.split("\r\n").filter { it.isNotEmpty() }
+            if (lines.isEmpty()) return null
+            val reqParts = lines[0].split(' ')
+            if (reqParts.size < 2) return ParsedHttpReq(statusErrorCode = 400, statusErrorMessage = "Malformed request line")
+            val method = reqParts[0].uppercase(Locale.US)
+            val fullTarget = reqParts[1]
+            val qIdx = fullTarget.indexOf('?')
+            val path = if (qIdx >= 0) fullTarget.substring(0, qIdx) else fullTarget
+            val query = if (qIdx >= 0) fullTarget.substring(qIdx + 1) else ""
+            val headers = LinkedHashMap<String, String>()
+            for (i in 1 until lines.size) {
+                val cIdx = lines[i].indexOf(':')
+                if (cIdx > 0) {
+                    headers[lines[i].substring(0, cIdx).trim().lowercase(Locale.US)] =
+                        lines[i].substring(cIdx + 1).trim()
+                }
+            }
+
+            val te = headers["transfer-encoding"]?.lowercase(Locale.US).orEmpty()
+            val bodyBytes: ByteArray = if ("chunked" in te) {
+                try {
+                    readChunkedBody(socket, input, deadlineNanos)
+                } catch (tooLarge: PayloadTooLargeException) {
+                    return ParsedHttpReq(method, path, query, headers, statusErrorCode = 413, statusErrorMessage = tooLarge.message ?: "Payload Too Large")
+                } catch (_: SocketTimeoutException) {
+                    return ParsedHttpReq(method, path, query, headers, statusErrorCode = 408, statusErrorMessage = "Request timed out")
+                } catch (_: Exception) {
+                    return ParsedHttpReq(method, path, query, headers, statusErrorCode = 400, statusErrorMessage = "Malformed chunked body")
+                }
+            } else {
+                val lenHdr = headers["content-length"]
+                val parsedLen = if (lenHdr == null) 0L else (lenHdr.trim().toLongOrNull() ?: return ParsedHttpReq(
+                    method,
+                    path,
+                    query,
+                    headers,
+                    statusErrorCode = 400,
+                    statusErrorMessage = "Invalid Content-Length",
+                ))
+                if (parsedLen < 0L) {
+                    return ParsedHttpReq(method, path, query, headers, statusErrorCode = 400, statusErrorMessage = "Negative Content-Length")
+                }
+                if (parsedLen > MAX_BODY_BYTES) {
+                    return ParsedHttpReq(method, path, query, headers, statusErrorCode = 413, statusErrorMessage = "Payload exceeds 2 MiB limit")
+                }
+                val lenInt = parsedLen.toInt()
+                val buf = ByteArray(lenInt)
+                var readTotal = 0
+                while (readTotal < lenInt) {
+                    applyRemainingTimeout(socket, deadlineNanos)
+                    val n = input.read(buf, readTotal, lenInt - readTotal)
+                    if (n < 0) break
+                    readTotal += n
+                }
+                if (readTotal < lenInt) {
+                    return ParsedHttpReq(method, path, query, headers, statusErrorCode = 400, statusErrorMessage = "Truncated request body")
+                }
+                buf
+            }
+            val body = String(bodyBytes, Charsets.UTF_8)
+            ParsedHttpReq(method, path, query, headers, body)
+        } catch (_: SocketTimeoutException) {
+            ParsedHttpReq(statusErrorCode = 408, statusErrorMessage = "Request timed out")
+        }
+    }
+
+    private class PayloadTooLargeException(message: String) : RuntimeException(message)
+
+    private fun readChunkedBody(socket: Socket, input: BufferedInputStream, deadlineNanos: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readCrlfLine(socket, input, deadlineNanos) ?: throw EOFException("Unexpected EOF in chunk header")
+            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16)
+                ?: throw IllegalArgumentException("Bad chunk size")
+            if (chunkSize < 0) throw IllegalArgumentException("Negative chunk")
+            if (chunkSize == 0) {
+                // Consume optional trailing empty line
+                readCrlfLine(socket, input, deadlineNanos)
+                break
+            }
+            if (out.size().toLong() + chunkSize.toLong() > MAX_BODY_BYTES) {
+                throw PayloadTooLargeException("Payload exceeds 2 MiB limit")
+            }
+            val chunkBuf = ByteArray(chunkSize)
+            var read = 0
+            while (read < chunkSize) {
+                applyRemainingTimeout(socket, deadlineNanos)
+                val n = input.read(chunkBuf, read, chunkSize - read)
+                if (n < 0) throw EOFException("Truncated chunk payload")
+                read += n
+            }
+            out.write(chunkBuf)
+            readCrlfLine(socket, input, deadlineNanos) ?: throw EOFException("Missing chunk CRLF")
+        }
+        return out.toByteArray()
+    }
+
+    private fun readCrlfLine(socket: Socket, input: BufferedInputStream, deadlineNanos: Long): String? {
+        val buf = ByteArrayOutputStream(64)
+        var prev = 0
+        while (buf.size() < 4096) {
+            if (System.nanoTime() >= deadlineNanos) {
+                throw SocketTimeoutException("Request read deadline exceeded")
+            }
+            if (input.available() == 0) {
+                applyRemainingTimeout(socket, deadlineNanos)
+            }
+            val b = input.read()
+            if (b < 0) return if (buf.size() == 0) null else buf.toString("ISO-8859-1")
+            if (b == '\n'.code && prev == '\r'.code) {
+                val raw = buf.toByteArray()
+                val len = (raw.size - 1).coerceAtLeast(0)
+                return String(raw, 0, len, Charsets.ISO_8859_1)
+            }
+            buf.write(b)
+            prev = b
+        }
+        throw IllegalArgumentException("Line too long")
+    }
+
+    private fun writeResponse(
+        out: java.io.OutputStream,
+        status: Int,
+        contentType: String,
+        body: String,
+    ) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val reason = when (status) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            403 -> "Forbidden"
+            408 -> "Request Timeout"
+            413 -> "Payload Too Large"
+            429 -> "Too Many Requests"
+            431 -> "Request Header Fields Too Large"
+            503 -> "Service Unavailable"
+            else -> "Not Found"
+        }
+        val head = "HTTP/1.1 $status $reason\r\n" +
+            "Content-Type: $contentType\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(head.toByteArray(Charsets.US_ASCII))
+        out.write(bytes)
+        out.flush()
+    }
+
+    private fun jsonEscape(value: String): String {
+        val sb = StringBuilder("\"")
+        for (ch in value) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                else -> if (ch.code < 0x20) {
+                    sb.append(String.format(Locale.US, "\\u%04x", ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        sb.append('"')
+        return sb.toString()
+    }
+
+    private fun htmlEscape(value: String): String = buildString(value.length) {
+        for (ch in value) {
+            when (ch) {
+                '&' -> append("&amp;")
+                '<' -> append("&lt;")
+                '>' -> append("&gt;")
+                '"' -> append("&quot;")
+                '\'' -> append("&#39;")
+                else -> append(ch)
+            }
+        }
+    }
+
+    internal fun buildSetupHtml(langTag: String = activeDefaultLang): String {
+        val lang = normalizeLanguageTag(langTag) ?: "en"
+        val dir = if (lang == "ar") "rtl" else "ltr"
+        val s = stringsFor(lang)
+        val langOptions = SUPPORTED_LANGUAGES.joinToString("\n") { (code, endonym) ->
+            val selected = if (code == lang) " selected" else ""
+            """      <option value="$code"$selected>${htmlEscape(endonym)}</option>"""
+        }
+        return """<!doctype html>
+<html lang="$lang" dir="$dir">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${htmlEscape(s.pageTitle)}</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background:#000000; color:#ECE9E0; margin:0; padding:18px; }
+  .wrap { max-width:560px; margin:0 auto; }
+  .topbar { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; }
+  .topbar select { width:auto; padding:6px 10px; font-size:13px; }
+  h1 { font-size:22px; margin:0; color:#4ADE80; }
+  p.sub { color:#A5B2AA; font-size:13px; margin:0 0 18px; }
+  .card { background:#0D1110; border:1px solid #27322D; border-radius:12px; padding:16px; margin-bottom:16px; }
+  label { display:block; font-size:12px; color:#A5B2AA; margin:10px 0 4px; font-weight:600; }
+  input, select, textarea { width:100%; box-sizing:border-box; padding:10px; border-radius:8px; border:1px solid #27322D; background:#070908; color:#ECE9E0; font-size:14px; }
+  button { margin-top:14px; width:100%; padding:12px; border-radius:8px; border:none; background:#1F6B4E; color:#F6F2E8; font-weight:800; font-size:15px; cursor:pointer; }
+  button.sec { background:#16201C; color:#ECE9E0; border:1px solid #27322D; }
+  .row { display:flex; gap:10px; } .row > div { flex:1; }
+  #msg { margin-top:12px; padding:10px; border-radius:8px; display:none; font-size:13px; font-weight:600; }
+  .ok { background:rgba(74,222,128,0.16); border:1px solid #4ADE80; color:#4ADE80; }
+  .err { background:rgba(248,113,113,0.16); border:1px solid #F87171; color:#F87171; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <h1>${htmlEscape(s.heading)}</h1>
+    <select id="langSel" aria-label="${htmlEscape(s.langLabel)}" onchange="location.search='?lang='+encodeURIComponent(this.value)">
+$langOptions
+    </select>
+  </div>
+  <p class="sub">${htmlEscape(s.subtitle)}</p>
+  <div class="card">
+    <label>${htmlEscape(s.pinLabel)}</label>
+    <input id="pin" dir="ltr" inputmode="numeric" maxlength="6" placeholder="${htmlEscape(s.pinPlaceholder)}" />
+    <label>${htmlEscape(s.sourceTypeLabel)}</label>
+    <select id="preset" onchange="toggleFields()">
+      <option value="xtream">${htmlEscape(s.optXtream)}</option>
+      <option value="stalker">${htmlEscape(s.optStalker)}</option>
+      <option value="m3u">${htmlEscape(s.optM3u)}</option>
+    </select>
+    <label>${htmlEscape(s.sourceNameLabel)}</label>
+    <input id="name" placeholder="${htmlEscape(s.sourceNamePlaceholder)}" />
+    <div id="xtreamFields">
+      <label>${htmlEscape(s.xtreamUrlLabel)}</label>
+      <input id="xBase" dir="ltr" placeholder="https://provider.example" />
+      <label>${htmlEscape(s.xtreamBackupLabel)}</label>
+      <input id="xBackup" dir="ltr" placeholder="${htmlEscape(s.xtreamBackupPlaceholder)}" />
+      <div class="row">
+        <div><label>${htmlEscape(s.usernameLabel)}</label><input id="xUser" dir="ltr" /></div>
+        <div><label>${htmlEscape(s.passwordLabel)}</label><input id="xPass" dir="ltr" type="password" /></div>
+      </div>
+      <label>${htmlEscape(s.xtreamEpgLabel)}</label>
+      <input id="xEpg" dir="ltr" placeholder="${htmlEscape(s.xtreamEpgPlaceholder)}" />
+    </div>
+    <div id="portalFields" style="display:none">
+      <label for="portalUrl">${htmlEscape(s.portalUrlLabel)}</label><input id="portalUrl" dir="ltr" placeholder="https://provider.example/stalker_portal/c/" />
+      <label for="portalMac">${htmlEscape(s.portalMacLabel)}</label><input id="portalMac" dir="ltr" maxlength="17" placeholder="00:1A:79:00:00:00" />
+      <label for="portalUser">${htmlEscape(s.portalUserLabel)}</label><input id="portalUser" dir="ltr" />
+      <label for="portalPass">${htmlEscape(s.portalPassLabel)}</label><input id="portalPass" dir="ltr" type="password" />
+      <label for="portalEpg">${htmlEscape(s.portalEpgLabel)}</label><input id="portalEpg" dir="ltr" placeholder="${htmlEscape(s.portalEpgPlaceholder)}" />
+    </div>
+    <div id="m3uFields" style="display:none">
+      <label>${htmlEscape(s.playlistUrlLabel)}</label>
+      <input id="playlistUrl" dir="ltr" placeholder="https://example.com/playlist.m3u" />
+      <label>${htmlEscape(s.epgUrlLabel)}</label>
+      <input id="epgUrl" dir="ltr" placeholder="https://example.com/epg.xml.gz" />
+      <div class="row">
+        <div><label>${htmlEscape(s.authHeaderLabel)}</label><input id="hdrName" dir="ltr" placeholder="X-Api-Key" /></div>
+        <div><label>${htmlEscape(s.authHeaderValueLabel)}</label><input id="hdrVal" dir="ltr" type="password" placeholder="${htmlEscape(s.authHeaderValuePlaceholder)}" /></div>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>${htmlEscape(s.mappingModeLabel)}</label>
+        <select id="mode">
+          <option value="RAW_PROVIDER_SMART_FILTER">${htmlEscape(s.modeSmart)}</option>
+          <option value="CURATED_PASSTHROUGH">${htmlEscape(s.modePassthrough)}</option>
+        </select>
+      </div>
+      <div>
+        <label>${htmlEscape(s.maxConnLabel)}</label>
+        <input id="maxConn" dir="ltr" type="number" min="1" max="5" value="1" />
+      </div>
+    </div>
+    <label id="unmatchedWrap"><input id="unmatched" type="checkbox" style="width:auto;margin-inline-end:6px" />${htmlEscape(s.includeUnmatchedLabel)}</label>
+    <label id="replayWrap"><input id="replays" type="checkbox" checked style="width:auto;margin-inline-end:6px" />${htmlEscape(s.includeReplaysLabel)}</label>
+    <button onclick="saveSource()">${htmlEscape(s.saveBtnLabel)}</button>
+    <div id="msg"></div>
+  </div>
+  <div class="card">
+    <label>${htmlEscape(s.restoreLabel)}</label>
+    <input id="bakFile" type="file" accept=".json,application/json" />
+    <button class="sec" onclick="restoreBackup()">${htmlEscape(s.restoreBtnLabel)}</button>
+  </div>
+</div>
+<script>
+var LANG = ${jsonEscape(lang)};
+var T = {
+  done: ${jsonEscape(s.jsDone)},
+  reqFail: ${jsonEscape(s.jsRequestFailed)},
+  selectFile: ${jsonEscape(s.jsSelectBackupFirst)},
+  tooLarge: ${jsonEscape(s.jsBackupTooLarge)},
+  invalidShape: ${jsonEscape(s.jsInvalidBackupShape)},
+  confirmRestore: ${jsonEscape(s.jsConfirmRestore)},
+  restored: ${jsonEscape(s.jsRestored)},
+  restoreFail: ${jsonEscape(s.jsRestoreFailed)}
+};
+function toggleFields() {
+  var p = document.getElementById('preset').value;
+  document.getElementById('xtreamFields').style.display = (p==='xtream')?'block':'none';
+  document.getElementById('portalFields').style.display = (p==='stalker')?'block':'none';
+  document.getElementById('m3uFields').style.display = (p==='m3u')?'block':'none';
+  document.getElementById('replayWrap').style.display = 'block';
+  document.getElementById('mode').value = 'RAW_PROVIDER_SMART_FILTER';
+}
+function showMsg(ok, text) {
+  var el = document.getElementById('msg');
+  el.style.display='block';
+  el.className = ok?'ok':'err';
+  el.textContent = text;
+}
+async function saveSource() {
+  var p=document.getElementById('preset').value;
+  var pin=document.getElementById('pin').value.trim();
+  var payload={
+    name:document.getElementById('name').value.trim(),
+    preset:p,
+    playlistUrl:p==='m3u'?document.getElementById('playlistUrl').value.trim():'',
+    portalUrl:p==='stalker'?document.getElementById('portalUrl').value.trim():'',
+    portalMac:p==='stalker'?document.getElementById('portalMac').value.trim():'',
+    portalUser:p==='stalker'?document.getElementById('portalUser').value.trim():'',
+    portalPassword:p==='stalker'?document.getElementById('portalPass').value:'',
+    epgUrl:document.getElementById(p==='stalker'?'portalEpg':p==='xtream'?'xEpg':'epgUrl').value.trim(),
+    exportHeaderName:p==='m3u'?document.getElementById('hdrName').value.trim():'',
+    exportHeaderValue:p==='m3u'?document.getElementById('hdrVal').value.trim():'',
+    xtreamBaseUrl:p==='xtream'?document.getElementById('xBase').value.trim():'',
+    xtreamBackupBaseUrl:p==='xtream'?document.getElementById('xBackup').value.trim():'',
+    xtreamUsername:p==='xtream'?document.getElementById('xUser').value.trim():'',
+    xtreamPassword:p==='xtream'?document.getElementById('xPass').value:'',
+    classificationMode:document.getElementById('mode').value,
+    maxConnections:parseInt(document.getElementById('maxConn').value,10)||1,
+    includeUnmatchedGroups:document.getElementById('unmatched').checked,
+    includeSportsReplayVod:document.getElementById('replays').checked
+  };
+  try{
+    var r=await fetch('/api/source?lang='+encodeURIComponent(LANG),{method:'POST',headers:{'Content-Type':'application/json','X-Setup-Pin':pin,'X-Setup-Lang':LANG},body:JSON.stringify(payload)});
+    var d=await r.json();
+    showMsg(!!d.ok, d.message||d.error||T.done);
+  }catch(e){showMsg(false,T.reqFail+e);}
+}
+async function restoreBackup(){
+  var f=document.getElementById('bakFile').files[0];
+  if(!f){showMsg(false,T.selectFile);return;}
+  var pin=document.getElementById('pin').value.trim();
+  if (f.size > 2097152) { showMsg(false, T.tooLarge); return; }
+  try{
+    var text = await f.text();
+    var backup = JSON.parse(text);
+    if (!Array.isArray(backup.sources) || !Array.isArray(backup.favoriteChannelIds) || !backup.settings) {
+      showMsg(false, T.invalidShape);
+      return;
+    }
+    var summary = T.confirmRestore
+      .replace('{sources}', String(backup.sources.length))
+      .replace('{favorites}', String(backup.favoriteChannelIds.length));
+    if (!window.confirm(summary)) return;
+    var r=await fetch('/api/restore?lang='+encodeURIComponent(LANG),{method:'POST',headers:{'Content-Type':'application/json','X-Setup-Pin':pin,'X-Setup-Lang':LANG},body:text});
+    var d=await r.json();
+    showMsg(!!d.ok, d.message||d.error||T.restored);
+  }catch(e){showMsg(false,T.restoreFail+e);}
+}
+</script>
+</body>
+</html>"""
+    }
+
+    private data class PairingStrings(
+        val pageTitle: String,
+        val heading: String,
+        val subtitle: String,
+        val langLabel: String,
+        val pinLabel: String,
+        val pinPlaceholder: String,
+        val sourceTypeLabel: String,
+        val optXtream: String,
+        val optStalker: String,
+        val optM3u: String,
+        val sourceNameLabel: String,
+        val sourceNamePlaceholder: String,
+        val xtreamUrlLabel: String,
+        val xtreamBackupLabel: String,
+        val xtreamBackupPlaceholder: String,
+        val usernameLabel: String,
+        val passwordLabel: String,
+        val xtreamEpgLabel: String,
+        val xtreamEpgPlaceholder: String,
+        val portalUrlLabel: String,
+        val portalMacLabel: String,
+        val portalUserLabel: String,
+        val portalPassLabel: String,
+        val portalEpgLabel: String,
+        val portalEpgPlaceholder: String,
+        val playlistUrlLabel: String,
+        val epgUrlLabel: String,
+        val authHeaderLabel: String,
+        val authHeaderValueLabel: String,
+        val authHeaderValuePlaceholder: String,
+        val mappingModeLabel: String,
+        val modeSmart: String,
+        val modePassthrough: String,
+        val maxConnLabel: String,
+        val includeUnmatchedLabel: String,
+        val includeReplaysLabel: String,
+        val saveBtnLabel: String,
+        val restoreLabel: String,
+        val restoreBtnLabel: String,
+        val jsDone: String,
+        val jsRequestFailed: String,
+        val jsSelectBackupFirst: String,
+        val jsBackupTooLarge: String,
+        val jsInvalidBackupShape: String,
+        val jsConfirmRestore: String,
+        val jsRestored: String,
+        val jsRestoreFailed: String,
+        val errLanOnly: String,
+        val errInvalidHost: String,
+        val errMalformedJson: String,
+        val errUnsupportedType: String,
+        val errInvalidStalker: String,
+        val errUnsafeUrl: String,
+        val errXtreamCredsRequired: String,
+        val errUnsafeBackupUrl: String,
+        val errUnsafeEpgUrl: String,
+        val errHttpsRequired: String,
+        val errInvalidHeaderName: String,
+        val errSaveFailed: String,
+        val errRestoreFailedPrefix: String,
+        val errInvalidBackup: String,
+        val errPinLockedPeers: String,
+        val errPinLockedCooldown: String,
+        val errPinLockedSession: String,
+        val errPinLockedAttempts: String,
+        val errPinInvalid: String,
+    )
+
+    companion object {
+        const val DEFAULT_PORT = 8787
+        private const val REQUEST_READ_DEADLINE_MS = 15_000L
+        private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+        private const val MAX_HEADER_BYTES = 32 * 1024
+        private const val MAX_URL_LENGTH = 2048
+        private const val MAX_NAME_LENGTH = 120
+        private const val MAX_HEADER_LENGTH = 512
+
+        val SUPPORTED_LANGUAGES: List<Pair<String, String>> = listOf(
+            "en" to "English",
+            "es" to "Español",
+            "zh-CN" to "简体中文",
+            "hi" to "हिन्दी",
+            "ar" to "العربية",
+            "pt-BR" to "Português (Brasil)",
+            "fr" to "Français",
+        )
+
+        fun normalizeLanguageTag(raw: String?): String? {
+            val clean = raw?.trim()?.replace('_', '-')?.lowercase(Locale.US) ?: return null
+            if (clean.isEmpty()) return null
+            return when {
+                clean == "en" || clean.startsWith("en-") -> "en"
+                clean == "es" || clean.startsWith("es-") -> "es"
+                clean == "zh" || clean.startsWith("zh-") -> "zh-CN"
+                clean == "hi" || clean.startsWith("hi-") -> "hi"
+                clean == "ar" || clean.startsWith("ar-") -> "ar"
+                clean == "pt" || clean.startsWith("pt-") -> "pt-BR"
+                clean == "fr" || clean.startsWith("fr-") -> "fr"
+                else -> null
+            }
+        }
+
+        fun negotiateLanguage(
+            query: String,
+            acceptLanguage: String?,
+            fallbackTag: String = "en",
+            headerOverride: String? = null,
+        ): String {
+            if (query.isNotEmpty()) {
+                for (pair in query.split('&')) {
+                    val eq = pair.indexOf('=')
+                    if (eq <= 0) continue
+                    val k = pair.substring(0, eq).trim().lowercase(Locale.US)
+                    if (k == "lang") {
+                        val rawVal = StreamUrlResolver.decodePercentPreservingPlus(pair.substring(eq + 1))
+                        normalizeLanguageTag(rawVal)?.let { return it }
+                    }
+                }
+            }
+            normalizeLanguageTag(headerOverride)?.let { return it }
+            if (!acceptLanguage.isNullOrBlank()) {
+                val ranked = acceptLanguage.split(',')
+                    .mapIndexedNotNull { idx, rawItem ->
+                        val parts = rawItem.split(';')
+                        val tag = parts.firstOrNull()?.trim().orEmpty()
+                        if (tag.isEmpty()) return@mapIndexedNotNull null
+                        var q = 1.0
+                        for (i in 1 until parts.size) {
+                            val param = parts[i].trim()
+                            if (param.startsWith("q=", ignoreCase = true)) {
+                                q = param.substring(2).trim().toDoubleOrNull() ?: 0.0
+                            }
+                        }
+                        if (q <= 0.0) null else Triple(tag, q, idx)
+                    }
+                    .sortedWith(compareByDescending<Triple<String, Double, Int>> { it.second }.thenBy { it.third })
+                for ((tag, _, _) in ranked) {
+                    normalizeLanguageTag(tag)?.let { return it }
+                }
+            }
+            return normalizeLanguageTag(fallbackTag) ?: "en"
+        }
+
+        private val STRINGS_BY_LANG: Map<String, PairingStrings> = mapOf(
+            "en" to PairingStrings(
+                pageTitle = "Dialbird — Quick Setup",
+                heading = "Dialbird — Phone Setup",
+                subtitle = "Add your M3U playlist, Xtream Codes account or Stalker portal from your phone.",
+                langLabel = "Language",
+                pinLabel = "TV Setup PIN (shown on TV screen)",
+                pinPlaceholder = "6-digit PIN",
+                sourceTypeLabel = "Source Type",
+                optXtream = "Xtream Codes Provider",
+                optStalker = "Stalker Portal",
+                optM3u = "M3U / M3U8 Playlist + XMLTV",
+                sourceNameLabel = "Source Name",
+                sourceNamePlaceholder = "e.g. Primary IPTV or Local OTA",
+                xtreamUrlLabel = "Xtream Server URL",
+                xtreamBackupLabel = "Backup DNS URL (optional)",
+                xtreamBackupPlaceholder = "Optional failover host",
+                usernameLabel = "Username",
+                passwordLabel = "Password",
+                xtreamEpgLabel = "Custom XMLTV URL (optional, defaults to xmltv.php)",
+                xtreamEpgPlaceholder = "Leave blank for provider xmltv.php",
+                portalUrlLabel = "Portal URL",
+                portalMacLabel = "Provider-assigned MAC address",
+                portalUserLabel = "Portal username (optional)",
+                portalPassLabel = "Portal password (optional)",
+                portalEpgLabel = "XMLTV guide URL (optional)",
+                portalEpgPlaceholder = "Leave blank for the portal guide",
+                playlistUrlLabel = "M3U / M3U8 Playlist URL",
+                epgUrlLabel = "XMLTV EPG URL (.xml / .xml.gz, optional)",
+                authHeaderLabel = "Optional Auth Header",
+                authHeaderValueLabel = "Header Value",
+                authHeaderValuePlaceholder = "Optional token",
+                mappingModeLabel = "Channel Mapping Mode",
+                modeSmart = "Smart Auto-Categorize",
+                modePassthrough = "Keep Playlist Groups",
+                maxConnLabel = "Max Connections (1–5)",
+                includeUnmatchedLabel = "Include other channel groups (Smart Auto-Categorize)",
+                includeReplaysLabel = "Include Sports Game Replays VOD (excludes Movies/Series)",
+                saveBtnLabel = "Save Source & Sync TV",
+                restoreLabel = "Restore Backup JSON",
+                restoreBtnLabel = "Upload & Restore Backup",
+                jsDone = "Done",
+                jsRequestFailed = "Request failed: ",
+                jsSelectBackupFirst = "Select a JSON backup file first.",
+                jsBackupTooLarge = "Backup exceeds the 2 MB limit.",
+                jsInvalidBackupShape = "Choose a Dialbird backup with sources, favorites and settings.",
+                jsConfirmRestore = "Restore {sources} sources, {favorites} favorites and the saved settings on your TV?",
+                jsRestored = "Restored",
+                jsRestoreFailed = "Restore failed: ",
+                errLanOnly = "LAN connections only",
+                errInvalidHost = "Invalid Host header",
+                errMalformedJson = "Malformed JSON",
+                errUnsupportedType = "Choose a supported source type",
+                errInvalidStalker = "Enter an HTTPS portal URL and the MAC assigned by your provider. Supply both login fields if needed.",
+                errUnsafeUrl = "URL must be a safe http:// or https:// address",
+                errXtreamCredsRequired = "Xtream username and password are required",
+                errUnsafeBackupUrl = "Backup URL must be a safe http:// or https:// address",
+                errUnsafeEpgUrl = "EPG URL must be a safe http:// or https:// address",
+                errHttpsRequired = "Use HTTPS for authenticated provider URLs",
+                errInvalidHeaderName = "Invalid custom HTTP header name",
+                errSaveFailed = "Unable to save the source. Unlock the Android device and try again.",
+                errRestoreFailedPrefix = "Restore failed: ",
+                errInvalidBackup = "Invalid backup",
+                errPinLockedPeers = "PIN locked — too many pairing attempts",
+                errPinLockedCooldown = "PIN locked for 60s after repeated failures",
+                errPinLockedSession = "PIN locked — too many failed attempts; restart QR setup on TV",
+                errPinLockedAttempts = "Too many wrong PIN attempts; locked for 60s",
+                errPinInvalid = "Invalid PIN",
+            ),
+            "es" to PairingStrings(
+                pageTitle = "Dialbird — Configuración rápida",
+                heading = "Dialbird — Configuración móvil",
+                subtitle = "Agrega tu lista M3U, cuenta Xtream Codes o portal Stalker desde tu teléfono.",
+                langLabel = "Idioma",
+                pinLabel = "PIN de configuración de TV (visible en la pantalla)",
+                pinPlaceholder = "PIN de 6 dígitos",
+                sourceTypeLabel = "Tipo de fuente",
+                optXtream = "Proveedor Xtream Codes",
+                optStalker = "Portal Stalker",
+                optM3u = "Lista M3U / M3U8 + XMLTV",
+                sourceNameLabel = "Nombre de la fuente",
+                sourceNamePlaceholder = "p. ej. IPTV principal o antena local",
+                xtreamUrlLabel = "URL del servidor Xtream",
+                xtreamBackupLabel = "URL DNS de respaldo (opcional)",
+                xtreamBackupPlaceholder = "Servidor alternativo opcional",
+                usernameLabel = "Usuario",
+                passwordLabel = "Contraseña",
+                xtreamEpgLabel = "URL XMLTV personalizada (opcional, por defecto xmltv.php)",
+                xtreamEpgPlaceholder = "Déjalo vacío para usar xmltv.php del proveedor",
+                portalUrlLabel = "URL del portal",
+                portalMacLabel = "Dirección MAC asignada por el proveedor",
+                portalUserLabel = "Usuario del portal (opcional)",
+                portalPassLabel = "Contraseña del portal (opcional)",
+                portalEpgLabel = "URL de guía XMLTV (opcional)",
+                portalEpgPlaceholder = "Déjalo vacío para usar la guía del portal",
+                playlistUrlLabel = "URL de lista M3U / M3U8",
+                epgUrlLabel = "URL EPG XMLTV (.xml / .xml.gz, opcional)",
+                authHeaderLabel = "Encabezado de auth opcional",
+                authHeaderValueLabel = "Valor del encabezado",
+                authHeaderValuePlaceholder = "Token opcional",
+                mappingModeLabel = "Modo de clasificación",
+                modeSmart = "Categorización inteligente",
+                modePassthrough = "Conservar grupos de la lista",
+                maxConnLabel = "Conexiones máx. (1–5)",
+                includeUnmatchedLabel = "Incluir otros grupos de canales (Categorización inteligente)",
+                includeReplaysLabel = "Incluir repeticiones deportivas VOD (sin películas/series)",
+                saveBtnLabel = "Guardar fuente y sincronizar TV",
+                restoreLabel = "Restaurar copia de seguridad JSON",
+                restoreBtnLabel = "Subir y restaurar copia",
+                jsDone = "Listo",
+                jsRequestFailed = "Error en la solicitud: ",
+                jsSelectBackupFirst = "Selecciona primero un archivo de copia JSON.",
+                jsBackupTooLarge = "La copia supera el límite de 2 MB.",
+                jsInvalidBackupShape = "Elige una copia de Dialbird con fuentes, favoritos y ajustes.",
+                jsConfirmRestore = "¿Restaurar {sources} fuentes, {favorites} favoritos y los ajustes guardados en tu TV?",
+                jsRestored = "Restaurado",
+                jsRestoreFailed = "Error al restaurar: ",
+                errLanOnly = "Solo se permiten conexiones LAN",
+                errInvalidHost = "Encabezado Host no válido",
+                errMalformedJson = "JSON con formato incorrecto",
+                errUnsupportedType = "Elige un tipo de fuente compatible",
+                errInvalidStalker = "Ingresa una URL HTTPS del portal y la MAC asignada por tu proveedor. Completa ambos campos de acceso si aplica.",
+                errUnsafeUrl = "La URL debe ser una dirección http:// o https:// segura",
+                errXtreamCredsRequired = "Se requieren usuario y contraseña de Xtream",
+                errUnsafeBackupUrl = "La URL de respaldo debe ser http:// o https:// segura",
+                errUnsafeEpgUrl = "La URL EPG debe ser http:// o https:// segura",
+                errHttpsRequired = "Usa HTTPS para URLs de proveedores autenticados",
+                errInvalidHeaderName = "Nombre de encabezado HTTP personalizado no válido",
+                errSaveFailed = "No se pudo guardar la fuente. Desbloquea el dispositivo Android e inténtalo de nuevo.",
+                errRestoreFailedPrefix = "Error al restaurar: ",
+                errInvalidBackup = "Copia de seguridad no válida",
+                errPinLockedPeers = "PIN bloqueado: demasiados intentos de emparejamiento",
+                errPinLockedCooldown = "PIN bloqueado 60 s tras varios errores",
+                errPinLockedSession = "PIN bloqueado: demasiados intentos fallidos; reinicia el QR en la TV",
+                errPinLockedAttempts = "Demasiados intentos de PIN incorrectos; bloqueado 60 s",
+                errPinInvalid = "PIN incorrecto",
+            ),
+            "zh-CN" to PairingStrings(
+                pageTitle = "Dialbird — 快速设置",
+                heading = "Dialbird — 手机配对设置",
+                subtitle = "通过手机添加 M3U 播放列表、Xtream Codes 账号或 Stalker 门户。",
+                langLabel = "语言",
+                pinLabel = "电视设置 PIN 码（显示在电视屏幕上）",
+                pinPlaceholder = "6 位 PIN 码",
+                sourceTypeLabel = "源类型",
+                optXtream = "Xtream Codes 提供商",
+                optStalker = "Stalker 门户",
+                optM3u = "M3U / M3U8 播放列表 + XMLTV",
+                sourceNameLabel = "源名称",
+                sourceNamePlaceholder = "例如：主 IPTV 或本地频道",
+                xtreamUrlLabel = "Xtream 服务器网址",
+                xtreamBackupLabel = "备用 DNS 网址（可选）",
+                xtreamBackupPlaceholder = "可选故障切换地址",
+                usernameLabel = "用户名",
+                passwordLabel = "密码",
+                xtreamEpgLabel = "自定义 XMLTV 网址（可选，默认 xmltv.php）",
+                xtreamEpgPlaceholder = "留空以使用提供商 xmltv.php",
+                portalUrlLabel = "门户网址",
+                portalMacLabel = "提供商分配的 MAC 地址",
+                portalUserLabel = "门户用户名（可选）",
+                portalPassLabel = "门户密码（可选）",
+                portalEpgLabel = "XMLTV 节目单网址（可选）",
+                portalEpgPlaceholder = "留空以使用门户节目单",
+                playlistUrlLabel = "M3U / M3U8 播放列表网址",
+                epgUrlLabel = "XMLTV EPG 网址（.xml / .xml.gz，可选）",
+                authHeaderLabel = "可选认证请求头",
+                authHeaderValueLabel = "请求头值",
+                authHeaderValuePlaceholder = "可选令牌",
+                mappingModeLabel = "频道分类模式",
+                modeSmart = "智能自动分类",
+                modePassthrough = "保留播放列表分组",
+                maxConnLabel = "最大连接数（1–5）",
+                includeUnmatchedLabel = "包含其他频道分组（智能自动分类）",
+                includeReplaysLabel = "包含体育比赛点播回放（排除电影/剧集）",
+                saveBtnLabel = "保存源并同步电视",
+                restoreLabel = "恢复 JSON 备份",
+                restoreBtnLabel = "上传并恢复备份",
+                jsDone = "完成",
+                jsRequestFailed = "请求失败：",
+                jsSelectBackupFirst = "请先选择 JSON 备份文件。",
+                jsBackupTooLarge = "备份文件超过 2 MB 限制。",
+                jsInvalidBackupShape = "请选择包含源、收藏和设置的 Dialbird 备份文件。",
+                jsConfirmRestore = "是否在电视上恢复 {sources} 个源、{favorites} 个收藏以及已保存的设置？",
+                jsRestored = "已恢复",
+                jsRestoreFailed = "恢复失败：",
+                errLanOnly = "仅允许局域网连接",
+                errInvalidHost = "Host 请求头无效",
+                errMalformedJson = "JSON 格式错误",
+                errUnsupportedType = "请选择受支持的源类型",
+                errInvalidStalker = "请输入 HTTPS 门户网址及提供商分配的 MAC 地址；如需登录请填写完整用户名和密码。",
+                errUnsafeUrl = "网址必须是安全的 http:// 或 https:// 地址",
+                errXtreamCredsRequired = "必须填写 Xtream 用户名和密码",
+                errUnsafeBackupUrl = "备用网址必须是安全的 http:// 或 https:// 地址",
+                errUnsafeEpgUrl = "EPG 网址必须是安全的 http:// 或 https:// 地址",
+                errHttpsRequired = "带认证的提供商网址必须使用 HTTPS",
+                errInvalidHeaderName = "自定义 HTTP 请求头名称无效",
+                errSaveFailed = "无法保存源。请解锁 Android 设备后重试。",
+                errRestoreFailedPrefix = "恢复失败：",
+                errInvalidBackup = "备份文件无效",
+                errPinLockedPeers = "PIN 已锁定：配对尝试过多",
+                errPinLockedCooldown = "连续失败过多，PIN 已锁定 60 秒",
+                errPinLockedSession = "PIN 已锁定：失败次数过多，请在电视上重新启动扫码设置",
+                errPinLockedAttempts = "错误 PIN 次数过多，已锁定 60 秒",
+                errPinInvalid = "PIN 码无效",
+            ),
+            "hi" to PairingStrings(
+                pageTitle = "Dialbird — त्वरित सेटअप",
+                heading = "Dialbird — फ़ोन सेटअप",
+                subtitle = "अपने फ़ोन से M3U प्लेलिस्ट, Xtream Codes खाता या Stalker पोर्टल जोड़ें।",
+                langLabel = "भाषा",
+                pinLabel = "TV सेटअप PIN (TV स्क्रीन पर दिखाया गया)",
+                pinPlaceholder = "6-अंकीय PIN",
+                sourceTypeLabel = "स्रोत प्रकार",
+                optXtream = "Xtream Codes प्रदाता",
+                optStalker = "Stalker पोर्टल",
+                optM3u = "M3U / M3U8 प्लेलिस्ट + XMLTV",
+                sourceNameLabel = "स्रोत का नाम",
+                sourceNamePlaceholder = "जैसे: प्राइमरी IPTV या लोकल OTA",
+                xtreamUrlLabel = "Xtream सर्वर URL",
+                xtreamBackupLabel = "बैकअप DNS URL (वैकल्पिक)",
+                xtreamBackupPlaceholder = "वैकल्पिक फ़ेलओवर होस्ट",
+                usernameLabel = "उपयोगकर्ता नाम",
+                passwordLabel = "पासवर्ड",
+                xtreamEpgLabel = "कस्टम XMLTV URL (वैकल्पिक, डिफ़ॉल्ट xmltv.php)",
+                xtreamEpgPlaceholder = "प्रदाता xmltv.php के लिए खाली छोड़ें",
+                portalUrlLabel = "पोर्टल URL",
+                portalMacLabel = "प्रदाता द्वारा दिया गया MAC पता",
+                portalUserLabel = "पोर्टल उपयोगकर्ता नाम (वैकल्पिक)",
+                portalPassLabel = "पोर्टल पासवर्ड (वैकल्पिक)",
+                portalEpgLabel = "XMLTV गाइड URL (वैकल्पिक)",
+                portalEpgPlaceholder = "पोर्टल गाइड के लिए खाली छोड़ें",
+                playlistUrlLabel = "M3U / M3U8 प्लेलिस्ट URL",
+                epgUrlLabel = "XMLTV EPG URL (.xml / .xml.gz, वैकल्पिक)",
+                authHeaderLabel = "वैकल्पिक ऑथ हेडर",
+                authHeaderValueLabel = "हेडर मान",
+                authHeaderValuePlaceholder = "वैकल्पिक टोकन",
+                mappingModeLabel = "चैनल मैपिंग मोड",
+                modeSmart = "स्मार्ट ऑटो-श्रेणीकरण",
+                modePassthrough = "प्लेलिस्ट समूह रखें",
+                maxConnLabel = "अधिकतम कनेक्शन (1–5)",
+                includeUnmatchedLabel = "अन्य चैनल समूह शामिल करें (स्मार्ट ऑटो-श्रेणीकरण)",
+                includeReplaysLabel = "स्पोर्ट्स रीप्ले VOD शामिल करें (फ़िल्में/सीरीज़ नहीं)",
+                saveBtnLabel = "स्रोत सहेजें और TV सिंक करें",
+                restoreLabel = "JSON बैकअप पुनर्स्थापित करें",
+                restoreBtnLabel = "बैकअप अपलोड व पुनर्स्थापित करें",
+                jsDone = "पूर्ण",
+                jsRequestFailed = "अनुरोध विफल: ",
+                jsSelectBackupFirst = "पहले एक JSON बैकअप फ़ाइल चुनें।",
+                jsBackupTooLarge = "बैकअप 2 MB की सीमा से अधिक है।",
+                jsInvalidBackupShape = "स्रोत, पसंदीदा और सेटिंग्स वाला Dialbird बैकअप चुनें।",
+                jsConfirmRestore = "क्या TV पर {sources} स्रोत, {favorites} पसंदीदा और सहेजी गई सेटिंग्स पुनर्स्थापित करें?",
+                jsRestored = "पुनर्स्थापित",
+                jsRestoreFailed = "पुनर्स्थापना विफल: ",
+                errLanOnly = "केवल LAN कनेक्शन की अनुमति है",
+                errInvalidHost = "अमान्य Host हेडर",
+                errMalformedJson = "अमान्य JSON प्रारूप",
+                errUnsupportedType = "समर्थित स्रोत प्रकार चुनें",
+                errInvalidStalker = "HTTPS पोर्टल URL और प्रदाता द्वारा दिया गया MAC दर्ज करें। यदि आवश्यक हो तो दोनों लॉगिन फ़ील्ड भरें।",
+                errUnsafeUrl = "URL एक सुरक्षित http:// या https:// पता होना चाहिए",
+                errXtreamCredsRequired = "Xtream उपयोगकर्ता नाम और पासवर्ड आवश्यक हैं",
+                errUnsafeBackupUrl = "बैकअप URL सुरक्षित http:// या https:// पता होना चाहिए",
+                errUnsafeEpgUrl = "EPG URL सुरक्षित http:// या https:// पता होना चाहिए",
+                errHttpsRequired = "प्रमाणीकृत प्रदाता URL के लिए HTTPS का उपयोग करें",
+                errInvalidHeaderName = "अमान्य कस्टम HTTP हेडर नाम",
+                errSaveFailed = "स्रोत सहेजा नहीं जा सका। Android डिवाइस अनलॉक करें और पुनः प्रयास करें।",
+                errRestoreFailedPrefix = "पुनर्स्थापना विफल: ",
+                errInvalidBackup = "अमान्य बैकअप",
+                errPinLockedPeers = "PIN लॉक है — बहुत अधिक पेयरिंग प्रयास",
+                errPinLockedCooldown = "बार-बार विफलता के बाद PIN 60 सेकंड के लिए लॉक है",
+                errPinLockedSession = "PIN लॉक है — बहुत अधिक विफल प्रयास; TV पर QR सेटअप फिर से शुरू करें",
+                errPinLockedAttempts = "बहुत अधिक गलत PIN प्रयास; 60 सेकंड के लिए लॉक",
+                errPinInvalid = "अमान्य PIN",
+            ),
+            "ar" to PairingStrings(
+                pageTitle = "Dialbird — إعداد سريع",
+                heading = "Dialbird — الإعداد من الهاتف",
+                subtitle = "أضف قائمة M3U أو حساب Xtream Codes أو بوابة Stalker من هاتفك.",
+                langLabel = "اللغة",
+                pinLabel = "رمز PIN لإعداد التلفاز (ظاهر على شاشة التلفاز)",
+                pinPlaceholder = "رمز PIN من 6 أرقام",
+                sourceTypeLabel = "نوع المصدر",
+                optXtream = "مزوّد Xtream Codes",
+                optStalker = "بوابة Stalker",
+                optM3u = "قائمة M3U / M3U8 + XMLTV",
+                sourceNameLabel = "اسم المصدر",
+                sourceNamePlaceholder = "مثال: IPTV الرئيسي أو البث المحلي",
+                xtreamUrlLabel = "رابط خادم Xtream",
+                xtreamBackupLabel = "رابط DNS احتياطي (اختياري)",
+                xtreamBackupPlaceholder = "خادم بديل اختياري",
+                usernameLabel = "اسم المستخدم",
+                passwordLabel = "كلمة المرور",
+                xtreamEpgLabel = "رابط XMLTV مخصص (اختياري، الافتراضي xmltv.php)",
+                xtreamEpgPlaceholder = "اتركه فارغاً لاستخدام xmltv.php من المزوّد",
+                portalUrlLabel = "رابط البوابة",
+                portalMacLabel = "عنوان MAC المخصص من المزوّد",
+                portalUserLabel = "اسم مستخدم البوابة (اختياري)",
+                portalPassLabel = "كلمة مرور البوابة (اختياري)",
+                portalEpgLabel = "رابط دليل XMLTV (اختياري)",
+                portalEpgPlaceholder = "اتركه فارغاً لاستخدام دليل البوابة",
+                playlistUrlLabel = "رابط قائمة M3U / M3U8",
+                epgUrlLabel = "رابط دليل XMLTV EPG (.xml / .xml.gz، اختياري)",
+                authHeaderLabel = "ترويسة مصادقة اختيارية",
+                authHeaderValueLabel = "قيمة الترويسة",
+                authHeaderValuePlaceholder = "رمز اختياري",
+                mappingModeLabel = "وضع تصنيف القنوات",
+                modeSmart = "تصنيف ذكي تلقائي",
+                modePassthrough = "الاحتفاظ بمجموعات القائمة",
+                maxConnLabel = "الحد الأقصى للاتصالات (1–5)",
+                includeUnmatchedLabel = "تضمين مجموعات القنوات الأخرى (التصنيف الذكي)",
+                includeReplaysLabel = "تضمين إعادات المباريات الرياضية VOD (دون الأفلام/المسلسلات)",
+                saveBtnLabel = "حفظ المصدر ومزامنة التلفاز",
+                restoreLabel = "استعادة نسخة احتياطية JSON",
+                restoreBtnLabel = "رفع واستعادة النسخة الاحتياطية",
+                jsDone = "تم",
+                jsRequestFailed = "فشل الطلب: ",
+                jsSelectBackupFirst = "اختر ملف نسخة احتياطية JSON أولاً.",
+                jsBackupTooLarge = "يتجاوز ملف النسخة الاحتياطية حد 2 ميغابايت.",
+                jsInvalidBackupShape = "اختر نسخة Dialbird احتياطية تحتوي على المصادر والمفضلة والإعدادات.",
+                jsConfirmRestore = "هل تريد استعادة {sources} مصادر و{favorites} مفضلة والإعدادات المحفوظة على التلفاز؟",
+                jsRestored = "تمت الاستعادة",
+                jsRestoreFailed = "فشلت الاستعادة: ",
+                errLanOnly = "يُسمح باتصالات الشبكة المحلية فقط",
+                errInvalidHost = "ترويسة Host غير صالحة",
+                errMalformedJson = "تنسيق JSON غير صالح",
+                errUnsupportedType = "اختر نوع مصدر مدعوم",
+                errInvalidStalker = "أدخل رابط بوابة HTTPS وعنوان MAC المخصص من المزوّد، وأكمل حقلي الدخول عند الحاجة.",
+                errUnsafeUrl = "يجب أن يكون الرابط عنوان http:// أو https:// آمناً",
+                errXtreamCredsRequired = "اسم المستخدم وكلمة المرور لـ Xtream مطلوبان",
+                errUnsafeBackupUrl = "يجب أن يكون الرابط الاحتياطي عنوان http:// أو https:// آمناً",
+                errUnsafeEpgUrl = "يجب أن يكون رابط EPG عنوان http:// أو https:// آمناً",
+                errHttpsRequired = "استخدم HTTPS لروابط المزوّدين التي تتطلب مصادقة",
+                errInvalidHeaderName = "اسم ترويسة HTTP المخصصة غير صالح",
+                errSaveFailed = "تعذر حفظ المصدر. افتح قفل جهاز Android وحاول مرة أخرى.",
+                errRestoreFailedPrefix = "فشلت الاستعادة: ",
+                errInvalidBackup = "نسخة احتياطية غير صالحة",
+                errPinLockedPeers = "تم قفل رمز PIN — محاولات اقتران كثيرة جداً",
+                errPinLockedCooldown = "تم قفل رمز PIN لمدة 60 ثانية بعد محاولات فاشلة متكررة",
+                errPinLockedSession = "تم قفل رمز PIN — محاولات فاشلة كثيرة جداً؛ أعد تشغيل إعداد QR على التلفاز",
+                errPinLockedAttempts = "محاولات PIN خاطئة كثيرة جداً؛ مقفل لمدة 60 ثانية",
+                errPinInvalid = "رمز PIN غير صحيح",
+            ),
+            "pt-BR" to PairingStrings(
+                pageTitle = "Dialbird — Configuração rápida",
+                heading = "Dialbird — Configurar pelo celular",
+                subtitle = "Adicione sua lista M3U, conta Xtream Codes ou portal Stalker pelo celular.",
+                langLabel = "Idioma",
+                pinLabel = "PIN de configuração da TV (exibido na tela da TV)",
+                pinPlaceholder = "PIN de 6 dígitos",
+                sourceTypeLabel = "Tipo de fonte",
+                optXtream = "Provedor Xtream Codes",
+                optStalker = "Portal Stalker",
+                optM3u = "Lista M3U / M3U8 + XMLTV",
+                sourceNameLabel = "Nome da fonte",
+                sourceNamePlaceholder = "ex.: IPTV Principal ou TV Local",
+                xtreamUrlLabel = "URL do servidor Xtream",
+                xtreamBackupLabel = "URL DNS de backup (opcional)",
+                xtreamBackupPlaceholder = "Servidor alternativo opcional",
+                usernameLabel = "Usuário",
+                passwordLabel = "Senha",
+                xtreamEpgLabel = "URL XMLTV personalizada (opcional, padrão xmltv.php)",
+                xtreamEpgPlaceholder = "Deixe em branco para usar xmltv.php do provedor",
+                portalUrlLabel = "URL do portal",
+                portalMacLabel = "Endereço MAC atribuído pelo provedor",
+                portalUserLabel = "Usuário do portal (opcional)",
+                portalPassLabel = "Senha do portal (opcional)",
+                portalEpgLabel = "URL do guia XMLTV (opcional)",
+                portalEpgPlaceholder = "Deixe em branco para usar o guia do portal",
+                playlistUrlLabel = "URL da lista M3U / M3U8",
+                epgUrlLabel = "URL EPG XMLTV (.xml / .xml.gz, opcional)",
+                authHeaderLabel = "Cabeçalho de auth opcional",
+                authHeaderValueLabel = "Valor do cabeçalho",
+                authHeaderValuePlaceholder = "Token opcional",
+                mappingModeLabel = "Modo de organização",
+                modeSmart = "Categorização inteligente",
+                modePassthrough = "Manter grupos da lista",
+                maxConnLabel = "Conexões máx. (1–5)",
+                includeUnmatchedLabel = "Incluir outros grupos de canais (Categorização inteligente)",
+                includeReplaysLabel = "Incluir replays esportivos VOD (sem filmes/séries)",
+                saveBtnLabel = "Salvar fonte e sincronizar TV",
+                restoreLabel = "Restaurar backup JSON",
+                restoreBtnLabel = "Enviar e restaurar backup",
+                jsDone = "Concluído",
+                jsRequestFailed = "Falha na solicitação: ",
+                jsSelectBackupFirst = "Selecione primeiro um arquivo de backup JSON.",
+                jsBackupTooLarge = "O backup excede o limite de 2 MB.",
+                jsInvalidBackupShape = "Escolha um backup do Dialbird com fontes, favoritos e configurações.",
+                jsConfirmRestore = "Restaurar {sources} fontes, {favorites} favoritos e as configurações salvas na sua TV?",
+                jsRestored = "Restaurado",
+                jsRestoreFailed = "Falha ao restaurar: ",
+                errLanOnly = "Somente conexões LAN são permitidas",
+                errInvalidHost = "Cabeçalho Host inválido",
+                errMalformedJson = "JSON inválido",
+                errUnsupportedType = "Escolha um tipo de fonte compatível",
+                errInvalidStalker = "Informe uma URL HTTPS do portal e o MAC atribuído pelo provedor. Preencha ambos os campos de login se necessário.",
+                errUnsafeUrl = "A URL deve ser um endereço http:// ou https:// seguro",
+                errXtreamCredsRequired = "Usuário e senha do Xtream são obrigatórios",
+                errUnsafeBackupUrl = "A URL de backup deve ser um endereço http:// ou https:// seguro",
+                errUnsafeEpgUrl = "A URL EPG deve ser um endereço http:// ou https:// seguro",
+                errHttpsRequired = "Use HTTPS para URLs de provedores autenticados",
+                errInvalidHeaderName = "Nome de cabeçalho HTTP personalizado inválido",
+                errSaveFailed = "Não foi possível salvar a fonte. Desbloqueie o dispositivo Android e tente novamente.",
+                errRestoreFailedPrefix = "Falha ao restaurar: ",
+                errInvalidBackup = "Backup inválido",
+                errPinLockedPeers = "PIN bloqueado — muitas tentativas de pareamento",
+                errPinLockedCooldown = "PIN bloqueado por 60s após falhas repetidas",
+                errPinLockedSession = "PIN bloqueado — muitas tentativas falhas; reinicie o QR na TV",
+                errPinLockedAttempts = "Muitas tentativas incorretas de PIN; bloqueado por 60s",
+                errPinInvalid = "PIN inválido",
+            ),
+            "fr" to PairingStrings(
+                pageTitle = "Dialbird — Configuration rapide",
+                heading = "Dialbird — Configuration mobile",
+                subtitle = "Ajoutez votre liste M3U, compte Xtream Codes ou portail Stalker depuis votre téléphone.",
+                langLabel = "Langue",
+                pinLabel = "Code PIN TV (affiché sur l'écran du téléviseur)",
+                pinPlaceholder = "PIN à 6 chiffres",
+                sourceTypeLabel = "Type de source",
+                optXtream = "Fournisseur Xtream Codes",
+                optStalker = "Portail Stalker",
+                optM3u = "Liste M3U / M3U8 + XMLTV",
+                sourceNameLabel = "Nom de la source",
+                sourceNamePlaceholder = "ex. IPTV principale ou TNT locale",
+                xtreamUrlLabel = "URL du serveur Xtream",
+                xtreamBackupLabel = "URL DNS de secours (facultatif)",
+                xtreamBackupPlaceholder = "Hôte de secours facultatif",
+                usernameLabel = "Nom d'utilisateur",
+                passwordLabel = "Mot de passe",
+                xtreamEpgLabel = "URL XMLTV personnalisée (facultatif, xmltv.php par défaut)",
+                xtreamEpgPlaceholder = "Laisser vide pour xmltv.php du fournisseur",
+                portalUrlLabel = "URL du portail",
+                portalMacLabel = "Adresse MAC attribuée par le fournisseur",
+                portalUserLabel = "Identifiant du portail (facultatif)",
+                portalPassLabel = "Mot de passe du portail (facultatif)",
+                portalEpgLabel = "URL du guide XMLTV (facultatif)",
+                portalEpgPlaceholder = "Laisser vide pour le guide du portail",
+                playlistUrlLabel = "URL de la liste M3U / M3U8",
+                epgUrlLabel = "URL EPG XMLTV (.xml / .xml.gz, facultatif)",
+                authHeaderLabel = "En-tête d'auth facultatif",
+                authHeaderValueLabel = "Valeur de l'en-tête",
+                authHeaderValuePlaceholder = "Jeton facultatif",
+                mappingModeLabel = "Mode de classement",
+                modeSmart = "Catégorisation intelligente",
+                modePassthrough = "Conserver les groupes de la liste",
+                maxConnLabel = "Connexions max. (1–5)",
+                includeUnmatchedLabel = "Inclure les autres groupes de chaînes (Catégorisation intelligente)",
+                includeReplaysLabel = "Inclure les replays sportifs VOD (hors films/séries)",
+                saveBtnLabel = "Enregistrer la source et synchroniser la TV",
+                restoreLabel = "Restaurer une sauvegarde JSON",
+                restoreBtnLabel = "Importer et restaurer la sauvegarde",
+                jsDone = "Terminé",
+                jsRequestFailed = "Échec de la requête : ",
+                jsSelectBackupFirst = "Sélectionnez d'abord un fichier de sauvegarde JSON.",
+                jsBackupTooLarge = "La sauvegarde dépasse la limite de 2 Mo.",
+                jsInvalidBackupShape = "Choisissez une sauvegarde Dialbird contenant les sources, favoris et réglages.",
+                jsConfirmRestore = "Restaurer {sources} sources, {favorites} favoris et les réglages enregistrés sur votre TV ?",
+                jsRestored = "Restauré",
+                jsRestoreFailed = "Échec de la restauration : ",
+                errLanOnly = "Connexions LAN uniquement",
+                errInvalidHost = "En-tête Host non valide",
+                errMalformedJson = "JSON mal formé",
+                errUnsupportedType = "Choisissez un type de source pris en charge",
+                errInvalidStalker = "Saisissez une URL HTTPS de portail et l'adresse MAC attribuée par votre fournisseur. Remplissez les deux champs d'identifiants si nécessaire.",
+                errUnsafeUrl = "L'URL doit être une adresse http:// ou https:// sûre",
+                errXtreamCredsRequired = "Le nom d'utilisateur et le mot de passe Xtream sont requis",
+                errUnsafeBackupUrl = "L'URL de secours doit être une adresse http:// ou https:// sûre",
+                errUnsafeEpgUrl = "L'URL EPG doit être une adresse http:// ou https:// sûre",
+                errHttpsRequired = "Utilisez HTTPS pour les URL de fournisseurs authentifiés",
+                errInvalidHeaderName = "Nom d'en-tête HTTP personnalisé non valide",
+                errSaveFailed = "Impossible d'enregistrer la source. Déverrouillez l'appareil Android et réessayez.",
+                errRestoreFailedPrefix = "Échec de la restauration : ",
+                errInvalidBackup = "Sauvegarde non valide",
+                errPinLockedPeers = "PIN verrouillé — trop de tentatives d'appairage",
+                errPinLockedCooldown = "PIN verrouillé pendant 60 s après plusieurs échecs",
+                errPinLockedSession = "PIN verrouillé — trop de tentatives échouées ; relancez le QR sur la TV",
+                errPinLockedAttempts = "Trop de tentatives de PIN erronées ; verrouillé 60 s",
+                errPinInvalid = "PIN non valide",
+            ),
+        )
+
+        private fun stringsFor(lang: String): PairingStrings =
+            STRINGS_BY_LANG[normalizeLanguageTag(lang) ?: "en"] ?: STRINGS_BY_LANG.getValue("en")
+
+        fun resolveLocalLanIp(context: Context): String {
+            runCatching {
+                val cm = context.getSystemService(ConnectivityManager::class.java)
+                if (cm != null) {
+                    @Suppress("DEPRECATION")
+                    val candidateNets = buildList {
+                        cm.activeNetwork?.let(::add)
+                        cm.allNetworks.forEach { if (it !in this) add(it) }
+                    }
+                    for (net in candidateNets) {
+                        val caps = cm.getNetworkCapabilities(net) ?: continue
+                        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+                        val isLanTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        if (!isLanTransport) continue
+                        val lp: LinkProperties? = cm.getLinkProperties(net)
+                        val linkIp = lp?.linkAddresses
+                            ?.mapNotNull { it.address as? Inet4Address }
+                            ?.firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+                            ?.hostAddress
+                        if (!linkIp.isNullOrBlank()) return linkIp
+                    }
+                }
+            }
+            runCatching {
+                val blockedPrefixes = listOf("tun", "tap", "wg", "ppp", "rmnet", "ccmni", "v4-", "utun", "ipsec")
+                val ifaces = NetworkInterface.getNetworkInterfaces()
+                while (ifaces.hasMoreElements()) {
+                    val iface = ifaces.nextElement()
+                    val nameLow = iface.name.orEmpty().lowercase(Locale.US)
+                    if (!iface.isUp || iface.isLoopback || iface.isPointToPoint || blockedPrefixes.any { nameLow.startsWith(it) }) continue
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                            return addr.hostAddress ?: continue
+                        }
+                    }
+                }
+            }
+            @Suppress("DEPRECATION")
+            runCatching {
+                val wm = context.applicationContext.getSystemService(WifiManager::class.java)
+                val ipInt = wm?.connectionInfo?.ipAddress ?: 0
+                if (ipInt != 0) {
+                    return String.format(
+                        Locale.US,
+                        "%d.%d.%d.%d",
+                        ipInt and 0xff,
+                        (ipInt shr 8) and 0xff,
+                        (ipInt shr 16) and 0xff,
+                        (ipInt shr 24) and 0xff,
+                    )
+                }
+            }
+            return "127.0.0.1"
+        }
+
+        fun generateQrBitmap(content: String, sizePx: Int = 360): Bitmap? {
+            return runCatching {
+                val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+                val pixels = IntArray(sizePx * sizePx)
+                for (y in 0 until sizePx) {
+                    val rowOffset = y * sizePx
+                    for (x in 0 until sizePx) {
+                        pixels[rowOffset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
+                    }
+                }
+                Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888)
+            }.getOrNull()
+        }
+    }
+}

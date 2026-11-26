@@ -1,0 +1,124 @@
+package com.dialbird.app.reminder
+
+import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.dialbird.app.MainActivity
+import com.dialbird.app.R
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.i18n.AppLocaleContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+class ReminderAlarmReceiver : BroadcastReceiver() {
+
+    override fun onReceive(context: Context, intent: Intent?) {
+        val action = intent?.action ?: return
+        val appContext = context.applicationContext
+        val pending = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                when (action) {
+                    ReminderScheduler.ACTION_FIRE_REMINDER -> handleReminderFired(appContext, intent)
+                    Intent.ACTION_BOOT_COMPLETED,
+                    Intent.ACTION_MY_PACKAGE_REPLACED,
+                    Intent.ACTION_TIME_CHANGED,
+                    AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
+                        ReminderScheduler.rescheduleAll(appContext)
+                    }
+                }
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
+    private suspend fun handleReminderFired(context: Context, intent: Intent) {
+        val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID)
+            ?: intent.data?.schemeSpecificPart?.let(Uri::decode)
+            ?: return
+        if (reminderId.isBlank()) return
+
+        val db = DialbirdDatabase.getInstance(context)
+        val reminder = db.reminderDao().getPending().firstOrNull { it.reminderId == reminderId } ?: return
+
+        val rules = ParentalControls(context).rules()
+        if (rules.restricted && reminder.channelId.isNotBlank()) {
+            val channel = db.channelDao().getById(reminder.channelId)
+            val blocked = if (channel != null) !rules.allows(channel) else rules.blocks(reminder.channelId, "", "")
+            if (blocked) {
+                db.reminderDao().markFired(reminderId)
+                return
+            }
+        }
+
+        db.reminderDao().markFired(reminderId)
+        postReminderNotification(context, reminder)
+    }
+
+    private fun postReminderNotification(context: Context, reminder: ReminderEntity) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (!manager.areNotificationsEnabled()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val localized = AppLocaleContext.wrap(context)
+        ReminderScheduler.ensureNotificationChannel(localized)
+
+        val watchIntent = Intent(context, MainActivity::class.java)
+            .setAction(ACTION_WATCH_REMINDER)
+            .putExtra(EXTRA_REMINDER_ID, reminder.reminderId)
+            .putExtra(EXTRA_REMINDER_CHANNEL_ID, reminder.channelId)
+            .putExtra(EXTRA_REMINDER_GAME_ID, reminder.gameId)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+
+        val watchPendingIntent = PendingIntent.getActivity(
+            context,
+            reminder.reminderId.hashCode(),
+            watchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val appName = localized.getString(R.string.app_name)
+        val title = reminder.title.ifBlank { appName }
+        val body = reminder.subtitle.ifBlank { localized.getString(R.string.notif_reminder_starting_soon, appName) }
+
+        val notification = NotificationCompat.Builder(localized, ReminderScheduler.NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_dialbird)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(watchPendingIntent)
+            .addAction(0, localized.getString(R.string.notif_reminder_watch_now), watchPendingIntent)
+            .build()
+
+        manager.notify(reminder.reminderId, ReminderScheduler.NOTIFICATION_ID_BASE, notification)
+    }
+
+    companion object {
+        const val ACTION_FIRE_REMINDER = ReminderScheduler.ACTION_FIRE_REMINDER
+        const val ACTION_WATCH_REMINDER = ReminderScheduler.ACTION_WATCH_REMINDER
+        const val EXTRA_REMINDER_ID = ReminderScheduler.EXTRA_REMINDER_ID
+        const val EXTRA_REMINDER_CHANNEL_ID = ReminderScheduler.EXTRA_REMINDER_CHANNEL_ID
+        const val EXTRA_REMINDER_GAME_ID = ReminderScheduler.EXTRA_REMINDER_GAME_ID
+    }
+}
