@@ -85,9 +85,12 @@ import com.dialbird.app.R
 import com.dialbird.app.SmbDvrUiState
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.data.config.CaptionStylePrefs
+import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.data.config.CommercialSkipPolicy
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.LiveTimeshiftPolicy
+import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.config.RemoteKeyAction
 import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -154,6 +157,9 @@ fun SettingsScreen(
     var showCaptionStyleModal by remember { mutableStateOf(false) }
     var showAddExtraEpgModal by remember { mutableStateOf(false) }
     var showSmbDvrModal by remember { mutableStateOf(false) }
+    var filterGroupsSource by remember { mutableStateOf<PlaylistSourceEntity?>(null) }
+    var showTvCloneImport by remember { mutableStateOf(false) }
+    var showTvCloneShareDialog by remember { mutableStateOf(false) }
     var userAgentDraft by remember(state.defaultUserAgent) { mutableStateOf(state.defaultUserAgent) }
     val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
@@ -203,6 +209,7 @@ fun SettingsScreen(
                     }
                     PlexActionPill(stringResource(R.string.onboarding_add_stalker)) { openSourceEditor(SourceEditorTarget(null, SourceType.STALKER)) }
                     PlexActionPill(stringResource(R.string.onboarding_add_xtream)) { openSourceEditor(SourceEditorTarget(null, SourceType.XTREAM)) }
+                    PlexActionPill(stringResource(R.string.onboarding_add_hdhomerun)) { openSourceEditor(SourceEditorTarget(null, SourceType.HDHOMERUN)) }
                     PlexActionPill(stringResource(R.string.settings_pair_qr)) { viewModel.startLanOnboarding() }
                     PlexActionPill(
                         stringResource(if (state.isSyncing) R.string.common_syncing else R.string.settings_sync_all),
@@ -223,6 +230,7 @@ fun SettingsScreen(
                                 onEdit = {
                                     openSourceEditor(SourceEditorTarget(src, SourceType.fromString(src.sourceType)))
                                 },
+                                onFilterGroups = { filterGroupsSource = src },
                                 onDelete = { pendingDeleteSource = src },
                             )
                         }
@@ -378,6 +386,45 @@ fun SettingsScreen(
                     ) {
                         showSmbDvrModal = true
                     }
+                    if (smbActive) {
+                        PlexActionPill(
+                            label = stringResource(if (state.isSyncingNasLibrary) R.string.common_syncing else R.string.recordings_nas_sync_btn),
+                            enabled = !state.isSyncingNasLibrary,
+                        ) {
+                            viewModel.syncSharedNasDvrLibrary()
+                        }
+                    }
+                }
+                OptionChipGroup(
+                    title = stringResource(R.string.settings_dvr_ad_skip_title),
+                    subtitle = stringResource(R.string.settings_dvr_ad_skip_subtitle),
+                ) {
+                    listOf(
+                        CommercialSkipMode.OFF to R.string.common_off,
+                        CommercialSkipMode.PROMPT to R.string.settings_dvr_ad_skip_prompt,
+                        CommercialSkipMode.AUTO_SKIP to R.string.settings_dvr_ad_skip_auto,
+                    ).forEach { (mode, lblRes) ->
+                        PlexActionPill(
+                            label = stringResource(lblRes),
+                            selected = state.commercialSkipMode == mode,
+                            accentTint = PlexGold,
+                        ) { viewModel.setCommercialSkipMode(mode) }
+                    }
+                }
+                OptionChipGroup(
+                    title = stringResource(R.string.settings_dvr_ad_jump_title),
+                    subtitle = stringResource(R.string.settings_dvr_ad_jump_subtitle),
+                ) {
+                    CommercialSkipPolicy.JUMP_OPTIONS_SEC.forEach { sec ->
+                        val lbl = if (sec < 60) {
+                            stringResource(R.string.common_seconds_short, sec)
+                        } else {
+                            stringResource(R.string.common_minutes_short, sec / 60)
+                        }
+                        PlexActionPill(lbl, selected = state.commercialJumpSec == sec, accentTint = PlexGold) {
+                            viewModel.setCommercialJumpSeconds(sec)
+                        }
+                    }
                 }
                 OptionChipGroup(
                     title = stringResource(R.string.settings_dvr_pre_padding_title),
@@ -447,6 +494,8 @@ fun SettingsScreen(
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     PlexActionPill(stringResource(R.string.settings_backup_restore_btn)) { showBackupModal = true }
+                    PlexActionPill(stringResource(R.string.tv_clone_share_btn), accentTint = PlexGold) { showTvCloneShareDialog = true }
+                    PlexActionPill(stringResource(R.string.tv_clone_import_btn)) { showTvCloneImport = true }
                 }
             }
         }
@@ -498,9 +547,10 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_timeshift_subtitle),
                 ) {
                     LiveTimeshiftPolicy.OPTIONS_SEC.forEach { sec ->
-                        val lbl = when (sec) {
-                            0 -> stringResource(R.string.common_off)
-                            30 -> stringResource(R.string.common_seconds_short, 30)
+                        val lbl = when {
+                            sec == 0 -> stringResource(R.string.common_off)
+                            sec < 60 -> stringResource(R.string.common_seconds_short, sec)
+                            LiveTimeshiftPolicy.isDiskBacked(sec) -> stringResource(R.string.settings_timeshift_disk_min, sec / 60)
                             else -> stringResource(R.string.common_minutes_label, sec / 60)
                         }
                         PlexActionPill(lbl, selected = state.liveTimeshiftSec == sec, accentTint = PlexGold) {
@@ -782,6 +832,44 @@ fun SettingsScreen(
             onSave = viewModel::saveSourceAndSync,
             initialDraft = editorDraft,
             onDraftChanged = { editorDraft = it },
+            onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
+        )
+    }
+
+    filterGroupsSource?.let { src ->
+        SourceGroupFilterDialog(
+            source = src,
+            onLoadGroups = { viewModel.fetchSourceAvailableGroups(src.id) },
+            onSaveGroups = { chosen -> viewModel.updateSourceIncludedGroups(src.id, chosen) },
+            onDismiss = { filterGroupsSource = null },
+        )
+    }
+
+    if (showTvCloneImport) {
+        TvCloneImportDialog(
+            onDiscoverTvs = viewModel::discoverLanCloneTvs,
+            onPullAndImport = viewModel::pullLanCloneAndImport,
+            onDismiss = { showTvCloneImport = false },
+        )
+    }
+
+    if (showTvCloneShareDialog) {
+        AlertDialog(
+            onDismissRequest = { showTvCloneShareDialog = false },
+            title = { Text(stringResource(R.string.tv_clone_share_title)) },
+            text = { Text(stringResource(R.string.tv_clone_share_choose_body)) },
+            dismissButton = {
+                PlexActionPill(stringResource(R.string.tv_clone_share_settings_only)) {
+                    showTvCloneShareDialog = false
+                    viewModel.startLanOnboarding(cloneShareMode = true, cloneIncludeCredentials = false)
+                }
+            },
+            confirmButton = {
+                PlexActionPill(stringResource(R.string.tv_clone_share_with_creds), selected = true, accentTint = PlexGold) {
+                    showTvCloneShareDialog = false
+                    viewModel.startLanOnboarding(cloneShareMode = true, cloneIncludeCredentials = true)
+                }
+            },
         )
     }
 
@@ -924,6 +1012,7 @@ private fun SourceEntryCard(
     onToggleEnabled: (Boolean) -> Unit,
     onSync: () -> Unit,
     onEdit: () -> Unit,
+    onFilterGroups: () -> Unit = {},
     onDelete: () -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
@@ -1011,11 +1100,29 @@ private fun SourceEntryCard(
                 colors = switchColors(),
             )
         }
+        val filteredGroupCount = remember(source.includedGroupsJson) {
+            SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson).size
+        }
+        if (filteredGroupCount > 0) {
+            Text(
+                text = stringResource(R.string.source_groups_badge_active, filteredGroupCount),
+                color = com.dialbird.app.ui.theme.PlexAccentText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             PlexActionPill(stringResource(R.string.common_sync_now), enabled = !isSyncing, onClick = onSync)
+            PlexActionPill(
+                label = stringResource(R.string.source_groups_filter_btn),
+                selected = filteredGroupCount > 0,
+                accentTint = if (filteredGroupCount > 0) PlexGold else null,
+                enabled = !isSyncing,
+                onClick = onFilterGroups,
+            )
             PlexActionPill(stringResource(R.string.common_edit), onClick = onEdit)
             PlexActionPill(stringResource(R.string.common_delete), accentTint = PlexRose, selected = false, onClick = onDelete)
         }

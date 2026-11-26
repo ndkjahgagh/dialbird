@@ -270,6 +270,8 @@ fun FavoritesScreen(
             availableCustomGroups = state.availableCustomGroups,
             onAssignCustomGroup = { customGroup -> viewModel.assignChannelCustomGroup(ch.channelId, customGroup) },
             onSearchEpgChannels = { query -> viewModel.searchEpgChannels(query) },
+            backupCandidates = state.allEnabledChannels,
+            onSetBackupChannelId = { backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) },
             onOpenExternal = { viewModel.openChannelInExternalPlayer(ctx, ch) },
             onDismiss = { contextChannel = null },
         )
@@ -522,6 +524,8 @@ fun AllChannelsScreen(
             availableCustomGroups = state.availableCustomGroups,
             onAssignCustomGroup = { customGroup -> viewModel.assignChannelCustomGroup(ch.channelId, customGroup) },
             onSearchEpgChannels = { query -> viewModel.searchEpgChannels(query) },
+            backupCandidates = state.allEnabledChannels,
+            onSetBackupChannelId = { backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) },
             onOpenExternal = { viewModel.openChannelInExternalPlayer(ctx, ch) },
             onDismiss = { contextChannel = null },
         )

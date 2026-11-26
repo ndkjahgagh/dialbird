@@ -79,6 +79,7 @@ import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.ui.settings.LanSetupModal
 import com.dialbird.app.ui.settings.SourceEditorDialog
 import com.dialbird.app.ui.settings.SourceEditorTarget
+import com.dialbird.app.ui.settings.TvCloneImportDialog
 import com.dialbird.app.ui.settings.editorFieldColors
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.PlexActionPill
@@ -113,6 +114,7 @@ fun OnboardingScreen(
         mutableIntStateOf(state.onboardingInitialStep.coerceIn(0, 4))
     }
     var editorTarget by remember { mutableStateOf<SourceEditorTarget?>(null) }
+    var showTvCloneImport by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
     var hadPrivacyOpen by remember { mutableStateOf(false) }
     val primaryFocus = remember { FocusRequester() }
@@ -239,7 +241,9 @@ fun OnboardingScreen(
                         onAddXtream = { editorTarget = SourceEditorTarget(null, SourceType.XTREAM) },
                         onAddPortal = { editorTarget = SourceEditorTarget(null, SourceType.STALKER) },
                         onAddM3u = { editorTarget = SourceEditorTarget(null, SourceType.M3U_PLAYLIST) },
+                        onAddHdHomeRun = { editorTarget = SourceEditorTarget(null, SourceType.HDHOMERUN) },
                         onStartQr = { viewModel.startLanOnboarding() },
+                        onImportFromTv = { showTvCloneImport = true },
                     )
                 }
             }
@@ -292,6 +296,15 @@ fun OnboardingScreen(
                 secretStore = viewModel.secretStore,
                 onDismiss = { editorTarget = null },
                 onSave = viewModel::saveSourceAndSync,
+                onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
+            )
+        }
+
+        if (showTvCloneImport) {
+            TvCloneImportDialog(
+                onDiscoverTvs = viewModel::discoverLanCloneTvs,
+                onPullAndImport = viewModel::pullLanCloneAndImport,
+                onDismiss = { showTvCloneImport = false },
             )
         }
 
@@ -627,7 +640,9 @@ private fun PlaylistStep(
     onAddXtream: () -> Unit,
     onAddM3u: () -> Unit,
     onAddPortal: () -> Unit,
+    onAddHdHomeRun: () -> Unit,
     onStartQr: () -> Unit,
+    onImportFromTv: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -645,7 +660,9 @@ private fun PlaylistStep(
             PlexActionPill(stringResource(R.string.onboarding_add_xtream), selected = true, accentTint = PlexGold, onClick = onAddXtream)
             PlexActionPill(stringResource(if (isTvDevice) R.string.onboarding_add_m3u_tv else R.string.onboarding_add_m3u_handheld), selected = true, accentTint = PlexLiveGreen, onClick = onAddM3u)
             PlexActionPill(stringResource(R.string.onboarding_add_stalker), onClick = onAddPortal)
+            PlexActionPill(stringResource(R.string.onboarding_add_hdhomerun), onClick = onAddHdHomeRun)
             PlexActionPill(stringResource(R.string.onboarding_scan_qr), selected = false, onClick = onStartQr)
+            PlexActionPill(stringResource(R.string.tv_clone_import_btn), selected = false, onClick = onImportFromTv)
         }
 
         if (sources.isNotEmpty()) {

@@ -45,9 +45,39 @@ data class CaptionStylePrefs(
 }
 
 object LiveTimeshiftPolicy {
-    val OPTIONS_SEC: List<Int> = listOf(0, 30, 120)
+    val OPTIONS_SEC: List<Int> = listOf(0, 30, 120, 900, 1800, 3600)
+    const val RAM_MAX_SEC: Int = 120
 
     fun clamp(sec: Int): Int = if (sec in OPTIONS_SEC) sec else 0
+
+    fun isDiskBacked(sec: Int): Boolean = clamp(sec) > RAM_MAX_SEC
+
+    fun diskCacheBudgetBytes(sec: Int): Long = when (clamp(sec)) {
+        900 -> 256L * 1024L * 1024L
+        1800 -> 512L * 1024L * 1024L
+        3600 -> 1024L * 1024L * 1024L
+        else -> 0L
+    }
+}
+
+@Serializable
+enum class CommercialSkipMode {
+    OFF,
+    PROMPT,
+    AUTO_SKIP,
+    ;
+
+    companion object {
+        fun fromString(raw: String?): CommercialSkipMode =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: PROMPT
+    }
+}
+
+object CommercialSkipPolicy {
+    val JUMP_OPTIONS_SEC: List<Int> = listOf(30, 60, 120, 180)
+    const val DEFAULT_JUMP_SEC: Int = 120
+
+    fun clampJumpSec(sec: Int): Int = if (sec in JUMP_OPTIONS_SEC) sec else DEFAULT_JUMP_SEC
 }
 
 object DvrPaddingPolicy {

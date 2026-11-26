@@ -91,12 +91,21 @@ import androidx.compose.ui.res.stringResource
 import com.dialbird.app.LanSetupUiState
 import com.dialbird.app.R
 import com.dialbird.app.data.config.CredentialStore
+import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.ingest.DiscoveredHdHomeRunTuner
+import com.dialbird.app.data.ingest.SourceGroupFilter
+import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.recording.SmbRecordingStorage
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.ui.theme.ClubhouseTextField
@@ -146,6 +155,7 @@ data class SourceEditorDraft(
     val xtreamPass: String,
     val sharedConnectionAccount: String,
     val selectedDocument: Uri?,
+    val hdhomerunHost: String = "",
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -157,6 +167,7 @@ fun SourceEditorDialog(
     onSave: (PlaylistSourceEntity, SourceSecrets, (Boolean) -> Unit) -> Unit,
     initialDraft: SourceEditorDraft? = null,
     onDraftChanged: ((SourceEditorDraft) -> Unit)? = null,
+    onDiscoverHdHomeRun: (suspend () -> List<DiscoveredHdHomeRunTuner>)? = null,
 ) {
     val selectedTypeFocus = remember { FocusRequester() }
     val saveActionFocus = remember { FocusRequester() }
@@ -232,6 +243,11 @@ fun SourceEditorDialog(
         mutableStateOf(initialDraft?.sharedConnectionAccount ?: existingSecrets.sharedConnectionAccount)
     }
     var selectedDocument by remember(existingId, presetType) { mutableStateOf(initialDraft?.selectedDocument) }
+    var hdhomerunHost by remember(existingId, presetType) { mutableStateOf(initialDraft?.hdhomerunHost ?: existingSecrets.hdhomerunHost) }
+    var scanningHdhr by remember(existingId, presetType) { mutableStateOf(false) }
+    var discoveredTuners by remember(existingId, presetType) { mutableStateOf<List<DiscoveredHdHomeRunTuner>>(emptyList()) }
+    var hdhrScanNotice by remember(existingId, presetType) { mutableStateOf<String?>(null) }
+    val editorScope = rememberCoroutineScope()
     var showXtreamPass by remember(existingId, presetType) { mutableStateOf(false) }
     var showPortalPass by remember(existingId, presetType) { mutableStateOf(false) }
     var showAuthHeaderVal by remember(existingId, presetType) { mutableStateOf(false) }
@@ -266,6 +282,7 @@ fun SourceEditorDialog(
             xtreamPass = xtreamPass,
             sharedConnectionAccount = sharedConnectionAccount,
             selectedDocument = selectedDocument,
+            hdhomerunHost = hdhomerunHost,
         )
         LaunchedEffect(currentDraft) {
             onDraftChanged(currentDraft)
@@ -286,6 +303,7 @@ fun SourceEditorDialog(
             xtreamBackup.isNotBlank() ||
             xtreamUser.isNotBlank() ||
             xtreamPass.isNotBlank() ||
+            hdhomerunHost.isNotBlank() ||
             sharedConnectionAccount.isNotBlank() ||
             userAgent.isNotBlank() ||
             epgOffset.trim().let { it.isNotEmpty() && it.toIntOrNull() != 0 }
@@ -311,6 +329,7 @@ fun SourceEditorDialog(
             xtreamBackup != existingSecrets.xtreamBackupBaseUrl ||
             xtreamUser != existingSecrets.xtreamUsername ||
             xtreamPass != existingSecrets.xtreamPassword ||
+            hdhomerunHost != existingSecrets.hdhomerunHost ||
             sharedConnectionAccount != existingSecrets.sharedConnectionAccount
     }
 
@@ -360,8 +379,8 @@ fun SourceEditorDialog(
                 )
 
                 androidx.compose.runtime.LaunchedEffect(Unit) { if (context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)) selectedTypeFocus.requestFocus() }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(SourceType.XTREAM, SourceType.M3U_PLAYLIST, SourceType.STALKER).forEach { st ->
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(SourceType.XTREAM, SourceType.M3U_PLAYLIST, SourceType.STALKER, SourceType.HDHOMERUN).forEach { st ->
                         val lbl = stringResource(DialbirdStringMappers.sourceTypeLabelRes(st))
                         PlexActionPill(lbl, selected = sourceType == st, focusRequester = if (sourceType == st) selectedTypeFocus else null) {
                             sourceType = st
@@ -480,6 +499,77 @@ fun SourceEditorDialog(
                         modifier = field.focusProperties { down = smartClassifierFocus },
                         singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), forceLtr = true,
                         label = { Text(stringResource(R.string.source_field_xmltv_override)) }, colors = editorFieldColors())
+                } else if (sourceType == SourceType.HDHOMERUN) {
+                    Text(
+                        text = stringResource(R.string.source_hdhr_description),
+                        color = PlexTextMuted,
+                        fontSize = 13.sp,
+                    )
+                    if (onDiscoverHdHomeRun != null) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            PlexActionPill(
+                                label = stringResource(if (scanningHdhr) R.string.source_hdhr_scanning else R.string.source_hdhr_scan_lan),
+                                selected = true,
+                                accentTint = PlexGold,
+                                enabled = !scanningHdhr,
+                            ) {
+                                scanningHdhr = true
+                                hdhrScanNotice = null
+                                editorScope.launch {
+                                    val found = runCatching { onDiscoverHdHomeRun() }.getOrDefault(emptyList())
+                                    discoveredTuners = found
+                                    scanningHdhr = false
+                                    if (found.isEmpty()) {
+                                        hdhrScanNotice = AppLocaleContext.wrap(context).getString(R.string.source_hdhr_none_found)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (discoveredTuners.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            discoveredTuners.forEach { tuner ->
+                                val pillLabel = "${tuner.friendlyName} · ${tuner.host} (${tuner.tunerCount}x)"
+                                PlexActionPill(
+                                    label = pillLabel,
+                                    selected = hdhomerunHost.trim().equals(tuner.host, ignoreCase = true),
+                                    accentTint = PlexGold,
+                                ) {
+                                    hdhomerunHost = tuner.host
+                                    if (!nameEditedByUser) name = tuner.friendlyName
+                                    maxConnections = tuner.tunerCount.coerceIn(1, 5)
+                                    validationError = null
+                                }
+                            }
+                        }
+                    }
+                    hdhrScanNotice?.let { note ->
+                        Text(note, color = PlexTextMuted, fontSize = 12.sp)
+                    }
+                    SourceTextField(
+                        value = hdhomerunHost,
+                        onValueChange = { hdhomerunHost = it; validationError = null },
+                        label = { Text(stringResource(R.string.source_hdhr_host_label), color = PlexTextMuted, fontSize = 12.sp) },
+                        placeholder = { Text("192.168.1.42", color = PlexTextSubtle, fontSize = 12.sp) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        singleLine = true,
+                        forceLtr = true,
+                        colors = editorFieldColors(),
+                        modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
+                    )
+                    SourceTextField(
+                        value = xmltvUrl,
+                        onValueChange = { xmltvUrl = it },
+                        label = { Text(stringResource(R.string.source_field_guide_url), color = PlexTextMuted, fontSize = 12.sp) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        singleLine = true,
+                        forceLtr = true,
+                        colors = editorFieldColors(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .followEditorFocus(viewportWidth, viewportHeight)
+                            .focusProperties { down = smartClassifierFocus },
+                    )
                 } else {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PlexActionPill(stringResource(R.string.source_paste_url), focusRequester = pasteUrlFocus) {
@@ -665,7 +755,7 @@ fun SourceEditorDialog(
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val hasCleartextHttp = when (sourceType) {
                     SourceType.M3U_PLAYLIST -> listOf(playlistUrl, xmltvUrl).any { it.trim().startsWith("http://", ignoreCase = true) }
-                    SourceType.XTREAM, SourceType.STALKER -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
+                    SourceType.XTREAM, SourceType.STALKER, SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                 }
                 if (!sideActions && hasCleartextHttp) {
                     Text(
@@ -731,6 +821,17 @@ fun SourceEditorDialog(
                                 validationError = loc.getString(R.string.source_err_stalker_optional)
                                 return@PlexActionPill
                             }
+                        } else if (sourceType == SourceType.HDHOMERUN) {
+                            val cleanHdhr = hdhomerunHost.trim().removePrefix("http://").removePrefix("https://").substringBefore('/').trim()
+                            if (cleanHdhr.isEmpty() || !SmbRecordingStorage.isAllowedLanSmbHost(cleanHdhr)) {
+                                validationError = loc.getString(R.string.source_hdhr_err_lan_host)
+                                return@PlexActionPill
+                            }
+                            if (xmltvUrl.isNotBlank() && (!StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim()) ||
+                                    !StreamUrlResolver.isCredentialSafeTransport(xmltvUrl.trim(), credentialed = false))) {
+                                validationError = loc.getString(R.string.source_err_xmltv_http)
+                                return@PlexActionPill
+                            }
                         } else {
                             val localDocument = selectedDocument?.toString() == playlistUrl.trim() || context.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri.toString() == playlistUrl.trim() }
                             if (!localDocument && !StreamUrlResolver.isSafeHttpUrl(playlistUrl.trim())) {
@@ -783,7 +884,9 @@ fun SourceEditorDialog(
                             userAgent = userAgent.trim(),
                             epgOffsetMinutes = clampedOffset,
                             enabled = existing?.enabled ?: true,
+                            includedGroupsJson = existing?.includedGroupsJson,
                         )
+                        val cleanHdhrSave = hdhomerunHost.trim().removePrefix("http://").removePrefix("https://").substringBefore('/').trim()
                         val secrets = SourceSecrets(
                             portalUrl = portalUrl.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
                             portalMac = portalMac.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
@@ -799,6 +902,7 @@ fun SourceEditorDialog(
                             xtreamPassword = xtreamPass.takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
                             exportHeaderName = authHeaderName.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
                             exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(authHeaderValue).takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                            hdhomerunHost = cleanHdhrSave.takeIf { sourceType == SourceType.HDHOMERUN }.orEmpty(),
                         )
                         saving = true
                         onSave(entity, secrets) { success ->
@@ -899,7 +1003,12 @@ fun LanSetupModal(
                 .padding(if (shortWide) 10.dp else 18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(stringResource(R.string.source_lan_title), color = PlexWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(
+                stringResource(if (lanSetup.isCloneShareMode) R.string.tv_clone_share_title else R.string.source_lan_title),
+                color = PlexWhite,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+            )
             Text(stringResource(R.string.source_lan_pin, lanSetup.pin), color = PlexGold, fontSize = 20.sp, fontWeight = FontWeight.Bold)
             val setupQrDesc = stringResource(R.string.a11y_setup_qr)
             val qrImage: @Composable () -> Unit = {
@@ -914,7 +1023,13 @@ fun LanSetupModal(
             val verification: @Composable () -> Unit = {
                 Text(lanSetup.url, color = PlexGold, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 Text(
-                    stringResource(R.string.source_lan_instructions),
+                    stringResource(
+                        when {
+                            lanSetup.isCloneShareMode && lanSetup.cloneIncludesCredentials -> R.string.tv_clone_share_instructions_creds
+                            lanSetup.isCloneShareMode -> R.string.tv_clone_share_instructions_sanitized
+                            else -> R.string.source_lan_instructions
+                        }
+                    ),
                     color = PlexTextMuted, fontSize = 13.sp,
                 )
                 Text(lanSetup.certificateFingerprint, color = PlexWhite, fontSize = 13.sp)
@@ -997,6 +1112,297 @@ private fun defaultSourceName(context: Context, type: SourceType): String {
         SourceType.STALKER -> R.string.source_default_name_stalker
         SourceType.XTREAM -> R.string.source_default_name_xtream
         SourceType.M3U_PLAYLIST -> R.string.source_default_name_m3u
+        SourceType.HDHOMERUN -> R.string.source_default_name_hdhomerun
     }
     return AppLocaleContext.wrap(context).getString(resId)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SourceGroupFilterDialog(
+    source: PlaylistSourceEntity,
+    onLoadGroups: suspend () -> List<SourceGroupSummary>,
+    onSaveGroups: (Collection<String>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var loading by remember(source.id) { mutableStateOf(true) }
+    var loadError by remember(source.id) { mutableStateOf<String?>(null) }
+    var groups by remember(source.id) { mutableStateOf<List<SourceGroupSummary>>(emptyList()) }
+    var search by remember(source.id) { mutableStateOf("") }
+    var selectedKeys by remember(source.id, source.includedGroupsJson) {
+        mutableStateOf(SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson))
+    }
+    val displayByKey = remember(groups) { groups.associate { SourceGroupFilter.normalizeKey(it.groupName) to it.groupName } }
+
+    LaunchedEffect(source.id) {
+        loading = true
+        loadError = null
+        val res = runCatching { onLoadGroups() }
+        res.onSuccess { list ->
+            groups = list
+            loading = false
+        }.onFailure { err ->
+            loadError = err.message ?: "Failed to load groups"
+            loading = false
+        }
+    }
+
+    val filtered = remember(groups, search) {
+        val q = search.trim()
+        if (q.isEmpty()) groups else groups.filter { it.groupName.contains(q, ignoreCase = true) }
+    }
+
+    AdaptiveDialog(onDismissRequest = onDismiss, maxWidth = 600.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(PlexCardSurface)
+                .border(1.dp, PlexBorderSubtle, RoundedCornerShape(14.dp))
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.source_groups_dialog_title, source.name),
+                    color = PlexWhite,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                PlexActionPill(stringResource(R.string.common_close), onClick = onDismiss)
+            }
+            Text(
+                text = if (selectedKeys.isEmpty()) {
+                    stringResource(R.string.source_groups_dialog_all_subtitle)
+                } else {
+                    stringResource(R.string.source_groups_dialog_filtered_subtitle, selectedKeys.size)
+                },
+                color = PlexTextMuted,
+                fontSize = 13.sp,
+            )
+            ClubhouseTextField(
+                value = search,
+                onValueChange = { search = it },
+                label = { Text(stringResource(R.string.source_groups_search_label), color = PlexTextMuted, fontSize = 12.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                PlexActionPill(
+                    label = stringResource(R.string.source_groups_import_all),
+                    selected = selectedKeys.isEmpty(),
+                    accentTint = PlexGold,
+                ) { selectedKeys = emptySet() }
+                if (filtered.isNotEmpty()) {
+                    PlexActionPill(stringResource(R.string.source_groups_select_visible)) {
+                        selectedKeys = selectedKeys + filtered.map { SourceGroupFilter.normalizeKey(it.groupName) }
+                    }
+                }
+            }
+            when {
+                loading -> Text(stringResource(R.string.source_groups_loading), color = PlexTextMuted, fontSize = 13.sp)
+                loadError != null -> Text(loadError.orEmpty(), color = PlexRose, fontSize = 13.sp)
+                filtered.isEmpty() -> Text(stringResource(R.string.source_groups_empty), color = PlexTextMuted, fontSize = 13.sp)
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(filtered, key = { it.groupName }) { g ->
+                            val key = SourceGroupFilter.normalizeKey(g.groupName)
+                            val isSelected = key in selectedKeys
+                            PlexActionPill(
+                                label = "${if (isSelected) "✓ " else ""}${g.groupName} (${g.channelCount})",
+                                selected = isSelected,
+                                accentTint = PlexGold,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                selectedKeys = if (isSelected) selectedKeys - key else selectedKeys + key
+                            }
+                        }
+                    }
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PlexActionPill(stringResource(R.string.common_cancel), onClick = onDismiss)
+                PlexActionPill(
+                    label = stringResource(R.string.source_groups_save_sync),
+                    selected = true,
+                    accentTint = PlexGold,
+                    enabled = !loading,
+                ) {
+                    val chosenDisplay = selectedKeys.mapNotNull { displayByKey[it] ?: it }
+                    onSaveGroups(chosenDisplay)
+                    onDismiss()
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TvCloneImportDialog(
+    onDiscoverTvs: suspend () -> List<DiscoveredCloneTv>,
+    onPullAndImport: suspend (host: String, port: Int, pin: String, fingerprintPrefix: String) -> String,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var scanning by remember { mutableStateOf(false) }
+    var pulling by remember { mutableStateOf(false) }
+    var discovered by remember { mutableStateOf<List<DiscoveredCloneTv>>(emptyList()) }
+    var host by remember { mutableStateOf("") }
+    var port by remember { mutableStateOf("8765") }
+    var fingerprint by remember { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
+    var statusText by remember { mutableStateOf<String?>(null) }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        scanning = true
+        discovered = runCatching { onDiscoverTvs() }.getOrDefault(emptyList())
+        scanning = false
+        discovered.firstOrNull()?.let { first ->
+            host = first.hostIp
+            port = first.port.toString()
+            fingerprint = first.fingerprintPrefix
+        }
+    }
+
+    AdaptiveDialog(onDismissRequest = { if (!pulling) onDismiss() }, maxWidth = 580.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(PlexCardSurface)
+                .border(1.dp, PlexBorderSubtle, RoundedCornerShape(14.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.tv_clone_import_title),
+                    color = PlexWhite,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                PlexActionPill(stringResource(R.string.common_close), enabled = !pulling, onClick = onDismiss)
+            }
+            Text(stringResource(R.string.tv_clone_import_body), color = PlexTextMuted, fontSize = 13.sp)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                PlexActionPill(
+                    label = stringResource(if (scanning) R.string.tv_clone_scanning else R.string.tv_clone_scan_lan),
+                    selected = discovered.isEmpty(),
+                    accentTint = PlexGold,
+                    enabled = !scanning && !pulling,
+                ) {
+                    scanning = true
+                    errorText = null
+                    scope.launch {
+                        discovered = runCatching { onDiscoverTvs() }.getOrDefault(emptyList())
+                        scanning = false
+                    }
+                }
+            }
+            if (discovered.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    discovered.forEach { tv ->
+                        PlexActionPill(
+                            label = "${tv.deviceLabel} · ${tv.hostIp}:${tv.port}",
+                            selected = host == tv.hostIp && port == tv.port.toString(),
+                            accentTint = PlexGold,
+                        ) {
+                            host = tv.hostIp
+                            port = tv.port.toString()
+                            fingerprint = tv.fingerprintPrefix
+                            errorText = null
+                        }
+                    }
+                }
+            }
+            ClubhouseTextField(
+                value = host,
+                onValueChange = { host = it; errorText = null },
+                label = { Text(stringResource(R.string.tv_clone_host_label)) },
+                placeholder = { Text("192.168.1.50") },
+                singleLine = true,
+                forceLtr = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ClubhouseTextField(
+                value = port,
+                onValueChange = { if (it.length <= 5 && it.all(Char::isDigit)) port = it },
+                label = { Text(stringResource(R.string.tv_clone_port_label)) },
+                singleLine = true,
+                forceLtr = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ClubhouseTextField(
+                value = fingerprint,
+                onValueChange = { fingerprint = it; errorText = null },
+                label = { Text(stringResource(R.string.tv_clone_fp_label)) },
+                placeholder = { Text("AA:BB:CC:DD") },
+                singleLine = true,
+                forceLtr = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ClubhouseTextField(
+                value = pin,
+                onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) { pin = it; errorText = null } },
+                label = { Text(stringResource(R.string.tv_clone_pin_label)) },
+                singleLine = true,
+                forceLtr = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            statusText?.let { Text(it, color = com.dialbird.app.ui.theme.PlexLiveGreen, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+            errorText?.let { Text(it, color = PlexRose, fontSize = 13.sp, fontWeight = FontWeight.SemiBold) }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PlexActionPill(stringResource(R.string.common_cancel), enabled = !pulling, onClick = onDismiss)
+                PlexActionPill(
+                    label = stringResource(if (pulling) R.string.tv_clone_importing else R.string.tv_clone_import_confirm),
+                    selected = true,
+                    accentTint = PlexGold,
+                    enabled = !pulling,
+                ) {
+                    val parsedPort = port.toIntOrNull() ?: 8765
+                    pulling = true
+                    errorText = null
+                    statusText = null
+                    scope.launch {
+                        val res = runCatching {
+                            onPullAndImport(host.trim(), parsedPort, pin.trim(), fingerprint.trim())
+                        }
+                        pulling = false
+                        res.onSuccess { msg ->
+                            statusText = msg
+                        }.onFailure { err ->
+                            errorText = err.message ?: "Clone failed"
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

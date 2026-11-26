@@ -21,11 +21,21 @@ import androidx.media3.exoplayer.source.BehindLiveWindowException
 import com.dialbird.app.data.config.BackupChannelPrefEntry
 import com.dialbird.app.data.config.BackupPlaybackSettings
 import com.dialbird.app.data.config.CaptionStylePrefs
+import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.data.config.CommercialSkipPolicy
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.CredentialStore
+import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.LanOnboardingServer
+import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.data.config.LiveTimeshiftPolicy
+import com.dialbird.app.data.ingest.DiscoveredHdHomeRunTuner
+import com.dialbird.app.data.ingest.HdHomeRunClient
+import com.dialbird.app.data.ingest.SourceGroupFilter
+import com.dialbird.app.data.ingest.SourceGroupSummary
+import com.dialbird.app.player.LiveTimeshiftCache
+import com.dialbird.app.recording.SmbSharedDvrIndex
 import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
@@ -223,6 +233,8 @@ data class LanSetupUiState(
     val pin: String = "",
     val qrBitmap: Bitmap? = null,
     val certificateFingerprint: String = "",
+    val isCloneShareMode: Boolean = false,
+    val cloneIncludesCredentials: Boolean = false,
 )
 
 data class SmbDvrUiState(
@@ -354,6 +366,9 @@ data class MainUiState(
     val biometricParentalEnabled: Boolean = false,
     val autoDvrRules: List<AutoDvrRuleEntity> = emptyList(),
     val smbDvr: SmbDvrUiState = SmbDvrUiState(),
+    val commercialSkipMode: CommercialSkipMode = CommercialSkipMode.PROMPT,
+    val commercialJumpSec: Int = CommercialSkipPolicy.DEFAULT_JUMP_SEC,
+    val isSyncingNasLibrary: Boolean = false,
 ) {
     val isPipAvailable: Boolean
         get() = supportsHandheldPip || (supportsTvPip && tvPipEnabled)
@@ -526,6 +541,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 tvPipEnabled = prefs.getBoolean("tv_pip_enabled", false),
                 bgAudioEnabled = prefs.getBoolean("bg_audio_enabled", false),
                 biometricParentalEnabled = prefs.getBoolean("biometric_parental_enabled", false),
+                commercialSkipMode = CommercialSkipMode.fromString(prefs.getString("commercial_skip_mode", CommercialSkipMode.PROMPT.name)),
+                commercialJumpSec = CommercialSkipPolicy.clampJumpSec(prefs.getInt("commercial_jump_sec", CommercialSkipPolicy.DEFAULT_JUMP_SEC)),
             )
         }
     )
@@ -560,6 +577,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         },
         defaultLangTag = AppLocaleContext.readStoredTag(app)
             .ifEmpty { DialbirdLocales.activeLocale(app).toLanguageTag() },
+        onExportBackupJson = { includeCreds ->
+            val exported = exportBackupJson(includeCredentials = includeCreds)
+            viewModelScope.launch {
+                delay(600L)
+                stopLanOnboarding()
+            }
+            exported
+        },
     )
 
     init {
@@ -578,6 +603,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         smbDvr = smbConfigToUiState(smbCfg),
                     )
                 }
+            }
+            if (smbCfg.isConfigured) {
+                syncSharedNasDvrLibrary(silent = true)
             }
         }
         viewModelScope.launch {
@@ -627,7 +655,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             afrMode = st.afrMode,
             audioSyncOffsetMs = audioOffset,
             multiViewTileCount = st.multiView.tileChannels.size.coerceAtLeast(1),
-            liveBackBufferMs = if (st.liveTimeshiftSec > 0) st.liveTimeshiftSec * 1000 else 0,
+            liveBackBufferMs = if (st.liveTimeshiftSec > 0) minOf(st.liveTimeshiftSec, LiveTimeshiftPolicy.RAM_MAX_SEC) * 1000 else 0,
+            liveTimeshiftSec = st.liveTimeshiftSec,
         )
     }
 
@@ -1998,6 +2027,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _uiState.update { it.copy(dvrPrePaddingMin = pre, dvrPostPaddingMin = post) }
     }
 
+    fun setCommercialSkipMode(mode: CommercialSkipMode) {
+        prefs.edit().putString("commercial_skip_mode", mode.name).apply()
+        _uiState.update { it.copy(commercialSkipMode = mode) }
+    }
+
+    fun setCommercialJumpSeconds(sec: Int) {
+        val clamped = CommercialSkipPolicy.clampJumpSec(sec)
+        prefs.edit().putInt("commercial_jump_sec", clamped).apply()
+        _uiState.update { it.copy(commercialJumpSec = clamped) }
+    }
+
+    fun syncSharedNasDvrLibrary(silent: Boolean = false) {
+        if (_uiState.value.isSyncingNasLibrary) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val smbCfg = runCatching { secretStore.getSmbDvrConfig() }.getOrDefault(SmbDvrConfig())
+            if (!smbCfg.isConfigured) {
+                if (!silent) showToast(str(R.string.recordings_nas_sync_not_configured))
+                return@launch
+            }
+            _uiState.update { it.copy(isSyncingNasLibrary = true) }
+            try {
+                val index = SmbSharedDvrIndex.readIndex(smbCfg)
+                if (index == null) {
+                    if (!silent) showToast(str(R.string.recordings_nas_sync_empty))
+                    return@launch
+                }
+                val local = db.recordingDao().getAll()
+                val upserts = SmbSharedDvrIndex.planRemoteUpserts(local, index, smbCfg.subdir)
+                for (rec in upserts) {
+                    db.recordingDao().upsert(rec)
+                }
+                if (!silent) {
+                    showToast(
+                        if (upserts.isEmpty()) str(R.string.recordings_nas_sync_up_to_date)
+                        else str(R.string.recordings_nas_sync_merged, upserts.size)
+                    )
+                }
+            } catch (_: Exception) {
+                if (!silent) showToast(str(R.string.recordings_nas_sync_failed))
+            } finally {
+                _uiState.update { it.copy(isSyncingNasLibrary = false) }
+            }
+        }
+    }
+
     fun resolveRecordingPlaybackUri(item: Recording): Uri? {
         if (!canAccessRecording(item)) return null
         return item.resolvePlaybackUri(getApplication())
@@ -2831,6 +2905,51 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         showToast(if (clean == null) str(R.string.err_channel_group_reset) else str(R.string.err_channel_group_assigned, clean))
     }
 
+    fun setChannelBackupChannelId(channelId: String, backupChannelId: String?) {
+        val clean = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId }
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = db.channelPrefDao().getById(channelId) ?: ChannelPrefEntity(channelId = channelId)
+            db.channelPrefDao().upsert(existing.copy(backupChannelId = clean))
+        }
+        if (clean == null) {
+            showToast(str(R.string.guide_ctx_backup_cleared))
+        } else {
+            val backupTitle = _uiState.value.allEnabledChannels.firstOrNull { it.channelId == clean }?.title ?: clean
+            showToast(str(R.string.guide_ctx_backup_saved, backupTitle))
+        }
+    }
+
+    suspend fun discoverHdHomeRunTuners(): List<DiscoveredHdHomeRunTuner> = withContext(Dispatchers.IO) {
+        runCatching { HdHomeRunClient().discoverLanTuners() }.getOrDefault(emptyList())
+    }
+
+    suspend fun fetchSourceAvailableGroups(sourceId: String): List<SourceGroupSummary> = withContext(Dispatchers.IO) {
+        val src = db.playlistSourceDao().getById(sourceId) ?: return@withContext emptyList()
+        val sec = secretStore.getSecrets(sourceId)
+        syncRepository.fetchAvailableGroupsForSource(src, sec, _uiState.value.defaultUserAgent)
+    }
+
+    fun updateSourceIncludedGroups(sourceId: String, selectedGroups: Collection<String>) {
+        val encoded = SourceGroupFilter.encodeAllowedGroups(selectedGroups)
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val existing = db.playlistSourceDao().getById(sourceId) ?: return@withContext
+                db.playlistSourceDao().upsert(
+                    existing.copy(
+                        includedGroupsJson = encoded,
+                        playlistEtag = "",
+                        playlistLastModified = "",
+                    )
+                )
+            }
+            showToast(
+                if (encoded == null) str(R.string.source_groups_filter_cleared)
+                else str(R.string.source_groups_filter_saved, selectedGroups.size)
+            )
+            syncSingleSource(sourceId)
+        }
+    }
+
     fun moveChannelOrder(channelId: String, delta: Int) {
         val visible = _uiState.value.visibleChannels
         val target = visible.firstOrNull { it.channelId == channelId } ?: return
@@ -3065,13 +3184,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     SourceType.XTREAM -> sameXtream
                     SourceType.STALKER -> previous.portalUrl == secrets.portalUrl && previous.portalMac == secrets.portalMac
                     SourceType.M3U_PLAYLIST -> previous.playlistUrl == secrets.playlistUrl
+                    SourceType.HDHOMERUN -> previous.hdhomerunHost == secrets.hdhomerunHost
                 }
                 val sameAuthHeaders = previous.exportHeaderName == secrets.exportHeaderName &&
                     previous.exportHeaderValue == secrets.exportHeaderValue
                 val sameFilterSettings = existing != null &&
                     existing.classificationMode == source.classificationMode &&
                     existing.includeUnmatchedGroups == source.includeUnmatchedGroups &&
-                    existing.includeSportsReplayVod == source.includeSportsReplayVod
+                    existing.includeSportsReplayVod == source.includeSportsReplayVod &&
+                    existing.includedGroupsJson == source.includedGroupsJson
                 val keepPlaylistCache = samePlaylist && sameFilterSettings && sameAuthHeaders
                 val sameEpg = samePlaylist && sameAuthHeaders && previous.epgUrl == secrets.epgUrl
                 val knownLimit = existing?.providerConnectionLimit?.takeIf { sameXtream }
@@ -4927,15 +5048,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun findNextPeer(current: ChannelEntity): ChannelEntity? {
-        val sp = _uiState.value.singlePlayer
+        val state = _uiState.value
+        val explicitBackupId = state.channelPrefs[current.channelId]?.backupChannelId?.trim()
+        if (!explicitBackupId.isNullOrEmpty() && explicitBackupId !in singleSessionTriedChannelIds) {
+            val explicitMatch = state.allEnabledChannels.firstOrNull {
+                it.channelId == explicitBackupId && state.parent.allows(it)
+            }
+            if (explicitMatch != null) return explicitMatch
+        }
+        val sp = state.singlePlayer
         for (opt in sp.feedOptions) {
             if (opt.channelId !in singleSessionTriedChannelIds) {
-                val match = _uiState.value.allEnabledChannels.firstOrNull { it.channelId == opt.channelId }
+                val match = state.allEnabledChannels.firstOrNull { it.channelId == opt.channelId && state.parent.allows(it) }
                 if (match != null) return match
             }
         }
         val idx = catalogIndex ?: return null
-        return idx.getFailoverPeers(current, singleSessionTriedChannelIds).firstOrNull()
+        return idx.getFailoverPeers(current, singleSessionTriedChannelIds).firstOrNull { state.parent.allows(it) }
     }
 
     // ==================== LOCAL MULTI-VIEW ====================
@@ -5609,10 +5738,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         scheduleTvHomeChannelSync()
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun setLiveTimeshiftSeconds(sec: Int) {
         val clamped = LiveTimeshiftPolicy.clamp(sec)
         prefs.edit().putInt("live_timeshift_sec", clamped).apply()
+        if (!LiveTimeshiftPolicy.isDiskBacked(clamped)) {
+            LiveTimeshiftCache.releaseAndClear(getApplication())
+        }
         _uiState.update { it.copy(liveTimeshiftSec = clamped) }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun getLiveBehindOffsetMs(): Long = playerPool.liveBehindOffsetMs(0)
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun jumpToLiveEdgeSinglePlayer() {
+        playerPool.jumpToLiveEdge(0)
+        _uiState.update { it.copy(singlePlayer = it.singlePlayer.copy(isPaused = false)) }
     }
 
     fun setRemoteKeyBindings(bindings: RemoteKeyBindings) {
@@ -5664,7 +5806,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _uiState.update { it.copy(biometricParentalEnabled = enabled) }
     }
 
-    fun startLanOnboarding() {
+    fun startLanOnboarding(
+        cloneShareMode: Boolean = false,
+        cloneIncludeCredentials: Boolean = false,
+    ) {
         if (_uiState.value.parent.restricted) return selectSection(NavSection.SETTINGS)
         lanStartJob?.cancel()
         lanStartJob = viewModelScope.launch(Dispatchers.IO) {
@@ -5676,7 +5821,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val effectiveLang = _uiState.value.appLanguageTag
                 .ifEmpty { DialbirdLocales.activeLocale(getApplication()).toLanguageTag() }
             val port = runCatching {
-                lanOnboardingServer.start(viewModelScope, bindHostIp = ip, langTag = effectiveLang)
+                lanOnboardingServer.start(
+                    viewModelScope,
+                    bindHostIp = ip,
+                    langTag = effectiveLang,
+                    cloneExportMode = cloneShareMode,
+                    cloneIncludeCredentials = cloneShareMode && cloneIncludeCredentials,
+                )
             }.getOrNull()
             if (!isActive) return@launch
             val actualIp = lanOnboardingServer.boundHostIp
@@ -5700,10 +5851,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         pin = lanOnboardingServer.activePin,
                         certificateFingerprint = lanOnboardingServer.certificateFingerprint,
                         qrBitmap = qr,
+                        isCloneShareMode = cloneShareMode,
+                        cloneIncludesCredentials = cloneShareMode && cloneIncludeCredentials,
                     )
                 )
             }
         }
+    }
+
+    suspend fun discoverLanCloneTvs(): List<DiscoveredCloneTv> = withContext(Dispatchers.IO) {
+        runCatching { LanTvCloneClient.discoverSharingTvs() }.getOrDefault(emptyList())
+    }
+
+    suspend fun pullLanCloneAndImport(
+        host: String,
+        port: Int,
+        pin: String,
+        expectedFingerprintPrefix: String,
+    ): String {
+        val rawJson = withContext(Dispatchers.IO) {
+            LanTvCloneClient.pullBackupJson(
+                host = host,
+                port = port,
+                pin = pin,
+                expectedFingerprintPrefix = expectedFingerprintPrefix,
+            )
+        }
+        return importBackupJson(rawJson)
     }
 
     fun stopLanOnboarding() {
@@ -5763,6 +5937,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 biometricParentalEnabled = st.biometricParentalEnabled,
                 remoteKeyBindings = st.remoteKeyBindings,
                 captionStyle = st.captionStyle.normalized(),
+                commercialSkipMode = st.commercialSkipMode.name,
+                commercialJumpSec = st.commercialJumpSec,
             ),
             includeCredentials = includeCredentials,
             multiViewPresets = db.multiViewPresetDao().getAll(),
@@ -5890,6 +6066,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         str(R.string.err_backup_invalid_portal_mac)
                     }
                 }
+                if (sec.hdhomerunHost.isNotBlank()) {
+                    val hdhrLanOk = withContext(Dispatchers.IO) {
+                        SmbRecordingStorage.isAllowedLanSmbHost(sec.hdhomerunHost)
+                    }
+                    require(hdhrLanOk) { "Backup HDHomeRun host must be a private LAN address or local hostname" }
+                }
                 if (sec.exportHeaderName.isNotBlank()) require(StreamUrlResolver.isValidCustomHeaderName(sec.exportHeaderName)) { str(R.string.err_backup_invalid_header_name) }
             }
         }
@@ -6014,6 +6196,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     setAppLanguage(normalizedLang)
                 }
             }
+            if (payload.schemaVersion >= 5) {
+                setCommercialSkipMode(CommercialSkipMode.fromString(st.commercialSkipMode))
+                setCommercialJumpSeconds(st.commercialJumpSec)
+            }
             prefs.edit()
                 .putStringSet("selected_regions", st.selectedRegions.toHashSet())
                 .putStringSet("selected_metros", st.selectedMetros.toHashSet())
@@ -6087,6 +6273,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     epgEtag = if (preserveExistingMeta) existing?.epgEtag.orEmpty() else "",
                     epgLastModified = if (preserveExistingMeta) existing?.epgLastModified.orEmpty() else "",
                     serverTimezone = if (preserveExistingMeta) existing?.serverTimezone.orEmpty() else "",
+                    includedGroupsJson = s.includedGroupsJson,
                 )
             )
         }
@@ -6109,6 +6296,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         customSortOrder = c.customSortOrder,
                         customTitle = c.customTitle?.trim()?.take(80)?.takeIf { it.isNotEmpty() },
                         customGroup = c.customGroup?.trim()?.take(60)?.takeIf { it.isNotEmpty() },
+                        backupChannelId = c.backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != c.channelId },
                     )
                 }
             )

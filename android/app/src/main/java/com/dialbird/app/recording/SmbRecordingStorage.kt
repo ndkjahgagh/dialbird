@@ -622,6 +622,67 @@ object SmbRecordingStorage {
         }.getOrNull()
     }
 
+    fun readTextFile(config: SmbDvrConfig, relativePath: String, maxBytes: Int = 2 * 1024 * 1024): String? {
+        if (config.host.isBlank() || config.share.isBlank() || !isAllowedLanSmbHost(config.host)) return null
+        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return null
+        return runCatching {
+            connectAndAuthenticate(config).use { handle ->
+                if (!handle.share.fileExists(cleanPath)) return@use null
+                handle.share.openFile(
+                    cleanPath,
+                    EnumSet.of(AccessMask.GENERIC_READ),
+                    null,
+                    SMB2ShareAccess.ALL,
+                    SMB2CreateDisposition.FILE_OPEN,
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
+                ).use { file ->
+                    val len = file.fileInformation.standardInformation.endOfFile
+                    if (len <= 0L || len > maxBytes.toLong()) return@use null
+                    val out = java.io.ByteArrayOutputStream(len.toInt())
+                    val buf = ByteArray(16 * 1024)
+                    var offset = 0L
+                    while (offset < len) {
+                        val toRead = minOf(buf.size.toLong(), len - offset).toInt()
+                        val n = file.read(buf, offset, 0, toRead)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        offset += n.toLong()
+                    }
+                    String(out.toByteArray(), Charsets.UTF_8)
+                }
+            }
+        }.getOrNull()
+    }
+
+    fun writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String): Boolean {
+        if (!config.isConfigured || !isAllowedLanSmbHost(config.host)) return false
+        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return false
+        val parentDir = cleanPath.substringBeforeLast('\\', "")
+        val tmpPath = "$cleanPath.tmp"
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (bytes.size > 2 * 1024 * 1024) return false
+        return runCatching {
+            connectAndAuthenticate(config).use { handle ->
+                ensureDirectoryPath(handle.share, parentDir)
+                handle.share.openFile(
+                    tmpPath,
+                    EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_DELETE),
+                    SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
+                ).use { tmpFile ->
+                    tmpFile.outputStream.use { os ->
+                        os.write(bytes)
+                        os.flush()
+                    }
+                    tmpFile.rename(cleanPath, true)
+                }
+                true
+            }
+        }.getOrDefault(false)
+    }
+
     internal fun openReadSession(config: SmbDvrConfig, relativePath: String): ReadHandle {
         if (config.host.isBlank() || config.share.isBlank() || !isAllowedLanSmbHost(config.host)) {
             throw IOException("SMB storage is not configured on a valid LAN host")

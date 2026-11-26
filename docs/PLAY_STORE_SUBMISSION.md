@@ -1,6 +1,6 @@
-# Dialbird — Google Play Console Submission Kit (`v2.4.0`)
+# Dialbird — Google Play Console Submission Kit (`v2.5.0`)
 
-Ready-to-paste store metadata, Policy & Data Safety declarations, IARC Content Rating responses, Android TV / Leanback compliance checks, and pre-release domain swap instructions for **Dialbird** (`com.dialbird.app`, `versionCode = 240`, `versionName = "2.4.0"`).
+Ready-to-paste store metadata, Policy & Data Safety declarations, IARC Content Rating responses, Android TV / Leanback compliance checks, and pre-release domain swap instructions for **Dialbird** (`com.dialbird.app`, `versionCode = 250`, `versionName = "2.5.0"`).
 
 ---
 
@@ -27,10 +27,11 @@ Dialbird is a standalone media player only. Dialbird does NOT supply, bundle, ho
 
 Watch your own Live TV, EPG Catch-Up, and Sports Game Replays in a fast, private player built for Android TV, Google TV, tablets, and phones.
 
-CONNECT YOUR OWN SOURCES
-• Add M3U/M3U8 URLs, local M3U files, Xtream Codes accounts (with optional XMLTV EPG override), or Stalker Portals.
-• Attach extra XMLTV EPG feeds and customize channel names, groups, and EPG mappings.
-• Pair a phone or laptop on your local network using encrypted HTTPS QR setup with certificate fingerprint and PIN verification.
+CONNECT YOUR OWN SOURCES & CLONE BETWEEN TVS
+• Add M3U/M3U8 URLs, local M3U files, Xtream Codes accounts (with optional XMLTV EPG override), Stalker Portals, or a local Silicondust HDHomeRun OTA network tuner (LAN-only).
+• Selective Channel-Group Sync lets you choose which playlist groups to import before database sync, keeping large playlists fast and clean.
+• Attach extra XMLTV EPG feeds, assign a dedicated Backup Failover Feed per channel, and customize channel names, groups, and EPG mappings.
+• Pair a phone or laptop via encrypted local HTTPS QR setup, or clone your layout and settings directly to another TV on the same Wi-Fi using certificate-fingerprint-pinned LAN transfer + 6-digit PIN.
 • Built strictly for Live TV, EPG Catch-Up, and Sports Game Replays (general movie and TV series libraries are excluded).
 
 LIVE SPORTS HUB & RECURRING AUTO-DVR
@@ -38,14 +39,16 @@ LIVE SPORTS HUB & RECURRING AUTO-DVR
 • Follow live scoreboards, find matching live feeds and date-aware game replays, and switch alternates with automatic failover protection.
 • Create recurring Auto-DVR rules for favorite teams, keywords, or shows with configurable pre-roll and sports overtime post-padding.
 
-FLEXIBLE DVR STORAGE (INTERNAL, USB/SD & NAS)
-• Record live TV immediately, schedule from the EPG or a manual time, and start watching active captures right away with Chase-Play.
-• Save to private device storage, an external USB/SD folder via Android Storage Access Framework (SAF), or your own local-network SMB2/SMB3 NAS share (LAN-only).
+FLEXIBLE DVR, COMMERCIAL SKIP & SHARED NAS LIBRARY
+• Record live TV immediately, schedule from the EPG or a manual time, watch active captures right away with Chase-Play, and stay protected with seamless mid-recording backup feed failover.
+• Detect broadcast SCTE-35 commercial break cues in MPEG-TS captures with Off / Prompt / Auto-Skip modes plus configurable quick commercial jump (30s–3m).
+• Save to private device storage, an external USB/SD folder via Android Storage Access Framework (SAF), or a local-network SMB2/SMB3 NAS share (LAN-only) with Whole-Home Shared DVR library sync across household TVs.
 
-BROADCAST-GRADE PLAYBACK & OLED THEMES
+BROADCAST-GRADE PLAYBACK, DISK TIMESHIFT & OLED THEMES
 • Media3 ExoPlayer with FFmpeg software audio/video fallback, True Auto Frame Rate (AFR), HDMI passthrough / Stereo Downmix, audio sync offset, and custom caption styling.
 • "Stats for Nerds" HUD with real-time HDR format badges (Dolby Vision, HDR10+, HDR10, HLG, SDR).
-• Continue Watching auto-resume, 0.75x–2.0x playback speed for replays/catch-up/recordings, one-tap live Catch-Up Start Over, and opt-in live timeshift buffering.
+• Opt-in live timeshift buffering up to 60 minutes backed by a bounded LRU disk cache with behind-live offset badge, ±15s live scrubbing, and Jump to Live.
+• Continue Watching auto-resume, 0.75x–2.0x playback speed for replays/catch-up/recordings, and one-tap live Catch-Up Start Over.
 • Five themes: Broadcast Dark (true #000000 OLED), Charcoal Dark, Clubhouse Light, Follow System, and Scheduled Light / OLED Dark.
 
 MULTI-VIEW, REMINDERS & LIVING-ROOM CONTROLS

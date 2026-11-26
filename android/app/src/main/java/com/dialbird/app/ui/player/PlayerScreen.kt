@@ -438,6 +438,7 @@ fun PlayerScreen(
 
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
+    var liveBehindMs by remember { mutableLongStateOf(0L) }
 
     val surfaceFocusRequester = remember { FocusRequester() }
     val playPauseFocusRequester = remember { FocusRequester() }
@@ -481,11 +482,16 @@ fun PlayerScreen(
         osdInteractionTick++
     }
 
-    LaunchedEffect(player) {
+    LaunchedEffect(player, sp.isLiveStream, state.liveTimeshiftSec) {
         while (true) {
             if (player != null) {
                 positionMs = player.currentPosition.coerceAtLeast(0L)
                 durationMs = player.duration.takeIf { it > 0L } ?: 0L
+                liveBehindMs = if (sp.isLiveStream && state.liveTimeshiftSec > 0) {
+                    viewModel.getLiveBehindOffsetMs()
+                } else {
+                    0L
+                }
             }
             delay(500L)
         }
@@ -656,14 +662,14 @@ fun PlayerScreen(
                             return@onPreviewKeyEvent true
                         }
                         KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                            if (!sp.isLiveStream) {
+                            if (!sp.isLiveStream || state.liveTimeshiftSec > 0) {
                                 viewModel.seekRelativeSinglePlayer(15_000L)
                                 showOsd = true
                                 return@onPreviewKeyEvent true
                             }
                         }
                         KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                            if (!sp.isLiveStream) {
+                            if (!sp.isLiveStream || state.liveTimeshiftSec > 0) {
                                 viewModel.seekRelativeSinglePlayer(-15_000L)
                                 showOsd = true
                                 return@onPreviewKeyEvent true
@@ -1291,7 +1297,22 @@ fun PlayerScreen(
                             when {
                                 sp.isReplayPlayback -> PlexMetadataTag(stringResource(R.string.common_replay), PlexGold)
                                 sp.isCatchupPlayback -> PlexMetadataTag(stringResource(R.string.common_catchup), PlexLiveGreen)
+                                liveBehindMs >= 4_000L -> PlexMetadataTag(
+                                    "-${LocaleFormatters.formatDuration(liveBehindMs, isRtl = isRtl)}",
+                                    PlexGold,
+                                )
                                 else -> PlexMetadataTag(stringResource(R.string.common_live), PlexLiveGreen)
+                            }
+                            if (sp.isLiveStream && liveBehindMs >= 4_000L) {
+                                PlexActionPill(
+                                    label = stringResource(R.string.player_jump_to_live),
+                                    selected = true,
+                                    accentTint = PlexLiveGreen,
+                                    onClick = {
+                                        osdInteractionTick++
+                                        viewModel.jumpToLiveEdgeSinglePlayer()
+                                    },
+                                )
                             }
                             if (sp.decodedWidth > 0 && sp.decodedHeight > 0) {
                                 val resText = buildString {
@@ -1466,6 +1487,20 @@ fun PlayerScreen(
                             }
                         }
                     } else {
+                        if (state.liveTimeshiftSec > 0) {
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    PlexActionPill(label = seekMinus15Label) {
+                                        osdInteractionTick++
+                                        viewModel.seekRelativeSinglePlayer(-15_000L)
+                                    }
+                                    PlexActionPill(label = seekPlus15Label) {
+                                        osdInteractionTick++
+                                        viewModel.seekRelativeSinglePlayer(15_000L)
+                                    }
+                                }
+                            }
+                        }
                         PlexActionPill(label = stringResource(R.string.player_ch_down)) {
                             osdInteractionTick++
                             viewModel.zapChannel(-1)

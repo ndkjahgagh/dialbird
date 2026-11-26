@@ -61,6 +61,7 @@ data class WebSourceSubmission(
     val includeUnmatchedGroups: Boolean = false,
     val includeSportsReplayVod: Boolean = false,
     val userAgent: String = "",
+    val hdhomerunHost: String = "",
 )
 
 data class PinCheckResult(
@@ -80,6 +81,7 @@ class LanOnboardingServer(
     private val onImportBackupJson: suspend (String) -> String,
     private val onTimeoutStop: () -> Unit = {},
     private val defaultLangTag: String = "en",
+    private val onExportBackupJson: (suspend (Boolean) -> String)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val rng = SecureRandom()
@@ -98,6 +100,12 @@ class LanOnboardingServer(
         private set
     private var acceptJob: Job? = null
     private var timeoutJob: Job? = null
+    private var discoveryJob: Job? = null
+    @Volatile private var discoverySocket: java.net.DatagramSocket? = null
+    @Volatile var cloneExportMode: Boolean = false
+        private set
+    @Volatile var cloneIncludeCredentials: Boolean = false
+        private set
 
     @Volatile
     var boundHostIp: String = ""
@@ -125,8 +133,12 @@ class LanOnboardingServer(
         port: Int = DEFAULT_PORT,
         bindHostIp: String? = null,
         langTag: String? = null,
+        cloneExportMode: Boolean = false,
+        cloneIncludeCredentials: Boolean = false,
     ): Int {
         stop(notifyTimeout = false)
+        this.cloneExportMode = cloneExportMode
+        this.cloneIncludeCredentials = cloneExportMode && cloneIncludeCredentials
         if (!langTag.isNullOrBlank()) {
             activeDefaultLang = normalizeLanguageTag(langTag) ?: activeDefaultLang
         }
@@ -186,13 +198,61 @@ class LanOnboardingServer(
             delay(10 * 60_000L)
             stop(notifyTimeout = true)
         }
+        if (this.cloneExportMode) {
+            discoveryJob = scope.launch(Dispatchers.IO) {
+                runCloneDiscoveryResponder()
+            }
+        }
         return ss.localPort
+    }
+
+    private fun runCloneDiscoveryResponder() {
+        val sock = runCatching {
+            java.net.DatagramSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(LanTvCloneClient.DISCOVERY_PORT))
+                soTimeout = 600
+            }
+        }.getOrNull() ?: return
+        discoverySocket = sock
+        val fpPrefix = LanTvCloneClient.normalizeFingerprintHex(certificateFingerprint).take(16)
+        val deviceLabel = com.dialbird.app.recording.SmbSharedDvrIndex.localDeviceLabel()
+            .replace('|', ' ')
+            .take(36)
+        val replyBytes = "${LanTvCloneClient.DISCOVERY_REPLY_PREFIX}$boundPort|$fpPrefix|$deviceLabel"
+            .toByteArray(Charsets.UTF_8)
+        val recvBuf = ByteArray(256)
+        sock.use { s ->
+            while (isRunning && cloneExportMode && !s.isClosed) {
+                val pkt = java.net.DatagramPacket(recvBuf, recvBuf.size)
+                try {
+                    s.receive(pkt)
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: Exception) {
+                    break
+                }
+                if (!isAllowedLanAddress(pkt.address)) continue
+                val msg = String(pkt.data, 0, pkt.length, Charsets.US_ASCII).trim()
+                if (msg == LanTvCloneClient.DISCOVERY_QUERY) {
+                    runCatching {
+                        s.send(java.net.DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port))
+                    }
+                }
+            }
+        }
     }
 
     @Synchronized
     fun stop(notifyTimeout: Boolean = false) {
         val wasRunning = isRunning
         isRunning = false
+        cloneExportMode = false
+        cloneIncludeCredentials = false
+        discoveryJob?.cancel()
+        discoveryJob = null
+        runCatching { discoverySocket?.close() }
+        discoverySocket = null
         timeoutJob?.cancel()
         timeoutJob = null
         acceptJob?.cancel()
@@ -277,15 +337,25 @@ class LanOnboardingServer(
                         "xtream" -> SourceType.XTREAM
                         "m3u" -> SourceType.M3U_PLAYLIST
                         "stalker" -> SourceType.STALKER
+                        "hdhomerun" -> SourceType.HDHOMERUN
                         else -> {
                             writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsupportedType)}}""")
                             return
                         }
                     }
+                    val hdhrCleanHost = sub.hdhomerunHost.trim()
+                        .removePrefix("http://").removePrefix("https://").substringBefore('/').trim()
                     val primaryUrl = when (sType) {
                         SourceType.XTREAM -> StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBaseUrl)
                         SourceType.M3U_PLAYLIST -> sub.playlistUrl.trim()
                         SourceType.STALKER -> sub.portalUrl.trim()
+                        SourceType.HDHOMERUN -> if (hdhrCleanHost.isNotEmpty()) "http://$hdhrCleanHost" else ""
+                    }
+                    if (sType == SourceType.HDHOMERUN &&
+                        (hdhrCleanHost.isEmpty() || !com.dialbird.app.recording.SmbRecordingStorage.isAllowedLanSmbHost(hdhrCleanHost))
+                    ) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeUrl)}}""")
+                        return
                     }
                     if (sType == SourceType.STALKER && (runCatching { com.dialbird.app.data.ingest.StalkerPortal.endpoints(primaryUrl) }.isFailure ||
                         !com.dialbird.app.data.ingest.StalkerPortal.validMac(sub.portalMac.trim()) ||
@@ -310,7 +380,7 @@ class LanOnboardingServer(
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeEpgUrl)}}""")
                         return
                     }
-                    val requiresHttps = sType != SourceType.M3U_PLAYLIST || sub.exportHeaderValue.isNotBlank()
+                    val requiresHttps = (sType != SourceType.M3U_PLAYLIST && sType != SourceType.HDHOMERUN) || sub.exportHeaderValue.isNotBlank()
                     if (!StreamUrlResolver.isCredentialSafeTransport(primaryUrl, requiresHttps) ||
                         (cleanBackupUrl.isNotEmpty() && !StreamUrlResolver.isCredentialSafeTransport(cleanBackupUrl, true)) ||
                         (sub.epgUrl.isNotBlank() && !StreamUrlResolver.isCredentialSafeTransport(sub.epgUrl, sub.exportHeaderValue.isNotBlank()))) {
@@ -328,7 +398,12 @@ class LanOnboardingServer(
                     val entity = PlaylistSourceEntity(
                         id = sourceId,
                         name = sub.name.trim().ifBlank {
-                            when (sType) { SourceType.XTREAM -> "Xtream Provider"; SourceType.STALKER -> "Stalker Portal"; SourceType.M3U_PLAYLIST -> "IPTV Playlist" }
+                            when (sType) {
+                                SourceType.XTREAM -> "Xtream Provider"
+                                SourceType.STALKER -> "Stalker Portal"
+                                SourceType.M3U_PLAYLIST -> "IPTV Playlist"
+                                SourceType.HDHOMERUN -> "HDHomeRun OTA"
+                            }
                         },
                         sourceType = sType.name,
                         classificationMode = cMode.name,
@@ -353,6 +428,7 @@ class LanOnboardingServer(
                         xtreamPassword = sub.xtreamPassword.takeIf { sType == SourceType.XTREAM }.orEmpty(),
                         exportHeaderName = headerName.takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
                         exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(sub.exportHeaderValue).takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                        hdhomerunHost = hdhrCleanHost.takeIf { sType == SourceType.HDHOMERUN }.orEmpty(),
                     )
                     val msg = try {
                         onAddSource(entity, secrets)
@@ -386,6 +462,31 @@ class LanOnboardingServer(
                         val detail = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: strings.errInvalidBackup
                         val errMsg = "${strings.errRestoreFailedPrefix}$detail"
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(errMsg)}}""")
+                    }
+                }
+                req.method == "POST" && req.path == "/api/clone-export" -> {
+                    val exporter = onExportBackupJson
+                    if (!cloneExportMode || exporter == null) {
+                        writeResponse(out, 403, "application/json", """{"ok":false,"error":"TV clone sharing is not active on this device"}""")
+                        return
+                    }
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang)
+                    if (!pinCheck.ok) {
+                        writeResponse(
+                            out,
+                            pinCheck.httpStatus,
+                            "application/json",
+                            """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
+                        )
+                        return
+                    }
+                    val exported = runCatching { exporter.invoke(cloneIncludeCredentials) }
+                    if (exported.isSuccess) {
+                        val backupStr = exported.getOrThrow()
+                        writeResponse(out, 200, "application/json", """{"ok":true,"backupJson":${jsonEscape(backupStr)}}""")
+                    } else {
+                        val errMsg = exported.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "Could not export TV configuration"
+                        writeResponse(out, 500, "application/json", """{"ok":false,"error":${jsonEscape(errMsg)}}""")
                     }
                 }
                 else -> {
@@ -450,6 +551,7 @@ class LanOnboardingServer(
             sub.portalMac,
             sub.classificationMode,
             sub.preset,
+            sub.hdhomerunHost,
         )
         if (headerAndCredFields.any { it.trim().length > MAX_HEADER_LENGTH }) {
             return "Header or credential field exceeds $MAX_HEADER_LENGTH character limit"

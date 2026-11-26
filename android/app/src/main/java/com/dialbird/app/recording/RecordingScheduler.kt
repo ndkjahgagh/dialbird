@@ -260,6 +260,7 @@ object RecordingScheduler {
                 runCatching {
                     val smbConfig = CredentialStore.getInstance(context).getSmbDvrConfig()
                     SmbRecordingStorage.deleteRecording(smbConfig, item.smbRelativePath)
+                    SmbSharedDvrIndex.removeRecording(smbConfig, item.id)
                 }
             }
             RecordingStorage.deleteSafDocument(context, item.safDocumentUri)

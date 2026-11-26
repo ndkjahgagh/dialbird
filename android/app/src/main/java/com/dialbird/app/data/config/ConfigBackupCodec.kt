@@ -31,6 +31,7 @@ data class BackupSourceEntry(
     val userAgent: String = "",
     val epgOffsetMinutes: Int = 0,
     val enabled: Boolean = true,
+    val includedGroupsJson: String? = null,
     val secrets: SourceSecrets? = null,
 )
 
@@ -53,6 +54,7 @@ data class BackupChannelPrefEntry(
     val customSortOrder: Int = 0,
     val customTitle: String? = null,
     val customGroup: String? = null,
+    val backupChannelId: String? = null,
 )
 
 @Serializable
@@ -148,6 +150,8 @@ data class BackupPlaybackSettings(
     val smbDomain: String = "",
     val smbUsername: String = "",
     val smbPassword: String = "",
+    val commercialSkipMode: String = CommercialSkipMode.PROMPT.name,
+    val commercialJumpSec: Int = CommercialSkipPolicy.DEFAULT_JUMP_SEC,
 )
 
 @Serializable
@@ -171,7 +175,7 @@ typealias AppConfigBackup = DialbirdBackupPayload
 typealias BackupChannelPref = BackupChannelPrefEntry
 
 object ConfigBackupCodec {
-    const val CURRENT_SCHEMA_VERSION = 4
+    const val CURRENT_SCHEMA_VERSION = 5
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -235,6 +239,7 @@ object ConfigBackupCodec {
                     userAgent = s.userAgent,
                     epgOffsetMinutes = s.epgOffsetMinutes,
                     enabled = s.enabled,
+                    includedGroupsJson = s.includedGroupsJson,
                     secrets = if (includeCredentials) secretProvider.getSecrets(s.id).copy(streamStorageKey = "", epgCacheScope = "") else null,
                 )
             },
@@ -254,6 +259,7 @@ object ConfigBackupCodec {
                     customSortOrder = it.customSortOrder,
                     customTitle = it.customTitle,
                     customGroup = it.customGroup,
+                    backupChannelId = it.backupChannelId,
                 )
             },
             myTeams = myTeams.map {

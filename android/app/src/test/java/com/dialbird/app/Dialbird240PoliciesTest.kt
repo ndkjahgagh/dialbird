@@ -145,7 +145,7 @@ class Dialbird240PoliciesTest {
         val baseFile = File(resDir, "values/strings.xml")
         val base = parseStringsXml(baseFile)
 
-        assertEquals("Expected 1,150 translatable strings in base values/strings.xml", 1150, base.translatableStrings.size)
+        assertEquals("Expected 1,219 translatable strings in base values/strings.xml", 1219, base.translatableStrings.size)
         assertEquals("Expected 24 plurals in base values/strings.xml", 24, base.plurals.size)
         assertTrue("Expected translatable=\"false\" keys in base values/strings.xml", base.nonTranslatableStrings.isNotEmpty())
 
@@ -189,7 +189,7 @@ class Dialbird240PoliciesTest {
             val extraStrings = loc.translatableStrings.keys - base.translatableStrings.keys
             assertEquals("$dirName missing <string> keys", emptySet<String>(), missingStrings)
             assertEquals("$dirName extra <string> keys", emptySet<String>(), extraStrings)
-            assertEquals("$dirName translatable string count", 1150, loc.translatableStrings.size)
+            assertEquals("$dirName translatable string count", 1219, loc.translatableStrings.size)
 
             // Exact format arg-type parity & zero unescaped apostrophes for every <string>
             for ((key, value) in loc.translatableStrings) {
@@ -700,7 +700,7 @@ class Dialbird240PoliciesTest {
 
         val decodedSanitized = ConfigBackupCodec.decodeJson(sanitizedJson)
         assertEquals("Dialbird", decodedSanitized.app)
-        assertEquals(4, decodedSanitized.schemaVersion)
+        assertEquals(ConfigBackupCodec.CURRENT_SCHEMA_VERSION, decodedSanitized.schemaVersion)
         assertFalse(decodedSanitized.includesCredentials)
         assertEquals("ar", decodedSanitized.settings.appLanguageTag)
         assertEquals(customBindings, decodedSanitized.settings.remoteKeyBindings)

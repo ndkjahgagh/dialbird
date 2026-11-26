@@ -198,6 +198,7 @@ object DialbirdStringMappers {
         SourceType.STALKER -> R.string.source_type_stalker
         SourceType.XTREAM -> R.string.source_type_xtream
         SourceType.M3U_PLAYLIST -> R.string.source_type_m3u
+        SourceType.HDHOMERUN -> R.string.source_type_hdhomerun
     }
 
     @StringRes
@@ -246,6 +247,9 @@ object DialbirdStringMappers {
         RecordingDetailCodes.INTERRUPTED -> item.detail.ifBlank { stringResource(R.string.recordings_detail_interrupted) }
         RecordingDetailCodes.SOURCE_DISABLED -> item.detail.ifBlank { stringResource(R.string.recordings_detail_source_disabled) }
         RecordingDetailCodes.PROTECTED_STREAM -> item.detail.ifBlank { stringResource(R.string.recordings_detail_protected_stream) }
+        RecordingDetailCodes.FAILOVER_RECOVERED -> item.detail.ifBlank {
+            stringResource(R.string.recordings_detail_failover_recovered, item.failoverCount.coerceAtLeast(1))
+        }
         else -> item.detail
     }
 }

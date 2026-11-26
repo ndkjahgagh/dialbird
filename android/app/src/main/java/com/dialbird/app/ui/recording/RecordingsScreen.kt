@@ -58,6 +58,7 @@ import androidx.compose.ui.res.stringResource
 import com.dialbird.app.MainUiState
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.R
+import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
@@ -65,7 +66,9 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
+import com.dialbird.app.recording.AdBreakMarker
 import com.dialbird.app.recording.AutoDvrRuleTypes
+import com.dialbird.app.recording.CommercialSkipMarkers
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.ui.AdaptiveDialog
@@ -435,7 +438,22 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
         return
     }
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { PlexActionPill(stringResource(R.string.recordings_new_recording), selected = true, enabled = state.visibleChannels.isNotEmpty()) { picker = true } }
+        item {
+            val smbConfigured = state.smbDvr.enabled && state.smbDvr.host.isNotBlank() && state.smbDvr.share.isNotBlank()
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PlexActionPill(stringResource(R.string.recordings_new_recording), selected = true, enabled = state.visibleChannels.isNotEmpty()) { picker = true }
+                if (smbConfigured) {
+                    PlexActionPill(
+                        label = stringResource(if (state.isSyncingNasLibrary) R.string.common_syncing else R.string.recordings_nas_sync_btn),
+                        accentTint = PlexGold,
+                        enabled = !state.isSyncingNasLibrary,
+                    ) { viewModel.syncSharedNasDvrLibrary() }
+                }
+            }
+        }
         item(key = "auto_dvr_rules_card") {
             AutoDvrRulesCard(
                 rules = state.autoDvrRules,
@@ -515,6 +533,25 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                             else -> R.string.recordings_badge_internal to PlexTextMuted
                         }
                         PlexMetadataTag(text = stringResource(storageRes), tint = storageTint)
+                        val adMarkerCount = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson).size }
+                        if (adMarkerCount > 0) {
+                            PlexMetadataTag(
+                                text = stringResource(R.string.recordings_badge_ad_breaks, adMarkerCount),
+                                tint = PlexGold,
+                            )
+                        }
+                        if (item.failoverCount > 0) {
+                            PlexMetadataTag(
+                                text = stringResource(R.string.recordings_badge_failover),
+                                tint = PlexLiveGreen,
+                            )
+                        }
+                        item.originDevice?.takeIf { it.isNotBlank() }?.let { origin ->
+                            PlexMetadataTag(
+                                text = stringResource(R.string.recordings_badge_origin_device, origin),
+                                tint = PlexTextMuted,
+                            )
+                        }
                     }
                 }
                 val paddingNote = buildList {
@@ -1046,6 +1083,11 @@ private fun SavedPlayer(
         )
         return
     }
+    val uiState by viewModel.uiState.collectAsState()
+    val adMarkers = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson) }
+    var activeAdBreak by remember(uris) { mutableStateOf<AdBreakMarker?>(null) }
+    val skippedBreakStarts = remember(uris) { mutableStateListOf<Long>() }
+    val adSkippedMsg = stringResource(R.string.recordings_ad_skipped)
     val initialResumeMs = remember(item.id, startFromBeginning) {
         if (startFromBeginning) 0L else viewModel.getSavedWatchProgressMs("recording", item.id)
     }
@@ -1115,6 +1157,27 @@ private fun SavedPlayer(
             if (player.isPlaying) {
                 persistProgressNow()
             }
+        }
+    }
+    LaunchedEffect(player, adMarkers, uiState.commercialSkipMode) {
+        if (adMarkers.isEmpty() || uiState.commercialSkipMode == CommercialSkipMode.OFF) {
+            activeAdBreak = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            if (player.isPlaying) {
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                val match = CommercialSkipMarkers.findActiveBreak(adMarkers, pos)
+                if (match != null && uiState.commercialSkipMode == CommercialSkipMode.AUTO_SKIP && match.startMs !in skippedBreakStarts) {
+                    skippedBreakStarts.add(match.startMs)
+                    player.seekTo(match.endMs)
+                    viewModel.showToast(adSkippedMsg)
+                    activeAdBreak = null
+                } else {
+                    activeAdBreak = if (uiState.commercialSkipMode == CommercialSkipMode.PROMPT) match else null
+                }
+            }
+            delay(500L)
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -1205,6 +1268,22 @@ private fun SavedPlayer(
                                 player.seekTo(0, 0L)
                                 player.playWhenReady = true
                             }
+                            val jumpSec = uiState.commercialJumpSec
+                            val jumpLabel = if (jumpSec < 60) {
+                                stringResource(R.string.recordings_ad_jump_sec, jumpSec)
+                            } else {
+                                stringResource(R.string.recordings_ad_jump_min, jumpSec / 60)
+                            }
+                            PlexActionPill(
+                                label = jumpLabel,
+                                accentTint = PlexGold,
+                            ) {
+                                val nextPos = (player.currentPosition.coerceAtLeast(0L) + jumpSec * 1_000L).let { target ->
+                                    val dur = player.duration
+                                    if (dur > 0L) target.coerceAtMost((dur - 1_000L).coerceAtLeast(0L)) else target
+                                }
+                                player.seekTo(nextPos)
+                            }
                             PlexActionPill(
                                 label = formatSpeedLabel(playbackSpeed),
                                 selected = playbackSpeed != 1.0f || showSpeedPicker,
@@ -1228,6 +1307,26 @@ private fun SavedPlayer(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            activeAdBreak?.let { adBreak ->
+                CompositionLocalProvider(LocalVideoOverlaySurface provides true) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 24.dp, bottom = 92.dp),
+                    ) {
+                        PlexActionPill(
+                            label = stringResource(R.string.recordings_skip_commercial_btn),
+                            selected = true,
+                            accentTint = PlexGold,
+                        ) {
+                            if (adBreak.startMs !in skippedBreakStarts) skippedBreakStarts.add(adBreak.startMs)
+                            player.seekTo(adBreak.endMs)
+                            activeAdBreak = null
+                            viewModel.showToast(adSkippedMsg)
                         }
                     }
                 }

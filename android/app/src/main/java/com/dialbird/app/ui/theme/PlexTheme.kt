@@ -921,6 +921,8 @@ fun ChannelContextMenuDialog(
     availableCustomGroups: List<String> = emptyList(),
     onAssignCustomGroup: ((String?) -> Unit)? = null,
     onSearchEpgChannels: (suspend (String) -> List<EpgChannelOption>)? = null,
+    backupCandidates: List<ChannelEntity> = emptyList(),
+    onSetBackupChannelId: ((String?) -> Unit)? = null,
     onOpenExternal: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -937,6 +939,8 @@ fun ChannelContextMenuDialog(
     var epgOptions by remember(channel.channelId) { mutableStateOf<List<EpgChannelOption>>(emptyList()) }
     var isSearchingEpg by remember(channel.channelId) { mutableStateOf(false) }
     var showManualTvgInput by remember(channel.channelId) { mutableStateOf(false) }
+    var backupSearchQuery by remember(channel.channelId) { mutableStateOf("") }
+    var showBackupPicker by remember(channel.channelId) { mutableStateOf(false) }
     val firstFocus = remember { FocusRequester() }
     var showExternalWarning by remember(channel.channelId) { mutableStateOf(false) }
 
@@ -1153,6 +1157,83 @@ fun ChannelContextMenuDialog(
                                 PlexActionPill(stringResource(R.string.guide_ctx_clear_group)) {
                                     customGroupDraft = ""
                                     onAssignCustomGroup(null)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (onSetBackupChannelId != null) {
+                    val activeBackupId = pref?.backupChannelId?.trim().orEmpty()
+                    val activeBackupCh = remember(activeBackupId, backupCandidates) {
+                        backupCandidates.firstOrNull { it.channelId == activeBackupId }
+                    }
+                    val rankedBackups = remember(channel, backupCandidates, backupSearchQuery) {
+                        val q = backupSearchQuery.trim()
+                        backupCandidates
+                            .asSequence()
+                            .filter { it.channelId != channel.channelId }
+                            .filter { q.isEmpty() || it.title.contains(q, ignoreCase = true) || it.callSign.contains(q, ignoreCase = true) }
+                            .sortedWith(
+                                compareByDescending<ChannelEntity> {
+                                    channel.canonicalKey.isNotBlank() && it.canonicalKey == channel.canonicalKey
+                                }.thenByDescending {
+                                    it.sourceId != channel.sourceId
+                                }.thenBy { it.title }
+                            )
+                            .take(12)
+                            .toList()
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = if (activeBackupCh != null) {
+                                stringResource(R.string.guide_ctx_backup_active, activeBackupCh.title)
+                            } else {
+                                stringResource(R.string.guide_ctx_backup_auto)
+                            },
+                            color = PlexTextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PlexActionPill(
+                                label = stringResource(if (showBackupPicker) R.string.common_hide else R.string.guide_ctx_backup_choose),
+                                selected = showBackupPicker,
+                                accentTint = PlexGold,
+                                enabled = backupCandidates.size > 1,
+                            ) { showBackupPicker = !showBackupPicker }
+                            if (activeBackupId.isNotEmpty()) {
+                                PlexActionPill(stringResource(R.string.common_reset_default)) {
+                                    onSetBackupChannelId(null)
+                                }
+                            }
+                        }
+                        if (showBackupPicker) {
+                            ClubhouseTextField(
+                                value = backupSearchQuery,
+                                onValueChange = { backupSearchQuery = it },
+                                label = { Text(stringResource(R.string.guide_ctx_backup_search), color = PlexTextMuted, fontSize = 12.sp) },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                rankedBackups.forEach { cand ->
+                                    PlexActionPill(
+                                        label = cand.title,
+                                        selected = cand.channelId == activeBackupId,
+                                        accentTint = PlexGold,
+                                    ) {
+                                        onSetBackupChannelId(cand.channelId)
+                                        showBackupPicker = false
+                                    }
                                 }
                             }
                         }

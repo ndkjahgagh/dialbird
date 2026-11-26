@@ -48,7 +48,7 @@ object StreamUrlResolver {
     const val PLACEHOLDER_XTREAM_USER = "{XU}"
     const val PLACEHOLDER_XTREAM_PASS = "{XP}"
     const val PLACEHOLDER_BASIC_AUTH = "{BASIC_AUTH}"
-    const val DEFAULT_USER_AGENT = "Dialbird/2.4 (Android)"
+    const val DEFAULT_USER_AGENT = "Dialbird/2.5 (Android)"
 
     val PUBLIC_HTTP_HEADERS: Set<String> = setOf(
         "user-agent",
@@ -738,7 +738,7 @@ object StreamUrlResolver {
                     "$base/xmltv.php?username=$u&password=$p"
                 }
             }
-            SourceType.STALKER -> ""
+            SourceType.STALKER, SourceType.HDHOMERUN -> ""
             SourceType.M3U_PLAYLIST -> secrets.discoveredEpgUrls.firstOrNull { isSafeHttpUrl(it) }.orEmpty()
         }
     }

@@ -11,6 +11,7 @@ enum class SourceType {
     M3U_PLAYLIST,
     XTREAM,
     STALKER,
+    HDHOMERUN,
     ;
 
     companion object {
@@ -18,6 +19,7 @@ enum class SourceType {
             return when (raw?.trim()?.uppercase()) {
                 "XTREAM" -> XTREAM
                 "STALKER" -> STALKER
+                "HDHOMERUN" -> HDHOMERUN
                 else -> M3U_PLAYLIST
             }
         }
@@ -61,6 +63,7 @@ data class PlaylistSourceEntity(
     val serverTimezone: String = "",
     @ColumnInfo(defaultValue = "-1") val lastSyncReadCount: Int = -1,
     val providerConnectionLimit: Int? = null,
+    val includedGroupsJson: String? = null,
 )
 
 @Entity(
@@ -204,6 +207,7 @@ data class ChannelPrefEntity(
     val customSortOrder: Int = 0,
     val customTitle: String? = null,
     val customGroup: String? = null,
+    val backupChannelId: String? = null,
 )
 
 @Entity(

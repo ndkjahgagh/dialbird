@@ -28,7 +28,7 @@ import com.dialbird.app.recording.RecordingDao
         ExtraEpgSourceEntity::class,
         AutoDvrRuleEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 abstract class DialbirdDatabase : RoomDatabase() {
@@ -105,6 +105,15 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 )
             }
         }
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `playlist_sources` ADD COLUMN `includedGroupsJson` TEXT")
+                db.execSQL("ALTER TABLE `channel_prefs` ADD COLUMN `backupChannelId` TEXT")
+                db.execSQL("ALTER TABLE `recordings` ADD COLUMN `adMarkersJson` TEXT")
+                db.execSQL("ALTER TABLE `recordings` ADD COLUMN `failoverCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `recordings` ADD COLUMN `originDevice` TEXT")
+            }
+        }
         @Volatile
         private var instance: DialbirdDatabase? = null
 
@@ -115,7 +124,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
                     DialbirdDatabase::class.java,
                     "dialbird.db",
                 )
-                    .addMigrations(RECORDING_MIGRATION, SOURCE_CAPABILITIES, MIGRATION_3_4)
+                    .addMigrations(RECORDING_MIGRATION, SOURCE_CAPABILITIES, MIGRATION_3_4, MIGRATION_4_5)
                     .fallbackToDestructiveMigrationOnDowngrade()
                     .build()
                     .also { instance = it }

@@ -74,6 +74,7 @@ class SyncRepository(
     private val context: Context? = null,
 ) {
     private val xtreamClient = XtreamClient(httpClient)
+    private val hdHomeRunClient = HdHomeRunClient(httpClient.client)
 
     private fun msg(@StringRes id: Int, fallback: String, vararg args: Any): String {
         val ctx = context ?: return fallback
@@ -301,6 +302,70 @@ class SyncRepository(
         }
     }
 
+    /**
+     * Lightweight read-only scan of channel groups available on [source] for the Selective Group Sync picker.
+     */
+    suspend fun fetchAvailableGroupsForSource(
+        source: PlaylistSourceEntity,
+        secrets: SourceSecrets,
+        globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
+    ): List<SourceGroupSummary> = withContext(Dispatchers.IO) {
+        val ua = StreamUrlResolver.sanitizeHeaderValue(
+            source.userAgent.ifBlank { globalDefaultUserAgent },
+        ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+        val counts = LinkedHashMap<String, Pair<String, Int>>()
+        fun tally(rawGroup: String) {
+            val clean = rawGroup.trim()
+            if (clean.isEmpty()) return
+            val key = SourceGroupFilter.normalizeKey(clean)
+            val prev = counts[key]
+            counts[key] = if (prev == null) clean to 1 else prev.first to (prev.second + 1)
+        }
+        when (SourceType.fromString(source.sourceType)) {
+            SourceType.XTREAM -> {
+                xtreamClient.fetchXtreamSourceStreaming(
+                    sourceId = source.id,
+                    secrets = secrets,
+                    userAgent = ua,
+                    includeSportsReplayVod = false,
+                    useBackupDns = false,
+                ) { cand -> tally(cand.rawGroup) }
+            }
+            SourceType.STALKER -> {
+                val portal = StalkerPortal(secrets, ua, httpClient.client).connect()
+                portal.channels { cand, _ -> tally(cand.rawGroup) }
+            }
+            SourceType.HDHOMERUN -> {
+                val host = hdHomeRunClient.normalizeHost(secrets.hdhomerunHost)
+                if (host.isNotEmpty() && hdHomeRunClient.isValidLanHost(host)) {
+                    hdHomeRunClient.fetchLineup(host, ua).candidates.forEach { tally(it.rawGroup) }
+                }
+            }
+            SourceType.M3U_PLAYLIST -> {
+                val url = secrets.playlistUrl.trim()
+                val tokenCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
+                if (url.startsWith("content://")) {
+                    val resolver = contentResolver ?: throw IOException("Local document access unavailable")
+                    resolver.openInputStream(Uri.parse(url))?.use { stream ->
+                        M3uStreamParser.parseStreaming(stream, tokenCtx, includeSportsReplayVod = false) { cand ->
+                            tally(cand.rawGroup)
+                        }
+                    } ?: throw IOException("Playlist document unavailable")
+                } else if (url.isNotEmpty()) {
+                    httpClient.openStream(url, ua, StreamUrlResolver.safeCustomHeadersForUrl(url, secrets)).use { resp ->
+                        val body = resp.body?.byteStream() ?: throw IOException("Empty playlist response")
+                        M3uStreamParser.parseStreaming(body, tokenCtx, includeSportsReplayVod = false) { cand ->
+                            tally(cand.rawGroup)
+                        }
+                    }
+                }
+            }
+        }
+        counts.values
+            .map { (name, cnt) -> SourceGroupSummary(groupName = name, channelCount = cnt) }
+            .sortedWith(compareByDescending<SourceGroupSummary> { it.channelCount }.thenBy { it.groupName.lowercase(Locale.US) })
+    }
+
     private suspend fun deduplicateLocked() {
         val sources = db.playlistSourceDao().getEnabled().associateBy { it.id }
         val changes = SmartChannelMapper.computeDeduplicationDiffs(db.channelDao().getAllEnabledChannels(), sources)
@@ -370,8 +435,10 @@ class SyncRepository(
             var rawCount = 0
             var freshCatalog = true
             var fallbackNotice = ""
+            val allowedGroupKeys = SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
             fun mapChannel(candidate: MappedChannelCandidate): ChannelEntity? {
                 rawCount++
+                if (!SourceGroupFilter.shouldInclude(candidate.rawGroup, allowedGroupKeys)) return null
                 val row = primaryMapper(candidate)
                 return row ?: if (!sawVisible && source.classificationMode != ClassificationMode.CURATED_PASSTHROUGH.name)
                     originalMapper(candidate)?.copy(visibility = "import_fallback") else null
@@ -616,6 +683,44 @@ class SyncRepository(
                             secretProvider.setSecrets(source.id, storedSecrets.copy(discoveredEpgUrls = safeUrls))
                         }
                     }
+                }
+
+                SourceType.HDHOMERUN -> {
+                    val host = hdHomeRunClient.normalizeHost(secrets.hdhomerunHost)
+                    require(host.isNotEmpty() && hdHomeRunClient.isValidLanHost(host)) {
+                        "HDHomeRun host must be a private LAN IP address or local hostname."
+                    }
+                    val lineup = hdHomeRunClient.fetchLineup(host, ua)
+                    val batch = ArrayList<ChannelEntity>(128)
+                    val seenIds = HashSet<String>()
+                    db.channelDao().deleteBySourceSync(stagingId)
+                    var vis = 0
+                    for (cand in lineup.candidates) {
+                        SyncRequests.checkActive()
+                        val ent = mapChannel(cand)
+                        if (ent != null && seenIds.add(ent.channelId)) {
+                            if (ent.visibility == "visible") {
+                                sawVisible = true
+                                vis++
+                            }
+                            batch.add(ent.copy(channelId = "__stg__${ent.channelId}", sourceId = stagingId))
+                            if (batch.size >= 500) {
+                                db.channelDao().insertBatchSync(ArrayList(batch))
+                                batch.clear()
+                            }
+                        }
+                    }
+                    if (batch.isNotEmpty()) {
+                        db.channelDao().insertBatchSync(batch)
+                        batch.clear()
+                    }
+                    vis = finishGroups(vis)
+                    db.channelDao().commitStagingChannels(stagingId, source.id)
+                    val tunerLimit = lineup.info.tunerCount.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
+                    db.playlistSourceDao().saveVerifiedLimit(source.id, tunerLimit, minOf(configuredMax, tunerLimit))
+                    effectiveMaxConn = minOf(configuredMax, tunerLimit)
+                    visibleCount = vis
+                    db.sportsReplayDao().replaceSourceReplays(source.id, emptyList())
                 }
             }
 

@@ -41,6 +41,9 @@ internal class LiveCapture(
     private val onStorageFallback: ((String) -> Unit)? = null,
     private val onBytesWritten: ((Long) -> Unit)? = null,
     private val context: Context? = null,
+    private val backupRequestProvider: (() -> ResolvedPlaybackRequest?)? = null,
+    private val onBackupFailover: ((Int) -> Unit)? = null,
+    private val onAdMarkersUpdated: ((List<AdBreakMarker>) -> Unit)? = null,
 ) {
     private fun msg(@StringRes id: Int, fallback: String, vararg args: Any): String {
         val ctx = context ?: return fallback
@@ -48,19 +51,42 @@ internal class LiveCapture(
         return if (args.isEmpty()) wrapped.getString(id) else wrapped.getString(id, *args)
     }
 
-    private val origin = request.url.toHttpUrlOrNull()
+    private var activeRequest: ResolvedPlaybackRequest = request
+    private var origin: HttpUrl = request.url.toHttpUrlOrNull()
         ?: throw CaptureError(msg(R.string.recordings_capture_no_http, "The channel did not supply an HTTP stream."), RecordingDetailCodes.STREAM_ERROR)
     private val active = AtomicReference<Call?>()
     @Volatile private var stopped = false
     private var missedSegments = false
+    private var failoverCount = 0
     private val parser = HlsPlaylistParser()
     private val buffer = ByteArray(STREAM_BUFFER_BYTES)
+    private val scte35Scanner = Scte35TsScanner(android.os.SystemClock.elapsedRealtime())
+    private var lastReportedMarkerCount = 0
 
     private var safOutput: BufferedOutputStream? = null
     private var safAttempted = false
     private var safDisabled = false
     private var fallbackNotified = false
     private var totalBytesWritten = 0L
+
+    private fun trySwitchToBackupFeed(): Boolean {
+        val nextReq = runCatching { backupRequestProvider?.invoke() }.getOrNull() ?: return false
+        val nextOrigin = nextReq.url.toHttpUrlOrNull() ?: return false
+        activeRequest = nextReq
+        origin = nextOrigin
+        failoverCount++
+        onBackupFailover?.invoke(failoverCount)
+        return true
+    }
+
+    private fun maybePublishAdMarkers(nowElapsedMs: Long) {
+        val cb = onAdMarkersUpdated ?: return
+        val snapshot = scte35Scanner.snapshotMarkers(nowElapsedMs)
+        if (snapshot.size > lastReportedMarkerCount) {
+            lastReportedMarkerCount = snapshot.size
+            cb.invoke(snapshot)
+        }
+    }
 
     fun stop() {
         stopped = true
@@ -106,19 +132,45 @@ internal class LiveCapture(
                         }
                     }
                     if (entry != null) {
-                        capturePlaylists(entry)
+                        val hlsFailedOver = capturePlaylists(entry)
+                        if (hlsFailedOver && running()) {
+                            failures = 0
+                            continue
+                        }
                         break
                     }
                 } catch (failure: IOException) {
                     if (!running()) break
-                    if (!transient(failure)) throw failure
+                    val canFailover = failure !is StorageSinkException &&
+                        (failure !is CaptureError ||
+                            (failure.detailCode != RecordingDetailCodes.NO_SPACE &&
+                                failure.detailCode != RecordingDetailCodes.PROTECTED_STREAM))
+                    if (!transient(failure)) {
+                        if (canFailover && trySwitchToBackupFeed()) {
+                            failures = 0
+                            continue
+                        }
+                        throw failure
+                    }
+                    if (failures >= 2 && canFailover && trySwitchToBackupFeed()) {
+                        failures = 0
+                        continue
+                    }
                 }
                 if (!running()) break
                 missedSegments = true
                 if (android.os.SystemClock.elapsedRealtime() - openedAt >= 10_000) failures = 0
+                if (failures >= 2 && trySwitchToBackupFeed()) {
+                    failures = 0
+                    continue
+                }
                 backoff(failures++)
             }
         } finally {
+            val finalMarkers = scte35Scanner.finish(android.os.SystemClock.elapsedRealtime())
+            if (finalMarkers.isNotEmpty()) {
+                runCatching { onAdMarkersUpdated?.invoke(finalMarkers) }
+            }
             closeSafOutput()
         }
         return if (missedSegments) msg(R.string.recordings_capture_part_unavailable, "Part of the live stream was unavailable.") else ""
@@ -254,7 +306,7 @@ internal class LiveCapture(
         }
     }
 
-    private fun capturePlaylists(entry: HlsPlaylist) {
+    private fun capturePlaylists(entry: HlsPlaylist): Boolean {
         val tracks = mutableListOf<Track>()
         if (entry is HlsMediaPlaylist) {
             tracks += Track("index", entry, allowSafSingleTs = outputStreamFactory != null)
@@ -285,7 +337,16 @@ internal class LiveCapture(
                     track.capture()
                 } catch (e: IOException) {
                     if (!running()) break
-                    if (!transient(e)) throw e
+                    if (!transient(e)) {
+                        val canFailover = e !is StorageSinkException &&
+                            (e !is CaptureError ||
+                                (e.detailCode != RecordingDetailCodes.NO_SPACE &&
+                                    e.detailCode != RecordingDetailCodes.PROTECTED_STREAM))
+                        if (canFailover && trySwitchToBackupFeed()) {
+                            return true
+                        }
+                        throw e
+                    }
                     pendingFailure = true
                 }
             }
@@ -296,6 +357,9 @@ internal class LiveCapture(
                     "#EXT-X-STREAM-INF:BANDWIDTH=8000000,AUDIO=\"a\"\nvideo.m3u8\n")
             }
             if (pendingFailure) {
+                if (failures >= 2 && trySwitchToBackupFeed()) {
+                    return true
+                }
                 backoff(failures++)
                 continue
             }
@@ -309,6 +373,7 @@ internal class LiveCapture(
             while (running() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(150)
         }
         if (pendingFailure) missedSegments = true
+        return false
     }
 
     private fun requireClear(segment: HlsMediaPlaylist.SegmentBase) {
@@ -337,9 +402,9 @@ internal class LiveCapture(
 
     private inline fun <T> fetch(url: HttpUrl, range: String? = null, read: (Response) -> T): T {
         if (!running()) throw IOException("Recording stopped")
-        val builder = Request.Builder().url(url).header("User-Agent", request.userAgent)
+        val builder = Request.Builder().url(url).header("User-Agent", activeRequest.userAgent)
         if (url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port)
-            request.headers.forEach { (k, v) -> builder.header(k, v) }
+            activeRequest.headers.forEach { (k, v) -> builder.header(k, v) }
         if (range != null) builder.header("Range", range)
         val call = client.newCall(builder.build())
         active.set(call)
@@ -376,6 +441,8 @@ internal class LiveCapture(
             while (running()) {
                 val n = input.read(buffer)
                 if (n < 0) break
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                scte35Scanner.feed(buffer, 0, n, nowElapsed)
                 written += n
                 if (!streamedDirectly && staged.size() + n <= MAX_SAF_HLS_SEGMENT_BYTES) {
                     staged.write(buffer, 0, n)
@@ -442,11 +509,13 @@ internal class LiveCapture(
             sinceCheck += n
             sinceFlush += n
             val nowElapsed = android.os.SystemClock.elapsedRealtime()
+            scte35Scanner.feed(buffer, 0, n, nowElapsed)
             if (sinceFlush >= CHASE_FLUSH_BYTES || nowElapsed - lastFlushMs >= CHASE_FLUSH_INTERVAL_MS) {
                 output.flush()
                 if (reportProgress) {
                     totalBytesWritten += sinceFlush
                     onBytesWritten?.invoke(totalBytesWritten)
+                    maybePublishAdMarkers(nowElapsed)
                 }
                 sinceFlush = 0
                 lastFlushMs = nowElapsed

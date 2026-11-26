@@ -2,49 +2,54 @@
 
 **Dialbird** (`com.dialbird.app`) is a 100% standalone Android TV, Google TV, Android Tablet, and Phone Live TV, EPG, Sports Hub, and DVR player built with Jetpack Compose, Room, and Media3 ExoPlayer.
 
-> **Bring Your Own Playlist:** Dialbird is a standalone media player only. It does **not** supply, bundle, host, or link to any TV channels, playlists, or video streams. Connect your own legally authorized **M3U / M3U8 + XMLTV**, **Xtream Codes**, or **Stalker Portal** source directly on-device.
+> **Bring Your Own Playlist:** Dialbird is a standalone media player only. It does **not** supply, bundle, host, or link to any TV channels, playlists, or video streams. Connect your own legally authorized **M3U / M3U8 + XMLTV**, **Xtream Codes**, **Stalker Portal**, or local **HDHomeRun OTA network tuner** directly on-device.
 
 No companion server or user account is required: all playlist ingestion, XMLTV guide parsing, sports matching, encrypted credential storage, DVR recording, and multi-stream playback run natively on your device.
 
 ---
 
-## Key Features (`v2.4.0`)
+## Key Features (`v2.5.0`)
 
 - **100% Standalone Play Store App (`com.dialbird.app`)**
-  - Direct on-device **M3U/M3U8** (remote URL or local document), **Xtream Codes** (`player_api.php` with optional custom XMLTV override), **Stalker Portal**, and **Extra XMLTV EPG** ingestion with HTTP 304 conditional caching, 90s IPv4 DNS caching, and atomic Room catalog swaps.
+  - Direct on-device **M3U/M3U8** (remote URL or local document), **Xtream Codes** (`player_api.php` with optional custom XMLTV override), **Stalker Portal**, **HDHomeRun OTA Network Tuner** (LAN UDP discovery + `/discover.json` + `/lineup.json`, DRM channels skipped, strict private-LAN guard), and **Extra XMLTV EPG** ingestion with HTTP 304 conditional caching, 90s IPv4 DNS caching, and atomic Room catalog swaps.
+  - **Selective Channel-Group Sync**: Pre-database channel-group allowlist (`includedGroupsJson`) with searchable group picker and channel counts so huge playlists sync only the groups you actually watch.
   - Encrypted local credential storage (`CredentialStore` via Android Keystore AES-256 + `StreamFieldCipher`), strict private-LAN enforcement, zero ads, and zero third-party tracking SDKs.
 - **7 Languages & Full Arabic RTL**
   - Complete native localization in **English**, **Español**, **简体中文**, **हिन्दी**, **العربية** (full RTL layout mirroring + Western `0–9` numerals), **Português (Brasil)**, and **Français**.
   - Instant switching from Onboarding Step 0, Settings → Appearance, or Android 13+ per-app language settings (`locales_config.xml`), with script-aware typography, Unicode channel/guide search, and a 7-language LAN QR setup web UI.
 - **5 Adaptive OLED & Daylight Themes**
   - **Broadcast Dark (OLED)** (`#000000` true-black canvas with warm off-white anti-halation typography), **Charcoal Dark (Low-Smear)**, **Clubhouse Light**, **Follow System**, and **Scheduled Light / OLED Dark**, all engineered to WCAG AA text & `>= 3.0:1` non-text contrast targets.
-- **First-Run Personalization & Encrypted LAN QR Setup**
+- **First-Run Personalization, LAN QR Setup & TV-to-TV Quick Clone**
   - Guided 5-step onboarding across **49 US DMAs in 6 regions**, **13 sports leagues**, and **166 ESPN-backed teams** (starting with **0 pre-enabled teams**).
   - Local HTTPS **QR / Phone Setup** (`LanOnboardingServer`) with device-verified certificate fingerprint and ephemeral PIN so mobile or laptop keyboards can send playlists to a TV over the local network.
+  - **TV-to-TV Quick LAN Clone ("Easy Setup")**: Opt-in Settings → **Share to Another TV** / **Import from Another TV** over certificate-fingerprint-pinned local HTTPS + 6-digit PIN + LAN UDP discovery (port `49812`), supporting both sanitized settings-only and full credentialed cloning.
 - **Focused Scope: Live TV + EPG Catch-Up + Sports Game Replays**
   - Built strictly around **Live TV**, **EPG Catch-Up**, and **Sports Game Replays VOD** (`SportsReplayFilter` excludes general Movies and TV Series libraries).
-  - Smart channel categorization (`Local TV`, `Regional TV`, Sports, News, Kids, etc.), plus per-channel custom rename, custom group assignment, and manual EPG mapping.
+  - Smart channel categorization (`Local TV`, `Regional TV`, Sports, News, Kids, etc.), plus per-channel custom rename, custom group assignment, manual EPG mapping, and explicit **Backup Failover Feed** assignment (used automatically by both live playback failover and mid-recording failover).
 - **Live Sports Center & Multi-View**
   - ESPN scoreboard sync across 13 leagues, date-aware Sports Replay matching, live feed matching with `FeedHealthStore` & `FailoverCircuitBreaker` protection, and **Android TV Home "Watch Next"** channel integration.
   - **Multi-View** (`2-Split`, `2x2`, `1+3`) with saved presets, per-tile audio isolation, and automatic `<= 1080p` peer preference when active sources supply `>= 2` concurrent connections and hardware decoders permit (`MultiViewBudgetPolicy`).
-- **Broadcast-Grade Playback Engine**
+- **Broadcast-Grade Playback Engine & Disk-Backed Live Timeshift**
   - **HDR Format Detection**: Real-time **Stats for Nerds** telemetry displaying `Dolby Vision`, `HDR10+`, `HDR10`, `HLG`, or `SDR` alongside resolution, codec, bitrate, FPS, and buffer health.
   - **True Auto Frame Rate (AFR)**: `Off`, `Seamless Only`, and `Always Match` display mode switching synced cleanly in `MainActivity`.
-  - **Continue Watching, Speed & Timeshift**: Persisted resume positions across Replays, Catch-Up, and Recordings, `0.75x–2.0x` playback speed, one-tap Catch-Up **Start Over**, and an opt-in live timeshift buffer.
+  - **Disk-Backed Live Timeshift (`0 / 30s / 2m / 15m / 30m / 60m`)**: Bounded Media3 LRU disk ring (`LiveTimeshiftCache`, `256 MB`–`1 GB` cap in app cache) with `-MM:SS` behind-live badge, `-15s/+15s` live scrubbing, and one-tap **Jump to Live**.
+  - **Continue Watching, Speed & Catch-Up**: Persisted resume positions across Replays, Catch-Up, and Recordings, `0.75x–2.0x` playback speed, and one-tap Catch-Up **Start Over**.
   - **Audio, Captions & Hardware Controls**: Custom caption styling, `Auto` / `HDMI Passthrough` / `Software PCM` audio routing, per-stream audio sync offset, Stereo Downmix, Hardware/Software codec preference (with Jellyfin FFmpeg fallback), Tunneled Playback, Android TV & handheld Picture-in-Picture, opt-in mobile background live audio, and customizable TV remote key bindings + **TV Voice Search**.
-- **TV Guide, Background Reminders & Portable Backup (v4)**
-  - Virtualized EPG grid with Preview-in-Guide, Date Jump, Guide Program Search (with Voice Search), long-press OK / `MENU` channel actions, Sleep Timer, background alarm-backed broadcast reminders (`ReminderScheduler`) with tune-in deep-links, and portable JSON backup/restore (`ConfigBackupCodec` v4 with backward-compatible 2.3.x import).
+- **TV Guide, Background Reminders & Portable Backup (v5)**
+  - Virtualized EPG grid with Preview-in-Guide, Date Jump, Guide Program Search (with Voice Search), long-press OK / `MENU` channel actions, Sleep Timer, background alarm-backed broadcast reminders (`ReminderScheduler`) with tune-in deep-links, and portable JSON backup/restore (`ConfigBackupCodec` v5 with backward-compatible v3/v4 import).
 
 ---
 
-## Recording, Auto-DVR & NAS Storage
+## Recording, Auto-DVR, Commercial Skip & Whole-Home NAS Library
 
 Choose **Record** in the live player, schedule from the TV guide, open **Recordings → New recording**, or create **Auto-Record Rules** (`TEAM`, `KEYWORD`, `CHANNEL_SHOW` — including one-tap **Auto-Record My Teams**) with configurable pre-roll and sports overtime post-padding.
 
-- **Flexible Storage Cascade (Play-Safe):**
-  1. **LAN SMB2/SMB3 NAS** *(optional)* — pure-Java SMB client (`SmbRecordingStorage`) restricted strictly to private LAN/RFC1918 hosts, storing NAS credentials encrypted in `dialbird_secrets`, with direct seeking playback via `SmbMedia3DataSource`.
+- **Flexible Storage Cascade (Play-Safe) & Whole-Home Shared NAS Library:**
+  1. **LAN SMB2/SMB3 NAS** *(optional)* — pure-Java SMB client (`SmbRecordingStorage`) restricted strictly to private LAN/RFC1918 hosts, storing NAS credentials encrypted in `dialbird_secrets`, with direct seeking playback via `SmbMedia3DataSource`. Publishes and syncs a sanitized `dialbird-dvr-index.json` (`SmbSharedDvrIndex`) so recordings captured on one TV automatically appear and play across every Dialbird device in the home.
   2. **External USB / SD Folder (SAF)** *(optional)* — configured via Android Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`, no `MANAGE_EXTERNAL_STORAGE`).
   3. **Internal Private Storage** *(default fallback)* — stored inside app-private `noBackupFilesDir`.
+- **Mid-Recording Backup Failover:** If the primary stream stalls or drops mid-capture, `LiveCapture` seamlessly switches to the channel's assigned backup feed (or cross-source canonical peer) and keeps recording into the same file.
+- **DVR Commercial Skip & Quick Jump:** Zero-overhead 188-byte MPEG-TS SCTE-35 (`0xFC`) splice cue scanner detects ad breaks while recording, enabling **Off / Prompt / Auto-Skip** commercial skip modes plus a configurable one-click quick commercial jump (`30s / 1m / 2m / 3m`) during playback.
 - **Chase-Play & Resilient Capture:** Start watching active recordings while capture is still in progress. Supports clear HTTP/HTTPS MPEG-TS (with automatic reconnect) and HLS (including fMP4 and alternate audio). Incomplete captures are marked **Partial** and keep any playable portion.
 - **Alarms & Connection Budget:** On Android 12+, grant **Alarms and reminders** when prompted for exact-time scheduled captures. Each active recording uses one provider connection (Multi-View pauses muted tiles first if needed).
 
@@ -60,11 +65,11 @@ In source setup or encrypted LAN QR pairing, select **Stalker Portal**, enter th
 
 ## Build & Release Output
 
-Dialbird `v2.4.0` (`com.dialbird.app`, `versionCode = 240`, `minSdk = 29`, `targetSdk = 36`) is built and verified locally on Windows via [`android/build-local.ps1`](android/build-local.ps1):
+Dialbird `v2.5.0` (`com.dialbird.app`, `versionCode = 250`, `minSdk = 29`, `targetSdk = 36`) is built and verified locally on Windows via [`android/build-local.ps1`](android/build-local.ps1):
 
 | Artifact | Path | Purpose |
 | :--- | :--- | :--- |
-| **Play Store App Bundle** | `dist/Dialbird-2.4.0.aab` | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
-| **Release APK** | `dist/Dialbird-2.4.0.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
+| **Play Store App Bundle** | `dist/Dialbird-2.5.0.aab` | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
+| **Release APK** | `dist/Dialbird-2.5.0.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for package and design details, [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for local build and verification steps, and [docs/PLAY_STORE_SUBMISSION.md](docs/PLAY_STORE_SUBMISSION.md) for ready-to-paste Google Play Console listing copy, Data Safety mapping, and domain swap instructions.

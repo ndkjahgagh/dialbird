@@ -29,6 +29,7 @@ data class SourceSecrets(
     val portalMac: String = "",
     val portalUser: String = "",
     val portalPassword: String = "",
+    val hdhomerunHost: String = "",
 )
 
 @Serializable

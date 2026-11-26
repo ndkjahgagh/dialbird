@@ -217,6 +217,7 @@ data class PlayerEngineConfig(
     val audioSyncOffsetMs: Int = 0,
     val multiViewTileCount: Int = 1,
     val liveBackBufferMs: Int = 0,
+    val liveTimeshiftSec: Int = 0,
 )
 
 data class MediaTrackOption(
@@ -261,6 +262,7 @@ class IptvPlayerPool(
         val preferExtensionAudio: Boolean = false,
         val requestedVideoDecoderMode: VideoDecoderMode = VideoDecoderMode.HARDWARE,
         val configSignature: String = "",
+        val liveTimeshiftSec: Int = 0,
         @Volatile var activeVideoDecoderName: String = "",
         @Volatile var mediaSession: MediaSession? = null,
         @Volatile var prepGen: Long = 0L,
@@ -408,6 +410,7 @@ class IptvPlayerPool(
         for (idx in slots.keys.toList()) {
             releaseSlot(idx)
         }
+        LiveTimeshiftCache.releaseAndClear(context)
         if (audioReceiverRegistered) {
             val rec = audioCapabilitiesReceiver
             audioCapabilitiesReceiver = null
@@ -551,8 +554,16 @@ class IptvPlayerPool(
         val effectiveExtAudio = preferExtensionAudio ||
             config.audioOutputMode == AudioOutputMode.SOFTWARE_PCM ||
             (poolDownmix && supportsJellyfinFfmpegAudio && !supportsPlatformAc3Decode)
+        val effectiveLiveTimeshiftSec = if (!isMultiView && isLiveContent) {
+            com.dialbird.app.data.config.LiveTimeshiftPolicy.clamp(config.liveTimeshiftSec)
+        } else {
+            0
+        }
         val effectiveLiveBackBufferMs = if (!isMultiView && isLiveContent) {
-            config.liveBackBufferMs.coerceIn(0, MAX_LIVE_BACK_BUFFER_MS)
+            maxOf(
+                config.liveBackBufferMs.coerceIn(0, MAX_LIVE_BACK_BUFFER_MS),
+                if (effectiveLiveTimeshiftSec > 0) minOf(effectiveLiveTimeshiftSec * 1000, MAX_LIVE_BACK_BUFFER_MS) else 0,
+            )
         } else {
             0
         }
@@ -568,6 +579,7 @@ class IptvPlayerPool(
             append(poolDownmix).append('|')
             append(isLiveContent).append('|')
             append(effectiveLiveBackBufferMs).append('|')
+            append(effectiveLiveTimeshiftSec).append('|')
             append(latestAudioCapabilities.hashCode())
         }
 
@@ -688,6 +700,7 @@ class IptvPlayerPool(
             preferExtensionAudio = effectiveExtAudio,
             requestedVideoDecoderMode = config.videoDecoderMode,
             configSignature = structuralSignature,
+            liveTimeshiftSec = effectiveLiveTimeshiftSec,
             mediaSession = mediaSession,
             currentChannelId = prevChannelId,
             currentStreamUrl = prevStreamUrl,
@@ -937,6 +950,27 @@ class IptvPlayerPool(
     fun getPlaybackSpeed(slotIndex: Int): Float =
         slots[slotIndex]?.player?.playbackParameters?.speed ?: 1.0f
 
+    fun liveBehindOffsetMs(slotIndex: Int): Long {
+        val slot = slots[slotIndex] ?: return 0L
+        if (!slot.isLiveStream) return 0L
+        val player = slot.player
+        val liveOffset = player.currentLiveOffset
+        if (liveOffset != C.TIME_UNSET && liveOffset > 0L) return liveOffset
+        val dur = player.duration
+        val pos = player.currentPosition
+        if (dur > 0L && pos >= 0L && dur > pos) return (dur - pos).coerceAtLeast(0L)
+        return 0L
+    }
+
+    fun jumpToLiveEdge(slotIndex: Int) {
+        val slot = slots[slotIndex] ?: return
+        if (!slot.isLiveStream) return
+        runCatching {
+            slot.player.seekToDefaultPosition()
+            slot.player.playWhenReady = true
+        }
+    }
+
     fun captureDiagnostics(slotIndex: Int): StreamDiagnosticsSnapshot? {
         val slot = slots[slotIndex] ?: return null
         val player = slot.player
@@ -997,11 +1031,16 @@ class IptvPlayerPool(
         val ua = request.userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val origin = request.url.toHttpUrlOrNull()
         val transport = checkNotNull(slot.transport)
-        val dsFactory = OkHttpDataSource.Factory(okhttp3.Call.Factory { mediaRequest ->
+        val baseDsFactory: DataSource.Factory = OkHttpDataSource.Factory(okhttp3.Call.Factory { mediaRequest ->
             val tagged = withOriginHeaders(mediaRequest, origin, request.headers).newBuilder()
                 .tag(ViewerTransport::class.java, transport).build()
             sharedOkHttpClient.newCall(tagged)
         }).setUserAgent(ua)
+        val dsFactory: DataSource.Factory = if (isLive && !slot.isMultiViewMode && slot.liveTimeshiftSec > 0) {
+            LiveTimeshiftCache.wrapLiveDataSourceFactory(context, baseDsFactory, slot.liveTimeshiftSec)
+        } else {
+            baseDsFactory
+        }
         trackFrameRate(slot)
 
         val mediaItem = MediaItem.Builder().setUri(request.url).setMediaId(slot.currentChannelId).setTag(slot.prepGen).build()

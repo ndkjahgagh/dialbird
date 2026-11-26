@@ -31,6 +31,7 @@ object RecordingDetailCodes {
     const val INTERRUPTED = "INTERRUPTED"
     const val SOURCE_DISABLED = "SOURCE_DISABLED"
     const val PROTECTED_STREAM = "PROTECTED_STREAM"
+    const val FAILOVER_RECOVERED = "FAILOVER_RECOVERED"
 }
 
 object RecordingStorage {
@@ -220,6 +221,9 @@ data class Recording(
     @ColumnInfo(defaultValue = "0") val postPaddingMinutes: Int = 0,
     val detailCode: String? = null,
     val smbRelativePath: String? = null,
+    val adMarkersJson: String? = null,
+    @ColumnInfo(defaultValue = "0") val failoverCount: Int = 0,
+    val originDevice: String? = null,
 ) {
     companion object {
         const val SCHEDULED = "Scheduled"
@@ -404,5 +408,11 @@ interface RecordingDao {
     suspend fun updateSafDocumentUri(id: String, safDocumentUri: String?): Int
     @Query("UPDATE recordings SET smbRelativePath=:smbRelativePath WHERE id=:id")
     suspend fun updateSmbRelativePath(id: String, smbRelativePath: String?): Int
+    @Query("UPDATE recordings SET adMarkersJson=:adMarkersJson, failoverCount=:failoverCount WHERE id=:id")
+    suspend fun updateCaptureMetadata(id: String, adMarkersJson: String?, failoverCount: Int): Int
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(record: Recording)
+    @Query("SELECT * FROM recordings WHERE smbRelativePath IS NOT NULL AND smbRelativePath != ''")
+    suspend fun getAllSmbStored(): List<Recording>
     @Query("DELETE FROM recordings WHERE id=:id AND status != 'Recording'") suspend fun deleteIdle(id: String): Int
 }
