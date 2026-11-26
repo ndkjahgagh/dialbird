@@ -190,7 +190,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isPipEnabledForCurrentDevice(): Boolean =
-        supportsHandheldPip || (supportsTvPip && viewModel.uiState.value.tvPipEnabled)
+        com.dialbird.app.ui.PlayQualityPolicies.isPipAllowedForDevice(
+            isTvDevice = isTvDevice,
+            hasPipFeature = hasPipFeature,
+        )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -208,7 +211,7 @@ class MainActivity : AppCompatActivity() {
         viewModel.configureDeviceFormFactor(
             isTv = isTvDevice,
             pipSupported = supportsHandheldPip,
-            tvPipSupported = supportsTvPip,
+            tvPipSupported = false,
         )
         handleIncomingIntent(intent, isNewIntent = false)
 

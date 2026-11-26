@@ -123,16 +123,11 @@ fun DialbirdRootApp(
     var atmosphereAccent by remember { mutableStateOf(defaultAccent) }
     var tabletDrawerOpen by remember { mutableStateOf(false) }
     var showPhoneMoreSheet by remember { mutableStateOf(false) }
-    var exitArmed by remember { mutableStateOf(false) }
-    LaunchedEffect(exitArmed, state.activeSection) {
-        if (exitArmed) { kotlinx.coroutines.delay(2_000L); exitArmed = false }
-    }
     val sectionStates = rememberSaveableStateHolder()
     val railFocusRequester = remember { FocusRequester() }
     val launchVoiceSearch = LocalLaunchVoiceSearch.current
     val isVoiceSearchAvailable = LocalIsVoiceSearchAvailable.current
     val voiceSearchPrompt = stringResource(R.string.browse_search_voice_prompt)
-    val pressBackToExitMsg = stringResource(R.string.common_press_back_again_exit)
 
     Box(
         modifier = Modifier
@@ -222,15 +217,16 @@ fun DialbirdRootApp(
                 val immersive = state.isTvDevice && state.activeSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty()
                 val showRail = !state.isTvDevice && !isPhoneCompact && !isTablet
                 val railWidth = if (state.isTvDevice) 174.dp else 100.dp
-                val safeX = if (state.isTvDevice) if (immersive) 0.dp else maxWidth * 0.03f else 0.dp
-                val safeY = if (state.isTvDevice) if (immersive) 0.dp else maxHeight * 0.025f else 0.dp
+                val safeX = if (state.isTvDevice) PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive).dp else 0.dp
+                val safeY = if (state.isTvDevice) PlayQualityPolicies.tvOverscanVerticalDp(maxHeight.value, immersive).dp else 0.dp
                 LaunchedEffect(isTablet) { if (!isTablet) tabletDrawerOpen = false }
 
                 BackHandler(
-                    enabled = state.activeReminderBanner != null ||
-                        tabletDrawerOpen ||
-                        state.activeSection != NavSection.TV_GUIDE ||
-                        !exitArmed
+                    enabled = PlayQualityPolicies.shouldInterceptRootBack(
+                        hasReminderBanner = state.activeReminderBanner != null,
+                        tabletDrawerOpen = tabletDrawerOpen,
+                        isRootSection = state.activeSection == NavSection.TV_GUIDE,
+                    )
                 ) {
                     when {
                         state.activeReminderBanner != null -> viewModel.dismissReminderBanner()
@@ -238,13 +234,6 @@ fun DialbirdRootApp(
                         state.activeSection != NavSection.TV_GUIDE -> {
                             viewModel.selectSection(NavSection.TV_GUIDE)
                             runCatching { railFocusRequester.requestFocus() }
-                        }
-                        else -> {
-                            exitArmed = true
-                            if (state.isTvDevice) {
-                                runCatching { railFocusRequester.requestFocus() }
-                            }
-                            viewModel.showToast(pressBackToExitMsg)
                         }
                     }
                 }

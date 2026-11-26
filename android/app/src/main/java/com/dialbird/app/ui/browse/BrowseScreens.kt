@@ -39,9 +39,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -83,7 +85,7 @@ import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSec
 import java.util.TimeZone
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun FavoritesScreen(
     state: MainUiState,
@@ -139,7 +141,10 @@ fun FavoritesScreen(
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (recentChannels.isNotEmpty()) {
             Text(stringResource(R.string.browse_recently_watched), color = PlexWhite, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyRow(
+                modifier = Modifier.focusRestorer(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 items(recentChannels, key = { "rec_${it.channelId}" }) { ch ->
                     PlexDoubleRingCard(
                         onLongClick = { contextChannel = ch },
@@ -200,6 +205,7 @@ fun FavoritesScreen(
         } else {
             LazyColumn(
                 state = listState,
+                modifier = Modifier.focusRestorer(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
@@ -212,7 +218,7 @@ fun FavoritesScreen(
                     ) {
                         ChannelGuideRow(
                             channel = ch,
-                            showOptions = !state.isTvDevice && !reorderMode,
+                            showOptions = !reorderMode,
                             modifier = Modifier.weight(1f),
                             programs = progs,
                             nowSec = nowSec,
@@ -278,7 +284,7 @@ fun FavoritesScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun AllChannelsScreen(
     state: MainUiState,
@@ -401,7 +407,10 @@ fun AllChannelsScreen(
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
             )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyRow(
+                modifier = Modifier.focusRestorer(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 items(state.epgSearchResults, key = { "${it.channel.channelId}_${it.program.startEpochSec}" }) { hit ->
                     val isPastCatchup = hit.program.endEpochSec <= nowSec &&
                         StreamUrlResolver.isCatchupAvailable(hit.channel, hit.program, nowSec)
@@ -474,6 +483,7 @@ fun AllChannelsScreen(
             LazyVerticalGrid(
                 columns = if (state.isTvDevice || isPhoneCompact) GridCells.Fixed(1) else GridCells.Adaptive(340.dp),
                 state = listState,
+                modifier = Modifier.focusRestorer(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 24.dp),
@@ -482,7 +492,7 @@ fun AllChannelsScreen(
                     val progs = state.epgByChannelId[ch.channelId].orEmpty()
                     ChannelGuideRow(
                         channel = ch,
-                        showOptions = !state.isTvDevice,
+                        showOptions = true,
                         programs = progs,
                         nowSec = nowSec,
                         activeTimeZone = activeTimeZone,

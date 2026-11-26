@@ -8,7 +8,7 @@ No companion server or user account is required: all playlist ingestion, XMLTV g
 
 ---
 
-## Key Features (`v2.5.0`)
+## Key Features (`v2.5.1`)
 
 - **100% Standalone Play Store App (`com.dialbird.app`)**
   - Direct on-device **M3U/M3U8** (remote URL or local document), **Xtream Codes** (`player_api.php` with optional custom XMLTV override), **Stalker Portal**, **HDHomeRun OTA Network Tuner** (LAN UDP discovery + `/discover.json` + `/lineup.json`, DRM channels skipped, strict private-LAN guard), and **Extra XMLTV EPG** ingestion with HTTP 304 conditional caching, 90s IPv4 DNS caching, and atomic Room catalog swaps.
@@ -34,7 +34,7 @@ No companion server or user account is required: all playlist ingestion, XMLTV g
   - **True Auto Frame Rate (AFR)**: `Off`, `Seamless Only`, and `Always Match` display mode switching synced cleanly in `MainActivity`.
   - **Disk-Backed Live Timeshift (`0 / 30s / 2m / 15m / 30m / 60m`)**: Bounded Media3 LRU disk ring (`LiveTimeshiftCache`, `256 MB`–`1 GB` cap in app cache) with `-MM:SS` behind-live badge, `-15s/+15s` live scrubbing, and one-tap **Jump to Live**.
   - **Continue Watching, Speed & Catch-Up**: Persisted resume positions across Replays, Catch-Up, and Recordings, `0.75x–2.0x` playback speed, and one-tap Catch-Up **Start Over**.
-  - **Audio, Captions & Hardware Controls**: Custom caption styling, `Auto` / `HDMI Passthrough` / `Software PCM` audio routing, per-stream audio sync offset, Stereo Downmix, Hardware/Software codec preference (with Jellyfin FFmpeg fallback), Tunneled Playback, Android TV & handheld Picture-in-Picture, opt-in mobile background live audio, and customizable TV remote key bindings + **TV Voice Search**.
+  - **Audio, Captions & Hardware Controls**: System `CaptioningManager` default caption styling + custom in-app caption styling, `Auto` / `HDMI Passthrough` / `Software PCM` audio routing, per-stream audio sync offset, Stereo Downmix, Hardware/Software codec preference (with Jellyfin FFmpeg fallback), Tunneled Playback, handheld Picture-in-Picture (phones & tablets), foldable tabletop split playback, opt-in mobile background live audio, desktop `Space`/`Escape` shortcuts, TV `focusRestorer()`, 5% TV overscan margins, visible 5-way D-pad channel options + TalkBack `customActions`, and customizable TV remote key bindings + **TV Voice Search**.
 - **TV Guide, Background Reminders & Portable Backup (v5)**
   - Virtualized EPG grid with Preview-in-Guide, Date Jump, Guide Program Search (with Voice Search), long-press OK / `MENU` channel actions, Sleep Timer, background alarm-backed broadcast reminders (`ReminderScheduler`) with tune-in deep-links, and portable JSON backup/restore (`ConfigBackupCodec` v5 with backward-compatible v3/v4 import).
 
@@ -65,11 +65,11 @@ In source setup or encrypted LAN QR pairing, select **Stalker Portal**, enter th
 
 ## Build & Release Output
 
-Dialbird `v2.5.0` (`com.dialbird.app`, `versionCode = 250`, `minSdk = 29`, `targetSdk = 36`) is built and verified locally on Windows via [`android/build-local.ps1`](android/build-local.ps1):
+Dialbird `v2.5.1` (`com.dialbird.app`, `versionCode = 251`, `minSdk = 29`, `targetSdk = 36`) is built and verified locally on Windows via [`android/build-local.ps1`](android/build-local.ps1):
 
 | Artifact | Path | Purpose |
 | :--- | :--- | :--- |
-| **Play Store App Bundle** | `dist/Dialbird-2.5.0.aab` | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
-| **Release APK** | `dist/Dialbird-2.5.0.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
+| **Play Store App Bundle** | `dist/Dialbird-2.5.1.aab` | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
+| **Release APK** | `dist/Dialbird-2.5.1.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for package and design details, [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for local build and verification steps, and [docs/PLAY_STORE_SUBMISSION.md](docs/PLAY_STORE_SUBMISSION.md) for ready-to-paste Google Play Console listing copy, Data Safety mapping, and domain swap instructions.

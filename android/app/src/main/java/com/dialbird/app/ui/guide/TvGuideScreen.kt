@@ -8,6 +8,10 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.focus.focusRestorer
 import com.dialbird.app.data.config.StreamUrlResolver
 import android.view.KeyEvent
 import androidx.compose.foundation.Canvas
@@ -127,6 +131,7 @@ import java.util.TimeZone
 
 private val GUIDE_TALL_SCRIPT_LANGS = setOf("hi", "ar", "fa", "ur", "th")
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TvGuideScreen(
     state: MainUiState,
@@ -342,6 +347,7 @@ fun TvGuideScreen(
         } else {
             LazyColumn(
                 state = listState,
+                modifier = Modifier.focusRestorer(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
@@ -349,7 +355,7 @@ fun TvGuideScreen(
                     val progs = state.epgByChannelId[ch.channelId].orEmpty()
                     ChannelGuideRow(
                         channel = ch,
-                        showOptions = !state.isTvDevice,
+                        showOptions = true,
                         programs = progs,
                         nowSec = nowSec,
                         activeTimeZone = activeTimeZone,
@@ -1179,11 +1185,20 @@ private fun androidx.compose.foundation.layout.RowScope.TimelineProgramCellWeigh
         isPastCatchup -> PlexLiveGreen.copy(alpha = 0.35f)
         else -> PlexCardDivider
     }
+    val channelOptionsActionLabel = stringResource(R.string.guide_channel_options)
     Box(
         modifier = Modifier
             .weight(weight)
             .then(if (cellRequester != null) Modifier.focusRequester(cellRequester) else Modifier)
             .fillMaxHeight()
+            .semantics {
+                customActions = listOf(
+                    CustomAccessibilityAction(channelOptionsActionLabel) {
+                        currentOnLongClick()
+                        true
+                    },
+                )
+            }
             .padding(horizontal = 2.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(bg)

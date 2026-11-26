@@ -3,6 +3,8 @@ package com.dialbird.app.ui.theme
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.verticalScroll
 import android.graphics.Bitmap
@@ -678,12 +680,28 @@ fun PlexDoubleRingCard(
         if (focused) palette.focusRing else palette.cardDivider
     }
 
+    val channelOptionsLabel = stringResource(R.string.guide_channel_options)
+
     Box(
         modifier = modifier
             .graphicsLayer {
                 scaleX = focusScale
                 scaleY = focusScale
             }
+            .then(
+                if (onLongClick != null) {
+                    Modifier.semantics {
+                        customActions = listOf(
+                            CustomAccessibilityAction(channelOptionsLabel) {
+                                currentOnLongClick?.invoke()
+                                true
+                            },
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .then(
                 if (focused) {
                     Modifier

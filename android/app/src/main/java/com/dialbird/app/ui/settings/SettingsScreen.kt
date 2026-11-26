@@ -53,9 +53,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.layout.BoxWithConstraints
+import com.dialbird.app.ui.PlayQualityPolicies
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.geometry.Offset
@@ -137,7 +141,7 @@ import java.util.TimeZone
 
 private const val MAX_BACKUP_FILE_BYTES = 2 * 1024 * 1024
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun SettingsScreen(
     state: MainUiState,
@@ -187,13 +191,17 @@ fun SettingsScreen(
         editorTarget = target
     }
 
-    LazyVerticalGrid(
-        columns = if (state.isTvDevice || isPhoneCompact) GridCells.Fixed(1) else GridCells.Adaptive(375.dp),
-        modifier = Modifier.fillMaxSize(),
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        contentPadding = PaddingValues(bottom = 32.dp),
-    ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        val cappedWidth = PlayQualityPolicies.largeScreenContentMaxWidthDp(state.isTvDevice, maxWidth.value)
+        LazyVerticalGrid(
+            columns = if (state.isTvDevice || isPhoneCompact) GridCells.Fixed(1) else GridCells.Adaptive(375.dp),
+            modifier = Modifier
+                .then(if (cappedWidth != null) Modifier.widthIn(max = cappedWidth.dp).fillMaxWidth() else Modifier.fillMaxSize())
+                .focusRestorer(),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            contentPadding = PaddingValues(bottom = 32.dp),
+        ) {
         // IPTV Playlist & EPG Sources
         item {
             SettingsCard(
@@ -589,14 +597,7 @@ fun SettingsScreen(
                     onCheckedChange = viewModel::setShowStatsForNerds,
                 )
 
-                if (state.isTvDevice) {
-                    SettingToggleRow(
-                        title = stringResource(R.string.settings_tv_pip_title),
-                        subtitle = stringResource(if (state.supportsTvPip) R.string.settings_tv_pip_supported_sub else R.string.settings_tv_pip_fallback_sub),
-                        checked = state.tvPipEnabled,
-                        onCheckedChange = viewModel::setTvPipEnabled,
-                    )
-                } else {
+                if (!state.isTvDevice) {
                     SettingToggleRow(
                         title = stringResource(R.string.settings_bg_audio_title),
                         subtitle = stringResource(R.string.settings_bg_audio_subtitle),
@@ -809,6 +810,7 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
         }
     }
 

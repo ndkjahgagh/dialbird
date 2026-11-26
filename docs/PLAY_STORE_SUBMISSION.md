@@ -1,6 +1,6 @@
-# Dialbird — Google Play Console Submission Kit (`v2.5.0`)
+# Dialbird — Google Play Console Submission Kit (`v2.5.1`)
 
-Ready-to-paste store metadata, Policy & Data Safety declarations, IARC Content Rating responses, Android TV / Leanback compliance checks, and pre-release domain swap instructions for **Dialbird** (`com.dialbird.app`, `versionCode = 250`, `versionName = "2.5.0"`).
+Ready-to-paste store metadata, Policy & Data Safety declarations, IARC Content Rating responses, Android TV / Leanback compliance checks, and pre-release domain swap instructions for **Dialbird** (`com.dialbird.app`, `versionCode = 251`, `versionName = "2.5.1"`).
 
 ---
 
@@ -54,7 +54,7 @@ BROADCAST-GRADE PLAYBACK, DISK TIMESHIFT & OLED THEMES
 MULTI-VIEW, REMINDERS & LIVING-ROOM CONTROLS
 • Watch up to 4 streams in Multi-View (2-Split, 2x2, 1+3) with saved presets and per-tile audio isolation when provider connections and hardware decoders permit.
 • Background alarm-backed broadcast reminders with direct tune-in notifications.
-• TV Voice Search, customizable TV remote key bindings, Android TV Home "Watch Next" integration, Picture-in-Picture (TV & handheld), and opt-in mobile background live audio.
+• TV Voice Search, customizable TV remote key bindings, Android TV Home "Watch Next" integration, foldable tabletop playback, handheld Picture-in-Picture (phones & tablets), and opt-in mobile background live audio.
 • Local parental PIN lock (plus optional biometric unlock) protecting settings, channel groups, channels, recordings, and sports replays.
 
 7 LANGUAGES + FULL ARABIC RTL
@@ -119,9 +119,9 @@ Complete **App Content → Content ratings (IARC)** in Play Console under **Util
 - [x] **Launcher Intent Filters:** `MainActivity` declares both `android.intent.category.LEANBACK_LAUNCHER` and `android.intent.category.LAUNCHER`.
 - [x] **Hardware Feature Flags:** `android.software.leanback`, `android.hardware.touchscreen`, and `android.hardware.wifi` all declared `android:required="false"` so a single AAB serves Android TV, Google TV, tablets, and phones.
 - [x] **TV Banner & Launcher Icon:** `android:banner="@drawable/dialbird_banner"` (`320x180` / TV banner) and `android:icon="@drawable/dialbird_mark"`.
-- [x] **10-Foot Navigation & Overscan:** 100% D-pad navigable UI, `5%` TV overscan safe margins, high-contrast double-ring focus indicators, long-press OK / `KEYCODE_MENU` / `KEYCODE_INFO` channel context menu, `KEYCODE_GUIDE` / `KEYCODE_TV` / `KEYCODE_SEARCH` shortcuts, and customizable remote key bindings.
+- [x] **10-Foot Navigation, Overscan & Linear Back:** 100% 5-way D-pad navigable UI (including visible channel options buttons + TalkBack `customActions`), official `5%` TV overscan safe margins (`48 dp × 27 dp` on `960×540 dp`), `focusRestorer()`, strictly linear root Back (`TV-DB` + Android 16 Predictive Back-to-Home), desktop `Space`/`Escape` shortcuts, and customizable remote key bindings.
 - [x] **TV Voice Search (Privacy-Safe):** Uses `RecognizerIntent.ACTION_RECOGNIZE_SPEECH` (system voice dialog) — **zero `RECORD_AUDIO` permission** required.
-- [x] **Android TV Home & PiP:** Publishes "Watch Next" / Preview Channel items via `androidx.tvprovider` with `dialbird://` deep-links; supports opt-in Android TV Picture-in-Picture (`FEATURE_PICTURE_IN_PICTURE`).
+- [x] **Android TV Home, Handheld-Only PiP & Foldables:** Publishes "Watch Next" / Preview Channel items via `androidx.tvprovider` with `dialbird://` deep-links; restricts media Picture-in-Picture strictly to phones and tablets (compliant with Play TV multitasking guidelines); supports foldable tabletop split playback and large-screen content width caps (`<= 1120 dp`).
 
 ### Play Policy & Permissions Hygiene
 - [x] **NO `MANAGE_EXTERNAL_STORAGE`:** External USB/SD DVR uses Play-approved Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE` + persistable URI permission); NAS DVR uses pure-Java SMB2/SMB3 restricted to private LAN/RFC1918 addresses.

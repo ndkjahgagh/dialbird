@@ -6,7 +6,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -1210,7 +1212,29 @@ private fun SavedPlayer(
         }
     }
     var controlsVisible by remember(uris) { mutableStateOf(true) }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .onPreviewKeyEvent { ev ->
+                val native = ev.nativeKeyEvent
+                when (native.keyCode) {
+                    KeyEvent.KEYCODE_ESCAPE -> {
+                        if (native.action == KeyEvent.ACTION_UP && !native.isCanceled) {
+                            if (showSpeedPicker) showSpeedPicker = false else onClose()
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_SPACE -> {
+                        if (native.action == KeyEvent.ACTION_UP && !native.isCanceled && !playbackError) {
+                            player.playWhenReady = !player.playWhenReady
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            },
+    ) {
         if (playbackError) {
             Box(Modifier.align(Alignment.Center).padding(24.dp)) {
                 PlexInfoCard(

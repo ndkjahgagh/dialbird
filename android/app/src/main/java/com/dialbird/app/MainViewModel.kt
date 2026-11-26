@@ -371,7 +371,7 @@ data class MainUiState(
     val isSyncingNasLibrary: Boolean = false,
 ) {
     val isPipAvailable: Boolean
-        get() = supportsHandheldPip || (supportsTvPip && tvPipEnabled)
+        get() = supportsHandheldPip
 }
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {

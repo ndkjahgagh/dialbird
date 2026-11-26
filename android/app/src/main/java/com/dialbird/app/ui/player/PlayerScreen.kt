@@ -11,7 +11,14 @@ import android.view.KeyEvent
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.ViewGroup
+import android.view.accessibility.CaptioningManager
 import androidx.activity.compose.BackHandler
+import androidx.window.layout.FoldingFeature
+import androidx.window.layout.WindowInfoTracker
+import androidx.compose.runtime.collectAsState
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import com.dialbird.app.ui.PlayQualityPolicies
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -315,25 +322,37 @@ fun SubtitleCueOverlay(
     modifier: Modifier = Modifier,
     captionStyle: CaptionStylePrefs = CaptionStylePrefs(),
 ) {
+    val context = LocalContext.current
     val normalizedStyle = remember(captionStyle) { captionStyle.normalized() }
-    val compatStyle = remember(normalizedStyle) {
-        val bgAlpha = ((normalizedStyle.bgAlphaPercent * 255) / 100).coerceIn(0, 255)
-        val bgColor = AndroidColor.argb(bgAlpha, 0, 0, 0)
-        val edgeType = when (normalizedStyle.edgeType) {
-            0 -> CaptionStyleCompat.EDGE_TYPE_NONE
-            2 -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
-            else -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+    val followSystem = remember(normalizedStyle) { PlayQualityPolicies.shouldFollowSystemCaptions(normalizedStyle) }
+    val systemCaptioning = remember(context) { context.getSystemService(CaptioningManager::class.java) }
+    val useSystemStyle = followSystem && systemCaptioning?.isEnabled == true
+    val compatStyle = remember(normalizedStyle, useSystemStyle) {
+        if (useSystemStyle && systemCaptioning != null) {
+            CaptionStyleCompat.createFromCaptionStyle(systemCaptioning.userStyle)
+        } else {
+            val bgAlpha = ((normalizedStyle.bgAlphaPercent * 255) / 100).coerceIn(0, 255)
+            val bgColor = AndroidColor.argb(bgAlpha, 0, 0, 0)
+            val edgeType = when (normalizedStyle.edgeType) {
+                0 -> CaptionStyleCompat.EDGE_TYPE_NONE
+                2 -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+                else -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+            }
+            CaptionStyleCompat(
+                normalizedStyle.textColorArgb,
+                bgColor,
+                AndroidColor.TRANSPARENT,
+                edgeType,
+                AndroidColor.BLACK,
+                null,
+            )
         }
-        CaptionStyleCompat(
-            normalizedStyle.textColorArgb,
-            bgColor,
-            AndroidColor.TRANSPARENT,
-            edgeType,
-            AndroidColor.BLACK,
-            null,
-        )
     }
-    val textSizeFraction = SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * (normalizedStyle.textScalePercent / 100f)
+    val textSizeFraction = if (useSystemStyle && systemCaptioning != null) {
+        SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * systemCaptioning.fontScale.coerceIn(0.5f, 2.5f)
+    } else {
+        SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * (normalizedStyle.textScalePercent / 100f)
+    }
     var displayedCues by remember { mutableStateOf(cues) }
     LaunchedEffect(cues, normalizedStyle.offsetMs) {
         val delayMs = normalizedStyle.offsetMs.coerceAtLeast(0L)
@@ -594,7 +613,7 @@ fun PlayerScreen(
         }
     }
 
-    BackHandler(enabled = !state.isInPictureInPictureMode) {
+    fun handleBackOrEscape() {
         when {
             state.activeReminderBanner != null -> viewModel.dismissReminderBanner()
             touchLocked -> { touchLocked = false; showOsd = true }
@@ -612,10 +631,15 @@ fun PlayerScreen(
         }
     }
 
+    BackHandler(enabled = !state.isInPictureInPictureMode) {
+        handleBackOrEscape()
+    }
+
     PlaybackFrame(
         state = state,
         player = player,
         onVideoBoundsChange = onVideoBoundsChange,
+        onTabletopChanged = { tabletop -> if (tabletop) showOsd = true },
         showPicture = sp.errorMessage == null && slot?.renderedChannel?.value == sp.activeChannelId,
         showScrims = showOsd && !touchLocked && !hasModalOpen && !state.isInPictureInPictureMode,
         modifier = Modifier
@@ -626,6 +650,12 @@ fun PlayerScreen(
                 if (state.isInPictureInPictureMode || touchLocked || hasModalOpen) return@onPreviewKeyEvent false
                 val native = ev.nativeKeyEvent
                 val kc = native.keyCode
+                if (kc == KeyEvent.KEYCODE_ESCAPE) {
+                    if (native.action == KeyEvent.ACTION_UP && !native.isCanceled) {
+                        handleBackOrEscape()
+                    }
+                    return@onPreviewKeyEvent true
+                }
                 if (kc == KeyEvent.KEYCODE_SPACE) {
                     if (native.action == KeyEvent.ACTION_UP) {
                         viewModel.togglePauseSinglePlayer()
@@ -1695,35 +1725,91 @@ private fun PlaybackFrame(
     showPicture: Boolean,
     showScrims: Boolean,
     modifier: Modifier = Modifier,
+    onTabletopChanged: (Boolean) -> Unit = {},
     content: @Composable BoxScope.() -> Unit,
 ) {
     val sp = state.singlePlayer
+    val ctx = LocalContext.current
+    val activity = remember(ctx) { ctx.findActivity() }
+    val layoutFlow = remember(activity) { activity?.let { WindowInfoTracker.getOrCreate(it).windowLayoutInfo(it) } }
+    val layoutInfo = layoutFlow?.collectAsState(initial = null)?.value
+    val horizontalHalfFold = layoutInfo?.displayFeatures
+        ?.filterIsInstance<FoldingFeature>()
+        ?.firstOrNull {
+            it.state == FoldingFeature.State.HALF_OPENED &&
+                it.orientation == FoldingFeature.Orientation.HORIZONTAL
+        }
+
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
-        HardwareVideoSurface(
-            player = player,
-            aspectMode = sp.aspectMode,
-            videoWidth = sp.decodedWidth,
-            videoHeight = sp.decodedHeight,
-            displayAspectRatio = sp.displayAspectRatio,
-            modifier = Modifier.fillMaxSize(),
-            onVideoBoundsChange = onVideoBoundsChange,
-        )
-        if (!showPicture) Box(Modifier.matchParentSize().background(Color.Black))
-        if (showScrims) {
-            val shade = remember {
-                Brush.verticalGradient(
-                    0f to Color(0xEE080A0E), 0.24f to Color(0xD0080A0E), 0.42f to Color.Transparent,
-                    0.63f to Color.Transparent, 0.85f to Color(0xD0080A0E), 1f to Color(0xF4080A0E),
+        val density = LocalDensity.current
+        val windowHeightPx = with(density) { maxHeight.roundToPx() }
+        val tabletop = horizontalHalfFold?.let { fold ->
+            PlayQualityPolicies.computeTabletopSplitPx(
+                windowHeightPx = windowHeightPx,
+                hingeTopPx = fold.bounds.top,
+                hingeBottomPx = fold.bounds.bottom,
+                isHalfOpenedHorizontal = true,
+                isTvDevice = state.isTvDevice,
+                isInPip = state.isInPictureInPictureMode,
+            )
+        }
+        LaunchedEffect(tabletop != null) { onTabletopChanged(tabletop != null) }
+
+        if (tabletop != null) {
+            val videoHeightDp = with(density) { tabletop.videoHeightPx.toDp() }
+            val hingeHeightDp = with(density) { tabletop.hingeHeightPx.toDp() }
+            Column(Modifier.fillMaxSize().then(modifier)) {
+                Box(Modifier.fillMaxWidth().height(videoHeightDp).background(Color.Black)) {
+                    HardwareVideoSurface(
+                        player = player,
+                        aspectMode = sp.aspectMode,
+                        videoWidth = sp.decodedWidth,
+                        videoHeight = sp.decodedHeight,
+                        displayAspectRatio = sp.displayAspectRatio,
+                        modifier = Modifier.fillMaxSize(),
+                        onVideoBoundsChange = onVideoBoundsChange,
+                    )
+                    if (!showPicture) Box(Modifier.matchParentSize().background(Color.Black))
+                }
+                if (hingeHeightDp > 0.dp) {
+                    Spacer(Modifier.fillMaxWidth().height(hingeHeightDp))
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(Color(0xFF07090B))
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),
+                    content = content,
                 )
             }
-            Box(Modifier.matchParentSize().background(shade))
+        } else {
+            HardwareVideoSurface(
+                player = player,
+                aspectMode = sp.aspectMode,
+                videoWidth = sp.decodedWidth,
+                videoHeight = sp.decodedHeight,
+                displayAspectRatio = sp.displayAspectRatio,
+                modifier = Modifier.fillMaxSize(),
+                onVideoBoundsChange = onVideoBoundsChange,
+            )
+            if (!showPicture) Box(Modifier.matchParentSize().background(Color.Black))
+            if (showScrims) {
+                val shade = remember {
+                    Brush.verticalGradient(
+                        0f to Color(0xEE080A0E), 0.24f to Color(0xD0080A0E), 0.42f to Color.Transparent,
+                        0.63f to Color.Transparent, 0.85f to Color(0xD0080A0E), 1f to Color(0xF4080A0E),
+                    )
+                }
+                Box(Modifier.matchParentSize().background(shade))
+            }
+            val safeControls = when {
+                state.isInPictureInPictureMode -> Modifier
+                state.isTvDevice -> Modifier.padding(horizontal = maxWidth * 0.05f, vertical = maxHeight * 0.05f)
+                else -> Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+            }
+            Box(safeControls.then(modifier), content = content)
         }
-        val safeControls = when {
-            state.isInPictureInPictureMode -> Modifier
-            state.isTvDevice -> Modifier.padding(horizontal = maxWidth * 0.05f, vertical = maxHeight * 0.05f)
-            else -> Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
-        }
-        Box(safeControls.then(modifier), content = content)
     }
 }
 
