@@ -26,10 +26,12 @@ import androidx.window.layout.FoldingFeature
 import kotlin.math.roundToInt
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.positionInParent
@@ -759,7 +761,8 @@ private fun MultiViewGridTile(
     }
     // Never scale SurfaceView containers on TV via graphicsLayer: SurfaceFlinger hole-punch layers
     // do not inherit Compose canvas scale transforms, causing border/video edge misalignment.
-    // On handhelds with motion enabled, lazily instantiate Animatable on first focus so touch-only tiles allocate zero graphicsLayers.
+    // On handhelds with motion enabled, keep the graphicsLayer modifier structurally stable and only
+    // lazily instantiate Animatable on first focus so keyboard/D-pad focus is never detached.
     val tileScaleAnim = remember(isTv, motionEnabled, hasEverFocused) {
         if (!isTv && motionEnabled && hasEverFocused) Animatable(1f) else null
     }
@@ -774,6 +777,8 @@ private fun MultiViewGridTile(
             }
         }
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
     val interactiveMod = if (errorMessage != null) {
         Modifier
     } else {
@@ -791,7 +796,10 @@ private fun MultiViewGridTile(
                     false
                 }
             }
-            .clickable {
+            .clickable(
+                interactionSource = interactionSource,
+                indication = indication,
+            ) {
                 if (isFocusedTile) onPromoteFullscreen() else onFocusTile()
             }
     }
@@ -803,9 +811,9 @@ private fun MultiViewGridTile(
         modifier = modifier
             .zIndex(if (dpadFocused) 1f else 0f)
             .then(
-                if (tileScaleAnim != null) {
+                if (!isTv && motionEnabled) {
                     Modifier.graphicsLayer {
-                        val s = tileScaleAnim.value
+                        val s = tileScaleAnim?.value ?: 1f
                         scaleX = s
                         scaleY = s
                     }

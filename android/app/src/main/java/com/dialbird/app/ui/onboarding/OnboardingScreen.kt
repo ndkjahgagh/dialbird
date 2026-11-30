@@ -6,6 +6,8 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import com.dialbird.app.R
 import com.dialbird.app.i18n.DialbirdStringMappers
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
@@ -908,6 +910,8 @@ private fun SelectableChoiceTile(
         else -> palette.cardDivider
     }
     val checkFg = if (accentColor.luminance() > 0.177f) Color(0xFF0A110E) else palette.onAccent
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
     Row(
         modifier = Modifier
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
@@ -951,7 +955,13 @@ private fun SelectableChoiceTile(
                     else -> false
                 }
             }
-            .toggleable(value = selected, role = Role.Checkbox, onValueChange = { onClick() })
+            .toggleable(
+                value = selected,
+                interactionSource = interactionSource,
+                indication = indication,
+                role = Role.Checkbox,
+                onValueChange = { onClick() },
+            )
             .heightIn(min = 52.dp)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

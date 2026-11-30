@@ -20,9 +20,11 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -752,16 +754,14 @@ private fun ClubhouseNavTab(
         focused -> palette.textPrimary
         else -> palette.textMuted
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
     Column(
         Modifier
             .then(if (tabRequester != null) Modifier.focusRequester(tabRequester) else Modifier)
-            .then(
-                if (activeContentDownRequester != null) {
-                    Modifier.focusProperties { down = activeContentDownRequester }
-                } else {
-                    Modifier
-                }
-            )
+            .focusProperties {
+                down = activeContentDownRequester ?: FocusRequester.Default
+            }
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .clip(DialbirdShapeControl)
             .drawWithCache {
@@ -783,7 +783,13 @@ private fun ClubhouseNavTab(
                 }
             }
             .onFocusChanged { focused = it.isFocused }
-            .selectable(active, role = Role.Tab, onClick = { onSelect(section) })
+            .selectable(
+                selected = active,
+                interactionSource = interactionSource,
+                indication = indication,
+                role = Role.Tab,
+                onClick = { onSelect(section) },
+            )
             .padding(horizontal = if (compact) 7.dp else 10.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -939,6 +945,8 @@ private fun NavigationItem(
         focused -> palette.textPrimary
         else -> palette.textMuted
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
     val target = modifier
         .clip(DialbirdShapeControl)
         .drawWithCache {
@@ -974,7 +982,13 @@ private fun NavigationItem(
             }
         }
         .onFocusChanged { focused = it.isFocused }
-        .selectable(selected = selected, role = Role.Tab, onClick = onClick)
+        .selectable(
+            selected = selected,
+            interactionSource = interactionSource,
+            indication = indication,
+            role = Role.Tab,
+            onClick = onClick,
+        )
         .heightIn(min = 48.dp)
     val icon: @Composable () -> Unit = {
         if (section != null) PlexSectionIcon(section, foreground, size = 20.dp, active = selected)

@@ -49,10 +49,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -65,6 +67,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -92,7 +95,6 @@ import com.dialbird.app.ui.theme.PlexGold
 import com.dialbird.app.ui.theme.PlexRose
 import com.dialbird.app.ui.theme.PlexTextMuted
 import com.dialbird.app.ui.theme.PlexWhite
-import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -178,6 +180,7 @@ internal fun AdaptiveDialog(
  * Standard 3-zone dialog scaffold (pinned header, weight(1f, fill = false) flexible body, pinned footer)
  * so action footers stay reachable when the soft keyboard opens or lists grow tall (U-H3, UI-P0-13, UI-P1-19).
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun AdaptiveDialogScaffold(
     title: String,
@@ -195,13 +198,18 @@ internal fun AdaptiveDialogScaffold(
     val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val resolvedCloseFocus = closeFocusRequester ?: remember { FocusRequester() }
     val targetInitialFocus = initialFocusRequester ?: if (autoFocusCloseOnTv) resolvedCloseFocus else null
-    LaunchedEffect(targetInitialFocus, isTv, isKeyboardMode) {
-        if ((isTv || isKeyboardMode) && targetInitialFocus != null) {
-            withFrameNanos { }
-            runCatching { targetInitialFocus.requestFocus() }
-        }
-    }
     AdaptiveDialog(onDismissRequest = { if (dismissEnabled) onDismissRequest() }, maxWidth = maxWidth) {
+        val windowInfo = LocalWindowInfo.current
+        var initialFocusApplied by remember(targetInitialFocus) { mutableStateOf(false) }
+        LaunchedEffect(targetInitialFocus, isTv, isKeyboardMode, windowInfo.isWindowFocused) {
+            if ((isTv || isKeyboardMode) && targetInitialFocus != null && !initialFocusApplied) {
+                withFrameNanos { }
+                val ok = runCatching { targetInitialFocus.requestFocus() }.isSuccess
+                if (ok && windowInfo.isWindowFocused) {
+                    initialFocusApplied = true
+                }
+            }
+        }
         CompositionLocalProvider(LocalVideoOverlaySurface provides false) {
             val palette = LocalDialbirdColors.current
             Column(
@@ -254,6 +262,11 @@ internal fun AdaptiveDialogScaffold(
                             label = stringResource(R.string.common_close),
                             focusRequester = resolvedCloseFocus,
                             enabled = dismissEnabled,
+                            modifier = Modifier.focusProperties {
+                                start = FocusRequester.Cancel
+                                end = FocusRequester.Cancel
+                                up = FocusRequester.Cancel
+                            },
                             onClick = onDismissRequest,
                         )
                     }
@@ -283,16 +296,30 @@ internal fun RestoreFocusOnOverlayDismiss(
     enabled: Boolean = true,
     restoreTargetProvider: (() -> FocusRequester?)? = null,
 ) {
-    val wasOpen = remember { BooleanArray(1).apply { this[0] = overlayOpen } }
+    val windowInfo = LocalWindowInfo.current
+    val hostView = LocalView.current
+    var wasOpen by remember { mutableStateOf(overlayOpen) }
+    var pendingRestore by remember { mutableStateOf(false) }
     LaunchedEffect(overlayOpen, enabled) {
-        if (wasOpen[0] && !overlayOpen && enabled) {
+        if (wasOpen && !overlayOpen && enabled) {
+            pendingRestore = true
+        } else if (overlayOpen) {
+            pendingRestore = false
+        }
+        wasOpen = overlayOpen
+    }
+    LaunchedEffect(pendingRestore, enabled, windowInfo.isWindowFocused) {
+        if (pendingRestore && enabled && windowInfo.isWindowFocused) {
+            withFrameNanos { }
             val target = restoreTargetProvider?.invoke() ?: restoreTarget
             if (target != null) {
-                delay(32L)
+                if (!hostView.hasFocus()) {
+                    hostView.requestFocus()
+                }
                 runCatching { target.requestFocus() }
             }
+            pendingRestore = false
         }
-        wasOpen[0] = overlayOpen
     }
 }
 

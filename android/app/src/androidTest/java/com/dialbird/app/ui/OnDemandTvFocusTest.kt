@@ -1,0 +1,744 @@
+package com.dialbird.app.ui
+
+import android.graphics.Bitmap
+import android.view.KeyEvent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.isFocused
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.test.platform.app.InstrumentationRegistry
+import com.dialbird.app.IptvVodUiState
+import com.dialbird.app.JellyfinUiState
+import com.dialbird.app.MainUiState
+import com.dialbird.app.MainViewModel
+import com.dialbird.app.NavSection
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.jellyfin.JellyfinLibraryView
+import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.DialbirdAppTheme
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.PlexDoubleRingCard
+import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodCategory
+import com.dialbird.app.vod.VodDetailInfo
+import com.dialbird.app.vod.VodEpisodeItem
+import com.dialbird.app.vod.VodKind
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicBoolean
+
+class OnDemandTvFocusTest {
+    @get:Rule val compose = createComposeRule()
+
+    private fun setUiState(vm: MainViewModel, transform: (MainUiState) -> MainUiState) {
+        val field = MainViewModel::class.java.getDeclaredField("_uiState")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val flow = field.get(vm) as MutableStateFlow<MainUiState>
+        flow.value = transform(flow.value)
+    }
+
+    private fun setHomeStale(vm: MainViewModel, stale: Boolean) {
+        val field = MainViewModel::class.java.getDeclaredField("jellyfinHomeStale")
+        field.isAccessible = true
+        field.setBoolean(vm, stale)
+    }
+
+    private fun focusedText(): String {
+        val nodes = compose.onAllNodes(isFocused(), useUnmergedTree = false).fetchSemanticsNodes()
+        if (nodes.isEmpty()) return "<NONE>"
+        return nodes.joinToString(" | ") { node ->
+            node.config.getOrNull(SemanticsProperties.Text)?.joinToString("/") { it.text }.orEmpty()
+        }
+    }
+
+    private fun pressKey(keyCode: Int, settleMs: Long = 160L): String {
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(keyCode)
+        compose.waitForIdle()
+        Thread.sleep(settleMs)
+        compose.waitForIdle()
+        return focusedText()
+    }
+
+    private fun sampleViews(): List<JellyfinLibraryView> = listOf(
+        JellyfinLibraryView(id = "v_movies", name = "Movies", collectionType = "movies"),
+        JellyfinLibraryView(id = "v_shows", name = "TV Shows", collectionType = "tvshows"),
+        JellyfinLibraryView(id = "v_docs", name = "Documentaries", collectionType = "movies"),
+    )
+
+    private fun sampleItems(prefix: String, count: Int, imageTag: String = ""): List<JellyfinItem> = (1..count).map { i ->
+        JellyfinItem(
+            id = "${prefix}_$i",
+            name = "$prefix Movie $i",
+            type = "Movie",
+            productionYear = 2020 + (i % 6),
+            communityRating = 7.5f,
+            overview = "Sample movie overview $i",
+            primaryImageTag = imageTag,
+        )
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    private fun mountTvRoot(
+        initialSection: NavSection = NavSection.VOD_LIBRARY,
+        serverUrl: String = "http://127.0.0.1:8096",
+        selectedViewId: String? = null,
+        withXtreamSource: Boolean = false,
+        jellyfinConfigured: Boolean = true,
+        imageTag: String = "",
+    ): MainViewModel {
+        var vmRef: MainViewModel? = null
+        compose.setContent {
+            val vm = viewModel<MainViewModel>()
+            vmRef = vm
+            val inputMode = LocalInputModeManager.current
+            LaunchedEffect(vm, inputMode) {
+                inputMode.requestInputMode(InputMode.Keyboard)
+                vm.configureDeviceFormFactor(isTv = true, pipSupported = false)
+                vm.finishOnboarding()
+            }
+            CompositionLocalProvider(LocalIsTvDevice provides true) {
+                DialbirdAppTheme(palette = BroadcastOledDarkPalette) {
+                    DialbirdRootApp(viewModel = vm)
+                }
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(1200)
+        val vm = vmRef!!
+        compose.runOnUiThread {
+            setHomeStale(vm, false)
+            setUiState(vm) { cur ->
+                cur.copy(
+                    isTvDevice = true,
+                    onboardingCompleted = true,
+                    showOnboardingOverlay = false,
+                    activeSection = initialSection,
+                    iptvVodEnabled = withXtreamSource,
+                    selectedOnDemandSourceKey = if (jellyfinConfigured) "jellyfin" else "",
+                    sources = if (withXtreamSource) {
+                        listOf(
+                            PlaylistSourceEntity(
+                                id = "xtream_1",
+                                name = "Xtream VOD",
+                                sourceType = "XTREAM",
+                                classificationMode = "STANDARD",
+                                enabled = true,
+                            ),
+                        )
+                    } else {
+                        emptyList()
+                    },
+                    jellyfin = if (jellyfinConfigured) {
+                        JellyfinUiState(
+                            enabled = true,
+                            isConfigured = true,
+                            serverUrl = serverUrl,
+                            serverName = "Home Jellyfin",
+                            username = "tester",
+                            views = sampleViews(),
+                            selectedViewId = selectedViewId,
+                            resumeItems = sampleItems("Resume", 8, imageTag),
+                            nextUpItems = sampleItems("NextUp", 8, imageTag),
+                            latestItems = sampleItems("Latest", 8, imageTag),
+                            browseItems = sampleItems("Browse", 24, imageTag),
+                        )
+                    } else {
+                        JellyfinUiState()
+                    },
+                )
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(250)
+        compose.waitForIdle()
+        return vm
+    }
+
+    @Test
+    fun tabSelectOnDemandKeepsTabFocusAndEntersJellyfinShelvesCleanly() {
+        val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
+        compose.onNodeWithText("Guide").requestFocus()
+        compose.waitForIdle()
+        assertEquals("Guide", focusedText())
+
+        // Traverse top bar right until On-Demand tab is focused, then select it with DPAD_CENTER.
+        var reachedOnDemand = false
+        for (step in 1..8) {
+            if (pressKey(KeyEvent.KEYCODE_DPAD_RIGHT) == "On-Demand") {
+                reachedOnDemand = true
+                break
+            }
+        }
+        assertTrue("Expected to reach On-Demand tab via DPAD_RIGHT", reachedOnDemand)
+        val afterSelect = pressKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertEquals(NavSection.VOD_LIBRARY, vm.uiState.value.activeSection)
+        assertEquals("Selecting On-Demand tab must keep focus on On-Demand tab", "On-Demand", afterSelect)
+
+        // Go down: On-Demand -> Home -> Search -> Resume Movie -> NextUp Movie -> Latest Movie
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertTrue("Expected Search bar focus, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
+
+        val firstPoster = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("First focus from Search must land on Resume Movie 1, got: $firstPoster", firstPoster.contains("Resume Movie 1"))
+
+        // Traverse right across 3 untouched poster cards — focus must never sling back to top bar.
+        val right1 = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertTrue("Expected next Resume card on RIGHT#1, got: $right1", right1.contains("Resume Movie") && right1 != firstPoster)
+        val right2 = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertTrue("Expected next Resume card on RIGHT#2, got: $right2", right2.contains("Resume Movie") && right2 != right1)
+        val left1 = pressKey(KeyEvent.KEYCODE_DPAD_LEFT)
+        assertEquals("Expected LEFT#1 to return to previous Resume card", right1, left1)
+
+        // Go down across Next Up and Recently Added shelves (all untouched cards).
+        val nextUpCard = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected NextUp card on DOWN, got: $nextUpCard", nextUpCard.contains("NextUp Movie"))
+        val latestCard = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected Latest card on DOWN, got: $latestCard", latestCard.contains("Latest Movie"))
+
+        // Select the Latest poster with DPAD_CENTER -> opens detail dialog with Play focused -> Back restores focus.
+        val dialogFocus = pressKey(KeyEvent.KEYCODE_DPAD_CENTER, settleMs = 400L)
+        assertNotNull("Expected JellyfinDetailDialog to open on OK", vm.uiState.value.jellyfin.selectedDetailItem)
+        assertTrue("Expected JellyfinDetailDialog initial focus on Play, got: $dialogFocus", dialogFocus.contains("Play"))
+
+        val restored = pressKey(KeyEvent.KEYCODE_BACK, settleMs = 600L)
+        assertNull("Expected JellyfinDetailDialog to dismiss on BACK", vm.uiState.value.jellyfin.selectedDetailItem)
+        assertEquals("Expected focus to restore to the selected Latest card", latestCard, restored)
+
+        // Navigate UP all the way back to On-Demand tab through Refresh in exactly 6 deterministic presses
+        // (zero swallowed keypresses after dialog dismissal and zero recycled-shelf stalls).
+        val up1 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
+        assertTrue("UP#1 must move directly into NextUp shelf, got: $up1", up1.contains("NextUp Movie"))
+        val up2 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
+        assertTrue("UP#2 must move into Resume shelf, got: $up2", up2.contains("Resume Movie"))
+        val up3 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
+        assertTrue("UP#3 must move into Search bar, got: $up3", up3.contains("Search titles"))
+        val up4 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
+        assertTrue("UP#4 must move into folder view row, got: $up4", up4 in setOf("Home", "Movies", "TV Shows", "Documentaries") || up4.startsWith("Quality:"))
+        val up5 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
+        assertEquals("UP#5 must move to Refresh", "Refresh", up5)
+        val up6 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
+        assertEquals("UP#6 must return to On-Demand tab", "On-Demand", up6)
+    }
+
+    @Test
+    fun jellyfinBrowseGridDpadNavigationAndSelectionNeverSlingsFocus() {
+        val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY, selectedViewId = "v_movies")
+        compose.onNodeWithText("On-Demand").requestFocus()
+        compose.waitForIdle()
+
+        val viewRowFocus = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected folder view row focus, got: $viewRowFocus", viewRowFocus in setOf("Home", "Movies", "TV Shows", "Documentaries") || viewRowFocus.startsWith("Quality:"))
+        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
+
+        val gridCard1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected Browse Movie 1 on DOWN from Search, got: $gridCard1", gridCard1.contains("Browse Movie 1"))
+
+        val gridRight = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertTrue("Expected adjacent Browse grid poster on RIGHT, got: $gridRight", gridRight.contains("Browse Movie") && gridRight != gridCard1)
+
+        val gridRow2 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected second-row Browse grid poster on DOWN, got: $gridRow2", gridRow2.contains("Browse Movie") && gridRow2 != gridRight)
+
+        // Move right within row 2, then left back to gridRow2 (works even if BeyondBounds landed on col 1).
+        val gridRow2Right = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertTrue("Expected right sibling in row 2, got: $gridRow2Right (from $gridRow2)", gridRow2Right.contains("Browse Movie") && gridRow2Right != gridRow2)
+        val gridRow2BackLeft = pressKey(KeyEvent.KEYCODE_DPAD_LEFT)
+        assertEquals("Expected LEFT to return to previous row 2 card", gridRow2, gridRow2BackLeft)
+
+        val dialogFocus = pressKey(KeyEvent.KEYCODE_DPAD_CENTER, settleMs = 400L)
+        assertNotNull("Expected detail dialog for grid item", vm.uiState.value.jellyfin.selectedDetailItem)
+        assertTrue("Expected JellyfinDetailDialog initial focus on Play, got: $dialogFocus", dialogFocus.contains("Play"))
+
+        val afterDismiss = pressKey(KeyEvent.KEYCODE_BACK, settleMs = 500L)
+        assertNull(vm.uiState.value.jellyfin.selectedDetailItem)
+        assertEquals(gridRow2, afterDismiss)
+    }
+
+    @Test
+    fun multiSourceOnDemandHeaderAndBodyFocusTraversal() {
+        mountTvRoot(initialSection = NavSection.VOD_LIBRARY, withXtreamSource = true)
+        compose.onNodeWithText("On-Demand").requestFocus()
+        compose.waitForIdle()
+
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
+        val poster = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected Resume poster in multi-source mode, got: $poster", poster.contains("Resume Movie"))
+
+        // Traverse UP back through search -> views -> source switcher -> On-Demand tab.
+        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_UP).contains("Search titles"))
+        val backView = pressKey(KeyEvent.KEYCODE_DPAD_UP)
+        assertTrue("Expected view row pill on UP, got: $backView", backView in setOf("Home", "Movies", "TV Shows", "Documentaries") || backView.startsWith("Quality:"))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+        assertEquals("On-Demand", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+    }
+
+    @Test
+    fun emptyOnDemandRefreshDpadDownDoesNotCrash() {
+        mountTvRoot(initialSection = NavSection.VOD_LIBRARY, jellyfinConfigured = false, withXtreamSource = false)
+        compose.onNodeWithText("Refresh").requestFocus()
+        compose.waitForIdle()
+        assertEquals("Refresh", focusedText())
+        // Must not throw IllegalStateException("FocusRequester is not initialized").
+        val afterDown = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertEquals("Refresh", afterDown)
+    }
+
+    @Test
+    fun jellyfinPostersWithLiveHttpArtworkLoadKeepFocusDuringDpadNavigation() {
+        val pngBytes = ByteArrayOutputStream().use { out ->
+            val bmp = Bitmap.createBitmap(40, 60, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(0xFF1F6F5B.toInt())
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            bmp.recycle()
+            out.toByteArray()
+        }
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                runCatching {
+                    sock.use { s ->
+                        s.soTimeout = 1500
+                        val reader = s.getInputStream().bufferedReader()
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${pngBytes.size}\r\nConnection: close\r\n\r\n"
+                        s.getOutputStream().write(hdr.toByteArray())
+                        s.getOutputStream().write(pngBytes)
+                        s.getOutputStream().flush()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val vm = mountTvRoot(
+                initialSection = NavSection.VOD_LIBRARY,
+                serverUrl = "http://127.0.0.1:${server.localPort}",
+                imageTag = "imgtag1",
+            )
+            compose.onNodeWithText("On-Demand").requestFocus()
+            compose.waitForIdle()
+            assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+            assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
+            val poster = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 300L)
+            assertTrue("Expected poster focus with live artwork, got: $poster", poster.contains("Resume Movie"))
+            val nextPoster = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT, settleMs = 300L)
+            assertTrue("Expected adjacent poster focus with live artwork, got: $nextPoster", nextPoster.contains("Resume Movie") && nextPoster != poster)
+            pressKey(KeyEvent.KEYCODE_DPAD_CENTER, settleMs = 250L)
+            assertNotNull("Expected detail dialog to open after artwork loaded", vm.uiState.value.jellyfin.selectedDetailItem)
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            serverThread.join(1000)
+        }
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    @Test
+    fun plexDoubleRingCardStandaloneFocusRetentionOnFirstAndRepeatedFocus() {
+        var clickedLabel = ""
+        compose.setContent {
+            val inputMode = LocalInputModeManager.current
+            LaunchedEffect(inputMode) { inputMode.requestInputMode(InputMode.Keyboard) }
+            CompositionLocalProvider(LocalIsTvDevice provides true) {
+                DialbirdAppTheme(palette = BroadcastOledDarkPalette) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(24.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            for (i in 1..3) {
+                                PlexDoubleRingCard(
+                                    modifier = Modifier.width(120.dp),
+                                    onClick = { clickedLabel = "Plain $i" },
+                                ) {
+                                    Text("Plain $i", color = PlexWhite, modifier = Modifier.padding(16.dp))
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            for (i in 1..3) {
+                                PlexDoubleRingCard(
+                                    modifier = Modifier.width(120.dp),
+                                    onLongClick = {},
+                                    onClick = { clickedLabel = "Long $i" },
+                                ) {
+                                    Text("Long $i", color = PlexWhite, modifier = Modifier.padding(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Plain 1").requestFocus()
+        compose.waitForIdle()
+        assertEquals("Plain 1", focusedText())
+        assertEquals("Plain 2", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Plain 3", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Long 3", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertEquals("Long 2", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Long 1", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        pressKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        assertEquals("Long 1", clickedLabel)
+    }
+
+    @Test
+    fun jellyfinShelvesGridViewRowAndRefreshEdgesNeverSlingFocus() {
+        val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY, selectedViewId = null)
+        val shortResume = sampleItems("Short", 4)
+        val partialGrid = sampleItems("Grid", 10)
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(
+                    jellyfin = cur.jellyfin.copy(
+                        views = listOf(JellyfinLibraryView("v_movies", "Movies", "movies")),
+                        resumeItems = shortResume,
+                        nextUpItems = emptyList(),
+                        latestItems = sampleItems("Latest", 4),
+                        browseItems = partialGrid,
+                    ),
+                )
+            }
+        }
+        compose.waitForIdle()
+
+        // Single-source Refresh LEFT must stay on Refresh (never sling to Settings tab).
+        compose.onNodeWithText("Refresh").requestFocus()
+        compose.waitForIdle()
+        assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+
+        // View row right edge (Quality) must stay on Quality (never sling to Search).
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        val quality = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertTrue("Expected Quality pill, got: $quality", quality.startsWith("Quality:"))
+        assertEquals("View row right edge must not sling to Search", quality, pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+
+        // Short shelf (4 items): LEFT on #1 stays on #1; RIGHT past #4 stays on #4 (never slings to Search).
+        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
+        val s1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected Short Movie 1, got: $s1", s1.contains("Short Movie 1"))
+        assertEquals("Shelf left edge must stay on Short Movie 1", s1, pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        val s4 = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertTrue("Expected Short Movie 4, got: $s4", s4.contains("Short Movie 4"))
+        assertEquals("Shelf right edge must stay on Short Movie 4 (never sling to Search)", s4, pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+
+        // Switch to Browse Grid (10 items -> Row 1 full + Row 2 partial): RIGHT edge of Row 1 AND Row 2 stay inside grid.
+        compose.runOnUiThread {
+            setUiState(vm) { cur -> cur.copy(jellyfin = cur.jellyfin.copy(selectedViewId = "v_movies")) }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("On-Demand").requestFocus()
+        compose.waitForIdle()
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN) // view row
+        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
+        val g1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected Grid Movie 1, got: $g1", g1.contains("Grid Movie 1"))
+        assertEquals("Grid col 0 LEFT must stay on Grid Movie 1", g1, pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        var cur = g1
+        for (i in 1..8) {
+            cur = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+            assertTrue("Row 1 RIGHT#$i must stay inside Grid (never sling to Search), got: $cur", cur.contains("Grid Movie"))
+        }
+        // Go down into partial Row 2 and press RIGHT past Grid Movie 10.
+        val row2 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected partial Row 2 item, got: $row2", row2.contains("Grid Movie"))
+        var row2Cur = row2
+        for (i in 1..5) {
+            row2Cur = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+            assertTrue("Row 2 RIGHT#$i must stay inside Grid, got: $row2Cur", row2Cur.contains("Grid Movie"))
+        }
+        assertTrue("Expected Row 2 right edge to rest on Grid Movie 10, got: $row2Cur", row2Cur.contains("Grid Movie 10"))
+    }
+
+    @Test
+    fun jellyfinDetailDialogsLongOverviewMovieAndAsyncSeriesSeasons() {
+        val longOverview = (1..25).joinToString(" ") { "Long plot sentence $it detailing dramatic story events." }
+        val longMovie = JellyfinItem(
+            id = "m_long",
+            name = "Epic Long Movie",
+            type = "Movie",
+            productionYear = 2024,
+            overview = longOverview,
+            playbackPositionTicks = 120_000L * 10_000L,
+            runTimeTicks = 3_600_000L * 10_000L,
+        )
+        val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY)
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(jellyfin = cur.jellyfin.copy(selectedDetailItem = longMovie, isLoadingDetail = false))
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(350)
+        compose.waitForIdle()
+        val fMovieInit = focusedText()
+        assertTrue("Long-overview movie must still focus Resume immediately (pinned footer), got: $fMovieInit", fMovieInit.contains("Resume"))
+        val fPlayStart = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertTrue("Expected Play From Start on RIGHT, got: $fPlayStart", fPlayStart.contains("Play From Start"))
+        val fPlayStartRight = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEquals("RIGHT on Play From Start must stay on Play From Start (never sling to Close)", fPlayStart, fPlayStartRight)
+
+        // Now test async Jellyfin Series load -> Season 1 -> switch to Season 2 -> Episodes.
+        val series = JellyfinItem(
+            id = "ser_1",
+            name = "Async Series",
+            type = "Series",
+            productionYear = 2024,
+            overview = longOverview,
+        )
+        val seasons = (1..4).map { s -> JellyfinItem(id = "season_$s", name = "Season $s", type = "Season") }
+        val s1Eps = (1..3).map { e -> JellyfinItem(id = "s1_e$e", name = "S1 Ep $e", type = "Episode", seasonNumber = 1, episodeNumber = e) }
+        val s2Eps = (1..3).map { e -> JellyfinItem(id = "s2_e$e", name = "S2 Ep $e", type = "Episode", seasonNumber = 2, episodeNumber = e) }
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(
+                    jellyfin = cur.jellyfin.copy(
+                        selectedDetailItem = series,
+                        isLoadingDetail = true,
+                        detailSeasons = emptyList(),
+                        selectedSeasonId = null,
+                        detailEpisodes = emptyList(),
+                    ),
+                )
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(300)
+        compose.waitForIdle()
+        assertTrue("Expected Close while Series is loading, got: ${focusedText()}", focusedText().contains("Close"))
+
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(
+                    jellyfin = cur.jellyfin.copy(
+                        isLoadingDetail = false,
+                        detailSeasons = seasons,
+                        selectedSeasonId = "season_1",
+                        detailEpisodes = s1Eps,
+                    ),
+                )
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(350)
+        compose.waitForIdle()
+        assertTrue("Expected Season 1 focused after async load even with long overview, got: ${focusedText()}", focusedText().contains("Season 1"))
+        assertTrue("Expected Season 2 hovered on RIGHT", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Season 2"))
+
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(jellyfin = cur.jellyfin.copy(selectedSeasonId = "season_2", detailEpisodes = s2Eps))
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(300)
+        compose.waitForIdle()
+        assertTrue("Expected Season 2 to retain focus after selection, got: ${focusedText()}", focusedText().contains("Season 2"))
+        val ep1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected S2 Ep 1 on DOWN, got: $ep1", ep1.contains("S2 Ep 1"))
+        assertEquals("RIGHT on episode card must not sling to Close", ep1, pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        val ep2 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected S2 Ep 2 on DOWN#2, got: $ep2", ep2.contains("S2 Ep 2"))
+    }
+
+    @Test
+    fun manyJellyfinViewsScrollAndSelectKeepsFocusAndEntersGrid() {
+        val views = (1..12).map { i -> JellyfinLibraryView("v_$i", "Library $i", "movies") }
+        val films = sampleItems("Film", 12)
+        val vm = mountTvRoot(initialSection = NavSection.VOD_LIBRARY)
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(jellyfin = cur.jellyfin.copy(views = views, browseItems = films))
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("On-Demand").requestFocus()
+        compose.waitForIdle()
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+
+        var reachedLib8 = false
+        for (i in 1..12) {
+            if (pressKey(KeyEvent.KEYCODE_DPAD_RIGHT) == "Library 8") {
+                reachedLib8 = true
+                break
+            }
+        }
+        assertTrue("Expected to scroll right to Library 8", reachedLib8)
+        // Simulate real click selecting Library 8 (triggers viewRowState.scrollToItem(8))
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(jellyfin = cur.jellyfin.copy(selectedViewId = "v_8", isLoadingItems = false, browseItems = films))
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(300)
+        compose.waitForIdle()
+        assertEquals("Library 8 must retain focus after scrollToItem", "Library 8", focusedText())
+        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
+        val firstFilm = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected Film Movie 1 in grid, got: $firstFilm", firstFilm.contains("Film Movie 1"))
+    }
+
+    @Test
+    fun iptvVodBodyAndSeriesDetailDialogDpadTraversal() {
+        val cats = listOf(
+            VodCategory("c1", "Action", VodKind.SERIES),
+            VodCategory("c2", "Drama", VodKind.SERIES),
+        )
+        val items = (1..4).map { i ->
+            VodCatalogItem("vod_$i", "xtream_1", VodKind.SERIES, "VOD Show $i", "c1", "Action", year = "2024")
+        }
+        val detail = VodDetailInfo(
+            item = items[0],
+            plot = "Series plot",
+            seasons = mapOf(
+                1 to listOf(VodEpisodeItem("e1", 1, 1, "S1 First", "http://127.0.0.1/e1.mp4", 1800, "")),
+                2 to listOf(VodEpisodeItem("e2", 2, 1, "S2 First", "http://127.0.0.1/e2.mp4", 1800, "")),
+            ),
+        )
+        val vm = mountTvRoot(
+            initialSection = NavSection.VOD_LIBRARY,
+            jellyfinConfigured = false,
+            withXtreamSource = true,
+        )
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(
+                    selectedOnDemandSourceKey = "xtream_1",
+                    iptvVod = IptvVodUiState(
+                        selectedSourceId = "xtream_1",
+                        selectedKind = VodKind.SERIES,
+                        categories = cats,
+                        selectedCategoryId = "c1",
+                        items = items,
+                    ),
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("On-Demand").requestFocus()
+        compose.waitForIdle()
+
+        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Series", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Series", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+        assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("On-Demand", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+
+        // Movies -> DOWN must land on Search titles… (never skip Search straight to Action!).
+        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertTrue("Movies->DOWN must focus Search titles…, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
+        assertEquals("Action", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
+        assertEquals("Drama", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Drama right edge must not sling to Search", "Drama", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        val p1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        assertTrue("Expected VOD Show 1, got: $p1", p1.contains("VOD Show 1"))
+        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        val p4 = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertTrue("Expected VOD Show 4, got: $p4", p4.contains("VOD Show 4"))
+        assertEquals("VOD grid right edge must stay on VOD Show 4", p4, pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+
+        // Open IPTV Series Detail dialog and verify Season 1 -> Season 2 switch -> Episode focus.
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = detail, isLoadingDetail = false))
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(350)
+        compose.waitForIdle()
+        assertTrue("Expected Season 1 focused, got: ${focusedText()}", focusedText().contains("Season 1"))
+        assertTrue("Expected Season 2 hovered, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Season 2"))
+        assertTrue("Expected Season 2 to keep focus on OK, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_CENTER, settleMs = 300L).contains("Season 2"))
+        assertTrue("Expected S2 First episode on DOWN", pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("S2 First"))
+    }
+
+    @Test
+    fun tvGuideTimelineProgramCellVerticalStepKeepsFocus() {
+        val channels = (1..5).map { i ->
+            ChannelEntity(
+                channelId = "ch_$i",
+                sourceId = "src_1",
+                streamRef = "http://127.0.0.1/live/$i.m3u8",
+                title = "Channel $i",
+                bucket = "Entertainment",
+                callSign = "CH$i",
+                network = "NET$i",
+                tvgId = "tvg_$i",
+                tvgIdLower = "tvg_$i",
+                channelNumber = i,
+            )
+        }
+        val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(
+                    hasLoadedCatalog = true,
+                    tvGuideGridMode = true,
+                    sources = listOf(PlaylistSourceEntity("src_1", "Main IPTV", "M3U", "STANDARD", enabled = true)),
+                    visibleChannels = channels,
+                    allEnabledChannels = channels,
+                    buckets = listOf("Entertainment"),
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Guide").requestFocus()
+        compose.waitForIdle()
+        // Step down into TimelineProgramCell row 1
+        var reachedRow1 = false
+        for (i in 1..6) {
+            if (pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 220L).contains("Channel 1")) {
+                reachedRow1 = true
+                break
+            }
+        }
+        assertTrue("Expected to reach Channel 1 timeline row", reachedRow1)
+        val row2 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 260L)
+        assertTrue("Expected Channel 2 on DOWN, got: $row2", row2.contains("Channel 2"))
+        val row3 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 260L)
+        assertTrue("Expected Channel 3 on DOWN#2, got: $row3", row3.contains("Channel 3"))
+        val backRow2 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 260L)
+        assertTrue("Expected Channel 2 on UP, got: $backRow2", backRow2.contains("Channel 2"))
+    }
+}

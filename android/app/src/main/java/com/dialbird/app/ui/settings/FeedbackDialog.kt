@@ -1,8 +1,10 @@
 package com.dialbird.app.ui.settings
 
 import android.os.Build
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -323,6 +325,8 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                     }
                 }
                 var diagFocused by remember { mutableStateOf(false) }
+                val diagInteractionSource = remember { MutableInteractionSource() }
+                val diagIndication = LocalIndication.current
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -335,7 +339,14 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                             shape = FeedbackBoxShape,
                         )
                         .onFocusChanged { diagFocused = it.isFocused }
-                        .toggleable(value = include, enabled = !sending, role = Role.Checkbox, onValueChange = { include = it })
+                        .toggleable(
+                            value = include,
+                            interactionSource = diagInteractionSource,
+                            indication = diagIndication,
+                            enabled = !sending,
+                            role = Role.Checkbox,
+                            onValueChange = { include = it },
+                        )
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

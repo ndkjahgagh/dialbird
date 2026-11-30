@@ -23,10 +23,12 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import android.view.KeyEvent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -1967,6 +1969,8 @@ private fun TimelineProgramCell(
     val keyHold = remember { TimelineCellKeyHoldState() }
     val currentOnClick by rememberUpdatedState(onClick)
     val currentOnLongClick by rememberUpdatedState(onLongClick)
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
     val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
 
     val bg = when {
@@ -2112,7 +2116,12 @@ private fun TimelineProgramCell(
                     else -> false
                 }
             }
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = indication,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .padding(start = if (isLive) 9.dp else 7.dp, end = 7.dp, top = 5.dp, bottom = if (liveNowState != null) 7.dp else 5.dp),
         contentAlignment = Alignment.CenterStart,
     ) {

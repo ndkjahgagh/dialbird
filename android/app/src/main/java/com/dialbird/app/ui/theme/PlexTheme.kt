@@ -968,6 +968,8 @@ fun PlexDoubleRingCard(
     val scope = if (onLongClick != null) rememberCoroutineScope() else null
     val currentOnClick by rememberUpdatedState(onClick)
     val currentOnLongClick by rememberUpdatedState(onLongClick)
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
 
     if (onLongClick != null) {
         DisposableEffect(Unit) {
@@ -1004,19 +1006,15 @@ fun PlexDoubleRingCard(
         longClickLabel ?: stringResource(R.string.guide_channel_options)
     } else null
 
+    // Keep the modifier chain structurally invariant across focus transitions so Compose never
+    // detaches the active FocusTargetNode (which would drop TV D-pad focus back to the top tab bar).
     Box(
         modifier = modifier
-            .then(
-                if (scaleAnim != null) {
-                    Modifier.graphicsLayer {
-                        val s = scaleAnim.value
-                        scaleX = s
-                        scaleY = s
-                    }
-                } else {
-                    Modifier
-                }
-            )
+            .graphicsLayer {
+                val s = scaleAnim?.value ?: 1f
+                scaleX = s
+                scaleY = s
+            }
             .then(
                 if (onLongClick != null && channelOptionsLabel != null) {
                     Modifier.semantics {
@@ -1031,15 +1029,21 @@ fun PlexDoubleRingCard(
                     Modifier
                 }
             )
-            .then(
-                if (focused) {
-                    Modifier
-                        .border(2.dp, effectivePalette.focusRing, DialbirdShapeCardOuter)
-                        .padding(2.5.dp)
-                } else {
-                    Modifier.padding(2.5.dp)
+            .drawWithCache {
+                val outerSw = 2.dp.toPx()
+                val outerHalf = outerSw / 2f
+                val outerR = 10.5.dp.toPx()
+                val outerCr = CornerRadius((outerR - outerHalf).coerceAtLeast(0f))
+                val outerSize = Size((size.width - outerSw).coerceAtLeast(0f), (size.height - outerSw).coerceAtLeast(0f))
+                val outerStroke = Stroke(width = outerSw)
+                val ringColor = effectivePalette.focusRing
+                onDrawBehind {
+                    if (focused) {
+                        drawRoundRect(ringColor, Offset(outerHalf, outerHalf), outerSize, outerCr, style = outerStroke)
+                    }
                 }
-            )
+            }
+            .padding(2.5.dp)
             .drawWithCache {
                 val sw = 1.dp.toPx()
                 val half = sw / 2f
@@ -1125,9 +1129,18 @@ fun PlexDoubleRingCard(
             }
             .let { base ->
                 if (onLongClick != null) {
-                    base.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                    base.combinedClickable(
+                        interactionSource = interactionSource,
+                        indication = indication,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                    )
                 } else {
-                    base.clickable(onClick = onClick)
+                    base.clickable(
+                        interactionSource = interactionSource,
+                        indication = indication,
+                        onClick = onClick,
+                    )
                 }
             }
     ) {
@@ -1937,6 +1950,8 @@ private fun EpgChannelOptionRow(
     val titleColor = if (selected) palette.accentText else palette.textPrimary
     val subtitleColor = if (selected || focused) palette.textPrimary else palette.textMuted
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1945,7 +1960,12 @@ private fun EpgChannelOptionRow(
             .background(bg)
             .border(borderWidth, borderColor, DialbirdShapeControl)
             .onFocusChanged { focused = it.hasFocus }
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = indication,
+                role = Role.Button,
+                onClick = onClick,
+            )
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {

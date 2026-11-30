@@ -8,6 +8,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -27,11 +28,14 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -121,6 +125,7 @@ private val VodScrimRatingGold = Color(0xFFF3C969)
 private val VodScrimProgressGreen = Color(0xFF4ADE80)
 private val VodScrimTrack = Color(0x88000000)
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun OnDemandScreen(
     state: MainUiState,
@@ -208,22 +213,27 @@ fun OnDemandScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // Header + source switcher (shown when >1 VOD source is active, plus refresh pill)
+        val refreshRequester = if (!hasActiveBody && !headerTakesEntry) {
+            contentEntryFocusRequester ?: refreshFocusRequester
+        } else {
+            refreshFocusRequester
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .focusGroup()
-                .then(if (topTabFocusRequester != null) Modifier.focusProperties { up = topTabFocusRequester } else Modifier),
+                .focusGroup(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (headerTakesEntry) {
+                // Attach up/down/edge directly on item pills because LazyRow's internal ScrollableNode owns
+                // a FocusTargetNode that stops descendant fetchFocusProperties() from seeing outer focusProperties.
                 LazyRow(
                     state = sourceRowState,
                     modifier = Modifier
                         .weight(1f)
                         .focusRequester(primarySourceFocus)
-                        .focusGroup()
-                        .then(if (topTabFocusRequester != null) Modifier.focusProperties { up = topTabFocusRequester } else Modifier),
+                        .focusGroup(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (showJellyfin) {
@@ -232,17 +242,29 @@ fun OnDemandScreen(
                                 label = state.jellyfin.serverName.ifBlank { stringResource(R.string.jellyfin_label) },
                                 selected = activeKey == "jellyfin",
                                 accentTint = PlexGold,
-                                modifier = Modifier.focusProperties { down = bodyEntryRequester },
+                                modifier = Modifier.focusProperties {
+                                    start = FocusRequester.Cancel
+                                    end = if (vodSources.isEmpty()) refreshRequester else FocusRequester.Default
+                                    up = topTabFocusRequester ?: FocusRequester.Default
+                                    down = bodyEntryRequester
+                                },
                                 onClick = { viewModel.selectOnDemandSource("jellyfin") },
                             )
                         }
                     }
-                    itemsIndexed(vodSources, key = { _, src -> "src_${src.id}" }) { _, src ->
+                    itemsIndexed(vodSources, key = { _, src -> "src_${src.id}" }) { idx, src ->
+                        val isFirstSource = !showJellyfin && idx == 0
+                        val isLastSource = idx == vodSources.lastIndex
                         PlexActionPill(
                             label = src.name,
                             selected = activeKey == src.id,
                             accentTint = PlexGold,
-                            modifier = Modifier.focusProperties { down = bodyEntryRequester },
+                            modifier = Modifier.focusProperties {
+                                start = if (isFirstSource) FocusRequester.Cancel else FocusRequester.Default
+                                end = if (isLastSource) refreshRequester else FocusRequester.Default
+                                up = topTabFocusRequester ?: FocusRequester.Default
+                                down = bodyEntryRequester
+                            },
                             onClick = { viewModel.selectOnDemandSource(src.id) },
                         )
                     }
@@ -265,18 +287,17 @@ fun OnDemandScreen(
             Spacer(Modifier.width(8.dp))
             PlexActionPill(
                 label = stringResource(R.string.common_refresh),
-                focusRequester = if (!hasActiveBody && !headerTakesEntry) {
-                    contentEntryFocusRequester ?: refreshFocusRequester
-                } else {
-                    refreshFocusRequester
-                },
+                focusRequester = refreshRequester,
                 modifier = Modifier.focusProperties {
+                    start = if (headerTakesEntry) FocusRequester.Default else FocusRequester.Cancel
+                    end = FocusRequester.Cancel
+                    up = topTabFocusRequester ?: FocusRequester.Default
                     down = if (headerTakesEntry) {
                         bodyEntryRequester
                     } else if (hasActiveBody) {
                         contentEntryFocusRequester ?: bodyEntryRequester
                     } else {
-                        refreshFocusRequester
+                        refreshRequester
                     }
                 },
                 onClick = {
@@ -377,6 +398,7 @@ fun OnDemandScreen(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun JellyfinLibraryBody(
     state: MainUiState,
@@ -394,6 +416,11 @@ private fun JellyfinLibraryBody(
     val cacheAccountKey = remember(serverUrl, jf.username) { "${serverUrl.hashCode()}:${jf.username.hashCode()}" }
     var searchDraft by remember(jf.searchQuery) { mutableStateOf(jf.searchQuery) }
     val viewRowState = rememberLazyListState()
+    val homeScrollState = rememberScrollState()
+    val fallbackViewRowRequester = remember { FocusRequester() }
+    val resolvedViewRowRequester = entryFocusRequester ?: fallbackViewRowRequester
+    val searchFieldFocusRequester = remember { FocusRequester() }
+    val bodyContentEntryRequester = remember { FocusRequester() }
     val activeViewIndex = remember(jf.selectedViewId, jf.views) {
         val idx = jf.views.indexOfFirst { it.id == jf.selectedViewId }
         if (idx >= 0) idx + 1 else 0
@@ -409,15 +436,22 @@ private fun JellyfinLibraryBody(
             artworkHealth.recordResult(itemKey, success, errorCode, cacheKey)
         }
     }
+    val showGrid = jf.selectedViewId != null || jf.searchQuery.isNotBlank()
+    val homeShowingSpinner = jf.isLoadingHome && jf.resumeItems.isEmpty() && jf.latestItems.isEmpty()
+    val hasPosterBody = if (!showGrid) {
+        !homeShowingSpinner && (jf.resumeItems.isNotEmpty() || jf.nextUpItems.isNotEmpty() || jf.latestItems.isNotEmpty())
+    } else {
+        !(jf.isLoadingItems && jf.browseItems.isEmpty()) && jf.browseItems.isNotEmpty()
+    }
+    val showClearPill = searchDraft.isNotBlank() || jf.searchQuery.isNotBlank()
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (state.isTvDevice) 8.dp else 10.dp)) {
         // Folder views + quality selector row
         LazyRow(
             state = viewRowState,
             modifier = Modifier
-                .then(if (entryFocusRequester != null) Modifier.focusRequester(entryFocusRequester) else Modifier)
-                .focusGroup()
-                .then(if (upFocusRequester != null) Modifier.focusProperties { up = upFocusRequester } else Modifier),
+                .focusRequester(resolvedViewRowRequester)
+                .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item(key = "jf_home") {
@@ -425,6 +459,11 @@ private fun JellyfinLibraryBody(
                     label = stringResource(R.string.vod_home),
                     selected = jf.selectedViewId == null && jf.searchQuery.isBlank(),
                     accentTint = PlexGold,
+                    modifier = Modifier.focusProperties {
+                        start = FocusRequester.Cancel
+                        up = upFocusRequester ?: FocusRequester.Default
+                        down = searchFieldFocusRequester
+                    },
                     onClick = { viewModel.selectJellyfinView(null) },
                 )
             }
@@ -433,6 +472,10 @@ private fun JellyfinLibraryBody(
                     label = view.name,
                     selected = jf.selectedViewId == view.id,
                     accentTint = PlexGold,
+                    modifier = Modifier.focusProperties {
+                        up = upFocusRequester ?: FocusRequester.Default
+                        down = searchFieldFocusRequester
+                    },
                     onClick = { viewModel.selectJellyfinView(view.id) },
                 )
             }
@@ -443,6 +486,11 @@ private fun JellyfinLibraryBody(
                     label = stringResource(R.string.jellyfin_quality_pill, jellyfinPresetLabel(preset)),
                     accentTint = PlexLiveGreen,
                     selected = preset != JellyfinQualityPreset.AUTO_DIRECT,
+                    modifier = Modifier.focusProperties {
+                        end = FocusRequester.Cancel
+                        up = upFocusRequester ?: FocusRequester.Default
+                        down = searchFieldFocusRequester
+                    },
                     onClick = { viewModel.setJellyfinMaxBitrateBps(nextPreset.maxBitrateBps) },
                 )
             }
@@ -459,17 +507,36 @@ private fun JellyfinLibraryBody(
                 onValueChange = { searchDraft = it },
                 singleLine = true,
                 placeholder = { Text(stringResource(R.string.vod_search_placeholder), color = PlexTextMuted, fontSize = 13.sp) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(searchFieldFocusRequester)
+                    .focusProperties {
+                        start = FocusRequester.Cancel
+                        up = resolvedViewRowRequester
+                        down = if (jf.homeError == null && artworkHealth.bannerState == null && hasPosterBody) {
+                            bodyContentEntryRequester
+                        } else {
+                            FocusRequester.Default
+                        }
+                    },
             )
             PlexActionPill(
                 label = stringResource(R.string.common_search),
                 accentTint = PlexGold,
                 selected = searchDraft.isNotBlank(),
+                modifier = Modifier.focusProperties {
+                    up = resolvedViewRowRequester
+                    end = if (showClearPill) FocusRequester.Default else FocusRequester.Cancel
+                },
                 onClick = { viewModel.updateJellyfinSearchQuery(searchDraft) },
             )
-            if (searchDraft.isNotBlank() || jf.searchQuery.isNotBlank()) {
+            if (showClearPill) {
                 PlexActionPill(
                     label = stringResource(R.string.common_clear),
+                    modifier = Modifier.focusProperties {
+                        up = resolvedViewRowRequester
+                        end = FocusRequester.Cancel
+                    },
                     onClick = {
                         searchDraft = ""
                         viewModel.updateJellyfinSearchQuery("")
@@ -493,6 +560,10 @@ private fun JellyfinLibraryBody(
                 Spacer(Modifier.width(8.dp))
                 PlexActionPill(
                     stringResource(R.string.common_retry),
+                    modifier = Modifier.focusProperties {
+                        start = FocusRequester.Cancel
+                        end = FocusRequester.Cancel
+                    },
                     onClick = {
                         onRetryArtwork()
                         viewModel.retryActiveJellyfinView()
@@ -507,95 +578,100 @@ private fun JellyfinLibraryBody(
             onRetryArtwork = onRetryArtwork,
         )
 
-        val showGrid = jf.selectedViewId != null || jf.searchQuery.isNotBlank()
         if (!showGrid) {
-            if (jf.isLoadingHome && jf.resumeItems.isEmpty() && jf.latestItems.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (homeShowingSpinner) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = PlexGold)
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
+                // Keep the at-most-3 Home shelves mounted in a verticalScroll Column (each shelf
+                // itself remains a lazy LazyRow) so DPAD_UP never hits a recycled shelf boundary.
+                val firstShelfKey = when {
+                    jf.resumeItems.isNotEmpty() -> "jf_resume"
+                    jf.nextUpItems.isNotEmpty() -> "jf_nextup"
+                    jf.latestItems.isNotEmpty() -> "jf_latest"
+                    else -> null
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(homeScrollState)
+                        .padding(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
                 ) {
                     if (jf.resumeItems.isNotEmpty()) {
-                        item(key = "jf_sec_resume") {
-                            JellyfinShelfRow(
-                                title = stringResource(R.string.vod_continue_watching),
-                                items = jf.resumeItems,
-                                serverUrl = serverUrl,
-                                cacheAccountKey = cacheAccountKey,
-                                imageLoader = imageLoader,
-                                retryGeneration = retryGeneration,
-                                isTvDevice = state.isTvDevice,
-                                isPhoneCompact = isPhoneCompact,
-                                focusRestore = focusRestore,
-                                shelfKeyPrefix = "jf_resume",
-                                onPosterTerminalResult = onPosterTerminalResult,
-                                onClickItem = { item ->
-                                    focusRestore.mark("jf_resume_${item.id}")
-                                    viewModel.openJellyfinDetail(item)
-                                },
-                            )
-                        }
+                        JellyfinShelfRow(
+                            title = stringResource(R.string.vod_continue_watching),
+                            items = jf.resumeItems,
+                            serverUrl = serverUrl,
+                            cacheAccountKey = cacheAccountKey,
+                            imageLoader = imageLoader,
+                            retryGeneration = retryGeneration,
+                            isTvDevice = state.isTvDevice,
+                            isPhoneCompact = isPhoneCompact,
+                            focusRestore = focusRestore,
+                            shelfKeyPrefix = "jf_resume",
+                            rowEntryFocusRequester = if (firstShelfKey == "jf_resume") bodyContentEntryRequester else null,
+                            onPosterTerminalResult = onPosterTerminalResult,
+                            onClickItem = { item ->
+                                focusRestore.mark("jf_resume_${item.id}")
+                                viewModel.openJellyfinDetail(item)
+                            },
+                        )
                     }
                     if (jf.nextUpItems.isNotEmpty()) {
-                        item(key = "jf_sec_nextup") {
-                            JellyfinShelfRow(
-                                title = stringResource(R.string.jellyfin_next_up),
-                                items = jf.nextUpItems,
-                                serverUrl = serverUrl,
-                                cacheAccountKey = cacheAccountKey,
-                                imageLoader = imageLoader,
-                                retryGeneration = retryGeneration,
-                                isTvDevice = state.isTvDevice,
-                                isPhoneCompact = isPhoneCompact,
-                                focusRestore = focusRestore,
-                                shelfKeyPrefix = "jf_nextup",
-                                onPosterTerminalResult = onPosterTerminalResult,
-                                onClickItem = { item ->
-                                    focusRestore.mark("jf_nextup_${item.id}")
-                                    viewModel.openJellyfinDetail(item)
-                                },
-                            )
-                        }
+                        JellyfinShelfRow(
+                            title = stringResource(R.string.jellyfin_next_up),
+                            items = jf.nextUpItems,
+                            serverUrl = serverUrl,
+                            cacheAccountKey = cacheAccountKey,
+                            imageLoader = imageLoader,
+                            retryGeneration = retryGeneration,
+                            isTvDevice = state.isTvDevice,
+                            isPhoneCompact = isPhoneCompact,
+                            focusRestore = focusRestore,
+                            shelfKeyPrefix = "jf_nextup",
+                            rowEntryFocusRequester = if (firstShelfKey == "jf_nextup") bodyContentEntryRequester else null,
+                            onPosterTerminalResult = onPosterTerminalResult,
+                            onClickItem = { item ->
+                                focusRestore.mark("jf_nextup_${item.id}")
+                                viewModel.openJellyfinDetail(item)
+                            },
+                        )
                     }
                     if (jf.latestItems.isNotEmpty()) {
-                        item(key = "jf_sec_latest") {
-                            JellyfinShelfRow(
-                                title = stringResource(R.string.jellyfin_recently_added),
-                                items = jf.latestItems,
-                                serverUrl = serverUrl,
-                                cacheAccountKey = cacheAccountKey,
-                                imageLoader = imageLoader,
-                                retryGeneration = retryGeneration,
-                                isTvDevice = state.isTvDevice,
-                                isPhoneCompact = isPhoneCompact,
-                                focusRestore = focusRestore,
-                                shelfKeyPrefix = "jf_latest",
-                                onPosterTerminalResult = onPosterTerminalResult,
-                                onClickItem = { item ->
-                                    focusRestore.mark("jf_latest_${item.id}")
-                                    viewModel.openJellyfinDetail(item)
-                                },
-                            )
-                        }
+                        JellyfinShelfRow(
+                            title = stringResource(R.string.jellyfin_recently_added),
+                            items = jf.latestItems,
+                            serverUrl = serverUrl,
+                            cacheAccountKey = cacheAccountKey,
+                            imageLoader = imageLoader,
+                            retryGeneration = retryGeneration,
+                            isTvDevice = state.isTvDevice,
+                            isPhoneCompact = isPhoneCompact,
+                            focusRestore = focusRestore,
+                            shelfKeyPrefix = "jf_latest",
+                            rowEntryFocusRequester = if (firstShelfKey == "jf_latest") bodyContentEntryRequester else null,
+                            onPosterTerminalResult = onPosterTerminalResult,
+                            onClickItem = { item ->
+                                focusRestore.mark("jf_latest_${item.id}")
+                                viewModel.openJellyfinDetail(item)
+                            },
+                        )
                     }
                     if (jf.resumeItems.isEmpty() && jf.nextUpItems.isEmpty() && jf.latestItems.isEmpty() && !jf.isLoadingHome) {
-                        item(key = "jf_empty") {
-                            Box(Modifier.fillMaxWidth().padding(top = 12.dp), contentAlignment = Alignment.Center) {
-                                Box(Modifier.widthIn(max = 520.dp)) {
-                                    PlexInfoCard(
-                                        title = stringResource(R.string.vod_no_items_found),
-                                        body = stringResource(R.string.vod_search_placeholder),
-                                        actionLabel = stringResource(R.string.common_refresh),
-                                        onAction = {
-                                            onRetryArtwork()
-                                            viewModel.loadJellyfinHome(forceRefresh = true)
-                                        },
-                                    )
-                                }
+                        Box(Modifier.fillMaxWidth().padding(top = 12.dp), contentAlignment = Alignment.Center) {
+                            Box(Modifier.widthIn(max = 520.dp)) {
+                                PlexInfoCard(
+                                    title = stringResource(R.string.vod_no_items_found),
+                                    body = stringResource(R.string.vod_search_placeholder),
+                                    actionLabel = stringResource(R.string.common_refresh),
+                                    onAction = {
+                                        onRetryArtwork()
+                                        viewModel.loadJellyfinHome(forceRefresh = true)
+                                    },
+                                )
                             }
                         }
                     }
@@ -603,11 +679,11 @@ private fun JellyfinLibraryBody(
             }
         } else {
             if (jf.isLoadingItems && jf.browseItems.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = PlexGold)
                 }
             } else if (jf.browseItems.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Box(Modifier.widthIn(max = 520.dp)) {
                         PlexInfoCard(
                             title = stringResource(R.string.vod_no_items_found),
@@ -617,37 +693,55 @@ private fun JellyfinLibraryBody(
                 }
             } else {
                 val minCell = if (state.isTvDevice) 118.dp else if (isPhoneCompact) 104.dp else 132.dp
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minCell),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = 24.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    items(jf.browseItems, key = { it.id }, contentType = { "jf_poster" }) { item ->
-                        JellyfinPosterCard(
-                            item = item,
-                            serverUrl = serverUrl,
-                            cacheAccountKey = cacheAccountKey,
-                            imageLoader = imageLoader,
-                            retryGeneration = retryGeneration,
-                            onPosterTerminalResult = onPosterTerminalResult,
-                            modifier = Modifier.focusRequester(focusRestore.rememberRequester("jf_browse_${item.id}")),
-                            onClick = {
-                                focusRestore.mark("jf_browse_${item.id}")
-                                viewModel.openJellyfinDetail(item)
-                            },
-                        )
-                    }
-                    if (jf.browseHasMore) {
-                        item(span = { GridItemSpan(maxLineSpan) }, key = "jf_load_more") {
-                            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                PlexActionPill(
-                                    label = stringResource(if (jf.isLoadingItems) R.string.common_loading else R.string.vod_load_more),
-                                    enabled = !jf.isLoadingItems,
-                                    accentTint = PlexGold,
-                                    onClick = { viewModel.loadMoreJellyfinBrowseItems() },
-                                )
+                BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    val gridSpacing = 10.dp
+                    val columns = (((maxWidth - 8.dp + gridSpacing) / (minCell + gridSpacing)).toInt()).coerceAtLeast(1)
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(columns),
+                        horizontalArrangement = Arrangement.spacedBy(gridSpacing),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = 24.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .focusRequester(bodyContentEntryRequester)
+                            .focusGroup(),
+                    ) {
+                        gridItemsIndexed(jf.browseItems, key = { _, it -> it.id }, contentType = { _, _ -> "jf_poster" }) { idx, item ->
+                            val isFirstCol = (idx % columns) == 0
+                            val isLastCol = (idx % columns) == (columns - 1) || idx == jf.browseItems.lastIndex
+                            JellyfinPosterCard(
+                                item = item,
+                                serverUrl = serverUrl,
+                                cacheAccountKey = cacheAccountKey,
+                                imageLoader = imageLoader,
+                                retryGeneration = retryGeneration,
+                                onPosterTerminalResult = onPosterTerminalResult,
+                                modifier = Modifier
+                                    .focusRequester(focusRestore.rememberRequester("jf_browse_${item.id}"))
+                                    .focusProperties {
+                                        start = if (isFirstCol) FocusRequester.Cancel else FocusRequester.Default
+                                        end = if (isLastCol) FocusRequester.Cancel else FocusRequester.Default
+                                    },
+                                onClick = {
+                                    focusRestore.mark("jf_browse_${item.id}")
+                                    viewModel.openJellyfinDetail(item)
+                                },
+                            )
+                        }
+                        if (jf.browseHasMore) {
+                            item(span = { GridItemSpan(maxLineSpan) }, key = "jf_load_more") {
+                                Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                    PlexActionPill(
+                                        label = stringResource(if (jf.isLoadingItems) R.string.common_loading else R.string.vod_load_more),
+                                        enabled = !jf.isLoadingItems,
+                                        accentTint = PlexGold,
+                                        modifier = Modifier.focusProperties {
+                                            start = FocusRequester.Cancel
+                                            end = FocusRequester.Cancel
+                                        },
+                                        onClick = { viewModel.loadMoreJellyfinBrowseItems() },
+                                    )
+                                }
                             }
                         }
                     }
@@ -657,6 +751,7 @@ private fun JellyfinLibraryBody(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun JellyfinShelfRow(
     title: String,
@@ -669,6 +764,7 @@ private fun JellyfinShelfRow(
     isPhoneCompact: Boolean,
     focusRestore: TvFocusRestoreScope,
     shelfKeyPrefix: String,
+    rowEntryFocusRequester: FocusRequester? = null,
     onPosterTerminalResult: ((String, Boolean, String?, String?) -> Unit)? = null,
     onClickItem: (JellyfinItem) -> Unit,
 ) {
@@ -682,10 +778,15 @@ private fun JellyfinShelfRow(
             modifier = Modifier.semantics { heading() },
         )
         LazyRow(
+            modifier = Modifier
+                .then(if (rowEntryFocusRequester != null) Modifier.focusRequester(rowEntryFocusRequester) else Modifier)
+                .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
         ) {
-            items(items, key = { it.id }, contentType = { "jf_shelf" }) { item ->
+            itemsIndexed(items, key = { _, it -> it.id }, contentType = { _, _ -> "jf_shelf" }) { idx, item ->
+                val isFirst = idx == 0
+                val isLast = idx == items.lastIndex
                 JellyfinPosterCard(
                     item = item,
                     serverUrl = serverUrl,
@@ -695,7 +796,11 @@ private fun JellyfinShelfRow(
                     onPosterTerminalResult = onPosterTerminalResult,
                     modifier = Modifier
                         .width(cardWidth)
-                        .focusRequester(focusRestore.rememberRequester("${shelfKeyPrefix}_${item.id}")),
+                        .focusRequester(focusRestore.rememberRequester("${shelfKeyPrefix}_${item.id}"))
+                        .focusProperties {
+                            start = if (isFirst) FocusRequester.Cancel else FocusRequester.Default
+                            end = if (isLast) FocusRequester.Cancel else FocusRequester.Default
+                        },
                     onClick = { onClickItem(item) },
                 )
             }
@@ -797,6 +902,7 @@ private fun JellyfinPosterCard(
     )
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun IptvVodLibraryBody(
     state: MainUiState,
@@ -810,14 +916,21 @@ private fun IptvVodLibraryBody(
 ) {
     val vod = state.iptvVod
     var searchDraft by remember(vod.searchQuery) { mutableStateOf(vod.searchQuery) }
+    val fallbackKindRequester = remember { FocusRequester() }
+    val resolvedKindRequester = entryFocusRequester ?: fallbackKindRequester
+    val searchFieldFocusRequester = remember { FocusRequester() }
+    val categoryRowFocusRequester = remember { FocusRequester() }
+    val gridEntryFocusRequester = remember { FocusRequester() }
+    val showClearPill = searchDraft.isNotBlank() || vod.searchQuery.isNotBlank()
+    val hasCategories = vod.categories.isNotEmpty()
+    val hasGridItems = vod.items.isNotEmpty()
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(if (state.isTvDevice) 8.dp else 10.dp)) {
-        // Row 1: Movies / Series toggle (keeps DPAD_UP routing to source header/refresh cleanly).
+        // Row 1: Movies / Series toggle (keeps DPAD_UP routing to source header/refresh and DPAD_DOWN to search cleanly).
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .focusGroup()
-                .then(if (upFocusRequester != null) Modifier.focusProperties { up = upFocusRequester } else Modifier),
+                .focusGroup(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -825,13 +938,23 @@ private fun IptvVodLibraryBody(
                 label = stringResource(R.string.vod_movies),
                 selected = vod.selectedKind == VodKind.MOVIE,
                 accentTint = PlexGold,
-                focusRequester = entryFocusRequester,
+                focusRequester = resolvedKindRequester,
+                modifier = Modifier.focusProperties {
+                    start = FocusRequester.Cancel
+                    up = upFocusRequester ?: FocusRequester.Default
+                    down = searchFieldFocusRequester
+                },
                 onClick = { viewModel.selectIptvVodKind(VodKind.MOVIE) },
             )
             PlexActionPill(
                 label = stringResource(R.string.vod_series),
                 selected = vod.selectedKind == VodKind.SERIES,
                 accentTint = PlexGold,
+                modifier = Modifier.focusProperties {
+                    end = FocusRequester.Cancel
+                    up = upFocusRequester ?: FocusRequester.Default
+                    down = searchFieldFocusRequester
+                },
                 onClick = { viewModel.selectIptvVodKind(VodKind.SERIES) },
             )
         }
@@ -847,17 +970,36 @@ private fun IptvVodLibraryBody(
                 onValueChange = { searchDraft = it },
                 singleLine = true,
                 placeholder = { Text(stringResource(R.string.vod_search_placeholder), color = PlexTextMuted, fontSize = 13.sp) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(searchFieldFocusRequester)
+                    .focusProperties {
+                        start = FocusRequester.Cancel
+                        up = resolvedKindRequester
+                        down = when {
+                            hasCategories -> categoryRowFocusRequester
+                            vod.errorMessage == null && hasGridItems -> gridEntryFocusRequester
+                            else -> FocusRequester.Default
+                        }
+                    },
             )
             PlexActionPill(
                 label = stringResource(R.string.common_search),
                 accentTint = PlexGold,
                 selected = searchDraft.isNotBlank(),
+                modifier = Modifier.focusProperties {
+                    up = resolvedKindRequester
+                    end = if (showClearPill) FocusRequester.Default else FocusRequester.Cancel
+                },
                 onClick = { viewModel.updateIptvVodSearchQuery(searchDraft) },
             )
-            if (searchDraft.isNotBlank() || vod.searchQuery.isNotBlank()) {
+            if (showClearPill) {
                 PlexActionPill(
                     label = stringResource(R.string.common_clear),
+                    modifier = Modifier.focusProperties {
+                        up = resolvedKindRequester
+                        end = FocusRequester.Cancel
+                    },
                     onClick = {
                         searchDraft = ""
                         viewModel.updateIptvVodSearchQuery("")
@@ -872,13 +1014,30 @@ private fun IptvVodLibraryBody(
                 CircularProgressIndicator(color = PlexGold, modifier = Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
                 Text(stringResource(R.string.vod_loading_categories), color = PlexTextMuted, fontSize = 13.sp)
             }
-        } else if (vod.categories.isNotEmpty()) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(vod.categories, key = { "vod_cat_${it.id}_${it.kind.name}" }) { cat ->
+        } else if (hasCategories) {
+            LazyRow(
+                modifier = Modifier
+                    .focusRequester(categoryRowFocusRequester)
+                    .focusGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(vod.categories, key = { _, cat -> "vod_cat_${cat.id}_${cat.kind.name}" }) { idx, cat ->
+                    val isFirstCat = idx == 0
+                    val isLastCat = idx == vod.categories.lastIndex
                     PlexActionPill(
                         label = cat.name,
                         selected = vod.selectedCategoryId == cat.id,
                         accentTint = PlexGold,
+                        modifier = Modifier.focusProperties {
+                            start = if (isFirstCat) FocusRequester.Cancel else FocusRequester.Default
+                            end = if (isLastCat) FocusRequester.Cancel else FocusRequester.Default
+                            up = searchFieldFocusRequester
+                            down = if (vod.errorMessage == null && hasGridItems) {
+                                gridEntryFocusRequester
+                            } else {
+                                FocusRequester.Default
+                            }
+                        },
                         onClick = { viewModel.selectIptvVodCategory(cat.id, cat.name) },
                     )
                 }
@@ -898,16 +1057,23 @@ private fun IptvVodLibraryBody(
             ) {
                 Text(err, color = PlexWhite, fontSize = 13.sp, modifier = Modifier.weight(1f))
                 Spacer(Modifier.width(8.dp))
-                PlexActionPill(stringResource(R.string.common_retry), onClick = { viewModel.refreshActiveOnDemand() })
+                PlexActionPill(
+                    stringResource(R.string.common_retry),
+                    modifier = Modifier.focusProperties {
+                        start = FocusRequester.Cancel
+                        end = FocusRequester.Cancel
+                    },
+                    onClick = { viewModel.refreshActiveOnDemand() },
+                )
             }
         }
 
         if (vod.isLoadingItems && vod.items.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = PlexGold)
             }
         } else if (vod.items.isEmpty() && !vod.isLoadingCategories) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Box(Modifier.widthIn(max = 520.dp)) {
                     PlexInfoCard(
                         title = stringResource(R.string.vod_no_items_found),
@@ -917,53 +1083,71 @@ private fun IptvVodLibraryBody(
             }
         } else {
             val minCell = if (state.isTvDevice) 118.dp else if (isPhoneCompact) 104.dp else 132.dp
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minCell),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = 24.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                items(vod.items, key = { it.id }, contentType = { "iptv_vod_poster" }) { item ->
-                    val prog = findIptvVodProgress(state.progressByKey, item.id)
-                    val frac = if (prog != null && prog.durationMs > 0L && prog.positionMs > 0L) {
-                        (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
-                    } else 0f
-                    VodPosterCardBase(
-                        title = item.title,
-                        subtitle = item.year.ifBlank { item.categoryName },
-                        rating = item.rating,
-                        posterUrl = item.posterUrl,
-                        imageLoader = defaultImageLoader,
-                        retryGeneration = retryGeneration,
-                        progressFraction = frac,
-                        modifier = Modifier.focusRequester(focusRestore.rememberRequester("vod_${item.id}")),
-                        onClick = {
-                            focusRestore.mark("vod_${item.id}")
-                            viewModel.openIptvVodDetail(item)
-                        },
-                    )
-                }
-                if (vod.hasMorePages) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "vod_load_more") {
-                        Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                            PlexActionPill(
-                                label = stringResource(if (vod.isLoadingItems) R.string.common_loading else R.string.vod_load_more),
-                                enabled = !vod.isLoadingItems,
-                                accentTint = PlexGold,
-                                onClick = { viewModel.loadMoreIptvVodItems() },
-                            )
+            BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                val gridSpacing = 10.dp
+                val columns = (((maxWidth - 8.dp + gridSpacing) / (minCell + gridSpacing)).toInt()).coerceAtLeast(1)
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    horizontalArrangement = Arrangement.spacedBy(gridSpacing),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = 24.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .focusRequester(gridEntryFocusRequester)
+                        .focusGroup(),
+                ) {
+                    gridItemsIndexed(vod.items, key = { _, it -> it.id }, contentType = { _, _ -> "iptv_vod_poster" }) { idx, item ->
+                        val isFirstCol = (idx % columns) == 0
+                        val isLastCol = (idx % columns) == (columns - 1) || idx == vod.items.lastIndex
+                        val prog = findIptvVodProgress(state.progressByKey, item.id)
+                        val frac = if (prog != null && prog.durationMs > 0L && prog.positionMs > 0L) {
+                            (prog.positionMs.toFloat() / prog.durationMs.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                        VodPosterCardBase(
+                            title = item.title,
+                            subtitle = item.year.ifBlank { item.categoryName },
+                            rating = item.rating,
+                            posterUrl = item.posterUrl,
+                            imageLoader = defaultImageLoader,
+                            retryGeneration = retryGeneration,
+                            progressFraction = frac,
+                            modifier = Modifier
+                                .focusRequester(focusRestore.rememberRequester("vod_${item.id}"))
+                                .focusProperties {
+                                    start = if (isFirstCol) FocusRequester.Cancel else FocusRequester.Default
+                                    end = if (isLastCol) FocusRequester.Cancel else FocusRequester.Default
+                                },
+                            onClick = {
+                                focusRestore.mark("vod_${item.id}")
+                                viewModel.openIptvVodDetail(item)
+                            },
+                        )
+                    }
+                    if (vod.hasMorePages) {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_load_more") {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                PlexActionPill(
+                                    label = stringResource(if (vod.isLoadingItems) R.string.common_loading else R.string.vod_load_more),
+                                    enabled = !vod.isLoadingItems,
+                                    accentTint = PlexGold,
+                                    modifier = Modifier.focusProperties {
+                                        start = FocusRequester.Cancel
+                                        end = FocusRequester.Cancel
+                                    },
+                                    onClick = { viewModel.loadMoreIptvVodItems() },
+                                )
+                            }
                         }
                     }
-                }
-                if (vod.truncated) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "vod_truncated_note") {
-                        Text(
-                            text = stringResource(R.string.vod_category_cap_note),
-                            color = PlexTextMuted,
-                            fontSize = 12.sp,
-                            modifier = Modifier.padding(vertical = 4.dp),
-                        )
+                    if (vod.truncated) {
+                        item(span = { GridItemSpan(maxLineSpan) }, key = "vod_truncated_note") {
+                            Text(
+                                text = stringResource(R.string.vod_category_cap_note),
+                                color = PlexTextMuted,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(vertical = 4.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -1112,6 +1296,7 @@ private class JellyfinArtworkHealthState {
     fun snapshotFailedCacheKeys(): List<String> = failedCacheKeys.toList()
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun JellyfinArtworkBannerSlot(
     artworkHealth: JellyfinArtworkHealthState,
@@ -1152,6 +1337,10 @@ private fun JellyfinArtworkBannerSlot(
         Spacer(Modifier.width(8.dp))
         PlexActionPill(
             label = stringResource(R.string.jellyfin_retry_artwork),
+            modifier = Modifier.focusProperties {
+                start = FocusRequester.Cancel
+                end = FocusRequester.Cancel
+            },
             onClick = {
                 val keys = artworkHealth.snapshotFailedCacheKeys()
                 if (keys.isNotEmpty()) {
@@ -1426,7 +1615,7 @@ private fun findIptvVodProgress(
     progressByKey[PlaybackProgressEntity.buildKey("iptv_vod", itemId)]
         ?: progressByKey[PlaybackProgressEntity.buildKey("vod", itemId)]
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun JellyfinDetailDialog(
     item: JellyfinItem,
@@ -1511,12 +1700,48 @@ private fun JellyfinDetailDialog(
         }
     }
 
+    val movieFooter: (@Composable () -> Unit)? = if (!isSeries) {
+        {
+            val hasResume = item.resumePositionMs >= 5_000L
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PlexActionPill(
+                    label = stringResource(if (hasResume) R.string.vod_resume else R.string.common_play),
+                    selected = true,
+                    accentTint = PlexLiveGreen,
+                    focusRequester = primaryActionFocus,
+                    modifier = Modifier.focusProperties {
+                        start = FocusRequester.Cancel
+                        end = if (hasResume) FocusRequester.Default else FocusRequester.Cancel
+                    },
+                    onClick = { onPlayItem(item, null, emptyList(), false) },
+                )
+                if (hasResume) {
+                    PlexActionPill(
+                        label = stringResource(R.string.vod_play_from_start),
+                        accentTint = PlexGold,
+                        modifier = Modifier.focusProperties {
+                            end = FocusRequester.Cancel
+                        },
+                        onClick = { onPlayItem(item, null, emptyList(), true) },
+                    )
+                }
+            }
+        }
+    } else {
+        null
+    }
+
     AdaptiveDialogScaffold(
         title = item.name,
         onDismissRequest = onDismiss,
         maxWidth = 640.dp,
         initialFocusRequester = primaryActionFocus.takeIf { hasPrimaryTarget },
         autoFocusCloseOnTv = true,
+        footer = movieFooter,
     ) {
         LazyColumn(
             modifier = Modifier
@@ -1565,45 +1790,35 @@ private fun JellyfinDetailDialog(
                             Text(item.genres.joinToString(" · "), color = PlexTextMuted, fontSize = 12.sp)
                         }
                         if (item.overview.isNotBlank()) {
-                            Text(item.overview, color = PlexWhite, fontSize = 13.sp, lineHeight = 19.sp)
-                        }
-                    }
-                }
-            }
-            if (!isSeries) {
-                item(key = "movie_actions") {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        val hasResume = item.resumePositionMs >= 5_000L
-                        PlexActionPill(
-                            label = stringResource(if (hasResume) R.string.vod_resume else R.string.common_play),
-                            selected = true,
-                            accentTint = PlexLiveGreen,
-                            focusRequester = primaryActionFocus,
-                            onClick = { onPlayItem(item, null, emptyList(), false) },
-                        )
-                        if (hasResume) {
-                            PlexActionPill(
-                                label = stringResource(R.string.vod_play_from_start),
-                                accentTint = PlexGold,
-                                onClick = { onPlayItem(item, null, emptyList(), true) },
+                            Text(
+                                text = item.overview,
+                                color = PlexWhite,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                maxLines = if (isSeries) 5 else Int.MAX_VALUE,
+                                overflow = if (isSeries) TextOverflow.Ellipsis else TextOverflow.Clip,
                             )
                         }
                     }
                 }
-            } else {
+            }
+            if (isSeries) {
                 if (seasons.isNotEmpty()) {
                     item(key = "seasons", contentType = "jf_seasons_row") {
                         LazyRow(state = seasonRowState, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            itemsIndexed(seasons, key = { _, s -> s.id }, contentType = { _, _ -> "jf_season" }) { _, season ->
+                            itemsIndexed(seasons, key = { _, s -> s.id }, contentType = { _, _ -> "jf_season" }) { idx, season ->
                                 val isPrimarySeason = season.id == effectiveSeasonId
+                                val isFirstSeason = idx == 0
+                                val isLastSeason = idx == seasons.lastIndex
                                 PlexActionPill(
                                     label = season.name,
                                     selected = season.id == effectiveSeasonId,
                                     accentTint = PlexGold,
                                     focusRequester = if (isPrimarySeason) primaryActionFocus else null,
+                                    modifier = Modifier.focusProperties {
+                                        start = if (isFirstSeason) FocusRequester.Cancel else FocusRequester.Default
+                                        end = if (isLastSeason) FocusRequester.Cancel else FocusRequester.Default
+                                    },
                                     onClick = { onSelectSeason(season.id) },
                                 )
                             }
@@ -1626,9 +1841,15 @@ private fun JellyfinDetailDialog(
                             (ep.resumePositionMs.toFloat() / ep.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
                         PlexDoubleRingCard(
-                            modifier = Modifier.fillMaxWidth().let {
-                                if (seasons.isEmpty() && idx == 0) it.focusRequester(primaryActionFocus) else it
-                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .let {
+                                    if (seasons.isEmpty() && idx == 0) it.focusRequester(primaryActionFocus) else it
+                                }
+                                .focusProperties {
+                                    start = FocusRequester.Cancel
+                                    end = FocusRequester.Cancel
+                                },
                             onClick = { onPlayItem(ep, nextEp, episodes, false) },
                         ) {
                             Column(
@@ -1692,7 +1913,7 @@ private fun JellyfinDetailDialog(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun IptvVodDetailDialog(
     detail: VodDetailInfo,
@@ -1705,6 +1926,7 @@ private fun IptvVodDetailDialog(
     onDismiss: () -> Unit,
 ) {
     val item = detail.item
+    val isMovie = item.kind == VodKind.MOVIE
     val sortedSeasons = remember(detail.seasons) { detail.seasons.keys.sorted() }
     var selectedSeason by remember(sortedSeasons) { mutableStateOf(sortedSeasons.firstOrNull() ?: 1) }
     val allFlat = remember(detail.seasons) { detail.seasons.entries.sortedBy { it.key }.flatMap { it.value } }
@@ -1716,8 +1938,44 @@ private fun IptvVodDetailDialog(
         }
     }
     val primaryActionFocus = remember { FocusRequester() }
-    val hasPrimaryTarget = item.kind == VodKind.MOVIE || sortedSeasons.isNotEmpty()
+    val hasPrimaryTarget = isMovie || sortedSeasons.isNotEmpty()
     val effectiveSeason = if (selectedSeason in sortedSeasons) selectedSeason else (sortedSeasons.firstOrNull() ?: selectedSeason)
+
+    val movieFooter: (@Composable () -> Unit)? = if (isMovie) {
+        {
+            val prog = findIptvVodProgress(progressByKey, item.id)
+            val hasResume = prog != null && prog.positionMs >= 5_000L
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PlexActionPill(
+                    label = stringResource(if (hasResume) R.string.vod_resume else R.string.common_play),
+                    selected = true,
+                    accentTint = PlexLiveGreen,
+                    focusRequester = primaryActionFocus,
+                    modifier = Modifier.focusProperties {
+                        start = FocusRequester.Cancel
+                        end = if (hasResume) FocusRequester.Default else FocusRequester.Cancel
+                    },
+                    onClick = { onPlayMovie(false) },
+                )
+                if (hasResume) {
+                    PlexActionPill(
+                        label = stringResource(R.string.vod_play_from_start),
+                        accentTint = PlexGold,
+                        modifier = Modifier.focusProperties {
+                            end = FocusRequester.Cancel
+                        },
+                        onClick = { onPlayMovie(true) },
+                    )
+                }
+            }
+        }
+    } else {
+        null
+    }
 
     AdaptiveDialogScaffold(
         title = item.title,
@@ -1725,6 +1983,7 @@ private fun IptvVodDetailDialog(
         maxWidth = 640.dp,
         initialFocusRequester = primaryActionFocus.takeIf { hasPrimaryTarget },
         autoFocusCloseOnTv = true,
+        footer = movieFooter,
     ) {
         LazyColumn(
             modifier = Modifier
@@ -1770,7 +2029,14 @@ private fun IptvVodDetailDialog(
                             Text(detail.genre, color = PlexTextMuted, fontSize = 12.sp)
                         }
                         if (detail.plot.isNotBlank()) {
-                            Text(detail.plot, color = PlexWhite, fontSize = 13.sp, lineHeight = 19.sp)
+                            Text(
+                                text = detail.plot,
+                                color = PlexWhite,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                maxLines = if (isMovie) Int.MAX_VALUE else 5,
+                                overflow = if (isMovie) TextOverflow.Clip else TextOverflow.Ellipsis,
+                            )
                         }
                         if (detail.cast.isNotBlank()) {
                             Text(detail.cast, color = PlexTextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1779,31 +2045,7 @@ private fun IptvVodDetailDialog(
                 }
             }
 
-            if (item.kind == VodKind.MOVIE) {
-                item(key = "movie_actions") {
-                    val prog = findIptvVodProgress(progressByKey, item.id)
-                    val hasResume = prog != null && prog.positionMs >= 5_000L
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        PlexActionPill(
-                            label = stringResource(if (hasResume) R.string.vod_resume else R.string.common_play),
-                            selected = true,
-                            accentTint = PlexLiveGreen,
-                            focusRequester = primaryActionFocus,
-                            onClick = { onPlayMovie(false) },
-                        )
-                        if (hasResume) {
-                            PlexActionPill(
-                                label = stringResource(R.string.vod_play_from_start),
-                                accentTint = PlexGold,
-                                onClick = { onPlayMovie(true) },
-                            )
-                        }
-                    }
-                }
-            } else {
+            if (!isMovie) {
                 if (isLoading && sortedSeasons.isEmpty()) {
                     item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
@@ -1813,12 +2055,18 @@ private fun IptvVodDetailDialog(
                 } else if (sortedSeasons.isNotEmpty()) {
                     item(key = "seasons") {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            itemsIndexed(sortedSeasons, key = { _, seasonNum -> "season_$seasonNum" }, contentType = { _, _ -> "vod_season" }) { _, seasonNum ->
+                            itemsIndexed(sortedSeasons, key = { _, seasonNum -> "season_$seasonNum" }, contentType = { _, _ -> "vod_season" }) { idx, seasonNum ->
+                                val isFirstSeason = idx == 0
+                                val isLastSeason = idx == sortedSeasons.lastIndex
                                 PlexActionPill(
                                     label = stringResource(R.string.vod_season_label, seasonNum),
                                     selected = effectiveSeason == seasonNum,
                                     accentTint = PlexGold,
                                     focusRequester = if (effectiveSeason == seasonNum) primaryActionFocus else null,
+                                    modifier = Modifier.focusProperties {
+                                        start = if (isFirstSeason) FocusRequester.Cancel else FocusRequester.Default
+                                        end = if (isLastSeason) FocusRequester.Cancel else FocusRequester.Default
+                                    },
                                     onClick = { selectedSeason = seasonNum },
                                 )
                             }
@@ -1832,7 +2080,12 @@ private fun IptvVodDetailDialog(
                             (epProg.positionMs.toFloat() / epProg.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
                         PlexDoubleRingCard(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusProperties {
+                                    start = FocusRequester.Cancel
+                                    end = FocusRequester.Cancel
+                                },
                             onClick = { onPlayEpisode(ep, nextEp, allFlat, false) },
                         ) {
                             Column(

@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.0.3] - 2026-11-30 (`versionCode 303`)
+
+Android TV D-pad focus & selection hotfix (verified at 217/217 JVM unit tests, 0 release lint errors, and 34/34 Android TV 16 instrumentation tests including 11 new `OnDemandTvFocusTest` hardware-`KeyEvent` tests).
+
+### Fixed
+- **Android TV Focus-Slinging & Selection Regression (`PlexTheme`, `OnDemandScreen`, `AdaptiveDialog`):**
+  - Kept `PlexDoubleRingCard`'s modifier chain structurally invariant across focus transitions (always-mounted `graphicsLayer`, outer focus ring drawn in `drawWithCache` `onDrawBehind`, and direct `ModifierNodeElement` `.clickable`/`.combinedClickable`) so first D-pad focus never detaches the active `FocusTargetNode` or slings focus back to the top bar.
+  - Added horizontal `FocusRequester.Cancel` edge containment across `OnDemandScreen` source pills, `Refresh`, folder view/category pills, search bar, retry banners, `JellyfinShelfRow`, `Load more`, and `BoxWithConstraints` + `GridCells.Fixed(columns)` poster grids so `DPAD_RIGHT`/`DPAD_LEFT` never slings out to `Search` or `Settings`.
+  - Wired deterministic vertical D-pad routing (`viewRow <-> searchField -> firstShelf/grid`, `kindRow <-> searchField <-> categoryRow <-> grid`) and kept the ≤3 Jellyfin Home shelves mounted in a `verticalScroll` `Column` (each shelf remains a lazy `LazyRow`) so `Movies -> DPAD_DOWN` never skips `Search`, `Search -> DPAD_DOWN` lands on item 1, and `DPAD_UP` never stalls on recycled shelves.
+  - Fixed `RestoreFocusOnOverlayDismiss` in `AdaptiveDialog` to wait for `LocalWindowInfo.current.isWindowFocused`, one frame, and `hostView.requestFocus()` before restoring Compose focus (eliminating the swallowed first `DPAD_UP` after closing detail dialogs).
+  - Moved Movie `Play`/`Resume`/`Play From Start` into `AdaptiveDialogScaffold`'s pinned `footer` with horizontal containment and capped Series overview to 5 lines so long-overview Movies always focus `Resume`/`Play`.
+- **Remaining TV Interactive Controls (`DialbirdRootApp`, `TvGuideScreen`, `MultiViewScreen`, `OnboardingScreen`, `PlayerScreen`, `FeedbackDialog`, `SettingsScreen`, `SportsScreen`):** Converted remaining single-arg `.clickable`/`.combinedClickable`/`.selectable`/`.toggleable` `ComposedModifier` call sites to direct `ModifierNodeElement` overloads.
+
+---
+
 ## [3.0.2] - 2026-11-29 (`versionCode 302`)
 
 Stability hotfix, Jellyfin artwork remediation, HLS DVR fix, and full living-room UI polish + Compose efficiency pass (verified at 217/217 JVM unit tests, 0 release lint errors, 23/23 Android TV 16 instrumentation tests, and live multi-scenario Jellyfin TV verification).

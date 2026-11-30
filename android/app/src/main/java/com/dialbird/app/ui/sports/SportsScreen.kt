@@ -10,6 +10,8 @@ import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
 import com.dialbird.app.ui.theme.PlexAccentText
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -1875,6 +1877,8 @@ private fun SportsSubTabItem(
 ) {
     var focused by remember { mutableStateOf(false) }
     val label = stringResource(tab.shortLabelRes)
+    val interactionSource = remember { MutableInteractionSource() }
+    val indication = LocalIndication.current
     Box(
         Modifier.defaultMinSize(minHeight = 48.dp, minWidth = 48.dp)
             .clip(SportsSubTabShape)
@@ -1882,7 +1886,13 @@ private fun SportsSubTabItem(
             // UI-P2-02: Unified ClubhouseFocus border instead of solid white border.
             .border(if (focused) 2.5.dp else 0.dp, if (focused) ClubhouseFocus else Color.Transparent, SportsSubTabShape)
             .onFocusChanged { focused = it.isFocused }
-            .selectable(selected = active, role = Role.Tab, onClick = onSelect),
+            .selectable(
+                selected = active,
+                interactionSource = interactionSource,
+                indication = indication,
+                role = Role.Tab,
+                onClick = onSelect,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Column(
