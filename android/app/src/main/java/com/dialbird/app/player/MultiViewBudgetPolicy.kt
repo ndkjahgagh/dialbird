@@ -2,12 +2,18 @@ package com.dialbird.app.player
 
 import android.app.ActivityManager
 import android.content.Context
-import android.media.MediaCodecList
 import android.media.MediaFormat
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+data class MultiViewTileVideoCap(
+    val maxWidth: Int,
+    val maxHeight: Int,
+    val maxFrameRate: Int,
+    val maxBitrateBps: Int,
+)
 
 data class MultiViewBudget(
     val sourceConnectionSum: Int,
@@ -237,14 +243,19 @@ object MultiViewBudgetPolicy {
     ): Int {
         val coreInstances = listOf(hwAvcInstances, hwHevcInstances).filter { it > 0 }.minOrNull() ?: 0
         if (coreInstances == 0) return hwAv1Instances.coerceAtLeast(0)
-        if (hwAv1Instances <= 0) return coreInstances
-        // Keep 2-split viable on TVs with 4+ AVC/HEVC decoders but a 1-instance experimental AV1 decoder,
-        // while honoring lower AV1/HEVC concurrency caps (>= 2) to prevent Multi-View codec exhaustion.
-        return minOf(coreInstances, maxOf(2, hwAv1Instances))
+        // Live IPTV streams are overwhelmingly H.264/HEVC; do not let a weak/experimental AV1 decoder
+        // instance count artificially cap 4-tile AVC/HEVC Multi-View on capable devices.
+        return coreInstances
     }
 
-    private fun probeHardwareDecoderInstances(mimeType: String): Int = runCatching {
-        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+    @Volatile
+    private var cachedDecoderCap: Int? = null
+
+    private fun probeHardwareDecoderInstances(
+        codecs: Array<android.media.MediaCodecInfo>,
+        mimeType: String,
+    ): Int = runCatching {
+        codecs
             .filter { info ->
                 !info.isEncoder &&
                     info.isHardwareAccelerated &&
@@ -262,27 +273,80 @@ object MultiViewBudgetPolicy {
      * safe default Multi-View decoder cap (`1..4`) tailored to low-RAM boxes vs flagship shields/phones.
      */
     fun probeRecommendedDecoderCap(context: Context): Int {
+        cachedDecoderCap?.let { return it }
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val isLowRam = am?.isLowRamDevice == true
         val memInfo = ActivityManager.MemoryInfo().also { am?.getMemoryInfo(it) }
         val totalGiB = memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
-        if (isLowRam || (memInfo.totalMem > 0L && totalGiB < 1.8)) return 1
+        val computed = if (isLowRam || (memInfo.totalMem > 0L && totalGiB < 1.8)) {
+            1
+        } else {
+            val codecs = DeviceMediaCapabilities.getCodecInfos()
+            val hwAvcInstances = probeHardwareDecoderInstances(codecs, MediaFormat.MIMETYPE_VIDEO_AVC)
+            val hwHevcInstances = probeHardwareDecoderInstances(codecs, MediaFormat.MIMETYPE_VIDEO_HEVC)
+            val hwAv1Instances = probeHardwareDecoderInstances(codecs, MediaFormat.MIMETYPE_VIDEO_AV1)
+            val hardwareDecoderCap = computeHardwareDecoderCap(hwAvcInstances, hwHevcInstances, hwAv1Instances)
 
-        val hwAvcInstances = probeHardwareDecoderInstances(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val hwHevcInstances = probeHardwareDecoderInstances(MediaFormat.MIMETYPE_VIDEO_HEVC)
-        val hwAv1Instances = probeHardwareDecoderInstances(MIMETYPE_VIDEO_AV1)
-        val hardwareDecoderCap = computeHardwareDecoderCap(hwAvcInstances, hwHevcInstances, hwAv1Instances)
-
-        if (hardwareDecoderCap == 1) return 1
-        if (memInfo.totalMem > 0L && totalGiB < 2.6) return 2
-
-        return when {
-            hardwareDecoderCap >= 4 && totalGiB >= 3.8 -> 4
-            hardwareDecoderCap >= 3 && totalGiB >= 2.8 -> 3
-            totalGiB >= 5.5 && hardwareDecoderCap == 0 -> 3
-            else -> 2
-        }.coerceIn(1, 4)
+            when {
+                hardwareDecoderCap == 1 -> 1
+                memInfo.totalMem > 0L && totalGiB < 2.6 -> 2
+                hardwareDecoderCap >= 4 && totalGiB >= 3.8 -> 4
+                hardwareDecoderCap >= 3 && totalGiB >= 2.8 -> 3
+                totalGiB >= 5.5 && hardwareDecoderCap == 0 -> 3
+                else -> 2
+            }.let { base ->
+                val isFireTv = android.os.Build.MODEL.orEmpty().startsWith("AFT", ignoreCase = true)
+                if (isFireTv && memInfo.totalMem > 0L && totalGiB < 3.0) {
+                    base.coerceAtMost(2)
+                } else {
+                    base
+                }
+            }.coerceIn(1, 4)
+        }
+        cachedDecoderCap = computed
+        return computed
     }
 
-    private const val MIMETYPE_VIDEO_AV1 = "video/av01"
+    /**
+     * Computes per-tile adaptive video resolution, frame-rate, and bitrate caps for Multi-View.
+     * Unfocused miniature tiles step down to 720p@30 (or 540p@30 on low-RAM devices) on adaptive
+     * HLS/DASH streams while preserving full playback on single-rendition streams via
+     * `setExceedVideoConstraintsIfNecessary(true)`.
+     */
+    fun computeTileVideoCap(
+        layout: String,
+        tileIndex: Int,
+        focusedTileIndex: Int,
+        tileCount: Int,
+        memoryTier: DeviceMemoryTier,
+        smartScalingEnabled: Boolean = true,
+    ): MultiViewTileVideoCap {
+        if (!smartScalingEnabled || tileCount <= 1) {
+            return MultiViewTileVideoCap(1920, 1080, 60, Int.MAX_VALUE)
+        }
+        val isHeroPrimary = (layout == "1+3" && tileIndex == 0) ||
+            (layout == "2-split" && tileIndex == focusedTileIndex)
+        val isFocused = tileIndex == focusedTileIndex
+        return when {
+            isHeroPrimary -> {
+                if (memoryTier == DeviceMemoryTier.LOW && tileCount >= 3) {
+                    MultiViewTileVideoCap(1280, 720, 60, 8_000_000)
+                } else {
+                    MultiViewTileVideoCap(1920, 1080, 60, Int.MAX_VALUE)
+                }
+            }
+            isFocused -> {
+                when (memoryTier) {
+                    DeviceMemoryTier.HIGH -> MultiViewTileVideoCap(1920, 1080, 60, Int.MAX_VALUE)
+                    DeviceMemoryTier.STANDARD, DeviceMemoryTier.LOW -> MultiViewTileVideoCap(1280, 720, 60, 8_000_000)
+                }
+            }
+            else -> {
+                when (memoryTier) {
+                    DeviceMemoryTier.LOW -> MultiViewTileVideoCap(960, 540, 30, 2_500_000)
+                    DeviceMemoryTier.STANDARD, DeviceMemoryTier.HIGH -> MultiViewTileVideoCap(1280, 720, 30, 4_500_000)
+                }
+            }
+        }
+    }
 }

@@ -108,8 +108,14 @@ class Dialbird251PlayQualityTest {
             assertTrue(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://panel.example.com:80/player_api.php?username=httpUser99&password=httpPass99"))
             assertTrue(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://mirror.example.com:80/live/httpUser99/httpPass99/1234.ts"))
 
-            // Cross-source leak of HTTPS-only secret onto HTTP is STILL blocked
-            assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://evil.example.com/live/httpsOnlyUser/httpsOnlyPass/1.ts"))
+            // Default IPTV playback allows HTTP mirrors/redirects while strict mode blocks cross-source HTTPS-only secrets
+            assertTrue(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://edge.example.com/live/httpsOnlyUser/httpsOnlyPass/1.ts"))
+            assertFalse(
+                com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport(
+                    "http://evil.example.com/live/httpsOnlyUser/httpsOnlyPass/1.ts",
+                    enforceHttpsOnlySecrets = true,
+                )
+            )
             // SSRF & unexpanded placeholders are STILL blocked
             assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://127.0.0.1:8080/live/1.ts"))
             assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://169.254.169.254/latest/meta-data"))

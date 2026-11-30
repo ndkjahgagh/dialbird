@@ -37,6 +37,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 
@@ -62,6 +63,26 @@ data class WebSourceSubmission(
     val includeSportsReplayVod: Boolean = false,
     val userAgent: String = "",
     val hdhomerunHost: String = "",
+    val manualExpiryDate: String = "",
+)
+
+@Serializable
+data class WebJellyfinSubmission(
+    val serverUrl: String = "",
+    val username: String = "",
+    val password: String = "",
+)
+
+@Serializable
+data class WebSmbSubmission(
+    val enabled: Boolean = true,
+    val host: String = "",
+    val share: String = "",
+    val subdir: String = "Dialbird",
+    val username: String = "",
+    val password: String = "",
+    val domain: String = "",
+    val allowUnencryptedSmb2Fallback: Boolean = false,
 )
 
 data class PinCheckResult(
@@ -69,6 +90,7 @@ data class PinCheckResult(
     val httpStatus: Int = 200,
     val errorCode: String = "",
     val message: String = "",
+    val shouldStopSession: Boolean = false,
 )
 
 /**
@@ -82,10 +104,17 @@ class LanOnboardingServer(
     private val onTimeoutStop: () -> Unit = {},
     private val defaultLangTag: String = "en",
     private val onExportBackupJson: (suspend (Boolean) -> String)? = null,
+    private val onLockoutStop: (() -> Unit)? = null,
+    private val onImportBackupJsonWithPassphrase: (suspend (String, String?) -> String)? = null,
+    private val zoneIdProvider: () -> java.time.ZoneId = { java.time.ZoneId.systemDefault() },
+    private val onConfigureJellyfin: (suspend (serverUrl: String, username: String, password: String) -> String)? = null,
+    private val onConfigureSmb: (suspend (WebSmbSubmission) -> String)? = null,
+    private val editorHandler: LanPlaylistEditorHandler? = null,
+    private val editorHtmlProvider: (() -> String)? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val rng = SecureRandom()
-    private val workerSemaphore = Semaphore(8)
+    private val activeClientSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
     private val pinAttemptsByPeer = HashMap<String, PeerPinState>()
     private var totalFailedPinAttempts = 0
 
@@ -97,6 +126,9 @@ class LanOnboardingServer(
     @Volatile
     private var serverSocket: ServerSocket? = null
     @Volatile var certificateFingerprint: String = ""
+        private set
+    private var sessionGeneration: Long = 0L
+    @Volatile var currentGeneration: Long = 0L
         private set
     private var acceptJob: Job? = null
     private var timeoutJob: Job? = null
@@ -148,16 +180,17 @@ class LanOnboardingServer(
             totalFailedPinAttempts = 0
         }
 
-        val cleanIp = bindHostIp?.trim().orEmpty()
-        if (cleanIp.isEmpty() || cleanIp == "0.0.0.0" || cleanIp == "127.0.0.1" || cleanIp == "::1") {
+        val rawIp = bindHostIp?.trim()?.removePrefix("[")?.removeSuffix("]")?.substringBefore('%')?.trim().orEmpty()
+        if (rawIp.isEmpty() || rawIp == "0.0.0.0" || rawIp == "127.0.0.1" || rawIp == "::1") {
             throw IllegalStateException("No non-loopback LAN address available for QR setup")
         }
-        val targetAddr = InetAddress.getByName(cleanIp)
+        val targetAddr = InetAddress.getByName(rawIp)
         if (targetAddr.isLoopbackAddress || targetAddr.isAnyLocalAddress) {
             throw IllegalStateException("Refusing to bind LAN onboarding server to loopback/any-local address")
         }
+        val canonicalIp = canonicalizeLanIp(targetAddr)
 
-        val (ss, fingerprint) = PairingTls.createServer()
+        val (ss, fingerprint) = PairingTls.createServer(rotateKey = cloneExportMode, bindAddress = targetAddr)
         ss.reuseAddress = true
         certificateFingerprint = fingerprint
         try {
@@ -171,42 +204,53 @@ class LanOnboardingServer(
             runCatching { ss.close() }
             throw bindErr
         }
-        boundHostIp = ss.inetAddress?.hostAddress ?: cleanIp
+        val myGen = ++sessionGeneration
+        currentGeneration = myGen
+        boundHostIp = ss.inetAddress?.let(::canonicalizeLanIp) ?: canonicalIp
         boundPort = ss.localPort
         serverSocket = ss
+        val sessionSemaphore = Semaphore(8)
         isRunning = true
 
         acceptJob = scope.launch(Dispatchers.IO) {
-            while (isActive && !ss.isClosed) {
-                val client = runCatching { ss.accept() }.getOrNull() ?: break
-                if (!workerSemaphore.tryAcquire()) {
+            while (isActive && isRunning && currentGeneration == myGen && !ss.isClosed) {
+                val client = try {
+                    ss.accept()
+                } catch (_: Exception) {
+                    if (!isRunning || currentGeneration != myGen || ss.isClosed) break
+                    continue
+                }
+                if (!sessionSemaphore.tryAcquire()) {
                     runCatching { client.close() }
                     continue
                 }
+                activeClientSockets.add(client)
                 launch(Dispatchers.IO) {
                     try {
                         handleClient(client)
                     } catch (_: IOException) {
                         // Browsers can close their first handshake while showing the certificate prompt.
                     } finally {
-                        workerSemaphore.release()
+                        activeClientSockets.remove(client)
+                        runCatching { client.close() }
+                        sessionSemaphore.release()
                     }
                 }
             }
         }
         timeoutJob = scope.launch(Dispatchers.IO) {
             delay(10 * 60_000L)
-            stop(notifyTimeout = true)
+            stopIfGeneration(myGen, notifyTimeout = true)
         }
         if (this.cloneExportMode) {
             discoveryJob = scope.launch(Dispatchers.IO) {
-                runCloneDiscoveryResponder()
+                runCloneDiscoveryResponder(myGen)
             }
         }
         return ss.localPort
     }
 
-    private fun runCloneDiscoveryResponder() {
+    private fun runCloneDiscoveryResponder(myGen: Long) {
         val sock = runCatching {
             java.net.DatagramSocket(null).apply {
                 reuseAddress = true
@@ -215,37 +259,52 @@ class LanOnboardingServer(
             }
         }.getOrNull() ?: return
         discoverySocket = sock
-        val fpPrefix = LanTvCloneClient.normalizeFingerprintHex(certificateFingerprint).take(16)
         val deviceLabel = com.dialbird.app.recording.SmbSharedDvrIndex.localDeviceLabel()
             .replace('|', ' ')
             .take(36)
-        val replyBytes = "${LanTvCloneClient.DISCOVERY_REPLY_PREFIX}$boundPort|$fpPrefix|$deviceLabel"
+        // Do not broadcast TLS fingerprint bytes over unauthenticated UDP; importing TVs must
+        // read >=32 hex characters directly from the sharing TV's screen.
+        val replyBytes = "${LanTvCloneClient.DISCOVERY_REPLY_PREFIX}$boundPort|VERIFY_ON_TV|$deviceLabel"
             .toByteArray(Charsets.UTF_8)
         val recvBuf = ByteArray(256)
-        sock.use { s ->
-            while (isRunning && cloneExportMode && !s.isClosed) {
-                val pkt = java.net.DatagramPacket(recvBuf, recvBuf.size)
-                try {
-                    s.receive(pkt)
-                } catch (_: SocketTimeoutException) {
-                    continue
-                } catch (_: Exception) {
-                    break
-                }
-                if (!isAllowedLanAddress(pkt.address)) continue
-                val msg = String(pkt.data, 0, pkt.length, Charsets.US_ASCII).trim()
-                if (msg == LanTvCloneClient.DISCOVERY_QUERY) {
-                    runCatching {
-                        s.send(java.net.DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port))
+        try {
+            sock.use { s ->
+                while (isRunning && currentGeneration == myGen && cloneExportMode && !s.isClosed) {
+                    val pkt = java.net.DatagramPacket(recvBuf, recvBuf.size)
+                    try {
+                        s.receive(pkt)
+                    } catch (_: SocketTimeoutException) {
+                        continue
+                    } catch (_: Exception) {
+                        break
+                    }
+                    if (!isAllowedLanAddress(pkt.address)) continue
+                    val msg = String(pkt.data, 0, pkt.length, Charsets.US_ASCII).trim()
+                    if (msg == LanTvCloneClient.DISCOVERY_QUERY) {
+                        runCatching {
+                            s.send(java.net.DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port))
+                        }
                     }
                 }
+            }
+        } finally {
+            if (discoverySocket === sock) {
+                discoverySocket = null
             }
         }
     }
 
     @Synchronized
+    fun stopIfGeneration(expectedGen: Long, notifyTimeout: Boolean = false) {
+        if (sessionGeneration != expectedGen) return
+        stop(notifyTimeout = notifyTimeout)
+    }
+
+    @Synchronized
     fun stop(notifyTimeout: Boolean = false) {
         val wasRunning = isRunning
+        sessionGeneration++
+        currentGeneration = sessionGeneration
         isRunning = false
         cloneExportMode = false
         cloneIncludeCredentials = false
@@ -259,6 +318,12 @@ class LanOnboardingServer(
         acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
+        val socketsSnapshot = activeClientSockets.toList()
+        activeClientSockets.clear()
+        for (client in socketsSnapshot) {
+            runCatching { client.close() }
+        }
+        runCatching { editorHandler?.cancelAllProbes() }
         if (wasRunning && notifyTimeout) {
             onTimeoutStop()
         }
@@ -266,6 +331,11 @@ class LanOnboardingServer(
 
     private suspend fun handleClient(socket: Socket) {
         socket.use { s ->
+            // Guard slow TLS handshakes against starving the 8 worker slots.
+            s.soTimeout = HANDSHAKE_TIMEOUT_MS
+            if (s is javax.net.ssl.SSLSocket) {
+                s.startHandshake()
+            }
             val deadlineNanos = System.nanoTime() + REQUEST_READ_DEADLINE_MS * 1_000_000L
             s.soTimeout = REQUEST_READ_DEADLINE_MS.toInt()
             val out = s.getOutputStream()
@@ -278,6 +348,13 @@ class LanOnboardingServer(
 
             val input = BufferedInputStream(s.getInputStream(), 8192)
             val req = readHttpRequest(s, input, deadlineNanos) ?: return
+            val lang = negotiateLanguage(
+                query = req.query,
+                acceptLanguage = req.headers["accept-language"],
+                fallbackTag = activeDefaultLang,
+                headerOverride = req.headers["x-setup-lang"],
+            )
+            val strings = stringsFor(lang)
             if (req.statusErrorCode != 0) {
                 writeResponse(
                     out,
@@ -287,29 +364,40 @@ class LanOnboardingServer(
                 )
                 return
             }
-            val lang = negotiateLanguage(
-                query = req.query,
-                acceptLanguage = req.headers["accept-language"],
-                fallbackTag = activeDefaultLang,
-                headerOverride = req.headers["x-setup-lang"],
-            )
-            val strings = stringsFor(lang)
             if (!isAllowedHostHeader(req.headers["host"], s.localAddress?.hostAddress)) {
                 writeResponse(out, 403, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidHost)}}""")
                 return
             }
             if (req.method == "POST" && !isAllowedOriginHeader(req.headers["origin"], s.localAddress?.hostAddress, s.localPort)) {
-                writeResponse(out, 403, "application/json", """{"ok":false,"error":"Invalid Origin header"}""")
+                writeResponse(out, 403, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidHost)}}""")
                 return
             }
 
-            val peerKey = remote?.hostAddress ?: "unknown"
+            // Strict mode isolation: while clone sharing is active, reject all onboarding/restore routes.
+            if (cloneExportMode && !(req.method == "POST" && req.path == "/api/clone-export")) {
+                writeResponse(out, 403, "application/json", """{"ok":false,"error":${jsonEscape(strings.errRouteDisabledClone)}}""")
+                return
+            }
+
+            val peerKey = when (remote) {
+                is java.net.Inet6Address -> remote.address.copyOfRange(0, 8)
+                    .joinToString("") { String.format(Locale.US, "%02x", it) }
+                else -> remote?.hostAddress ?: "unknown"
+            }
             when {
                 req.method == "GET" && (req.path == "/" || req.path.startsWith("/?")) -> {
                     writeResponse(out, 200, "text/html; charset=utf-8", buildSetupHtml(lang))
                 }
+                req.method == "GET" && (req.path == "/editor" || req.path.startsWith("/editor?")) -> {
+                    val editorHtml = editorHtmlProvider?.invoke()
+                    if (editorHtml == null || editorHandler == null) {
+                        writeResponse(out, 404, "text/plain; charset=utf-8", strings.errNotFound)
+                    } else {
+                        writeResponse(out, 200, "text/html; charset=utf-8", editorHtml)
+                    }
+                }
                 req.method == "POST" && req.path == "/api/source" -> {
-                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang)
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang, stopOnSessionLockout = false)
                     if (!pinCheck.ok) {
                         writeResponse(
                             out,
@@ -317,10 +405,14 @@ class LanOnboardingServer(
                             "application/json",
                             """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
                         )
+                        if (pinCheck.shouldStopSession) {
+                            stop(notifyTimeout = false)
+                            onLockoutStop?.invoke()
+                        }
                         return
                     }
                     if (req.body.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
-                        writeResponse(out, 413, "application/json", """{"ok":false,"error":"Payload exceeds 2 MiB limit"}""")
+                        writeResponse(out, 413, "application/json", """{"ok":false,"error":${jsonEscape(strings.errPayloadTooLarge)}}""")
                         return
                     }
                     val sub = runCatching { json.decodeFromString<WebSourceSubmission>(req.body) }.getOrNull()
@@ -328,7 +420,7 @@ class LanOnboardingServer(
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errMalformedJson)}}""")
                         return
                     }
-                    val lengthError = validateSubmissionFieldLengths(sub)
+                    val lengthError = validateSubmissionFieldLengths(sub, lang)
                     if (lengthError != null) {
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(lengthError)}}""")
                         return
@@ -343,8 +435,7 @@ class LanOnboardingServer(
                             return
                         }
                     }
-                    val hdhrCleanHost = sub.hdhomerunHost.trim()
-                        .removePrefix("http://").removePrefix("https://").substringBefore('/').trim()
+                    val hdhrCleanHost = com.dialbird.app.data.ingest.HdHomeRunClient.normalizeHost(sub.hdhomerunHost)
                     val primaryUrl = when (sType) {
                         SourceType.XTREAM -> StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBaseUrl)
                         SourceType.M3U_PLAYLIST -> sub.playlistUrl.trim()
@@ -352,7 +443,7 @@ class LanOnboardingServer(
                         SourceType.HDHOMERUN -> if (hdhrCleanHost.isNotEmpty()) "http://$hdhrCleanHost" else ""
                     }
                     if (sType == SourceType.HDHOMERUN &&
-                        (hdhrCleanHost.isEmpty() || !com.dialbird.app.recording.SmbRecordingStorage.isAllowedLanSmbHost(hdhrCleanHost))
+                        (hdhrCleanHost.isEmpty() || !com.dialbird.app.data.ingest.HdHomeRunClient.isValidLanHost(hdhrCleanHost))
                     ) {
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeUrl)}}""")
                         return
@@ -389,6 +480,16 @@ class LanOnboardingServer(
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidHeaderName)}}""")
                         return
                     }
+                    val manualExpiryDateTrimmed = sub.manualExpiryDate.trim()
+                    val parsedManualExpiryEpochSec = if (manualExpiryDateTrimmed.isEmpty()) {
+                        null
+                    } else {
+                        SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(manualExpiryDateTrimmed, zoneIdProvider())
+                            ?: run {
+                                writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidExpiryDate)}}""")
+                                return
+                            }
+                    }
 
                     val sourceId = "src_" + UUID.randomUUID().toString().replace("-", "").take(10)
                     val cMode = ClassificationMode.fromString(sub.classificationMode)
@@ -396,10 +497,10 @@ class LanOnboardingServer(
                         id = sourceId,
                         name = sub.name.trim().ifBlank {
                             when (sType) {
-                                SourceType.XTREAM -> "Xtream Provider"
-                                SourceType.STALKER -> "Stalker Portal"
-                                SourceType.M3U_PLAYLIST -> "IPTV Playlist"
-                                SourceType.HDHOMERUN -> "HDHomeRun OTA"
+                                SourceType.XTREAM -> strings.optXtream
+                                SourceType.STALKER -> strings.optStalker
+                                SourceType.M3U_PLAYLIST -> strings.optM3u
+                                SourceType.HDHOMERUN -> strings.optHdhr
                             }
                         },
                         sourceType = sType.name,
@@ -410,6 +511,7 @@ class LanOnboardingServer(
                         includeSportsReplayVod = sub.includeSportsReplayVod,
                         userAgent = StreamUrlResolver.sanitizeHeaderValue(sub.userAgent),
                         enabled = true,
+                        manualExpiryEpochSec = parsedManualExpiryEpochSec,
                     )
                     val secrets = SourceSecrets(
                         configuredMaxConnections = sub.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT),
@@ -428,17 +530,32 @@ class LanOnboardingServer(
                         hdhomerunHost = hdhrCleanHost.takeIf { sType == SourceType.HDHOMERUN }.orEmpty(),
                     )
                     val msg = try {
-                        onAddSource(entity, secrets)
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            onAddSource(entity, secrets)
+                        }
                     } catch (cancel: kotlinx.coroutines.CancellationException) {
                         throw cancel
+                    } catch (bad: IllegalArgumentException) {
+                        val safeErr = bad.message?.trim()?.take(180)?.takeIf { it.isNotEmpty() } ?: strings.errSaveFailed
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(safeErr)}}""")
+                        return
+                    } catch (badState: IllegalStateException) {
+                        val safeErr = badState.message?.trim()?.take(180)?.takeIf { it.isNotEmpty() } ?: strings.errSaveFailed
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(safeErr)}}""")
+                        return
                     } catch (_: Exception) {
                         writeResponse(out, 503, "application/json", """{"ok":false,"error":${jsonEscape(strings.errSaveFailed)}}""")
                         return
                     }
                     writeResponse(out, 200, "application/json", """{"ok":true,"message":${jsonEscape(msg)}}""")
                 }
-                req.method == "POST" && req.path == "/api/restore" -> {
-                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang)
+                req.method == "POST" && req.path == "/api/jellyfin" -> {
+                    val handler = onConfigureJellyfin
+                    if (handler == null) {
+                        writeResponse(out, 404, "application/json", """{"ok":false,"error":${jsonEscape(strings.errNotFound)}}""")
+                        return
+                    }
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang, stopOnSessionLockout = false)
                     if (!pinCheck.ok) {
                         writeResponse(
                             out,
@@ -446,17 +563,100 @@ class LanOnboardingServer(
                             "application/json",
                             """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
                         )
+                        if (pinCheck.shouldStopSession) {
+                            stop(notifyTimeout = false)
+                            onLockoutStop?.invoke()
+                        }
+                        return
+                    }
+                    if (req.body.toByteArray(Charsets.UTF_8).size > 8 * 1024) {
+                        writeResponse(out, 413, "application/json", """{"ok":false,"error":${jsonEscape(strings.errPayloadTooLarge)}}""")
+                        return
+                    }
+                    val sub = runCatching { json.decodeFromString<WebJellyfinSubmission>(req.body) }.getOrNull()
+                    if (sub == null) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errMalformedJson)}}""")
+                        return
+                    }
+                    val cleanUrl = sub.serverUrl.trim().trimEnd('/')
+                    val cleanUser = sub.username.trim()
+                    if (cleanUrl.length > MAX_URL_LENGTH || cleanUser.length > MAX_NAME_LENGTH || sub.password.length > MAX_HEADER_LENGTH) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errFieldTooLong)}}""")
+                        return
+                    }
+                    if (!StreamUrlResolver.isSafeHttpUrl(cleanUrl)) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeUrl)}}""")
+                        return
+                    }
+                    if (StreamUrlResolver.isStrictHttpsCredentialsEnabled() && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errHttpsRequired)}}""")
+                        return
+                    }
+                    if (cleanUser.isEmpty()) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(jellyfinStringsFor(lang).userRequiredError)}}""")
+                        return
+                    }
+                    val res = runCatching {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            handler.invoke(cleanUrl, cleanUser, sub.password)
+                        }
+                    }
+                    res.exceptionOrNull()?.let { if (it is kotlinx.coroutines.CancellationException) throw it }
+                    if (res.isSuccess) {
+                        writeResponse(out, 200, "application/json", """{"ok":true,"message":${jsonEscape(res.getOrDefault(strings.jsDone))}}""")
+                    } else {
+                        val safeErr = res.exceptionOrNull()?.message?.take(180)?.ifBlank { strings.errSaveFailed } ?: strings.errSaveFailed
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(safeErr)}}""")
+                    }
+                }
+                req.method == "POST" && req.path == "/api/restore" -> {
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang, stopOnSessionLockout = false)
+                    if (!pinCheck.ok) {
+                        writeResponse(
+                            out,
+                            pinCheck.httpStatus,
+                            "application/json",
+                            """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
+                        )
+                        if (pinCheck.shouldStopSession) {
+                            stop(notifyTimeout = false)
+                            onLockoutStop?.invoke()
+                        }
                         return
                     }
                     if (req.body.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
-                        writeResponse(out, 413, "application/json", """{"ok":false,"error":"Payload exceeds 2 MiB limit"}""")
+                        writeResponse(out, 413, "application/json", """{"ok":false,"error":${jsonEscape(strings.errPayloadTooLarge)}}""")
                         return
                     }
-                    val result = runCatching { onImportBackupJson(req.body) }
+                    val rawPassB64 = req.headers["x-backup-passphrase-b64"]?.trim()
+                    val passphrase = if (!rawPassB64.isNullOrEmpty()) {
+                        val decoded = runCatching { String(Base64.getDecoder().decode(rawPassB64), Charsets.UTF_8) }.getOrNull()
+                        if (decoded == null) {
+                            val errMsg = "${strings.errRestoreFailedPrefix}${strings.errBackupPassInvalid}"
+                            writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(errMsg)}}""")
+                            return
+                        }
+                        decoded.takeIf { it.isNotEmpty() }
+                    } else {
+                        req.headers["x-backup-passphrase"]?.takeIf { it.isNotEmpty() }
+                    }
+                    val result = runCatching {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            onImportBackupJsonWithPassphrase?.invoke(req.body, passphrase) ?: onImportBackupJson(req.body)
+                        }
+                    }
+                    result.exceptionOrNull()?.let { if (it is kotlinx.coroutines.CancellationException) throw it }
                     if (result.isSuccess) {
                         writeResponse(out, 200, "application/json", """{"ok":true,"message":${jsonEscape(result.getOrDefault(strings.jsRestored))}}""")
                     } else {
-                        val detail = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: strings.errInvalidBackup
+                        val err = result.exceptionOrNull()
+                        val chain = generateSequence(err) { it.cause }
+                        val detail = when {
+                            chain.any { it is EncryptedBackupPassphraseRequiredException } -> strings.errBackupPassRequired
+                            chain.any { it is InvalidBackupPassphraseException } -> strings.errBackupPassInvalid
+                            err is IllegalArgumentException && !err.message.isNullOrBlank() -> err.message!!.trim().take(180)
+                            else -> strings.errInvalidBackup
+                        }
                         val errMsg = "${strings.errRestoreFailedPrefix}$detail"
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(errMsg)}}""")
                     }
@@ -464,10 +664,10 @@ class LanOnboardingServer(
                 req.method == "POST" && req.path == "/api/clone-export" -> {
                     val exporter = onExportBackupJson
                     if (!cloneExportMode || exporter == null) {
-                        writeResponse(out, 403, "application/json", """{"ok":false,"error":"TV clone sharing is not active on this device"}""")
+                        writeResponse(out, 403, "application/json", """{"ok":false,"error":${jsonEscape(strings.errCloneNotActive)}}""")
                         return
                     }
-                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang)
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang, stopOnSessionLockout = false)
                     if (!pinCheck.ok) {
                         writeResponse(
                             out,
@@ -475,33 +675,210 @@ class LanOnboardingServer(
                             "application/json",
                             """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
                         )
+                        if (pinCheck.shouldStopSession) {
+                            stop(notifyTimeout = false)
+                            onLockoutStop?.invoke()
+                        }
                         return
                     }
                     val exported = runCatching { exporter.invoke(cloneIncludeCredentials) }
+                    exported.exceptionOrNull()?.let { if (it is kotlinx.coroutines.CancellationException) throw it }
                     if (exported.isSuccess) {
                         val backupStr = exported.getOrThrow()
                         writeResponse(out, 200, "application/json", """{"ok":true,"backupJson":${jsonEscape(backupStr)}}""")
                     } else {
-                        val errMsg = exported.exceptionOrNull()?.message?.takeIf { it.isNotBlank() } ?: "Could not export TV configuration"
-                        writeResponse(out, 500, "application/json", """{"ok":false,"error":${jsonEscape(errMsg)}}""")
+                        writeResponse(out, 500, "application/json", """{"ok":false,"error":${jsonEscape(strings.errCloneExportFailed)}}""")
                     }
                 }
+                req.method == "POST" && req.path == "/api/smb" -> {
+                    val handler = onConfigureSmb
+                    if (handler == null) {
+                        writeResponse(out, 404, "application/json", """{"ok":false,"error":${jsonEscape(strings.errNotFound)}}""")
+                        return
+                    }
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang, stopOnSessionLockout = false)
+                    if (!pinCheck.ok) {
+                        writeResponse(
+                            out,
+                            pinCheck.httpStatus,
+                            "application/json",
+                            """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
+                        )
+                        if (pinCheck.shouldStopSession) {
+                            stop(notifyTimeout = false)
+                            onLockoutStop?.invoke()
+                        }
+                        return
+                    }
+                    if (req.body.toByteArray(Charsets.UTF_8).size > 8 * 1024) {
+                        writeResponse(out, 413, "application/json", """{"ok":false,"error":${jsonEscape(strings.errPayloadTooLarge)}}""")
+                        return
+                    }
+                    val sub = runCatching { json.decodeFromString<WebSmbSubmission>(req.body) }.getOrNull()
+                    if (sub == null) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errMalformedJson)}}""")
+                        return
+                    }
+                    val cleanHost = sub.host.trim()
+                    val cleanShareRaw = sub.share.trim()
+                    if (cleanHost.length > MAX_NAME_LENGTH || cleanShareRaw.length > MAX_NAME_LENGTH ||
+                        sub.subdir.length > MAX_NAME_LENGTH || sub.username.length > MAX_NAME_LENGTH ||
+                        sub.password.length > MAX_HEADER_LENGTH || sub.domain.length > MAX_NAME_LENGTH
+                    ) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errFieldTooLong)}}""")
+                        return
+                    }
+                    if (cleanHost.isNotEmpty() && !com.dialbird.app.recording.SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)) {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeUrl)}}""")
+                        return
+                    }
+                    val cleanShare = if (cleanShareRaw.isEmpty()) "" else {
+                        com.dialbird.app.recording.SmbRecordingStorage.sanitizeShareName(cleanShareRaw) ?: run {
+                            writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errMalformedJson)}}""")
+                            return
+                        }
+                    }
+                    val cleanSubdir = com.dialbird.app.recording.SmbRecordingStorage.sanitizeSubdir(sub.subdir) ?: run {
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errMalformedJson)}}""")
+                        return
+                    }
+                    val sanitized = sub.copy(
+                        host = cleanHost,
+                        share = cleanShare,
+                        subdir = cleanSubdir.ifEmpty { "Dialbird" },
+                        username = sub.username.trim(),
+                        domain = sub.domain.trim(),
+                    )
+                    val res = runCatching {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            handler.invoke(sanitized)
+                        }
+                    }
+                    res.exceptionOrNull()?.let { if (it is kotlinx.coroutines.CancellationException) throw it }
+                    if (res.isSuccess) {
+                        writeResponse(out, 200, "application/json", """{"ok":true,"message":${jsonEscape(res.getOrDefault(strings.jsDone))}}""")
+                    } else {
+                        val safeErr = res.exceptionOrNull()?.message?.take(180)?.ifBlank { strings.errSaveFailed } ?: strings.errSaveFailed
+                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(safeErr)}}""")
+                    }
+                }
+                req.path == "/api/editor/catalog" || req.path.startsWith("/api/editor/") -> {
+                    val handler = editorHandler
+                    if (handler == null) {
+                        writeResponse(out, 404, "application/json", """{"ok":false,"error":${jsonEscape(strings.errNotFound)}}""")
+                        return
+                    }
+                    val pinCheck = verifyPinResult(peerKey, req.headers["x-setup-pin"].orEmpty(), lang, stopOnSessionLockout = false)
+                    if (!pinCheck.ok) {
+                        writeResponse(
+                            out,
+                            pinCheck.httpStatus,
+                            "application/json",
+                            """{"ok":false,"errorCode":${jsonEscape(pinCheck.errorCode)},"error":${jsonEscape(pinCheck.message)}}""",
+                        )
+                        if (pinCheck.shouldStopSession) {
+                            stop(notifyTimeout = false)
+                            onLockoutStop?.invoke()
+                        }
+                        return
+                    }
+                    if (req.method == "POST" && req.body.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
+                        writeResponse(out, 413, "application/json", """{"ok":false,"error":${jsonEscape(strings.errPayloadTooLarge)}}""")
+                        return
+                    }
+                    val (status, jsonBody) = when {
+                        req.method == "GET" && (req.path == "/api/editor/catalog" || req.path.startsWith("/api/editor/catalog?")) ->
+                            handler.handleGetCatalog()
+                        req.method == "POST" && req.path == "/api/editor/channels" ->
+                            handler.handlePatchChannels(req.body)
+                        req.method == "POST" && req.path == "/api/editor/groups" ->
+                            handler.handlePatchGroups(req.body)
+                        req.method == "POST" && req.path == "/api/editor/epg" ->
+                            handler.handleEpgAction(req.body)
+                        req.method == "POST" && req.path == "/api/editor/probe" ->
+                            handler.handleProbe(req.body)
+                        req.method == "POST" && req.path == "/api/editor/probe/cancel" ->
+                            handler.handleCancelProbe()
+                        else -> 404 to """{"ok":false,"error":${jsonEscape(strings.errNotFound)}}"""
+                    }
+                    writeResponse(out, status, "application/json", jsonBody)
+                }
                 else -> {
-                    writeResponse(out, 404, "text/plain", "Not found")
+                    writeResponse(out, 404, "text/plain; charset=utf-8", strings.errNotFound)
                 }
             }
         }
     }
 
-    private fun isAllowedHostHeader(rawHostHeader: String?, localSocketIp: String?): Boolean {
+    private fun parseLiteralIpBytes(raw: String): ByteArray? {
+        val clean = raw.trim().removePrefix("[").removeSuffix("]").substringBefore('%')
+        if (clean.isEmpty()) return null
+        if (':' in clean) {
+            // Strict IPv6 literal syntax check so InetAddress.getByName never performs DNS lookup.
+            if (!clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+                return null
+            }
+            return runCatching {
+                val addr = InetAddress.getByName(clean)
+                if (addr is java.net.Inet6Address) addr.address else null
+            }.getOrNull()
+        }
+        // Strict dotted-quad IPv4 literal check (no DNS resolution).
+        val parts = clean.split('.')
+        if (parts.size != 4) return null
+        val bytes = ByteArray(4)
+        for (i in 0..3) {
+            val p = parts[i]
+            if (p.isEmpty() || p.length > 3 || !p.all { it in '0'..'9' }) return null
+            val v = p.toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            bytes[i] = v.toByte()
+        }
+        return bytes
+    }
+
+    internal fun sameHostOrIp(a: String, b: String): Boolean {
+        val bytesA = parseLiteralIpBytes(a) ?: return false
+        val bytesB = parseLiteralIpBytes(b) ?: return false
+        return bytesA.contentEquals(bytesB)
+    }
+
+    internal fun isAllowedHostHeader(
+        rawHostHeader: String?,
+        localSocketIp: String?,
+        localPort: Int = boundPort,
+    ): Boolean {
         val hdr = rawHostHeader?.trim()?.lowercase(Locale.US) ?: return false
         val expectedHost = (localSocketIp ?: boundHostIp).trim().lowercase(Locale.US)
-        val withoutPort = if (hdr.startsWith("[") && "]" in hdr) {
-            hdr.substringAfter("[").substringBefore("]")
+        val expectedPort = localPort.takeIf { it > 0 } ?: boundPort
+        val hostPart: String
+        val portPart: String?
+        if (hdr.startsWith("[")) {
+            val closeIdx = hdr.indexOf(']')
+            if (closeIdx <= 1) return false
+            hostPart = hdr.substring(1, closeIdx)
+            val rest = hdr.substring(closeIdx + 1)
+            portPart = when {
+                rest.isEmpty() -> null
+                rest.startsWith(":") -> rest.substring(1)
+                else -> return false
+            }
         } else {
-            hdr.substringBefore(':')
+            val colonIdx = hdr.indexOf(':')
+            if (colonIdx >= 0) {
+                if (hdr.indexOf(':', colonIdx + 1) >= 0) return false
+                hostPart = hdr.substring(0, colonIdx)
+                portPart = hdr.substring(colonIdx + 1)
+            } else {
+                hostPart = hdr
+                portPart = null
+            }
         }
-        return withoutPort == expectedHost || (boundHostIp.isNotEmpty() && withoutPort == boundHostIp.lowercase(Locale.US))
+        if (portPart != null) {
+            val parsedPort = portPart.toIntOrNull() ?: return false
+            if (parsedPort != expectedPort) return false
+        }
+        return sameHostOrIp(hostPart, expectedHost) || (boundHostIp.isNotEmpty() && sameHostOrIp(hostPart, boundHostIp))
     }
 
     internal fun isAllowedOriginHeader(
@@ -519,14 +896,17 @@ class LanOnboardingServer(
         if (!parsed.isHttps || parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) return false
         val expectedPort = localPort.takeIf { it > 0 } ?: boundPort
         if (parsed.port != expectedPort) return false
-        val originHost = parsed.host.trim().removePrefix("[").removeSuffix("]").lowercase(Locale.US)
-        val expectedHost = (localSocketIp ?: boundHostIp).trim().removePrefix("[").removeSuffix("]").lowercase(Locale.US)
-        val boundHost = boundHostIp.trim().removePrefix("[").removeSuffix("]").lowercase(Locale.US)
-        return originHost == expectedHost || (boundHost.isNotEmpty() && originHost == boundHost)
+        val originHost = parsed.host
+        val expectedHost = (localSocketIp ?: boundHostIp)
+        return sameHostOrIp(originHost, expectedHost) || (boundHostIp.isNotEmpty() && sameHostOrIp(originHost, boundHostIp))
     }
 
-    internal fun validateSubmissionFieldLengths(sub: WebSourceSubmission): String? {
-        if (sub.name.trim().length > MAX_NAME_LENGTH) return "Source name exceeds $MAX_NAME_LENGTH characters"
+    internal fun validateSubmissionFieldLengths(
+        sub: WebSourceSubmission,
+        lang: String = activeDefaultLang,
+    ): String? {
+        val strings = stringsFor(lang)
+        if (sub.name.trim().length > MAX_NAME_LENGTH) return strings.errNameTooLong
         val urlFields = listOf(
             sub.portalUrl,
             sub.playlistUrl,
@@ -535,7 +915,7 @@ class LanOnboardingServer(
             sub.xtreamBackupBaseUrl,
         )
         if (urlFields.any { it.trim().length > MAX_URL_LENGTH }) {
-            return "URL exceeds $MAX_URL_LENGTH character limit"
+            return strings.errUrlTooLong
         }
         val headerAndCredFields = listOf(
             sub.exportHeaderName,
@@ -549,14 +929,20 @@ class LanOnboardingServer(
             sub.classificationMode,
             sub.preset,
             sub.hdhomerunHost,
+            sub.manualExpiryDate,
         )
         if (headerAndCredFields.any { it.trim().length > MAX_HEADER_LENGTH }) {
-            return "Header or credential field exceeds $MAX_HEADER_LENGTH character limit"
+            return strings.errFieldTooLong
         }
         return null
     }
 
-    fun verifyPinResult(peerKey: String, supplied: String, lang: String = activeDefaultLang): PinCheckResult {
+    fun verifyPinResult(
+        peerKey: String,
+        supplied: String,
+        lang: String = activeDefaultLang,
+        stopOnSessionLockout: Boolean = true,
+    ): PinCheckResult {
         val strings = stringsFor(lang)
         var shouldStopSession = false
         val result = synchronized(pinAttemptsByPeer) {
@@ -598,6 +984,7 @@ class LanOnboardingServer(
                     httpStatus = 429,
                     errorCode = "PIN_LOCKED_SESSION",
                     message = strings.errPinLockedSession,
+                    shouldStopSession = true,
                 )
             }
             if (state.failedAttempts >= 5) {
@@ -617,8 +1004,9 @@ class LanOnboardingServer(
                 message = strings.errPinInvalid,
             )
         }
-        if (shouldStopSession) {
-            stop(notifyTimeout = true)
+        if (shouldStopSession && stopOnSessionLockout) {
+            stop(notifyTimeout = false)
+            onLockoutStop?.invoke()
         }
         return result
     }
@@ -810,17 +1198,27 @@ class LanOnboardingServer(
             200 -> "OK"
             400 -> "Bad Request"
             403 -> "Forbidden"
+            404 -> "Not Found"
             408 -> "Request Timeout"
             413 -> "Payload Too Large"
             429 -> "Too Many Requests"
             431 -> "Request Header Fields Too Large"
+            500 -> "Internal Server Error"
             503 -> "Service Unavailable"
-            else -> "Not Found"
+            else -> "Error"
+        }
+        val cspHeader = if (contentType.startsWith("text/html", ignoreCase = true)) {
+            "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'\r\n" +
+                "X-Frame-Options: DENY\r\n"
+        } else {
+            ""
         }
         val head = "HTTP/1.1 $status $reason\r\n" +
             "Content-Type: $contentType\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
             "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            cspHeader +
             "Connection: close\r\n\r\n"
         out.write(head.toByteArray(Charsets.US_ASCII))
         out.write(bytes)
@@ -874,22 +1272,31 @@ class LanOnboardingServer(
 <html lang="$lang" dir="$dir">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
 <title>${htmlEscape(s.pageTitle)}</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; background:#000000; color:#ECE9E0; margin:0; padding:18px; }
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; background:#000000; color:#ECE9E0; margin:0; padding:18px; padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
   .wrap { max-width:560px; margin:0 auto; }
   .topbar { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; }
   .topbar select { width:auto; padding:6px 10px; font-size:13px; }
   h1 { font-size:22px; margin:0; color:#4ADE80; }
   p.sub { color:#A5B2AA; font-size:13px; margin:0 0 18px; }
-  .card { background:#0D1110; border:1px solid #27322D; border-radius:12px; padding:16px; margin-bottom:16px; }
+  .card { background:#0D1110; border:1px solid #626E69; border-radius:12px; padding:16px; margin-bottom:16px; }
   label { display:block; font-size:12px; color:#A5B2AA; margin:10px 0 4px; font-weight:600; }
-  input, select, textarea { width:100%; box-sizing:border-box; padding:10px; border-radius:8px; border:1px solid #27322D; background:#070908; color:#ECE9E0; font-size:14px; }
-  button { margin-top:14px; width:100%; padding:12px; border-radius:8px; border:none; background:#1F6B4E; color:#F6F2E8; font-weight:800; font-size:15px; cursor:pointer; }
-  button.sec { background:#16201C; color:#ECE9E0; border:1px solid #27322D; }
-  .row { display:flex; gap:10px; } .row > div { flex:1; }
-  #msg { margin-top:12px; padding:10px; border-radius:8px; display:none; font-size:13px; font-weight:600; }
+  input, select, textarea { width:100%; box-sizing:border-box; padding:10px; border-radius:8px; border:1px solid #626E69; background:#070908; color:#ECE9E0; font-size:16px; }
+  input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid #E07A47; outline-offset: 2px; }
+  button { margin-top:14px; width:100%; padding:12px; border-radius:8px; border:none; background:#2E946B; color:#0A110E; font-weight:800; font-size:15px; cursor:pointer; }
+  button.sec { background:#16201C; color:#ECE9E0; border:1px solid #626E69; }
+  button:disabled { opacity:0.55; cursor:wait; }
+  .pw-wrap { display:flex; gap:6px; align-items:stretch; }
+  .pw-wrap input { flex:1 1 auto; min-width:0; }
+  .pw-toggle { margin-top:0; width:auto; flex:0 0 auto; padding:0 12px; min-height:44px; font-size:12px; font-weight:700; background:#16201C; color:#ECE9E0; border:1px solid #626E69; }
+  .chip-row { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  .chip { margin-top:0; width:auto; padding:8px 12px; min-height:40px; font-size:13px; font-weight:700; background:#16201C; color:#ECE9E0; border:1px solid #626E69; border-radius:8px; }
+  .chip.clear { color:#F87171; border-color:#F87171; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; } .row > div { flex:1 1 200px; min-width:0; }
+  .status-msg { margin-top:12px; padding:10px; border-radius:8px; display:none; font-size:13px; font-weight:600; }
   .ok { background:rgba(74,222,128,0.16); border:1px solid #4ADE80; color:#4ADE80; }
   .err { background:rgba(248,113,113,0.16); border:1px solid #F87171; color:#F87171; }
 </style>
@@ -898,79 +1305,164 @@ class LanOnboardingServer(
 <div class="wrap">
   <div class="topbar">
     <h1>${htmlEscape(s.heading)}</h1>
-    <select id="langSel" aria-label="${htmlEscape(s.langLabel)}" onchange="location.search='?lang='+encodeURIComponent(this.value)">
+    <select id="langSel" aria-label="${htmlEscape(s.langLabel)}" onchange="switchLanguage(this.value)">
 $langOptions
     </select>
   </div>
-  <p class="sub">${htmlEscape(s.subtitle)}</p>
-  <div class="card">
-    <label>${htmlEscape(s.pinLabel)}</label>
-    <input id="pin" dir="ltr" inputmode="numeric" maxlength="6" placeholder="${htmlEscape(s.pinPlaceholder)}" />
-    <label>${htmlEscape(s.sourceTypeLabel)}</label>
+  <p class="sub">${htmlEscape(s.subtitle)}${if (editorHandler != null && editorHtmlProvider != null) """ · <a href="/editor" style="color:#4ADE80;font-weight:700">Open Playlist &amp; EPG Editor →</a>""" else ""}</p>
+  <form id="sourceForm" class="card" onsubmit="event.preventDefault();saveSource()">
+    <label for="pin">${htmlEscape(s.pinLabel)}</label>
+    <input id="pin" dir="ltr" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="${htmlEscape(s.pinPlaceholder)}" />
+    <label for="preset">${htmlEscape(s.sourceTypeLabel)}</label>
     <select id="preset" onchange="toggleFields()">
       <option value="xtream">${htmlEscape(s.optXtream)}</option>
       <option value="stalker">${htmlEscape(s.optStalker)}</option>
       <option value="m3u">${htmlEscape(s.optM3u)}</option>
+      <option value="hdhomerun">${htmlEscape(s.optHdhr)}</option>
     </select>
-    <label>${htmlEscape(s.sourceNameLabel)}</label>
+    <label for="name">${htmlEscape(s.sourceNameLabel)}</label>
     <input id="name" placeholder="${htmlEscape(s.sourceNamePlaceholder)}" />
     <div id="xtreamFields">
-      <label>${htmlEscape(s.xtreamUrlLabel)}</label>
-      <input id="xBase" dir="ltr" placeholder="https://provider.example" />
-      <label>${htmlEscape(s.xtreamBackupLabel)}</label>
-      <input id="xBackup" dir="ltr" placeholder="${htmlEscape(s.xtreamBackupPlaceholder)}" />
+      <label for="xBase">${htmlEscape(s.xtreamUrlLabel)}</label>
+      <input id="xBase" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://provider.example" />
+      <label for="xBackup">${htmlEscape(s.xtreamBackupLabel)}</label>
+      <input id="xBackup" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${htmlEscape(s.xtreamBackupPlaceholder)}" />
       <div class="row">
-        <div><label>${htmlEscape(s.usernameLabel)}</label><input id="xUser" dir="ltr" /></div>
-        <div><label>${htmlEscape(s.passwordLabel)}</label><input id="xPass" dir="ltr" type="password" /></div>
+        <div><label for="xUser">${htmlEscape(s.usernameLabel)}</label><input id="xUser" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
+        <div>
+          <label for="xPass">${htmlEscape(s.passwordLabel)}</label>
+          <div class="pw-wrap">
+            <input id="xPass" dir="ltr" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" />
+            <button type="button" class="pw-toggle" aria-pressed="false" onclick="toggleSecret('xPass',this)">${htmlEscape(s.showPassLabel)}</button>
+          </div>
+        </div>
       </div>
-      <label>${htmlEscape(s.xtreamEpgLabel)}</label>
-      <input id="xEpg" dir="ltr" placeholder="${htmlEscape(s.xtreamEpgPlaceholder)}" />
+      <label for="xEpg">${htmlEscape(s.xtreamEpgLabel)}</label>
+      <input id="xEpg" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${htmlEscape(s.xtreamEpgPlaceholder)}" />
     </div>
     <div id="portalFields" style="display:none">
-      <label for="portalUrl">${htmlEscape(s.portalUrlLabel)}</label><input id="portalUrl" dir="ltr" placeholder="https://provider.example/stalker_portal/c/" />
-      <label for="portalMac">${htmlEscape(s.portalMacLabel)}</label><input id="portalMac" dir="ltr" maxlength="17" placeholder="00:1A:79:00:00:00" />
-      <label for="portalUser">${htmlEscape(s.portalUserLabel)}</label><input id="portalUser" dir="ltr" />
-      <label for="portalPass">${htmlEscape(s.portalPassLabel)}</label><input id="portalPass" dir="ltr" type="password" />
-      <label for="portalEpg">${htmlEscape(s.portalEpgLabel)}</label><input id="portalEpg" dir="ltr" placeholder="${htmlEscape(s.portalEpgPlaceholder)}" />
+      <label for="portalUrl">${htmlEscape(s.portalUrlLabel)}</label><input id="portalUrl" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://provider.example/stalker_portal/c/" />
+      <label for="portalMac">${htmlEscape(s.portalMacLabel)}</label><input id="portalMac" dir="ltr" maxlength="17" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="00:1A:79:00:00:00" />
+      <label for="portalUser">${htmlEscape(s.portalUserLabel)}</label><input id="portalUser" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" />
+      <label for="portalPass">${htmlEscape(s.portalPassLabel)}</label>
+      <div class="pw-wrap">
+        <input id="portalPass" dir="ltr" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" />
+        <button type="button" class="pw-toggle" aria-pressed="false" onclick="toggleSecret('portalPass',this)">${htmlEscape(s.showPassLabel)}</button>
+      </div>
+      <label for="portalEpg">${htmlEscape(s.portalEpgLabel)}</label><input id="portalEpg" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${htmlEscape(s.portalEpgPlaceholder)}" />
     </div>
     <div id="m3uFields" style="display:none">
-      <label>${htmlEscape(s.playlistUrlLabel)}</label>
-      <input id="playlistUrl" dir="ltr" placeholder="https://example.com/playlist.m3u" />
-      <label>${htmlEscape(s.epgUrlLabel)}</label>
-      <input id="epgUrl" dir="ltr" placeholder="https://example.com/epg.xml.gz" />
+      <label for="playlistUrl">${htmlEscape(s.playlistUrlLabel)}</label>
+      <input id="playlistUrl" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://example.com/playlist.m3u" />
+      <label for="epgUrl">${htmlEscape(s.epgUrlLabel)}</label>
+      <input id="epgUrl" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://example.com/epg.xml.gz" />
       <div class="row">
-        <div><label>${htmlEscape(s.authHeaderLabel)}</label><input id="hdrName" dir="ltr" placeholder="X-Api-Key" /></div>
-        <div><label>${htmlEscape(s.authHeaderValueLabel)}</label><input id="hdrVal" dir="ltr" type="password" placeholder="${htmlEscape(s.authHeaderValuePlaceholder)}" /></div>
+        <div><label for="hdrName">${htmlEscape(s.authHeaderLabel)}</label><input id="hdrName" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="X-Api-Key" /></div>
+        <div>
+          <label for="hdrVal">${htmlEscape(s.authHeaderValueLabel)}</label>
+          <div class="pw-wrap">
+            <input id="hdrVal" dir="ltr" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${htmlEscape(s.authHeaderValuePlaceholder)}" />
+            <button type="button" class="pw-toggle" aria-pressed="false" onclick="toggleSecret('hdrVal',this)">${htmlEscape(s.showPassLabel)}</button>
+          </div>
+        </div>
       </div>
+    </div>
+    <div id="hdhrFields" style="display:none">
+      <label for="hdhrHost">${htmlEscape(s.hdhrHostLabel)}</label>
+      <input id="hdhrHost" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="192.168.1.42" />
+      <label for="hdhrEpg">${htmlEscape(s.epgUrlLabel)}</label>
+      <input id="hdhrEpg" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://example.com/epg.xml.gz" />
     </div>
     <div class="row">
       <div>
-        <label>${htmlEscape(s.mappingModeLabel)}</label>
-        <select id="mode">
+        <label for="mode">${htmlEscape(s.mappingModeLabel)}</label>
+        <select id="mode" onchange="toggleModeFields()">
           <option value="RAW_PROVIDER_SMART_FILTER">${htmlEscape(s.modeSmart)}</option>
           <option value="CURATED_PASSTHROUGH">${htmlEscape(s.modePassthrough)}</option>
         </select>
       </div>
       <div>
-        <label>${htmlEscape(s.maxConnLabel)}</label>
+        <label for="maxConn">${htmlEscape(s.maxConnLabel)}</label>
         <input id="maxConn" dir="ltr" type="number" min="1" max="5" value="1" />
       </div>
     </div>
-    <label id="unmatchedWrap"><input id="unmatched" type="checkbox" style="width:auto;margin-inline-end:6px" />${htmlEscape(s.includeUnmatchedLabel)}</label>
-    <label id="replayWrap"><input id="replays" type="checkbox" checked style="width:auto;margin-inline-end:6px" />${htmlEscape(s.includeReplaysLabel)}</label>
-    <button onclick="saveSource()">${htmlEscape(s.saveBtnLabel)}</button>
-    <div id="msg"></div>
-  </div>
-  <div class="card">
-    <label>${htmlEscape(s.restoreLabel)}</label>
+    <label for="expiryDate">${htmlEscape(s.expiryDateLabel)}</label>
+    <input id="expiryDate" type="date" dir="ltr" min="2000-01-01" max="2100-12-31" />
+    <div class="chip-row">
+      <button type="button" class="chip" onclick="setExpiryPreset(30,0)">${htmlEscape(s.preset30d)}</button>
+      <button type="button" class="chip" onclick="setExpiryPreset(90,0)">${htmlEscape(s.preset90d)}</button>
+      <button type="button" class="chip" onclick="setExpiryPreset(0,6)">${htmlEscape(s.preset6m)}</button>
+      <button type="button" class="chip" onclick="setExpiryPreset(0,12)">${htmlEscape(s.preset1y)}</button>
+      <button type="button" class="chip clear" onclick="clearExpiry()">${htmlEscape(s.clearLabel)}</button>
+    </div>
+    <label id="unmatchedWrap" for="unmatched"><input id="unmatched" type="checkbox" style="width:auto;margin-inline-end:6px" />${htmlEscape(s.includeUnmatchedLabel)}</label>
+    <label id="replayWrap" for="replays"><input id="replays" type="checkbox" checked style="width:auto;margin-inline-end:6px" />${htmlEscape(s.includeReplaysLabel)}</label>
+    <button id="saveBtn" type="submit">${htmlEscape(s.saveBtnLabel)}</button>
+    <div id="msg" class="status-msg" role="status" aria-live="polite"></div>
+  </form>${if (onConfigureJellyfin != null) """
+  <form id="jellyfinForm" class="card" onsubmit="event.preventDefault();saveJellyfin()">
+    <label for="jfUrl">${htmlEscape(jellyfinStringsFor(lang).urlLabel)}</label>
+    <input id="jfUrl" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="http://192.168.1.50:8096" />
+    <div class="row">
+      <div><label for="jfUser">${htmlEscape(s.usernameLabel)}</label><input id="jfUser" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
+      <div>
+        <label for="jfPass">${htmlEscape(s.passwordLabel)}</label>
+        <div class="pw-wrap">
+          <input id="jfPass" dir="ltr" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" />
+          <button type="button" class="pw-toggle" aria-pressed="false" onclick="toggleSecret('jfPass',this)">${htmlEscape(s.showPassLabel)}</button>
+        </div>
+      </div>
+    </div>
+    <button id="jfSaveBtn" class="sec" type="submit">${htmlEscape(jellyfinStringsFor(lang).saveBtnLabel)}</button>
+    <div id="jfMsg" class="status-msg" role="status" aria-live="polite"></div>
+  </form>""" else ""}${if (onConfigureSmb != null) """
+  <form id="smbForm" class="card" onsubmit="event.preventDefault();saveSmb()">
+    <label for="smbHost">SMB NAS DVR Host / IP</label>
+    <input id="smbHost" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="192.168.1.50" />
+    <div class="row">
+      <div><label for="smbShare">SMB Share</label><input id="smbShare" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="recordings" /></div>
+      <div><label for="smbSubdir">Subfolder</label><input id="smbSubdir" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" value="Dialbird" /></div>
+    </div>
+    <div class="row">
+      <div><label for="smbUser">${htmlEscape(s.usernameLabel)}</label><input id="smbUser" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
+      <div>
+        <label for="smbPass">${htmlEscape(s.passwordLabel)}</label>
+        <div class="pw-wrap">
+          <input id="smbPass" dir="ltr" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" />
+          <button type="button" class="pw-toggle" aria-pressed="false" onclick="toggleSecret('smbPass',this)">${htmlEscape(s.showPassLabel)}</button>
+        </div>
+      </div>
+    </div>
+    <div class="row">
+      <div><label for="smbDomain">Workgroup / Domain</label><input id="smbDomain" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
+      <div style="display:flex;align-items:flex-end"><label for="smbFall" style="margin:0"><input id="smbFall" type="checkbox" style="width:auto;margin-inline-end:6px" />Allow SMB2 unencrypted fallback</label></div>
+    </div>
+    <button id="smbSaveBtn" class="sec" type="submit">Save SMB NAS Config</button>
+    <div id="smbMsg" class="status-msg" role="status" aria-live="polite"></div>
+  </form>""" else ""}
+  <form id="restoreForm" class="card" onsubmit="event.preventDefault();restoreBackup()">
+    <label for="bakFile">${htmlEscape(s.restoreLabel)}</label>
     <input id="bakFile" type="file" accept=".json,application/json" />
-    <button class="sec" onclick="restoreBackup()">${htmlEscape(s.restoreBtnLabel)}</button>
-  </div>
+    <label for="bakPass">${htmlEscape(s.backupPassphraseLabel)}</label>
+    <div class="pw-wrap">
+      <input id="bakPass" dir="ltr" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="${htmlEscape(s.passwordLabel)}" />
+      <button type="button" class="pw-toggle" aria-pressed="false" onclick="toggleSecret('bakPass',this)">${htmlEscape(s.showPassLabel)}</button>
+    </div>
+    <button id="restoreBtn" class="sec" type="submit">${htmlEscape(s.restoreBtnLabel)}</button>
+    <div id="restoreMsg" class="status-msg" role="status" aria-live="polite"></div>
+  </form>
 </div>
 <script>
 var LANG = ${jsonEscape(lang)};
+var DRAFT_KEY = 'dialbird_setup_draft_v1';
 var T = {
   done: ${jsonEscape(s.jsDone)},
+  saving: ${jsonEscape(s.jsSaving)},
+  restoring: ${jsonEscape(s.jsRestoring)},
+  saveBtn: ${jsonEscape(s.saveBtnLabel)},
+  restoreBtn: ${jsonEscape(s.restoreBtnLabel)},
+  showPass: ${jsonEscape(s.showPassLabel)},
+  hidePass: ${jsonEscape(s.hidePassLabel)},
   reqFail: ${jsonEscape(s.jsRequestFailed)},
   selectFile: ${jsonEscape(s.jsSelectBackupFirst)},
   tooLarge: ${jsonEscape(s.jsBackupTooLarge)},
@@ -979,21 +1471,134 @@ var T = {
   restored: ${jsonEscape(s.jsRestored)},
   restoreFail: ${jsonEscape(s.jsRestoreFailed)}
 };
+var DRAFT_IDS = ['pin','preset','name','xBase','xBackup','xUser','xPass','xEpg','portalUrl','portalMac','portalUser','portalPass','portalEpg','playlistUrl','epgUrl','hdrName','hdrVal','hdhrHost','hdhrEpg','mode','maxConn','expiryDate'];
+function switchLanguage(nextLang) {
+  try {
+    var snap = { checks: { unmatched: document.getElementById('unmatched').checked, replays: document.getElementById('replays').checked } };
+    for (var i = 0; i < DRAFT_IDS.length; i++) {
+      var el = document.getElementById(DRAFT_IDS[i]);
+      if (el) snap[DRAFT_IDS[i]] = el.value;
+    }
+    sessionStorage.setItem(DRAFT_KEY, JSON.stringify(snap));
+  } catch (e) {}
+  location.search = '?lang=' + encodeURIComponent(nextLang);
+}
+function restoreDraftOnce() {
+  try {
+    var raw = sessionStorage.getItem(DRAFT_KEY);
+    if (!raw) return;
+    sessionStorage.removeItem(DRAFT_KEY);
+    var snap = JSON.parse(raw);
+    for (var i = 0; i < DRAFT_IDS.length; i++) {
+      var id = DRAFT_IDS[i];
+      var el = document.getElementById(id);
+      if (el && typeof snap[id] === 'string') el.value = snap[id];
+    }
+    if (snap.checks) {
+      if (typeof snap.checks.unmatched === 'boolean') document.getElementById('unmatched').checked = snap.checks.unmatched;
+      if (typeof snap.checks.replays === 'boolean') document.getElementById('replays').checked = snap.checks.replays;
+    }
+  } catch (e) {}
+}
+function toggleSecret(id, btn) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  var showing = el.type === 'text';
+  el.type = showing ? 'password' : 'text';
+  btn.textContent = showing ? T.showPass : T.hidePass;
+  btn.setAttribute('aria-pressed', showing ? 'false' : 'true');
+}
+function setExpiryPreset(days, months) {
+  var d = new Date();
+  d.setHours(12, 0, 0, 0);
+  if (months) d.setMonth(d.getMonth() + months);
+  if (days) d.setDate(d.getDate() + days);
+  var y = Math.min(2100, Math.max(2000, d.getFullYear()));
+  var m = String(d.getMonth() + 1).padStart(2, '0');
+  var day = String(d.getDate()).padStart(2, '0');
+  document.getElementById('expiryDate').value = y + '-' + m + '-' + day;
+}
+function clearExpiry() {
+  document.getElementById('expiryDate').value = '';
+}
+function toggleModeFields() {
+  var m = document.getElementById('mode').value;
+  document.getElementById('unmatchedWrap').style.display = (m === 'CURATED_PASSTHROUGH') ? 'none' : 'block';
+}
 function toggleFields() {
   var p = document.getElementById('preset').value;
   document.getElementById('xtreamFields').style.display = (p==='xtream')?'block':'none';
   document.getElementById('portalFields').style.display = (p==='stalker')?'block':'none';
   document.getElementById('m3uFields').style.display = (p==='m3u')?'block':'none';
-  document.getElementById('replayWrap').style.display = 'block';
-  document.getElementById('mode').value = 'RAW_PROVIDER_SMART_FILTER';
+  document.getElementById('hdhrFields').style.display = (p==='hdhomerun')?'block':'none';
+  document.getElementById('replayWrap').style.display = (p==='hdhomerun')?'none':'block';
+  toggleModeFields();
 }
-function showMsg(ok, text) {
-  var el = document.getElementById('msg');
-  el.style.display='block';
-  el.className = ok?'ok':'err';
+function showBanner(id, ok, text) {
+  var el = document.getElementById(id);
+  el.style.display = 'block';
+  el.className = 'status-msg ' + (ok ? 'ok' : 'err');
   el.textContent = text;
+  if (el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function showMsg(ok, text) { showBanner('msg', ok, text); }
+function showJfMsg(ok, text) { showBanner('jfMsg', ok, text); }
+function showSmbMsg(ok, text) { showBanner('smbMsg', ok, text); }
+function showRestoreMsg(ok, text) { showBanner('restoreMsg', ok, text); }
+async function saveSmb() {
+  var btn = document.getElementById('smbSaveBtn');
+  if (!btn || btn.disabled) return;
+  var pin = document.getElementById('pin').value.trim();
+  var payload = {
+    enabled: true,
+    host: document.getElementById('smbHost').value.trim(),
+    share: document.getElementById('smbShare').value.trim(),
+    subdir: document.getElementById('smbSubdir').value.trim() || 'Dialbird',
+    username: document.getElementById('smbUser').value.trim(),
+    password: document.getElementById('smbPass').value,
+    domain: document.getElementById('smbDomain').value.trim(),
+    allowUnencryptedSmb2Fallback: document.getElementById('smbFall').checked
+  };
+  var orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = T.saving;
+  try {
+    var r = await fetch('/api/smb?lang=' + encodeURIComponent(LANG), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Setup-Pin': pin, 'X-Setup-Lang': LANG },
+      body: JSON.stringify(payload)
+    });
+    var d = await r.json();
+    showSmbMsg(!!d.ok, d.message || d.error || T.done);
+  } catch (e) { showSmbMsg(false, T.reqFail + e); }
+  finally { btn.disabled = false; btn.textContent = orig; }
+}
+async function saveJellyfin() {
+  var btn = document.getElementById('jfSaveBtn');
+  if (!btn || btn.disabled) return;
+  var pin = document.getElementById('pin').value.trim();
+  var payload = {
+    serverUrl: document.getElementById('jfUrl').value.trim(),
+    username: document.getElementById('jfUser').value.trim(),
+    password: document.getElementById('jfPass').value
+  };
+  var origLabel = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = T.saving;
+  try {
+    var r = await fetch('/api/jellyfin?lang=' + encodeURIComponent(LANG), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Setup-Pin': pin, 'X-Setup-Lang': LANG },
+      body: JSON.stringify(payload)
+    });
+    var d = await r.json();
+    showJfMsg(!!d.ok, d.message || d.error || T.done);
+  } catch (e) { showJfMsg(false, T.reqFail + e); }
+  finally { btn.disabled = false; btn.textContent = origLabel; }
 }
 async function saveSource() {
+  var btn = document.getElementById('saveBtn');
+  if (btn.disabled) return;
   var p=document.getElementById('preset').value;
   var pin=document.getElementById('pin').value.trim();
   var payload={
@@ -1004,7 +1609,8 @@ async function saveSource() {
     portalMac:p==='stalker'?document.getElementById('portalMac').value.trim():'',
     portalUser:p==='stalker'?document.getElementById('portalUser').value.trim():'',
     portalPassword:p==='stalker'?document.getElementById('portalPass').value:'',
-    epgUrl:document.getElementById(p==='stalker'?'portalEpg':p==='xtream'?'xEpg':'epgUrl').value.trim(),
+    hdhomerunHost:p==='hdhomerun'?document.getElementById('hdhrHost').value.trim():'',
+    epgUrl:document.getElementById(p==='stalker'?'portalEpg':p==='xtream'?'xEpg':p==='hdhomerun'?'hdhrEpg':'epgUrl').value.trim(),
     exportHeaderName:p==='m3u'?document.getElementById('hdrName').value.trim():'',
     exportHeaderValue:p==='m3u'?document.getElementById('hdrVal').value.trim():'',
     xtreamBaseUrl:p==='xtream'?document.getElementById('xBase').value.trim():'',
@@ -1014,38 +1620,77 @@ async function saveSource() {
     classificationMode:document.getElementById('mode').value,
     maxConnections:parseInt(document.getElementById('maxConn').value,10)||1,
     includeUnmatchedGroups:document.getElementById('unmatched').checked,
-    includeSportsReplayVod:document.getElementById('replays').checked
+    includeSportsReplayVod:p!=='hdhomerun' && document.getElementById('replays').checked,
+    manualExpiryDate:document.getElementById('expiryDate').value.trim()
   };
+  btn.disabled = true;
+  btn.textContent = T.saving;
   try{
     var r=await fetch('/api/source?lang='+encodeURIComponent(LANG),{method:'POST',headers:{'Content-Type':'application/json','X-Setup-Pin':pin,'X-Setup-Lang':LANG},body:JSON.stringify(payload)});
     var d=await r.json();
     showMsg(!!d.ok, d.message||d.error||T.done);
   }catch(e){showMsg(false,T.reqFail+e);}
+  finally{btn.disabled = false; btn.textContent = T.saveBtn;}
 }
 async function restoreBackup(){
+  var btn = document.getElementById('restoreBtn');
+  if (btn.disabled) return;
   var f=document.getElementById('bakFile').files[0];
-  if(!f){showMsg(false,T.selectFile);return;}
+  if(!f){showRestoreMsg(false,T.selectFile);return;}
   var pin=document.getElementById('pin').value.trim();
-  if (f.size > 2097152) { showMsg(false, T.tooLarge); return; }
+  if (f.size > 2097152) { showRestoreMsg(false, T.tooLarge); return; }
+  btn.disabled = true;
+  btn.textContent = T.restoring;
   try{
     var text = await f.text();
     var backup = JSON.parse(text);
-    if (!Array.isArray(backup.sources) || !Array.isArray(backup.favoriteChannelIds) || !backup.settings) {
-      showMsg(false, T.invalidShape);
+    var isEncrypted = !!(backup && backup.format === 'dialbird-encrypted-backup' && typeof backup.envelopeVersion === 'number' && typeof backup.ciphertextB64 === 'string');
+    if (!isEncrypted && (!Array.isArray(backup.sources) || !Array.isArray(backup.favoriteChannelIds) || !backup.settings)) {
+      showRestoreMsg(false, T.invalidShape);
       return;
     }
-    var summary = T.confirmRestore
-      .replace('{sources}', String(backup.sources.length))
-      .replace('{favorites}', String(backup.favoriteChannelIds.length));
+    var summary = isEncrypted
+      ? T.confirmRestore.replace('{sources}', '?').replace('{favorites}', '?')
+      : T.confirmRestore
+          .replace('{sources}', String(backup.sources.length))
+          .replace('{favorites}', String(backup.favoriteChannelIds.length));
     if (!window.confirm(summary)) return;
-    var r=await fetch('/api/restore?lang='+encodeURIComponent(LANG),{method:'POST',headers:{'Content-Type':'application/json','X-Setup-Pin':pin,'X-Setup-Lang':LANG},body:text});
+    function utf8ToBase64(str){
+      var bytes = new TextEncoder().encode(str);
+      var bin = '';
+      for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+    var bakPass = document.getElementById('bakPass').value.trim();
+    var hdrs = {'Content-Type':'application/json','X-Setup-Pin':pin,'X-Setup-Lang':LANG};
+    if (bakPass) hdrs['X-Backup-Passphrase-B64'] = utf8ToBase64(bakPass);
+    var r=await fetch('/api/restore?lang='+encodeURIComponent(LANG),{method:'POST',headers:hdrs,body:text});
     var d=await r.json();
-    showMsg(!!d.ok, d.message||d.error||T.restored);
-  }catch(e){showMsg(false,T.restoreFail+e);}
+    showRestoreMsg(!!d.ok, d.message||d.error||T.restored);
+  }catch(e){showRestoreMsg(false,T.restoreFail+e);}
+  finally{btn.disabled = false; btn.textContent = T.restoreBtn;}
 }
+restoreDraftOnce();
+toggleFields();
 </script>
 </body>
 </html>"""
+    }
+
+    private data class JellyfinPairingStrings(
+        val urlLabel: String,
+        val saveBtnLabel: String,
+        val userRequiredError: String,
+    )
+
+    private fun jellyfinStringsFor(lang: String): JellyfinPairingStrings = when (lang) {
+        "es" -> JellyfinPairingStrings("Servidor Jellyfin (URL opcional)", "Conectar Jellyfin", "Se requiere usuario de Jellyfin")
+        "zh-CN" -> JellyfinPairingStrings("Jellyfin 媒体服务器（可选 URL）", "连接 Jellyfin", "需要 Jellyfin 用户名")
+        "hi" -> JellyfinPairingStrings("Jellyfin मीडिया सर्वर (वैकल्पिक URL)", "Jellyfin कनेक्ट करें", "Jellyfin उपयोगकर्ता नाम आवश्यक है")
+        "ar" -> JellyfinPairingStrings("خادم Jellyfin (رابط اختياري)", "الاتصال بـ Jellyfin", "اسم مستخدم Jellyfin مطلوب")
+        "pt-BR" -> JellyfinPairingStrings("Servidor Jellyfin (URL opcional)", "Conectar Jellyfin", "O nome de usuário do Jellyfin é obrigatório")
+        "fr" -> JellyfinPairingStrings("Serveur Jellyfin (URL optionnelle)", "Connecter Jellyfin", "Le nom d'utilisateur Jellyfin est requis")
+        else -> JellyfinPairingStrings("Jellyfin Media Server (optional URL)", "Connect Jellyfin", "Jellyfin username is required")
     }
 
     private data class PairingStrings(
@@ -1059,6 +1704,8 @@ async function restoreBackup(){
         val optXtream: String,
         val optStalker: String,
         val optM3u: String,
+        val optHdhr: String,
+        val hdhrHostLabel: String,
         val sourceNameLabel: String,
         val sourceNamePlaceholder: String,
         val xtreamUrlLabel: String,
@@ -1066,6 +1713,9 @@ async function restoreBackup(){
         val xtreamBackupPlaceholder: String,
         val usernameLabel: String,
         val passwordLabel: String,
+        val showPassLabel: String,
+        val hidePassLabel: String,
+        val backupPassphraseLabel: String,
         val xtreamEpgLabel: String,
         val xtreamEpgPlaceholder: String,
         val portalUrlLabel: String,
@@ -1083,12 +1733,20 @@ async function restoreBackup(){
         val modeSmart: String,
         val modePassthrough: String,
         val maxConnLabel: String,
+        val expiryDateLabel: String,
+        val preset30d: String,
+        val preset90d: String,
+        val preset6m: String,
+        val preset1y: String,
+        val clearLabel: String,
         val includeUnmatchedLabel: String,
         val includeReplaysLabel: String,
         val saveBtnLabel: String,
         val restoreLabel: String,
         val restoreBtnLabel: String,
         val jsDone: String,
+        val jsSaving: String,
+        val jsRestoring: String,
         val jsRequestFailed: String,
         val jsSelectBackupFirst: String,
         val jsBackupTooLarge: String,
@@ -1107,6 +1765,7 @@ async function restoreBackup(){
         val errUnsafeEpgUrl: String,
         val errHttpsRequired: String,
         val errInvalidHeaderName: String,
+        val errInvalidExpiryDate: String,
         val errSaveFailed: String,
         val errRestoreFailedPrefix: String,
         val errInvalidBackup: String,
@@ -1115,12 +1774,23 @@ async function restoreBackup(){
         val errPinLockedSession: String,
         val errPinLockedAttempts: String,
         val errPinInvalid: String,
+        val errRouteDisabledClone: String,
+        val errPayloadTooLarge: String,
+        val errBackupPassRequired: String,
+        val errBackupPassInvalid: String,
+        val errCloneNotActive: String,
+        val errCloneExportFailed: String,
+        val errNameTooLong: String,
+        val errUrlTooLong: String,
+        val errFieldTooLong: String,
+        val errNotFound: String,
     )
 
     companion object {
         const val DEFAULT_PORT = 8787
+        private const val HANDSHAKE_TIMEOUT_MS = 6_000
         private const val REQUEST_READ_DEADLINE_MS = 15_000L
-        private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+        private const val MAX_BODY_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES
         private const val MAX_HEADER_BYTES = 32 * 1024
         private const val MAX_URL_LENGTH = 2048
         private const val MAX_NAME_LENGTH = 120
@@ -1192,8 +1862,9 @@ async function restoreBackup(){
             return normalizeLanguageTag(fallbackTag) ?: "en"
         }
 
-        private val STRINGS_BY_LANG: Map<String, PairingStrings> = mapOf(
-            "en" to PairingStrings(
+        private val STRINGS_BY_LANG: Map<String, PairingStrings> by lazy {
+            mapOf(
+                "en" to PairingStrings(
                 pageTitle = "Dialbird — Quick Setup",
                 heading = "Dialbird — Phone Setup",
                 subtitle = "Add your M3U playlist, Xtream Codes account or Stalker portal from your phone.",
@@ -1204,6 +1875,8 @@ async function restoreBackup(){
                 optXtream = "Xtream Codes Provider",
                 optStalker = "Stalker Portal",
                 optM3u = "M3U / M3U8 Playlist + XMLTV",
+                optHdhr = "HDHomeRun OTA Network Tuner (LAN)",
+                hdhrHostLabel = "HDHomeRun LAN IP or Hostname",
                 sourceNameLabel = "Source Name",
                 sourceNamePlaceholder = "e.g. Primary IPTV or Local OTA",
                 xtreamUrlLabel = "Xtream Server URL",
@@ -1211,6 +1884,9 @@ async function restoreBackup(){
                 xtreamBackupPlaceholder = "Optional failover host",
                 usernameLabel = "Username",
                 passwordLabel = "Password",
+                showPassLabel = "Show",
+                hidePassLabel = "Hide",
+                backupPassphraseLabel = "Backup passphrase (if encrypted)",
                 xtreamEpgLabel = "Custom XMLTV URL (optional, defaults to xmltv.php)",
                 xtreamEpgPlaceholder = "Leave blank for provider xmltv.php",
                 portalUrlLabel = "Portal URL",
@@ -1228,12 +1904,20 @@ async function restoreBackup(){
                 modeSmart = "Smart Auto-Categorize",
                 modePassthrough = "Keep Playlist Groups",
                 maxConnLabel = "Max Connections (1–5)",
+                expiryDateLabel = "Expiration Date (optional, YYYY-MM-DD)",
+                preset30d = "+30d",
+                preset90d = "+90d",
+                preset6m = "+6m",
+                preset1y = "+1y",
+                clearLabel = "Clear",
                 includeUnmatchedLabel = "Include other channel groups (Smart Auto-Categorize)",
                 includeReplaysLabel = "Include Sports Game Replays VOD (excludes Movies/Series)",
                 saveBtnLabel = "Save Source & Sync TV",
                 restoreLabel = "Restore Backup JSON",
                 restoreBtnLabel = "Upload & Restore Backup",
                 jsDone = "Done",
+                jsSaving = "Saving…",
+                jsRestoring = "Restoring…",
                 jsRequestFailed = "Request failed: ",
                 jsSelectBackupFirst = "Select a JSON backup file first.",
                 jsBackupTooLarge = "Backup exceeds the 2 MB limit.",
@@ -1252,6 +1936,7 @@ async function restoreBackup(){
                 errUnsafeEpgUrl = "EPG URL must be a safe http:// or https:// address",
                 errHttpsRequired = "Use HTTPS for authenticated provider URLs",
                 errInvalidHeaderName = "Invalid custom HTTP header name",
+                errInvalidExpiryDate = "Expiration date must be a valid YYYY-MM-DD date (2000–2100)",
                 errSaveFailed = "Unable to save the source. Unlock the Android device and try again.",
                 errRestoreFailedPrefix = "Restore failed: ",
                 errInvalidBackup = "Invalid backup",
@@ -1260,6 +1945,16 @@ async function restoreBackup(){
                 errPinLockedSession = "PIN locked — too many failed attempts; restart QR setup on TV",
                 errPinLockedAttempts = "Too many wrong PIN attempts; locked for 60s",
                 errPinInvalid = "Invalid PIN",
+                errRouteDisabledClone = "Route disabled during TV clone sharing",
+                errPayloadTooLarge = "Payload exceeds 2 MiB limit",
+                errBackupPassRequired = "Encrypted backup requires a passphrase. Enter the backup passphrase and retry.",
+                errBackupPassInvalid = "Incorrect backup passphrase or corrupted encrypted backup.",
+                errCloneNotActive = "TV clone sharing is not active on this device",
+                errCloneExportFailed = "Could not export TV configuration",
+                errNameTooLong = "Source name exceeds 120 characters",
+                errUrlTooLong = "URL exceeds 2048 character limit",
+                errFieldTooLong = "Header or credential field exceeds 512 character limit",
+                errNotFound = "Not found",
             ),
             "es" to PairingStrings(
                 pageTitle = "Dialbird — Configuración rápida",
@@ -1272,6 +1967,8 @@ async function restoreBackup(){
                 optXtream = "Proveedor Xtream Codes",
                 optStalker = "Portal Stalker",
                 optM3u = "Lista M3U / M3U8 + XMLTV",
+                optHdhr = "Sintonizador de red HDHomeRun OTA (LAN)",
+                hdhrHostLabel = "IP LAN o nombre de host de HDHomeRun",
                 sourceNameLabel = "Nombre de la fuente",
                 sourceNamePlaceholder = "p. ej. IPTV principal o antena local",
                 xtreamUrlLabel = "URL del servidor Xtream",
@@ -1279,6 +1976,9 @@ async function restoreBackup(){
                 xtreamBackupPlaceholder = "Servidor alternativo opcional",
                 usernameLabel = "Usuario",
                 passwordLabel = "Contraseña",
+                showPassLabel = "Mostrar",
+                hidePassLabel = "Ocultar",
+                backupPassphraseLabel = "Frase secreta de copia (si está cifrada)",
                 xtreamEpgLabel = "URL XMLTV personalizada (opcional, por defecto xmltv.php)",
                 xtreamEpgPlaceholder = "Déjalo vacío para usar xmltv.php del proveedor",
                 portalUrlLabel = "URL del portal",
@@ -1296,12 +1996,20 @@ async function restoreBackup(){
                 modeSmart = "Categorización inteligente",
                 modePassthrough = "Conservar grupos de la lista",
                 maxConnLabel = "Conexiones máx. (1–5)",
+                expiryDateLabel = "Fecha de vencimiento (opcional, AAAA-MM-DD)",
+                preset30d = "+30d",
+                preset90d = "+90d",
+                preset6m = "+6m",
+                preset1y = "+1a",
+                clearLabel = "Limpiar",
                 includeUnmatchedLabel = "Incluir otros grupos de canales (Categorización inteligente)",
                 includeReplaysLabel = "Incluir repeticiones deportivas VOD (sin películas/series)",
                 saveBtnLabel = "Guardar fuente y sincronizar TV",
                 restoreLabel = "Restaurar copia de seguridad JSON",
                 restoreBtnLabel = "Subir y restaurar copia",
                 jsDone = "Listo",
+                jsSaving = "Guardando…",
+                jsRestoring = "Restaurando…",
                 jsRequestFailed = "Error en la solicitud: ",
                 jsSelectBackupFirst = "Selecciona primero un archivo de copia JSON.",
                 jsBackupTooLarge = "La copia supera el límite de 2 MB.",
@@ -1320,6 +2028,7 @@ async function restoreBackup(){
                 errUnsafeEpgUrl = "La URL EPG debe ser http:// o https:// segura",
                 errHttpsRequired = "Usa HTTPS para URLs de proveedores autenticados",
                 errInvalidHeaderName = "Nombre de encabezado HTTP personalizado no válido",
+                errInvalidExpiryDate = "La fecha de vencimiento debe ser una fecha válida AAAA-MM-DD (2000–2100)",
                 errSaveFailed = "No se pudo guardar la fuente. Desbloquea el dispositivo Android e inténtalo de nuevo.",
                 errRestoreFailedPrefix = "Error al restaurar: ",
                 errInvalidBackup = "Copia de seguridad no válida",
@@ -1328,6 +2037,16 @@ async function restoreBackup(){
                 errPinLockedSession = "PIN bloqueado: demasiados intentos fallidos; reinicia el QR en la TV",
                 errPinLockedAttempts = "Demasiados intentos de PIN incorrectos; bloqueado 60 s",
                 errPinInvalid = "PIN incorrecto",
+                errRouteDisabledClone = "Ruta deshabilitada durante la clonación de TV",
+                errPayloadTooLarge = "El archivo supera el límite de 2 MiB",
+                errBackupPassRequired = "La copia cifrada requiere una frase secreta. Ingrésala e inténtalo de nuevo.",
+                errBackupPassInvalid = "Frase secreta incorrecta o copia cifrada dañada.",
+                errCloneNotActive = "La clonación de TV no está activa en este dispositivo",
+                errCloneExportFailed = "No se pudo exportar la configuración del TV",
+                errNameTooLong = "El nombre de la fuente supera los 120 caracteres",
+                errUrlTooLong = "La URL supera el límite de 2048 caracteres",
+                errFieldTooLong = "El campo de encabezado o credencial supera los 512 caracteres",
+                errNotFound = "No encontrado",
             ),
             "zh-CN" to PairingStrings(
                 pageTitle = "Dialbird — 快速设置",
@@ -1340,6 +2059,8 @@ async function restoreBackup(){
                 optXtream = "Xtream Codes 提供商",
                 optStalker = "Stalker 门户",
                 optM3u = "M3U / M3U8 播放列表 + XMLTV",
+                optHdhr = "HDHomeRun OTA 局域网调谐器",
+                hdhrHostLabel = "HDHomeRun 局域网 IP 或主机名",
                 sourceNameLabel = "源名称",
                 sourceNamePlaceholder = "例如：主 IPTV 或本地频道",
                 xtreamUrlLabel = "Xtream 服务器网址",
@@ -1347,6 +2068,9 @@ async function restoreBackup(){
                 xtreamBackupPlaceholder = "可选故障切换地址",
                 usernameLabel = "用户名",
                 passwordLabel = "密码",
+                showPassLabel = "显示",
+                hidePassLabel = "隐藏",
+                backupPassphraseLabel = "备份密码（若已加密）",
                 xtreamEpgLabel = "自定义 XMLTV 网址（可选，默认 xmltv.php）",
                 xtreamEpgPlaceholder = "留空以使用提供商 xmltv.php",
                 portalUrlLabel = "门户网址",
@@ -1364,12 +2088,20 @@ async function restoreBackup(){
                 modeSmart = "智能自动分类",
                 modePassthrough = "保留播放列表分组",
                 maxConnLabel = "最大连接数（1–5）",
+                expiryDateLabel = "到期日期（可选，YYYY-MM-DD）",
+                preset30d = "+30天",
+                preset90d = "+90天",
+                preset6m = "+6个月",
+                preset1y = "+1年",
+                clearLabel = "清除",
                 includeUnmatchedLabel = "包含其他频道分组（智能自动分类）",
                 includeReplaysLabel = "包含体育比赛点播回放（排除电影/剧集）",
                 saveBtnLabel = "保存源并同步电视",
                 restoreLabel = "恢复 JSON 备份",
                 restoreBtnLabel = "上传并恢复备份",
                 jsDone = "完成",
+                jsSaving = "保存中…",
+                jsRestoring = "恢复中…",
                 jsRequestFailed = "请求失败：",
                 jsSelectBackupFirst = "请先选择 JSON 备份文件。",
                 jsBackupTooLarge = "备份文件超过 2 MB 限制。",
@@ -1388,6 +2120,7 @@ async function restoreBackup(){
                 errUnsafeEpgUrl = "EPG 网址必须是安全的 http:// 或 https:// 地址",
                 errHttpsRequired = "带认证的提供商网址必须使用 HTTPS",
                 errInvalidHeaderName = "自定义 HTTP 请求头名称无效",
+                errInvalidExpiryDate = "到期日期必须为有效的 YYYY-MM-DD 日期（2000–2100）",
                 errSaveFailed = "无法保存源。请解锁 Android 设备后重试。",
                 errRestoreFailedPrefix = "恢复失败：",
                 errInvalidBackup = "备份文件无效",
@@ -1396,6 +2129,16 @@ async function restoreBackup(){
                 errPinLockedSession = "PIN 已锁定：失败次数过多，请在电视上重新启动扫码设置",
                 errPinLockedAttempts = "错误 PIN 次数过多，已锁定 60 秒",
                 errPinInvalid = "PIN 码无效",
+                errRouteDisabledClone = "电视克隆共享期间已禁用此路径",
+                errPayloadTooLarge = "提交内容超过 2 MiB 限制",
+                errBackupPassRequired = "加密备份需要输入密码。请输入备份密码后重试。",
+                errBackupPassInvalid = "备份密码错误或加密备份已损坏。",
+                errCloneNotActive = "此设备未启用电视克隆共享",
+                errCloneExportFailed = "无法导出电视配置",
+                errNameTooLong = "源名称不能超过 120 个字符",
+                errUrlTooLong = "网址不能超过 2048 个字符",
+                errFieldTooLong = "请求头或凭据字段不能超过 512 个字符",
+                errNotFound = "未找到",
             ),
             "hi" to PairingStrings(
                 pageTitle = "Dialbird — त्वरित सेटअप",
@@ -1408,6 +2151,8 @@ async function restoreBackup(){
                 optXtream = "Xtream Codes प्रदाता",
                 optStalker = "Stalker पोर्टल",
                 optM3u = "M3U / M3U8 प्लेलिस्ट + XMLTV",
+                optHdhr = "HDHomeRun OTA नेटवर्क ट्यूनर (LAN)",
+                hdhrHostLabel = "HDHomeRun LAN IP या होस्टनाम",
                 sourceNameLabel = "स्रोत का नाम",
                 sourceNamePlaceholder = "जैसे: प्राइमरी IPTV या लोकल OTA",
                 xtreamUrlLabel = "Xtream सर्वर URL",
@@ -1415,6 +2160,9 @@ async function restoreBackup(){
                 xtreamBackupPlaceholder = "वैकल्पिक फ़ेलओवर होस्ट",
                 usernameLabel = "उपयोगकर्ता नाम",
                 passwordLabel = "पासवर्ड",
+                showPassLabel = "दिखाएँ",
+                hidePassLabel = "छिपाएँ",
+                backupPassphraseLabel = "बैकअप पासफ़्रेज़ (यदि एन्क्रिप्टेड है)",
                 xtreamEpgLabel = "कस्टम XMLTV URL (वैकल्पिक, डिफ़ॉल्ट xmltv.php)",
                 xtreamEpgPlaceholder = "प्रदाता xmltv.php के लिए खाली छोड़ें",
                 portalUrlLabel = "पोर्टल URL",
@@ -1432,12 +2180,20 @@ async function restoreBackup(){
                 modeSmart = "स्मार्ट ऑटो-श्रेणीकरण",
                 modePassthrough = "प्लेलिस्ट समूह रखें",
                 maxConnLabel = "अधिकतम कनेक्शन (1–5)",
+                expiryDateLabel = "समाप्ति तिथि (वैकल्पिक, YYYY-MM-DD)",
+                preset30d = "+30 दिन",
+                preset90d = "+90 दिन",
+                preset6m = "+6 माह",
+                preset1y = "+1 वर्ष",
+                clearLabel = "साफ़ करें",
                 includeUnmatchedLabel = "अन्य चैनल समूह शामिल करें (स्मार्ट ऑटो-श्रेणीकरण)",
                 includeReplaysLabel = "स्पोर्ट्स रीप्ले VOD शामिल करें (फ़िल्में/सीरीज़ नहीं)",
                 saveBtnLabel = "स्रोत सहेजें और TV सिंक करें",
                 restoreLabel = "JSON बैकअप पुनर्स्थापित करें",
                 restoreBtnLabel = "बैकअप अपलोड व पुनर्स्थापित करें",
                 jsDone = "पूर्ण",
+                jsSaving = "सहेजा जा रहा है…",
+                jsRestoring = "पुनर्स्थापित हो रहा है…",
                 jsRequestFailed = "अनुरोध विफल: ",
                 jsSelectBackupFirst = "पहले एक JSON बैकअप फ़ाइल चुनें।",
                 jsBackupTooLarge = "बैकअप 2 MB की सीमा से अधिक है।",
@@ -1456,6 +2212,7 @@ async function restoreBackup(){
                 errUnsafeEpgUrl = "EPG URL सुरक्षित http:// या https:// पता होना चाहिए",
                 errHttpsRequired = "प्रमाणीकृत प्रदाता URL के लिए HTTPS का उपयोग करें",
                 errInvalidHeaderName = "अमान्य कस्टम HTTP हेडर नाम",
+                errInvalidExpiryDate = "समाप्ति तिथि एक मान्य YYYY-MM-DD दिनांक (2000–2100) होनी चाहिए",
                 errSaveFailed = "स्रोत सहेजा नहीं जा सका। Android डिवाइस अनलॉक करें और पुनः प्रयास करें।",
                 errRestoreFailedPrefix = "पुनर्स्थापना विफल: ",
                 errInvalidBackup = "अमान्य बैकअप",
@@ -1464,6 +2221,16 @@ async function restoreBackup(){
                 errPinLockedSession = "PIN लॉक है — बहुत अधिक विफल प्रयास; TV पर QR सेटअप फिर से शुरू करें",
                 errPinLockedAttempts = "बहुत अधिक गलत PIN प्रयास; 60 सेकंड के लिए लॉक",
                 errPinInvalid = "अमान्य PIN",
+                errRouteDisabledClone = "TV क्लोन शेयरिंग के दौरान यह मार्ग अक्षम है",
+                errPayloadTooLarge = "डेटा 2 MiB की सीमा से अधिक है",
+                errBackupPassRequired = "एन्क्रिप्टेड बैकअप के लिए पासफ़्रेज़ आवश्यक है। पासफ़्रेज़ दर्ज कर पुनः प्रयास करें।",
+                errBackupPassInvalid = "गलत बैकअप पासफ़्रेज़ या दूषित एन्क्रिप्टेड बैकअप।",
+                errCloneNotActive = "इस डिवाइस पर TV क्लोन शेयरिंग सक्रिय नहीं है",
+                errCloneExportFailed = "TV कॉन्फ़िगरेशन निर्यात नहीं किया जा सका",
+                errNameTooLong = "स्रोत नाम 120 अक्षरों से अधिक है",
+                errUrlTooLong = "URL 2048 अक्षरों की सीमा से अधिक है",
+                errFieldTooLong = "हेडर या क्रेडेंशियल फ़ील्ड 512 अक्षरों से अधिक है",
+                errNotFound = "नहीं मिला",
             ),
             "ar" to PairingStrings(
                 pageTitle = "Dialbird — إعداد سريع",
@@ -1476,6 +2243,8 @@ async function restoreBackup(){
                 optXtream = "مزوّد Xtream Codes",
                 optStalker = "بوابة Stalker",
                 optM3u = "قائمة M3U / M3U8 + XMLTV",
+                optHdhr = "موالف شبكة HDHomeRun OTA (محلي)",
+                hdhrHostLabel = "عنوان IP المحلي أو اسم مضيف HDHomeRun",
                 sourceNameLabel = "اسم المصدر",
                 sourceNamePlaceholder = "مثال: IPTV الرئيسي أو البث المحلي",
                 xtreamUrlLabel = "رابط خادم Xtream",
@@ -1483,6 +2252,9 @@ async function restoreBackup(){
                 xtreamBackupPlaceholder = "خادم بديل اختياري",
                 usernameLabel = "اسم المستخدم",
                 passwordLabel = "كلمة المرور",
+                showPassLabel = "إظهار",
+                hidePassLabel = "إخفاء",
+                backupPassphraseLabel = "عبارة مرور النسخة الاحتياطية (إن كانت مشفرة)",
                 xtreamEpgLabel = "رابط XMLTV مخصص (اختياري، الافتراضي xmltv.php)",
                 xtreamEpgPlaceholder = "اتركه فارغاً لاستخدام xmltv.php من المزوّد",
                 portalUrlLabel = "رابط البوابة",
@@ -1500,12 +2272,20 @@ async function restoreBackup(){
                 modeSmart = "تصنيف ذكي تلقائي",
                 modePassthrough = "الاحتفاظ بمجموعات القائمة",
                 maxConnLabel = "الحد الأقصى للاتصالات (1–5)",
+                expiryDateLabel = "تاريخ انتهاء الصلاحية (اختياري، YYYY-MM-DD)",
+                preset30d = "\u2066+30\u2069 يومًا",
+                preset90d = "\u2066+90\u2069 يومًا",
+                preset6m = "\u2066+6\u2069 أشهر",
+                preset1y = "\u2066+1\u2069 سنة",
+                clearLabel = "مسح",
                 includeUnmatchedLabel = "تضمين مجموعات القنوات الأخرى (التصنيف الذكي)",
                 includeReplaysLabel = "تضمين إعادات المباريات الرياضية VOD (دون الأفلام/المسلسلات)",
                 saveBtnLabel = "حفظ المصدر ومزامنة التلفاز",
                 restoreLabel = "استعادة نسخة احتياطية JSON",
                 restoreBtnLabel = "رفع واستعادة النسخة الاحتياطية",
                 jsDone = "تم",
+                jsSaving = "جارٍ الحفظ…",
+                jsRestoring = "جارٍ الاستعادة…",
                 jsRequestFailed = "فشل الطلب: ",
                 jsSelectBackupFirst = "اختر ملف نسخة احتياطية JSON أولاً.",
                 jsBackupTooLarge = "يتجاوز ملف النسخة الاحتياطية حد 2 ميغابايت.",
@@ -1524,6 +2304,7 @@ async function restoreBackup(){
                 errUnsafeEpgUrl = "يجب أن يكون رابط EPG عنوان http:// أو https:// آمناً",
                 errHttpsRequired = "استخدم HTTPS لروابط المزوّدين التي تتطلب مصادقة",
                 errInvalidHeaderName = "اسم ترويسة HTTP المخصصة غير صالح",
+                errInvalidExpiryDate = "يجب أن يكون تاريخ الانتهاء بصيغة YYYY-MM-DD صالحة (2000–2100)",
                 errSaveFailed = "تعذر حفظ المصدر. افتح قفل جهاز Android وحاول مرة أخرى.",
                 errRestoreFailedPrefix = "فشلت الاستعادة: ",
                 errInvalidBackup = "نسخة احتياطية غير صالحة",
@@ -1532,6 +2313,16 @@ async function restoreBackup(){
                 errPinLockedSession = "تم قفل رمز PIN — محاولات فاشلة كثيرة جداً؛ أعد تشغيل إعداد QR على التلفاز",
                 errPinLockedAttempts = "محاولات PIN خاطئة كثيرة جداً؛ مقفل لمدة 60 ثانية",
                 errPinInvalid = "رمز PIN غير صحيح",
+                errRouteDisabledClone = "تم تعطيل هذا المسار أثناء مشاركة نسخ التلفاز",
+                errPayloadTooLarge = "يتجاوز حجم البيانات الحد المسموح به (2 ميغابايت)",
+                errBackupPassRequired = "تتطلب النسخة الاحتياطية المشفرة عبارة مرور. أدخل عبارة المرور وحاول مرة أخرى.",
+                errBackupPassInvalid = "عبارة مرور النسخة الاحتياطية غير صحيحة أو الملف تالف.",
+                errCloneNotActive = "مشاركة نسخ التلفاز غير مفعّلة على هذا الجهاز",
+                errCloneExportFailed = "تعذر تصدير إعدادات التلفاز",
+                errNameTooLong = "يتجاوز اسم المصدر 120 حرفاً",
+                errUrlTooLong = "يتجاوز الرابط الحد المسموح به وهو 2048 حرفاً",
+                errFieldTooLong = "يتجاوز حقل الترويسة أو بيانات الاعتماد 512 حرفاً",
+                errNotFound = "غير موجود",
             ),
             "pt-BR" to PairingStrings(
                 pageTitle = "Dialbird — Configuração rápida",
@@ -1544,6 +2335,8 @@ async function restoreBackup(){
                 optXtream = "Provedor Xtream Codes",
                 optStalker = "Portal Stalker",
                 optM3u = "Lista M3U / M3U8 + XMLTV",
+                optHdhr = "Sintonizador de rede HDHomeRun OTA (LAN)",
+                hdhrHostLabel = "IP LAN ou hostname do HDHomeRun",
                 sourceNameLabel = "Nome da fonte",
                 sourceNamePlaceholder = "ex.: IPTV Principal ou TV Local",
                 xtreamUrlLabel = "URL do servidor Xtream",
@@ -1551,6 +2344,9 @@ async function restoreBackup(){
                 xtreamBackupPlaceholder = "Servidor alternativo opcional",
                 usernameLabel = "Usuário",
                 passwordLabel = "Senha",
+                showPassLabel = "Mostrar",
+                hidePassLabel = "Ocultar",
+                backupPassphraseLabel = "Frase secreta do backup (se criptografado)",
                 xtreamEpgLabel = "URL XMLTV personalizada (opcional, padrão xmltv.php)",
                 xtreamEpgPlaceholder = "Deixe em branco para usar xmltv.php do provedor",
                 portalUrlLabel = "URL do portal",
@@ -1568,12 +2364,20 @@ async function restoreBackup(){
                 modeSmart = "Categorização inteligente",
                 modePassthrough = "Manter grupos da lista",
                 maxConnLabel = "Conexões máx. (1–5)",
+                expiryDateLabel = "Data de validade (opcional, AAAA-MM-DD)",
+                preset30d = "+30d",
+                preset90d = "+90d",
+                preset6m = "+6m",
+                preset1y = "+1a",
+                clearLabel = "Limpar",
                 includeUnmatchedLabel = "Incluir outros grupos de canais (Categorização inteligente)",
                 includeReplaysLabel = "Incluir replays esportivos VOD (sem filmes/séries)",
                 saveBtnLabel = "Salvar fonte e sincronizar TV",
                 restoreLabel = "Restaurar backup JSON",
                 restoreBtnLabel = "Enviar e restaurar backup",
                 jsDone = "Concluído",
+                jsSaving = "Salvando…",
+                jsRestoring = "Restaurando…",
                 jsRequestFailed = "Falha na solicitação: ",
                 jsSelectBackupFirst = "Selecione primeiro um arquivo de backup JSON.",
                 jsBackupTooLarge = "O backup excede o limite de 2 MB.",
@@ -1592,6 +2396,7 @@ async function restoreBackup(){
                 errUnsafeEpgUrl = "A URL EPG deve ser um endereço http:// ou https:// seguro",
                 errHttpsRequired = "Use HTTPS para URLs de provedores autenticados",
                 errInvalidHeaderName = "Nome de cabeçalho HTTP personalizado inválido",
+                errInvalidExpiryDate = "A data de validade deve ser uma data AAAA-MM-DD válida (2000–2100)",
                 errSaveFailed = "Não foi possível salvar a fonte. Desbloqueie o dispositivo Android e tente novamente.",
                 errRestoreFailedPrefix = "Falha ao restaurar: ",
                 errInvalidBackup = "Backup inválido",
@@ -1600,6 +2405,16 @@ async function restoreBackup(){
                 errPinLockedSession = "PIN bloqueado — muitas tentativas falhas; reinicie o QR na TV",
                 errPinLockedAttempts = "Muitas tentativas incorretas de PIN; bloqueado por 60s",
                 errPinInvalid = "PIN inválido",
+                errRouteDisabledClone = "Rota desativada durante o compartilhamento de clonagem de TV",
+                errPayloadTooLarge = "Os dados excedem o limite de 2 MiB",
+                errBackupPassRequired = "O backup criptografado exige uma frase secreta. Informe-a e tente novamente.",
+                errBackupPassInvalid = "Frase secreta incorreta ou backup criptografado corrompido.",
+                errCloneNotActive = "O compartilhamento de clonagem de TV não está ativo neste dispositivo",
+                errCloneExportFailed = "Não foi possível exportar a configuração da TV",
+                errNameTooLong = "O nome da fonte excede 120 caracteres",
+                errUrlTooLong = "A URL excede o limite de 2048 caracteres",
+                errFieldTooLong = "O campo de cabeçalho ou credencial excede 512 caracteres",
+                errNotFound = "Não encontrado",
             ),
             "fr" to PairingStrings(
                 pageTitle = "Dialbird — Configuration rapide",
@@ -1612,6 +2427,8 @@ async function restoreBackup(){
                 optXtream = "Fournisseur Xtream Codes",
                 optStalker = "Portail Stalker",
                 optM3u = "Liste M3U / M3U8 + XMLTV",
+                optHdhr = "Tuner réseau HDHomeRun OTA (LAN)",
+                hdhrHostLabel = "IP LAN ou nom d'hôte HDHomeRun",
                 sourceNameLabel = "Nom de la source",
                 sourceNamePlaceholder = "ex. IPTV principale ou TNT locale",
                 xtreamUrlLabel = "URL du serveur Xtream",
@@ -1619,6 +2436,9 @@ async function restoreBackup(){
                 xtreamBackupPlaceholder = "Hôte de secours facultatif",
                 usernameLabel = "Nom d'utilisateur",
                 passwordLabel = "Mot de passe",
+                showPassLabel = "Afficher",
+                hidePassLabel = "Masquer",
+                backupPassphraseLabel = "Phrase secrète de sauvegarde (si chiffrée)",
                 xtreamEpgLabel = "URL XMLTV personnalisée (facultatif, xmltv.php par défaut)",
                 xtreamEpgPlaceholder = "Laisser vide pour xmltv.php du fournisseur",
                 portalUrlLabel = "URL du portail",
@@ -1636,12 +2456,20 @@ async function restoreBackup(){
                 modeSmart = "Catégorisation intelligente",
                 modePassthrough = "Conserver les groupes de la liste",
                 maxConnLabel = "Connexions max. (1–5)",
+                expiryDateLabel = "Date d'expiration (facultatif, AAAA-MM-JJ)",
+                preset30d = "+30 j",
+                preset90d = "+90 j",
+                preset6m = "+6 m",
+                preset1y = "+1 an",
+                clearLabel = "Effacer",
                 includeUnmatchedLabel = "Inclure les autres groupes de chaînes (Catégorisation intelligente)",
                 includeReplaysLabel = "Inclure les replays sportifs VOD (hors films/séries)",
                 saveBtnLabel = "Enregistrer la source et synchroniser la TV",
                 restoreLabel = "Restaurer une sauvegarde JSON",
                 restoreBtnLabel = "Importer et restaurer la sauvegarde",
                 jsDone = "Terminé",
+                jsSaving = "Enregistrement…",
+                jsRestoring = "Restauration…",
                 jsRequestFailed = "Échec de la requête : ",
                 jsSelectBackupFirst = "Sélectionnez d'abord un fichier de sauvegarde JSON.",
                 jsBackupTooLarge = "La sauvegarde dépasse la limite de 2 Mo.",
@@ -1660,6 +2488,7 @@ async function restoreBackup(){
                 errUnsafeEpgUrl = "L'URL EPG doit être une adresse http:// ou https:// sûre",
                 errHttpsRequired = "Utilisez HTTPS pour les URL de fournisseurs authentifiés",
                 errInvalidHeaderName = "Nom d'en-tête HTTP personnalisé non valide",
+                errInvalidExpiryDate = "La date d'expiration doit être une date AAAA-MM-JJ valide (2000–2100)",
                 errSaveFailed = "Impossible d'enregistrer la source. Déverrouillez l'appareil Android et réessayez.",
                 errRestoreFailedPrefix = "Échec de la restauration : ",
                 errInvalidBackup = "Sauvegarde non valide",
@@ -1668,13 +2497,49 @@ async function restoreBackup(){
                 errPinLockedSession = "PIN verrouillé — trop de tentatives échouées ; relancez le QR sur la TV",
                 errPinLockedAttempts = "Trop de tentatives de PIN erronées ; verrouillé 60 s",
                 errPinInvalid = "PIN non valide",
+                errRouteDisabledClone = "Route désactivée pendant le partage de clonage TV",
+                errPayloadTooLarge = "Les données dépassent la limite de 2 Mio",
+                errBackupPassRequired = "La sauvegarde chiffrée nécessite une phrase secrète. Saisissez-la et réessayez.",
+                errBackupPassInvalid = "Phrase secrète incorrecte ou sauvegarde chiffrée corrompue.",
+                errCloneNotActive = "Le partage de clonage TV n'est pas actif sur cet appareil",
+                errCloneExportFailed = "Impossible d'exporter la configuration TV",
+                errNameTooLong = "Le nom de la source dépasse 120 caractères",
+                errUrlTooLong = "L'URL dépasse la limite de 2048 caractères",
+                errFieldTooLong = "Le champ d'en-tête ou d'identifiant dépasse 512 caractères",
+                errNotFound = "Introuvable",
             ),
-        )
+            )
+        }
 
         private fun stringsFor(lang: String): PairingStrings =
             STRINGS_BY_LANG[normalizeLanguageTag(lang) ?: "en"] ?: STRINGS_BY_LANG.getValue("en")
 
+        private fun isEligibleUlaIpv6(addr: InetAddress): Boolean {
+            if (addr !is Inet6Address) return false
+            if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress || addr.isAnyLocalAddress) {
+                return false
+            }
+            val bytes = addr.address
+            if (bytes.size != 16 || (bytes[0].toInt() and 0xFE) != 0xFC) return false
+            return !StreamUrlResolver.isBlockedSpecialAddress(addr)
+        }
+
+        internal fun canonicalizeLanIp(addr: InetAddress): String {
+            val raw = addr.hostAddress?.substringBefore('%')?.trim().orEmpty()
+            if (raw.isEmpty()) return ""
+            if (':' !in raw) return raw
+            return runCatching {
+                okhttp3.HttpUrl.Builder()
+                    .scheme("https")
+                    .host(raw)
+                    .port(DEFAULT_PORT)
+                    .build()
+                    .host
+            }.getOrDefault(raw)
+        }
+
         fun resolveLocalLanIp(context: Context): String {
+            var ulaFallback: String? = null
             runCatching {
                 val cm = context.getSystemService(ConnectivityManager::class.java)
                 if (cm != null) {
@@ -1693,8 +2558,15 @@ async function restoreBackup(){
                         val linkIp = lp?.linkAddresses
                             ?.mapNotNull { it.address as? Inet4Address }
                             ?.firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
-                            ?.hostAddress
+                            ?.let(::canonicalizeLanIp)
                         if (!linkIp.isNullOrBlank()) return linkIp
+                        if (ulaFallback == null) {
+                            ulaFallback = lp?.linkAddresses
+                                ?.map { it.address }
+                                ?.firstOrNull(::isEligibleUlaIpv6)
+                                ?.let(::canonicalizeLanIp)
+                                ?.takeIf { it.isNotBlank() }
+                        }
                     }
                 }
             }
@@ -1709,7 +2581,10 @@ async function restoreBackup(){
                     while (addrs.hasMoreElements()) {
                         val addr = addrs.nextElement()
                         if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
-                            return addr.hostAddress ?: continue
+                            val v4 = canonicalizeLanIp(addr)
+                            if (v4.isNotBlank()) return v4
+                        } else if (ulaFallback == null && isEligibleUlaIpv6(addr)) {
+                            ulaFallback = canonicalizeLanIp(addr).takeIf { it.isNotBlank() }
                         }
                     }
                 }
@@ -1729,7 +2604,7 @@ async function restoreBackup(){
                     )
                 }
             }
-            return "127.0.0.1"
+            return ulaFallback ?: "127.0.0.1"
         }
 
         fun generateQrBitmap(content: String, sizePx: Int = 360): Bitmap? {

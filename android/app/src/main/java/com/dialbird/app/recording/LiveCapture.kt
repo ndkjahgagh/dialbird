@@ -29,6 +29,7 @@ internal class CaptureError(
     val detailCode: String? = null,
 ) : IOException(message)
 private class TemporaryResponse(val code: Int) : IOException("Provider returned HTTP $code.")
+private class PartialExternalSegmentException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /** One writer per recording. Files referenced by the offline playlists have already been fully written. */
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -54,6 +55,16 @@ internal class LiveCapture(
     private var activeRequest: ResolvedPlaybackRequest = request
     private var origin: HttpUrl = request.url.toHttpUrlOrNull()
         ?: throw CaptureError(msg(R.string.recordings_capture_no_http, "The channel did not supply an HTTP stream."), RecordingDetailCodes.STREAM_ERROR)
+    private val sessionRoot: File = if (dir.name.startsWith("session-") && dir.parentFile != null) dir.parentFile!! else dir
+    private var activeDir: File = dir
+    private var activeSessionMode: String = ""
+    private var rotatedOnFailover = false
+    private var nextSessionIndex: Int = maxOf(
+        sessionRoot.listFiles().orEmpty().mapNotNull { f ->
+            if (f.isDirectory && f.name.startsWith("session-")) f.name.removePrefix("session-").toIntOrNull() else null
+        }.maxOrNull() ?: 0,
+        if (dir.name.startsWith("session-")) dir.name.removePrefix("session-").toIntOrNull() ?: 0 else 0,
+    ) + 1
     private val active = AtomicReference<Call?>()
     @Volatile private var stopped = false
     private var missedSegments = false
@@ -63,17 +74,113 @@ internal class LiveCapture(
     private val scte35Scanner = Scte35TsScanner(android.os.SystemClock.elapsedRealtime())
     private var lastReportedMarkerCount = 0
 
-    private var safOutput: BufferedOutputStream? = null
+    private var safOutput: OutputStream? = null
     private var safAttempted = false
     private var safDisabled = false
     private var fallbackNotified = false
     private var totalBytesWritten = 0L
+
+    private enum class HlsCaptureOutcome {
+        ENDED,
+        FAILED_OVER,
+        REOPEN_ORIGIN,
+    }
+
+    private class PersistedTrackState {
+        var count = 0
+        var maxDuration = 1
+        var lastDiscontinuity: Int? = null
+        var lastMap: String? = null
+        var lastCapturedUri: String? = null
+        val mapFiles = mutableMapOf<Triple<String, Long, Long>, String>()
+        val lines = StringBuilder()
+    }
+    private val persistedTrackStates = mutableMapOf<String, PersistedTrackState>()
+
+    private class GuardedSinkOutputStream(private val delegate: OutputStream) : OutputStream() {
+        override fun write(b: Int) {
+            try {
+                delegate.write(b)
+            } catch (e: Exception) {
+                throw (e as? StorageSinkException) ?: StorageSinkException("External recording write failed", e)
+            }
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            try {
+                delegate.write(b, off, len)
+            } catch (e: Exception) {
+                throw (e as? StorageSinkException) ?: StorageSinkException("External recording write failed", e)
+            }
+        }
+
+        override fun flush() {
+            try {
+                delegate.flush()
+            } catch (e: Exception) {
+                throw (e as? StorageSinkException) ?: StorageSinkException("External recording flush failed", e)
+            }
+        }
+
+        override fun close() {
+            runCatching { delegate.close() }
+        }
+    }
+
+    private fun writeTrackPlaylist(trackId: String, state: PersistedTrackState, finalize: Boolean) {
+        if (state.count <= 0) return
+        val playlistType = if (finalize) "VOD" else "EVENT"
+        val endTag = if (finalize) "#EXT-X-ENDLIST\n" else ""
+        writeText(
+            "$trackId.m3u8",
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${state.maxDuration}\n" +
+                "#EXT-X-PLAYLIST-TYPE:$playlistType\n#EXT-X-MEDIA-SEQUENCE:0\n" +
+                state.lines + endTag,
+        )
+    }
+
+    private fun finalizeActivePlaylists() {
+        if (!activeDir.isDirectory) return
+        for ((trackId, state) in persistedTrackStates) {
+            if (state.count > 0) {
+                runCatching { writeTrackPlaylist(trackId, state, finalize = true) }
+            }
+        }
+    }
+
+    private fun rotateSessionDirIfNeeded(nextMode: String): Boolean {
+        if (activeSessionMode.isEmpty()) {
+            activeSessionMode = nextMode
+            rotatedOnFailover = false
+            return false
+        }
+        val shouldRotate = activeSessionMode != nextMode || (rotatedOnFailover && safOutput == null)
+        if (!shouldRotate) {
+            rotatedOnFailover = false
+            return false
+        }
+        finalizeActivePlaylists()
+        val curDirHasContent = activeDir.listFiles()?.isNotEmpty() == true
+        if (curDirHasContent) {
+            var candidate: File
+            do {
+                candidate = File(sessionRoot, "session-${nextSessionIndex++}")
+            } while (candidate.exists() || candidate == activeDir)
+            activeDir = candidate
+        }
+        persistedTrackStates.clear()
+        activeSessionMode = nextMode
+        rotatedOnFailover = false
+        return curDirHasContent
+    }
 
     private fun trySwitchToBackupFeed(): Boolean {
         val nextReq = runCatching { backupRequestProvider?.invoke() }.getOrNull() ?: return false
         val nextOrigin = nextReq.url.toHttpUrlOrNull() ?: return false
         activeRequest = nextReq
         origin = nextOrigin
+        rotatedOnFailover = true
+        scte35Scanner.onDiscontinuity(android.os.SystemClock.elapsedRealtime())
         failoverCount++
         onBackupFailover?.invoke(failoverCount)
         return true
@@ -109,7 +216,8 @@ internal class LiveCapture(
                         val head = body.source().peek().use { it.readByteArray(7) }
                         if (head.toString(Charsets.US_ASCII) == "#EXTM3U" ||
                             response.header("Content-Type").orEmpty().contains("mpegurl", true) || origin.encodedPath.endsWith(".m3u8", true)) {
-                            if (transport) throw CaptureError(msg(R.string.recordings_capture_format_changed, "The provider changed the recording format."), RecordingDetailCodes.STREAM_ERROR)
+                            if (transport && !rotatedOnFailover) throw CaptureError(msg(R.string.recordings_capture_format_changed, "The provider changed the recording format."), RecordingDetailCodes.STREAM_ERROR)
+                            transport = false
                             parsePlaylist(response)
                         } else {
                             val probe = body.source().peek()
@@ -118,11 +226,28 @@ internal class LiveCapture(
                             transport = true
                             val extOut = acquireSafOutput()
                             if (extOut != null) {
-                                copy(body.byteStream(), extOut, checkInternalSpace = false)
+                                activeSessionMode = "TS"
+                                rotatedOnFailover = false
+                                try {
+                                    copy(body.byteStream(), extOut, checkInternalSpace = false)
+                                } catch (sinkErr: StorageSinkException) {
+                                    if (!running()) throw sinkErr
+                                    closeSafOutput()
+                                    safDisabled = true
+                                    notifyFallback(msg(R.string.recordings_capture_external_fallback, "External storage was unavailable; saved to internal storage."))
+                                    if (rotateSessionDirIfNeeded("TS")) partIndex = 0
+                                    ensureInternalDir()
+                                    val part = File(activeDir, if (partIndex == 0) "stream.ts" else "stream-$partIndex.ts")
+                                    partIndex++
+                                    BufferedOutputStream(part.outputStream(), STREAM_BUFFER_BYTES).use {
+                                        copy(body.byteStream(), it, checkInternalSpace = true)
+                                    }
+                                }
                             } else {
+                                if (rotateSessionDirIfNeeded("TS")) partIndex = 0
                                 ensureInternalDir()
                                 // A reconnect can restart timestamps or change tracks. Give each connection its own media item.
-                                val part = File(dir, if (partIndex == 0) "stream.ts" else "stream-$partIndex.ts")
+                                val part = File(activeDir, if (partIndex == 0) "stream.ts" else "stream-$partIndex.ts")
                                 partIndex++
                                 BufferedOutputStream(part.outputStream(), STREAM_BUFFER_BYTES).use {
                                     copy(body.byteStream(), it, checkInternalSpace = true)
@@ -132,12 +257,18 @@ internal class LiveCapture(
                         }
                     }
                     if (entry != null) {
-                        val hlsFailedOver = capturePlaylists(entry)
-                        if (hlsFailedOver && running()) {
-                            failures = 0
-                            continue
+                        when (capturePlaylists(entry)) {
+                            HlsCaptureOutcome.FAILED_OVER -> {
+                                failures = 0
+                                continue
+                            }
+                            HlsCaptureOutcome.REOPEN_ORIGIN -> {
+                                missedSegments = true
+                                backoff(failures++)
+                                continue
+                            }
+                            HlsCaptureOutcome.ENDED -> break
                         }
-                        break
                     }
                 } catch (failure: IOException) {
                     if (!running()) break
@@ -167,6 +298,7 @@ internal class LiveCapture(
                 backoff(failures++)
             }
         } finally {
+            finalizeActivePlaylists()
             val finalMarkers = scte35Scanner.finish(android.os.SystemClock.elapsedRealtime())
             if (finalMarkers.isNotEmpty()) {
                 runCatching { onAdMarkersUpdated?.invoke(finalMarkers) }
@@ -177,7 +309,7 @@ internal class LiveCapture(
     }
 
     private fun ensureInternalDir() {
-        if (!dir.mkdirs() && !dir.isDirectory) {
+        if (!activeDir.mkdirs() && !activeDir.isDirectory) {
             throw CaptureError(msg(R.string.recordings_capture_storage_unavailable, "Recording storage is unavailable."), RecordingDetailCodes.NO_SPACE)
         }
         checkSpace()
@@ -190,16 +322,16 @@ internal class LiveCapture(
         }
     }
 
-    private fun acquireSafOutput(): BufferedOutputStream? {
+    private fun acquireSafOutput(): OutputStream? {
         if (safDisabled || outputStreamFactory == null) return null
         safOutput?.let { return it }
         if (safAttempted) return null
         safAttempted = true
         val opened = runCatching { outputStreamFactory?.invoke() }.getOrNull()
         if (opened != null) {
-            val buffered = BufferedOutputStream(opened, STREAM_BUFFER_BYTES)
-            safOutput = buffered
-            return buffered
+            val guarded = GuardedSinkOutputStream(BufferedOutputStream(opened, STREAM_BUFFER_BYTES))
+            safOutput = guarded
+            return guarded
         }
         safDisabled = true
         notifyFallback(msg(R.string.recordings_capture_external_fallback, "External storage was unavailable; saved to internal storage."))
@@ -231,26 +363,44 @@ internal class LiveCapture(
         var playlist: HlsMediaPlaylist,
         val allowSafSingleTs: Boolean,
     ) {
+        private val state = persistedTrackStates.getOrPut(id) { PersistedTrackState() }
         var next = playlist.mediaSequence + if (playlist.hasEndTag) 0 else (playlist.segments.size - 1).coerceAtLeast(0)
-        var lastDiscontinuity: Int? = null
-        var lastMap: String? = null
-        var count = 0
-        var maxDuration = 1
-        var gap = false
+        // If resuming/failing over into an already-populated track, insert an HLS discontinuity before the next segment.
+        var gap = state.count > 0
         var lastProgressMs = android.os.SystemClock.elapsedRealtime()
-        val mapFiles = mutableMapOf<Triple<String, Long, Long>, String>()
-        val lines = StringBuilder()
+        var sequenceResetDetected = false
+        var stalled = false
+        val count: Int get() = state.count
 
         fun capture() {
             if (playlist.protectionSchemes != null) {
                 throw CaptureError(msg(R.string.recordings_capture_stream_protected, "This provider protects the stream against recording."), RecordingDetailCodes.PROTECTED_STREAM)
             }
-            if (next < playlist.mediaSequence) { missedSegments = true; gap = true; next = playlist.mediaSequence }
             val base = playlist.baseUri.toHttpUrlOrNull()
                 ?: throw CaptureError(msg(R.string.recordings_capture_invalid_hls_location, "Invalid HLS playlist location."), RecordingDetailCodes.STREAM_ERROR)
+            // Only treat a strictly backward media-sequence rollback as a sequence reset;
+            // `mediaSequence + segments.size == next` simply means no new segment has published yet.
+            if (!playlist.hasEndTag && playlist.segments.isNotEmpty() &&
+                playlist.mediaSequence + playlist.segments.size < next
+            ) {
+                missedSegments = true
+                gap = true
+                sequenceResetDetected = true
+                next = playlist.mediaSequence + (playlist.segments.size - 1).coerceAtLeast(0)
+            }
+            if (next < playlist.mediaSequence) { missedSegments = true; gap = true; next = playlist.mediaSequence }
+            val lastUri = state.lastCapturedUri
+            val skipUntilIdx = if (lastUri != null) {
+                playlist.segments.indexOfFirst { seg -> base.resolve(seg.url)?.toString() == lastUri }
+            } else {
+                -1
+            }
             for ((index, segment) in playlist.segments.withIndex()) {
                 val seq = playlist.mediaSequence + index
-                if (seq < next || !running()) continue
+                if ((skipUntilIdx >= 0 && index <= skipUntilIdx) || seq < next || !running()) {
+                    next = maxOf(next, seq + 1)
+                    continue
+                }
                 if (segment.hasGapTag) { missedSegments = true; gap = true; next = seq + 1; continue }
                 requireClear(segment)
                 if (allowSafSingleTs && !safDisabled && outputStreamFactory != null) {
@@ -259,14 +409,34 @@ internal class LiveCapture(
                         if (extOut != null) {
                             val url = base.resolve(segment.url)
                                 ?: throw CaptureError(msg(R.string.recordings_capture_invalid_hls_segment, "Invalid HLS segment."), RecordingDetailCodes.STREAM_ERROR)
-                            saveSegmentToSaf(url, segment, extOut)
-                            count++
-                            next = seq + 1
-                            lastProgressMs = android.os.SystemClock.elapsedRealtime()
-                            continue
+                            val wroteExternal = try {
+                                saveSegmentToSaf(url, segment, extOut)
+                                true
+                            } catch (_: PartialExternalSegmentException) {
+                                if (!running()) throw java.io.EOFException("Recording stopped")
+                                missedSegments = true
+                                gap = true
+                                next = seq + 1
+                                continue
+                            } catch (sinkErr: StorageSinkException) {
+                                if (!running()) throw sinkErr
+                                closeSafOutput()
+                                safDisabled = true
+                                notifyFallback(msg(R.string.recordings_capture_external_fallback, "External storage was unavailable; saved to internal storage."))
+                                false
+                            }
+                            if (wroteExternal) {
+                                state.count++
+                                state.lastCapturedUri = url.toString()
+                                next = seq + 1
+                                lastProgressMs = android.os.SystemClock.elapsedRealtime()
+                                continue
+                            }
                         }
                     } else if (safOutput != null) {
-                        throw CaptureError(msg(R.string.recordings_capture_format_changed, "The provider changed the recording format."), RecordingDetailCodes.STREAM_ERROR)
+                        closeSafOutput()
+                        safDisabled = true
+                        notifyFallback(msg(R.string.recordings_capture_fragmented_hls_fallback, "Fragmented HLS stream saved to internal storage."))
                     } else {
                         safDisabled = true
                         notifyFallback(msg(R.string.recordings_capture_fragmented_hls_fallback, "Fragmented HLS stream saved to internal storage."))
@@ -277,39 +447,44 @@ internal class LiveCapture(
                     requireClear(init)
                     val url = base.resolve(init.url)
                         ?: throw CaptureError(msg(R.string.recordings_capture_invalid_hls_init, "Invalid HLS initialization segment."), RecordingDetailCodes.STREAM_ERROR)
-                    mapFiles.getOrPut(Triple(url.toString(), init.byteRangeOffset, init.byteRangeLength)) {
-                        "$id-init-${mapFiles.size}.mp4".also { saveSegment(url, init, it) }
+                    state.mapFiles.getOrPut(Triple(url.toString(), init.byteRangeOffset, init.byteRangeLength)) {
+                        "$id-init-${state.mapFiles.size}.mp4".also { saveSegment(url, init, it) }
                     }
                 }
                 val ext = if (map != null) "m4s" else "ts"
-                val name = "$id-$count.$ext"
+                val name = "$id-${state.count}.$ext"
                 val url = base.resolve(segment.url)
                     ?: throw CaptureError(msg(R.string.recordings_capture_invalid_hls_segment, "Invalid HLS segment."), RecordingDetailCodes.STREAM_ERROR)
                 saveSegment(url, segment, name)
                 val discontinuity = playlist.discontinuitySequence + segment.relativeDiscontinuitySequence
-                if (lastDiscontinuity != null && (gap || lastDiscontinuity != discontinuity)) lines.append("#EXT-X-DISCONTINUITY\n")
+                if (state.lastDiscontinuity != null && (gap || state.lastDiscontinuity != discontinuity)) state.lines.append("#EXT-X-DISCONTINUITY\n")
                 gap = false
-                lastDiscontinuity = discontinuity
-                if (map != lastMap && map != null) lines.append("#EXT-X-MAP:URI=\"$map\"\n")
-                lastMap = map
+                state.lastDiscontinuity = discontinuity
+                if (map != state.lastMap && map != null) state.lines.append("#EXT-X-MAP:URI=\"$map\"\n")
+                state.lastMap = map
                 val seconds = segment.durationUs / 1_000_000.0
-                maxDuration = maxOf(maxDuration, ceil(seconds).toInt())
-                lines.append(String.format(Locale.US, "#EXTINF:%.6f,\n%s\n", seconds, name))
-                count++
+                state.maxDuration = maxOf(state.maxDuration, ceil(seconds).toInt())
+                state.lines.append(String.format(Locale.US, "#EXTINF:%.6f,\n%s\n", seconds, name))
+                state.count++
+                state.lastCapturedUri = url.toString()
                 next = seq + 1
                 lastProgressMs = android.os.SystemClock.elapsedRealtime()
-                writeText("$id.m3u8", "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:$maxDuration\n" +
-                    "#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n" + lines + "#EXT-X-ENDLIST\n")
+                writeTrackPlaylist(id, state, finalize = false)
             }
             if (!playlist.hasEndTag && android.os.SystemClock.elapsedRealtime() - lastProgressMs >
-                maxOf(45_000L, playlist.targetDurationUs / 1000 * 4)) missedSegments = true
+                maxOf(45_000L, playlist.targetDurationUs / 1000 * 4)
+            ) {
+                missedSegments = true
+                stalled = true
+            }
         }
     }
 
-    private fun capturePlaylists(entry: HlsPlaylist): Boolean {
+    private fun capturePlaylists(entry: HlsPlaylist): HlsCaptureOutcome {
         val tracks = mutableListOf<Track>()
         if (entry is HlsMediaPlaylist) {
-            tracks += Track("index", entry, allowSafSingleTs = outputStreamFactory != null)
+            rotateSessionDirIfNeeded("HLS_SINGLE")
+            tracks += Track("index", entry, allowSafSingleTs = outputStreamFactory != null && !safDisabled)
         } else {
             val master = entry as? HlsMultivariantPlaylist
                 ?: throw CaptureError(msg(R.string.recordings_capture_unsupported_hls, "Unsupported HLS playlist."), RecordingDetailCodes.STREAM_ERROR)
@@ -319,61 +494,75 @@ internal class LiveCapture(
             val audio = master.audios.filter { it.groupId == variant.audioGroupId && it.url != null }
                 .sortedByDescending { it.format.selectionFlags and C.SELECTION_FLAG_DEFAULT }.firstOrNull()
             val singleTrack = audio == null
-            if (!singleTrack && outputStreamFactory != null) {
+            if (!singleTrack && (outputStreamFactory != null || safOutput != null)) {
+                closeSafOutput()
                 safDisabled = true
                 notifyFallback(msg(R.string.recordings_capture_multitrack_hls_fallback, "Multi-track HLS stream saved to internal storage."))
             }
-            tracks += Track(if (singleTrack) "index" else "video", media(variant.url.toString()), allowSafSingleTs = singleTrack && outputStreamFactory != null)
+            rotateSessionDirIfNeeded(if (singleTrack) "HLS_SINGLE" else "HLS_DUAL")
+            tracks += Track(if (singleTrack) "index" else "video", media(variant.url.toString()), allowSafSingleTs = singleTrack && outputStreamFactory != null && !safDisabled)
             if (audio != null) tracks += Track("audio", media(audio.url.toString()), allowSafSingleTs = false)
         }
         var failures = 0
         var firstPass = true
         var pendingFailure = false
+        val originStr = origin.toString()
         while (running()) {
             pendingFailure = false
             for (track in tracks) {
                 try {
                     if (!firstPass && !track.playlist.hasEndTag) track.playlist = media(track.playlist.baseUri)
                     track.capture()
+                    if (track.sequenceResetDetected || track.stalled) {
+                        track.sequenceResetDetected = false
+                        track.stalled = false
+                        return HlsCaptureOutcome.REOPEN_ORIGIN
+                    }
                 } catch (e: IOException) {
                     if (!running()) break
-                    if (!transient(e)) {
-                        val canFailover = e !is StorageSinkException &&
-                            (e !is CaptureError ||
-                                (e.detailCode != RecordingDetailCodes.NO_SPACE &&
-                                    e.detailCode != RecordingDetailCodes.PROTECTED_STREAM))
+                    val derivedTrackUrl = track.playlist.baseUri != originStr
+                    val protectedOrNoSpace = e is CaptureError &&
+                        (e.detailCode == RecordingDetailCodes.NO_SPACE || e.detailCode == RecordingDetailCodes.PROTECTED_STREAM)
+                    if (!transient(e) && !derivedTrackUrl) {
+                        val canFailover = e !is StorageSinkException && !protectedOrNoSpace
                         if (canFailover && trySwitchToBackupFeed()) {
-                            return true
+                            return HlsCaptureOutcome.FAILED_OVER
                         }
                         throw e
+                    }
+                    if (!transient(e) && derivedTrackUrl && !protectedOrNoSpace && e !is StorageSinkException) {
+                        return if (trySwitchToBackupFeed()) HlsCaptureOutcome.FAILED_OVER else HlsCaptureOutcome.REOPEN_ORIGIN
                     }
                     pendingFailure = true
                 }
             }
             firstPass = false
-            if (tracks.size == 2 && tracks.all { it.count > 0 } && !File(dir, "index.m3u8").isFile) {
+            if (tracks.size == 2 && tracks.all { it.count > 0 } && !File(activeDir, "index.m3u8").isFile) {
                 ensureInternalDir()
                 writeText("index.m3u8", "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio.m3u8\"\n" +
                     "#EXT-X-STREAM-INF:BANDWIDTH=8000000,AUDIO=\"a\"\nvideo.m3u8\n")
             }
             if (pendingFailure) {
-                if (failures >= 2 && trySwitchToBackupFeed()) {
-                    return true
+                if (failures >= 2) {
+                    return if (trySwitchToBackupFeed()) HlsCaptureOutcome.FAILED_OVER else HlsCaptureOutcome.REOPEN_ORIGIN
                 }
                 backoff(failures++)
                 continue
             }
             failures = 0
             if (tracks.all { it.playlist.hasEndTag }) {
-                if (System.currentTimeMillis() + 3000 < endMs) missedSegments = true
-                break
+                if (System.currentTimeMillis() + 3000L < endMs) {
+                    missedSegments = true
+                    return HlsCaptureOutcome.REOPEN_ORIGIN
+                }
+                return HlsCaptureOutcome.ENDED
             }
             val poll = (tracks.minOf { it.playlist.targetDurationUs } / 2000L).coerceIn(500L, 5000L)
             val until = android.os.SystemClock.elapsedRealtime() + poll
             while (running() && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(150)
         }
         if (pendingFailure) missedSegments = true
-        return false
+        return HlsCaptureOutcome.ENDED
     }
 
     private fun requireClear(segment: HlsMediaPlaylist.SegmentBase) {
@@ -395,7 +584,7 @@ internal class LiveCapture(
 
     private fun running() = !stopped && System.currentTimeMillis() < endMs
     private fun checkSpace() {
-        if (dir.usableSpace < 64L * 1024 * 1024) {
+        if (activeDir.usableSpace < 64L * 1024 * 1024) {
             throw CaptureError(msg(R.string.recordings_capture_low_storage, "Recording stopped because device storage is low."), RecordingDetailCodes.NO_SPACE)
         }
     }
@@ -403,6 +592,13 @@ internal class LiveCapture(
     private inline fun <T> fetch(url: HttpUrl, range: String? = null, read: (Response) -> T): T {
         if (!running()) throw IOException("Recording stopped")
         val builder = Request.Builder().url(url).header("User-Agent", activeRequest.userAgent)
+            .tag(
+                IptvHttpClient.OriginZonePolicy::class.java,
+                IptvHttpClient.OriginZonePolicy(
+                    allowPrivateLan = activeRequest.allowPrivateLan,
+                    rootOriginHost = origin.host,
+                ),
+            )
         if (url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port)
             activeRequest.headers.forEach { (k, v) -> builder.header(k, v) }
         if (range != null) builder.header("Range", range)
@@ -411,7 +607,7 @@ internal class LiveCapture(
         try {
             if (!running()) throw IOException("Recording stopped")
             return call.execute().use { response ->
-                if (response.code in setOf(408, 425, 429, 500, 502, 503, 504) ||
+                if (response.code in RETRYABLE_HTTP_CODES ||
                     ((response.code == 404 || response.code == 410) && url != origin)) throw TemporaryResponse(response.code)
                 if (!response.isSuccessful) throw CaptureError(msg(R.string.recordings_capture_http_error, "Provider returned HTTP ${response.code}.", response.code), RecordingDetailCodes.STREAM_ERROR)
                 if (range != null && response.code != 206) throw CaptureError(msg(R.string.recordings_capture_byte_range_error, "Provider did not honor a segment byte range."), RecordingDetailCodes.STREAM_ERROR)
@@ -420,60 +616,208 @@ internal class LiveCapture(
         } finally { active.compareAndSet(call, null) }
     }
 
-    private fun saveSegmentToSaf(url: HttpUrl, segment: HlsMediaPlaylist.SegmentBase, extOut: BufferedOutputStream) {
+    private fun canSpillExternalSegmentToDisk(expectedBytes: Long): Boolean {
+        val dirReady = sessionRoot.isDirectory || sessionRoot.mkdirs()
+        if (!dirReady) return false
+        val requiredHeadroom = maxOf(64L * 1024L * 1024L, expectedBytes.coerceAtLeast(0L) + 16L * 1024L * 1024L)
+        return sessionRoot.usableSpace >= requiredHeadroom
+    }
+
+    private fun copyDiskSpillToExternal(spillFile: File, extOut: OutputStream): Long {
+        var committed = 0L
+        var sinceFlush = 0
+        var lastFlushMs = android.os.SystemClock.elapsedRealtime()
+        spillFile.inputStream().use { fis ->
+            while (running()) {
+                val n = fis.read(buffer)
+                if (n < 0) break
+                extOut.write(buffer, 0, n)
+                committed += n
+                sinceFlush += n
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                scte35Scanner.feed(buffer, 0, n, nowElapsed)
+                if (sinceFlush >= CHASE_FLUSH_BYTES || nowElapsed - lastFlushMs >= CHASE_FLUSH_INTERVAL_MS) {
+                    extOut.flush()
+                    totalBytesWritten += sinceFlush
+                    onBytesWritten?.invoke(totalBytesWritten)
+                    maybePublishAdMarkers(nowElapsed)
+                    sinceFlush = 0
+                    lastFlushMs = nowElapsed
+                }
+            }
+        }
+        if (sinceFlush > 0) {
+            extOut.flush()
+            totalBytesWritten += sinceFlush
+            onBytesWritten?.invoke(totalBytesWritten)
+            maybePublishAdMarkers(android.os.SystemClock.elapsedRealtime())
+        }
+        return committed
+    }
+
+    private fun saveSegmentToSaf(url: HttpUrl, segment: HlsMediaPlaylist.SegmentBase, extOut: OutputStream) {
         val length = segment.byteRangeLength
         val range = if (length == C.LENGTH_UNSET.toLong()) null else "bytes=${segment.byteRangeOffset}-${segment.byteRangeOffset + length - 1}"
         fetch(url, range) { response ->
             val body = response.body ?: throw CaptureError(msg(R.string.recordings_capture_empty_segment, "Empty media segment."), RecordingDetailCodes.STREAM_ERROR)
             val expected = if (range != null) length else body.contentLength()
-            if (expected > MAX_SAF_HLS_SEGMENT_BYTES) {
-                val written = copy(body.byteStream(), extOut, checkInternalSpace = false)
-                if (written == 0L || (expected >= 0 && written != expected) || !running()) {
+            val input = body.byteStream()
+
+            // Stage >16 MiB segments to a temporary local spill file when disk headroom permits so
+            // incomplete downloads never leak partial prefixes into external/NAS TS output.
+            val extTmp = File(sessionRoot, "ext-seg.tmp")
+            var spillOut: BufferedOutputStream? = null
+            var spilledToDisk = false
+            var directTsMode = false
+            var directCommitted = 0L
+            val tsCarry = ByteArray(188)
+            var tsCarryLen = 0
+            val initialCap = if (expected in 1..MAX_SAF_HLS_SEGMENT_BYTES) expected.toInt() else STREAM_BUFFER_BYTES
+            val staged = if (expected > MAX_SAF_HLS_SEGMENT_BYTES) null else ByteArrayOutputStream(initialCap)
+            var written = 0L
+
+            fun emitTsAlignedDirect(src: ByteArray, off: Int, len: Int) {
+                var pos = off
+                var rem = len
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                if (tsCarryLen > 0) {
+                    val need = 188 - tsCarryLen
+                    val take = minOf(need, rem)
+                    System.arraycopy(src, pos, tsCarry, tsCarryLen, take)
+                    tsCarryLen += take
+                    pos += take
+                    rem -= take
+                    if (tsCarryLen == 188) {
+                        extOut.write(tsCarry, 0, 188)
+                        scte35Scanner.feed(tsCarry, 0, 188, nowElapsed)
+                        directCommitted += 188L
+                        tsCarryLen = 0
+                    }
+                }
+                val alignedLen = rem - (rem % 188)
+                if (alignedLen > 0) {
+                    extOut.write(src, pos, alignedLen)
+                    scte35Scanner.feed(src, pos, alignedLen, nowElapsed)
+                    directCommitted += alignedLen.toLong()
+                    pos += alignedLen
+                    rem -= alignedLen
+                }
+                if (rem > 0) {
+                    System.arraycopy(src, pos, tsCarry, 0, rem)
+                    tsCarryLen = rem
+                }
+            }
+
+            try {
+                if (staged == null) {
+                    if (canSpillExternalSegmentToDisk(expected)) {
+                        spillOut = BufferedOutputStream(extTmp.outputStream(), STREAM_BUFFER_BYTES)
+                        spilledToDisk = true
+                    } else {
+                        directTsMode = true
+                    }
+                }
+                try {
+                    while (running()) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        written += n
+                        when {
+                            spilledToDisk -> {
+                                spillOut!!.write(buffer, 0, n)
+                            }
+                            directTsMode -> {
+                                emitTsAlignedDirect(buffer, 0, n)
+                                if (directCommitted % CHASE_FLUSH_BYTES < n) {
+                                    extOut.flush()
+                                }
+                            }
+                            staged != null && staged.size() + n <= MAX_SAF_HLS_SEGMENT_BYTES -> {
+                                staged.write(buffer, 0, n)
+                            }
+                            else -> {
+                                val bufferedBytes = staged?.toByteArray() ?: ByteArray(0)
+                                staged?.reset()
+                                if (canSpillExternalSegmentToDisk(maxOf(expected, written))) {
+                                    spillOut = BufferedOutputStream(extTmp.outputStream(), STREAM_BUFFER_BYTES)
+                                    if (bufferedBytes.isNotEmpty()) spillOut!!.write(bufferedBytes)
+                                    spillOut!!.write(buffer, 0, n)
+                                    spilledToDisk = true
+                                } else {
+                                    directTsMode = true
+                                    if (bufferedBytes.isNotEmpty()) emitTsAlignedDirect(bufferedBytes, 0, bufferedBytes.size)
+                                    emitTsAlignedDirect(buffer, 0, n)
+                                }
+                            }
+                        }
+                    }
+                } catch (readErr: Exception) {
+                    if (readErr is StorageSinkException) throw readErr
+                    if (directTsMode && directCommitted > 0L) {
+                        runCatching { extOut.flush() }
+                        totalBytesWritten += directCommitted
+                        onBytesWritten?.invoke(totalBytesWritten)
+                        throw PartialExternalSegmentException(
+                            "External HLS segment read failed after $directCommitted bytes",
+                            readErr,
+                        )
+                    }
+                    throw readErr
+                }
+                spillOut?.flush()
+                spillOut?.close()
+                spillOut = null
+
+                val complete = written > 0L && (expected < 0L || written == expected) && running()
+                if (!complete) {
+                    if (directTsMode && directCommitted > 0L) {
+                        runCatching { extOut.flush() }
+                        totalBytesWritten += directCommitted
+                        onBytesWritten?.invoke(totalBytesWritten)
+                        throw PartialExternalSegmentException("External HLS segment truncated after $directCommitted bytes")
+                    }
                     throw java.io.EOFException("Incomplete segment")
                 }
-                return@fetch
-            }
-            val initialCap = if (expected in 1..MAX_SAF_HLS_SEGMENT_BYTES) expected.toInt() else STREAM_BUFFER_BYTES
-            val staged = ByteArrayOutputStream(initialCap)
-            val input = body.byteStream()
-            var streamedDirectly = false
-            var written = 0L
-            while (running()) {
-                val n = input.read(buffer)
-                if (n < 0) break
-                val nowElapsed = android.os.SystemClock.elapsedRealtime()
-                scte35Scanner.feed(buffer, 0, n, nowElapsed)
-                written += n
-                if (!streamedDirectly && staged.size() + n <= MAX_SAF_HLS_SEGMENT_BYTES) {
-                    staged.write(buffer, 0, n)
-                } else {
-                    if (!streamedDirectly) {
-                        staged.writeTo(extOut)
-                        staged.reset()
-                        streamedDirectly = true
+
+                when {
+                    spilledToDisk -> {
+                        val committed = copyDiskSpillToExternal(extTmp, extOut)
+                        if (committed != written) {
+                            throw PartialExternalSegmentException("Interrupted while committing staged HLS segment")
+                        }
                     }
-                    extOut.write(buffer, 0, n)
-                    if (written % CHASE_FLUSH_BYTES < n) {
+                    directTsMode -> {
+                        // Discard any trailing sub-188-byte incomplete TS packet rather than corrupting alignment.
+                        tsCarryLen = 0
                         extOut.flush()
+                        totalBytesWritten += directCommitted
+                        onBytesWritten?.invoke(totalBytesWritten)
+                        maybePublishAdMarkers(android.os.SystemClock.elapsedRealtime())
+                    }
+                    else -> {
+                        val payload = staged?.toByteArray() ?: ByteArray(0)
+                        if (payload.isNotEmpty()) {
+                            extOut.write(payload)
+                            val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                            scte35Scanner.feed(payload, 0, payload.size, nowElapsed)
+                            extOut.flush()
+                            totalBytesWritten += payload.size.toLong()
+                            onBytesWritten?.invoke(totalBytesWritten)
+                            maybePublishAdMarkers(nowElapsed)
+                        }
                     }
                 }
+            } finally {
+                runCatching { spillOut?.close() }
+                if (extTmp.exists()) runCatching { extTmp.delete() }
             }
-            if (written == 0L || (expected >= 0 && written != expected) || !running()) {
-                throw java.io.EOFException("Incomplete segment")
-            }
-            if (!streamedDirectly) {
-                staged.writeTo(extOut)
-            }
-            extOut.flush()
-            totalBytesWritten += written
-            onBytesWritten?.invoke(totalBytesWritten)
         }
     }
 
     private fun saveSegment(url: HttpUrl, segment: HlsMediaPlaylist.SegmentBase, name: String) {
         val length = segment.byteRangeLength
         val range = if (length == C.LENGTH_UNSET.toLong()) null else "bytes=${segment.byteRangeOffset}-${segment.byteRangeOffset + length - 1}"
-        val tmp = File(dir, "segment.tmp")
+        val tmp = File(activeDir, "segment.tmp")
         try {
             val expected = fetch(url, range) { response ->
                 val body = response.body ?: throw CaptureError(msg(R.string.recordings_capture_empty_segment, "Empty media segment."), RecordingDetailCodes.STREAM_ERROR)
@@ -484,7 +828,7 @@ internal class LiveCapture(
             }
             if (tmp.length() == 0L || (expected >= 0 && tmp.length() != expected) || !running()) throw java.io.EOFException("Incomplete segment")
             val segLen = tmp.length()
-            Files.move(tmp.toPath(), File(dir, name).toPath(), StandardCopyOption.ATOMIC_MOVE)
+            Files.move(tmp.toPath(), File(activeDir, name).toPath(), StandardCopyOption.ATOMIC_MOVE)
             totalBytesWritten += segLen
             onBytesWritten?.invoke(totalBytesWritten)
         } finally { tmp.delete() }
@@ -536,12 +880,17 @@ internal class LiveCapture(
     }
 
     private fun writeText(name: String, text: String) {
-        val tmp = File(dir, "playlist.tmp")
+        val tmp = File(activeDir, "playlist.tmp")
         tmp.writeText(text)
-        Files.move(tmp.toPath(), File(dir, name).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        try {
+            Files.move(tmp.toPath(), File(activeDir, name).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            Files.move(tmp.toPath(), File(activeDir, name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
     }
 
     companion object {
+        private val RETRYABLE_HTTP_CODES = setOf(408, 425, 429, 500, 502, 503, 504)
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         private const val CHASE_FLUSH_BYTES = 128 * 1024
         private const val CHASE_FLUSH_INTERVAL_MS = 1_000L

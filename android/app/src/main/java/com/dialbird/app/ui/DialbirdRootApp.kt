@@ -10,11 +10,17 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.unit.Density
 import androidx.compose.runtime.LaunchedEffect
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -29,25 +35,36 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.dialbird.app.ToastState
+import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import com.dialbird.app.LocalIsVoiceSearchAvailable
 import com.dialbird.app.LocalLaunchVoiceSearch
 import com.dialbird.app.ui.theme.ClubhouseFocus
+import com.dialbird.app.ui.theme.DialbirdShapeCard
+import com.dialbird.app.ui.theme.DialbirdShapeControl
+import com.dialbird.app.ui.theme.DialbirdWordmarkFontFamily
+import com.dialbird.app.ui.theme.PlexCardDivider
+import com.dialbird.app.ui.theme.TabularTextStyle
 import androidx.compose.foundation.Image
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.res.painterResource
@@ -82,12 +99,12 @@ import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.sports.SportsScreen
 import com.dialbird.app.ui.theme.PlexActionPill
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
-import com.dialbird.app.ui.theme.PlexAtmosphericBackdrop
 import com.dialbird.app.ui.theme.PlexCardSurface
 import com.dialbird.app.ui.theme.PlexDrawerBlack
 import com.dialbird.app.ui.theme.PlexGold
 import com.dialbird.app.ui.theme.PlexInk
 import com.dialbird.app.ui.theme.PlexLiveGreen
+import com.dialbird.app.ui.theme.PlexObsidian
 import com.dialbird.app.ui.theme.PlexTextMuted
 import com.dialbird.app.ui.theme.PlexTopUtilityRow
 import com.dialbird.app.ui.theme.PlexWhite
@@ -104,7 +121,7 @@ fun DialbirdRootApp(
     val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
     }
-    val navSections = remember(state.multiViewBudget.isMultiViewSupported) {
+    val navSections = remember(state.multiViewBudget.isMultiViewSupported, state.showOnDemandTab) {
         buildList {
             add(NavSection.TV_GUIDE)
             add(NavSection.SPORTS)
@@ -114,20 +131,40 @@ fun DialbirdRootApp(
                 add(NavSection.MULTI_VIEW)
             }
             add(NavSection.RECORDINGS)
+            if (state.showOnDemandTab) {
+                add(NavSection.VOD_LIBRARY)
+            }
             add(NavSection.SETTINGS)
         }
     }
 
-    val defaultAccent = PlexGold
-    var atmospherePrimary by remember { mutableStateOf(Color(0xFF1F2937)) }
-    var atmosphereAccent by remember { mutableStateOf(defaultAccent) }
-    var tabletDrawerOpen by remember { mutableStateOf(false) }
     var showPhoneMoreSheet by remember { mutableStateOf(false) }
+    var pendingGuideTabFocus by remember { mutableStateOf(false) }
+    var showPhoneBottomBarGlobal by remember { mutableStateOf(false) }
     val sectionStates = rememberSaveableStateHolder()
-    val railFocusRequester = remember { FocusRequester() }
+    val sectionRequesters = remember { NavSection.entries.associateWith { FocusRequester() } }
+    val onDemandEntryRequester = remember { FocusRequester() }
+    val activeTabRequester = sectionRequesters.getValue(state.activeSection)
     val launchVoiceSearch = LocalLaunchVoiceSearch.current
     val isVoiceSearchAvailable = LocalIsVoiceSearchAvailable.current
+    val showCastPicker = com.dialbird.app.LocalShowCastPicker.current
     val voiceSearchPrompt = stringResource(R.string.browse_search_voice_prompt)
+    val showMiniCastBar = !state.isTvDevice &&
+        state.cast.isConnected &&
+        !state.singlePlayer.isSinglePlayerOpen &&
+        state.onboardingCompleted &&
+        !state.showOnboardingOverlay
+
+    // UI-P0-08: Focus the TV_GUIDE tab AFTER recomposition settles on TV_GUIDE (fixes synchronous Back race).
+    LaunchedEffect(state.activeSection, pendingGuideTabFocus, state.isTvDevice) {
+        if (pendingGuideTabFocus && state.activeSection == NavSection.TV_GUIDE) {
+            pendingGuideTabFocus = false
+            if (state.isTvDevice) {
+                kotlinx.coroutines.delay(24L)
+                runCatching { sectionRequesters.getValue(NavSection.TV_GUIDE).requestFocus() }
+            }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -135,10 +172,18 @@ fun DialbirdRootApp(
             .onKeyEvent { ev ->
                 if (!state.onboardingCompleted || state.showOnboardingOverlay) return@onKeyEvent false
                 val native = ev.nativeKeyEvent
+                // UI-P1-03: Let TV users trigger an active Undo/action toast directly via MENU / BUTTON_Y without leaving EPG.
+                if (state.isTvDevice && viewModel.toastState.value?.action != null &&
+                    (native.keyCode == KeyEvent.KEYCODE_MENU || native.keyCode == KeyEvent.KEYCODE_BUTTON_Y)
+                ) {
+                    if (native.action == KeyEvent.ACTION_UP && !native.isCanceled) {
+                        viewModel.invokeToastAction()
+                    }
+                    return@onKeyEvent true
+                }
                 when (native.keyCode) {
                     KeyEvent.KEYCODE_GUIDE -> {
                         if (native.action == KeyEvent.ACTION_DOWN && native.repeatCount == 0) {
-                            tabletDrawerOpen = false
                             showPhoneMoreSheet = false
                             if (state.singlePlayer.isSinglePlayerOpen) viewModel.closeSinglePlayer()
                             viewModel.selectSection(NavSection.TV_GUIDE)
@@ -147,7 +192,6 @@ fun DialbirdRootApp(
                     }
                     KeyEvent.KEYCODE_TV -> {
                         if (native.action == KeyEvent.ACTION_DOWN && native.repeatCount == 0) {
-                            tabletDrawerOpen = false
                             showPhoneMoreSheet = false
                             if (state.singlePlayer.isSinglePlayerOpen && !state.singlePlayer.isLiveStream) {
                                 viewModel.closeSinglePlayer()
@@ -160,7 +204,6 @@ fun DialbirdRootApp(
                     }
                     KeyEvent.KEYCODE_SEARCH -> {
                         if (native.action == KeyEvent.ACTION_DOWN && native.repeatCount == 0) {
-                            tabletDrawerOpen = false
                             showPhoneMoreSheet = false
                             if (isVoiceSearchAvailable && launchVoiceSearch != null) {
                                 launchVoiceSearch(voiceSearchPrompt) { spoken ->
@@ -195,14 +238,6 @@ fun DialbirdRootApp(
                 )
             }
         } else {
-            val bgPrimary = if (state.activeSection == NavSection.SPORTS) atmospherePrimary else Color(0xFF1A2233)
-            val bgAccent = if (state.activeSection == NavSection.SPORTS) atmosphereAccent else PlexGold
-            PlexAtmosphericBackdrop(
-                primary = bgPrimary,
-                accent = bgAccent,
-                modifier = Modifier.fillMaxSize(),
-            )
-
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
@@ -211,29 +246,35 @@ fun DialbirdRootApp(
                     },
             ) {
                 val shortWindow = !state.isTvDevice && maxHeight < 480.dp
-                val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+                val rootDensity = LocalDensity.current
+                val rootIme = WindowInsets.ime
+                val keyboardVisible by remember(shortWindow, rootDensity, rootIme) {
+                    androidx.compose.runtime.derivedStateOf { shortWindow && rootIme.getBottom(rootDensity) > 0 }
+                }
                 val isPhoneCompact = !state.isTvDevice && (maxWidth < 600.dp || shortWindow)
-                val isTablet = !state.isTvDevice && !isPhoneCompact && maxWidth < 840.dp
+                // UI-P1-04: Medium tablets (600-839dp) get a permanent compact 84dp rail; expanded (>=840dp) get a 188dp rail.
+                val isMediumTablet = !state.isTvDevice && !isPhoneCompact && maxWidth < 840.dp
+                val showRail = !state.isTvDevice && !isPhoneCompact
+                val railCompact = isMediumTablet
+                val railWidth = if (railCompact) 84.dp else 188.dp
+                val showPhoneBottomBar = isPhoneCompact && !(shortWindow && keyboardVisible)
+                LaunchedEffect(showPhoneBottomBar) { showPhoneBottomBarGlobal = showPhoneBottomBar }
                 val immersive = state.isTvDevice && state.activeSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty()
-                val showRail = !state.isTvDevice && !isPhoneCompact && !isTablet
-                val railWidth = if (state.isTvDevice) 174.dp else 100.dp
                 val safeX = if (state.isTvDevice) PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive).dp else 0.dp
                 val safeY = if (state.isTvDevice) PlayQualityPolicies.tvOverscanVerticalDp(maxHeight.value, immersive).dp else 0.dp
-                LaunchedEffect(isTablet) { if (!isTablet) tabletDrawerOpen = false }
 
                 BackHandler(
                     enabled = PlayQualityPolicies.shouldInterceptRootBack(
                         hasReminderBanner = state.activeReminderBanner != null,
-                        tabletDrawerOpen = tabletDrawerOpen,
+                        tabletDrawerOpen = false,
                         isRootSection = state.activeSection == NavSection.TV_GUIDE,
                     )
                 ) {
                     when {
                         state.activeReminderBanner != null -> viewModel.dismissReminderBanner()
-                        tabletDrawerOpen -> tabletDrawerOpen = false
                         state.activeSection != NavSection.TV_GUIDE -> {
+                            pendingGuideTabFocus = true
                             viewModel.selectSection(NavSection.TV_GUIDE)
-                            runCatching { railFocusRequester.requestFocus() }
                         }
                     }
                 }
@@ -242,11 +283,11 @@ fun DialbirdRootApp(
                 Row(Modifier.fillMaxSize().padding(horizontal = safeX, vertical = safeY)) {
                     if (showRail) {
                         PlexNavigationRail(
-                            sections = navSections, activeSection = state.activeSection,
+                            sections = navSections,
+                            activeSection = state.activeSection,
                             onSelectSection = viewModel::selectSection,
-                            compact = !state.isTvDevice,
-                            requestInitialFocus = state.isTvDevice && !state.pendingContentFocusRestore && !state.pendingDirectoryFocusRestore,
-                            modifier = Modifier.focusRequester(railFocusRequester).fillMaxHeight().width(railWidth),
+                            compact = railCompact,
+                            modifier = Modifier.fillMaxHeight().width(railWidth),
                         )
                     }
                     Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -254,12 +295,14 @@ fun DialbirdRootApp(
                             ClubhouseNavigation(
                                 sections = navSections,
                                 selected = state.activeSection,
-                                requester = railFocusRequester,
+                                sectionRequesters = sectionRequesters,
+                                activeContentDownRequester = if (state.activeSection == NavSection.VOD_LIBRARY) onDemandEntryRequester else null,
                                 requestInitialFocus = !state.pendingContentFocusRestore && !state.pendingDirectoryFocusRestore,
                                 activeTimeZone = activeTimeZone,
                                 use24Hour = state.use24HourTime,
                                 isSyncing = state.isSyncing,
                                 hasSyncError = state.sources.any { it.enabled && it.lastSyncError.isNotBlank() },
+                                hasEnabledSources = state.sources.any { it.enabled },
                                 onSelect = viewModel::selectSection,
                             )
                         }
@@ -268,38 +311,46 @@ fun DialbirdRootApp(
                                 .padding(horizontal = if (isPhoneCompact) 12.dp else 16.dp, vertical = if (shortWindow) 2.dp else 8.dp),
                             verticalArrangement = Arrangement.spacedBy(if (shortWindow) 2.dp else 8.dp),
                         ) {
-                            if (!shortWindow && !state.isTvDevice) {
+                            // UI-P1-02: Render compact single-line top bar in short landscape windows instead of hiding all header chrome.
+                            if (!state.isTvDevice) {
                                 PlexTopUtilityRow(
-                                    state = state, activeTimeZone = activeTimeZone, isPhoneCompact = isPhoneCompact,
-                                    showMenuButton = isTablet, onToggleMenu = { tabletDrawerOpen = true },
+                                    state = state,
+                                    syncStatusTextFlow = viewModel.syncStatusText,
+                                    activeTimeZone = activeTimeZone,
+                                    isPhoneCompact = isPhoneCompact,
+                                    compactLandscape = shortWindow,
+                                    showMenuButton = false,
                                     onRefresh = { viewModel.syncAllSources() },
                                 )
                             }
                             Box(Modifier.weight(1f).fillMaxWidth()) {
                                 sectionStates.SaveableStateProvider(state.activeSection.name) {
                                     SectionContentHost(
-                                        state, viewModel, activeTimeZone, isPhoneCompact,
-                                    ) { primary, accent ->
-                                        atmospherePrimary = primary
-                                        atmosphereAccent = accent
-                                    }
+                                        state = state,
+                                        viewModel = viewModel,
+                                        activeTimeZone = activeTimeZone,
+                                        isPhoneCompact = isPhoneCompact,
+                                        onDemandEntryRequester = onDemandEntryRequester,
+                                        onDemandTabRequester = sectionRequesters[NavSection.VOD_LIBRARY],
+                                    )
                                 }
                             }
                         }
-                        if (isPhoneCompact && !(shortWindow && keyboardVisible)) {
+                        if (showMiniCastBar && !immersive) {
+                            com.dialbird.app.cast.CastMiniControllerBar(
+                                castState = state.cast,
+                                onOpenRemote = { viewModel.openCastRemotePlayer() },
+                                onTogglePlayPause = { viewModel.toggleCastPlayPause() },
+                                onDisconnect = { viewModel.disconnectCast() },
+                                modifier = Modifier.padding(
+                                    horizontal = if (isPhoneCompact) 10.dp else 16.dp,
+                                    vertical = 4.dp,
+                                ),
+                            )
+                        }
+                        if (showPhoneBottomBar) {
                             PhoneBottomNavBar(state.activeSection, viewModel::selectSection) { showPhoneMoreSheet = true }
                         }
-                    }
-                }
-                if (isTablet && tabletDrawerOpen) {
-                    AdaptiveDialog(onDismissRequest = { tabletDrawerOpen = false }, maxWidth = 260.dp) {
-                        PlexNavigationRail(
-                            sections = navSections,
-                            activeSection = state.activeSection,
-                            onSelectSection = { sec -> tabletDrawerOpen = false; viewModel.selectSection(sec) },
-                            requestInitialFocus = true,
-                            modifier = Modifier.width(260.dp),
-                        )
                     }
                 }
             }
@@ -308,11 +359,18 @@ fun DialbirdRootApp(
         if (showPhoneMoreSheet) {
             PhoneMoreDialog(
                 multiViewSupported = state.multiViewBudget.isMultiViewSupported,
+                showOnDemand = state.showOnDemandTab,
                 canSync = state.sources.any { it.enabled } && !state.isSyncing,
+                showCastOption = !state.isTvDevice && state.cast.isSupported && showCastPicker != null,
+                isCastConnected = state.cast.isConnected,
                 activeSection = state.activeSection,
                 onSelectSection = { sec ->
                     showPhoneMoreSheet = false
                     viewModel.selectSection(sec)
+                },
+                onOpenCastPicker = {
+                    showPhoneMoreSheet = false
+                    showCastPicker?.invoke()
                 },
                 onSyncNow = {
                     showPhoneMoreSheet = false
@@ -321,6 +379,23 @@ fun DialbirdRootApp(
                 onDismiss = { showPhoneMoreSheet = false },
             )
         }
+
+        if (state.showCastCredentialWarning && !state.isTvDevice && !state.parent.restricted) {
+            com.dialbird.app.cast.CastCredentialWarningDialog(
+                onCancel = viewModel::cancelCastCredentialWarning,
+                onContinue = viewModel::confirmCastCredentialWarning,
+            )
+        }
+
+        // Restore TV focus when transient overlays dismiss (U-N1); immersive Multi-View handles its own tile focus restore.
+        val isTvImmersiveMultiView = state.isTvDevice &&
+            state.activeSection == NavSection.MULTI_VIEW &&
+            state.multiView.tileChannels.isNotEmpty()
+        RestoreFocusOnOverlayDismiss(
+            overlayOpen = state.activeReminderBanner != null,
+            restoreTarget = activeTabRequester,
+            enabled = state.isTvDevice && !state.singlePlayer.isSinglePlayerOpen && !isTvImmersiveMultiView,
+        )
 
         // Global Scheduled Reminder Countdown Banner
         state.activeReminderBanner?.let { banner ->
@@ -334,6 +409,8 @@ fun DialbirdRootApp(
             androidx.compose.runtime.CompositionLocalProvider(
                 com.dialbird.app.ui.theme.LocalVideoOverlaySurface provides false,
             ) {
+                val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+                val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -341,16 +418,34 @@ fun DialbirdRootApp(
                         .padding(top = if (state.isTvDevice) 32.dp else 12.dp, end = if (state.isTvDevice) 48.dp else 12.dp)
                         .semantics { liveRegion = LiveRegionMode.Polite }
                         .widthIn(max = 360.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(PlexCardSurface)
-                        .border(2.dp, com.dialbird.app.ui.theme.PlexAccentText, RoundedCornerShape(12.dp))
-                        .padding(14.dp),
+                        .clip(DialbirdShapeCard)
+                        .drawWithCache {
+                            val sw = 1.5.dp.toPx()
+                            val half = sw / 2f
+                            val r = 12.dp.toPx()
+                            val cr = CornerRadius(r, r)
+                            val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                            val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                            val stroke = Stroke(width = sw)
+                            val stripeW = 3.dp.toPx()
+                            val stripeX = if (isRtl) size.width - stripeW else 0f
+                            val fill = palette.cardFocused
+                            val border = palette.accentText.copy(alpha = 0.80f)
+                            val stripe = palette.liveGreen
+                            onDrawBehind {
+                                drawRoundRect(fill, cornerRadius = cr)
+                                drawRect(stripe, topLeft = Offset(stripeX, 0f), size = Size(stripeW, size.height))
+                                drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
+                            }
+                        }
+                        .padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = banner.secondsRemaining?.let { tabularNumbersText(stringResource(R.string.nav_reminder_tuning_in, it)) }
-                            ?: AnnotatedString(stringResource(R.string.nav_reminder_missed)),
+                        text = banner.secondsRemaining?.let { stringResource(R.string.nav_reminder_tuning_in, it) }
+                            ?: stringResource(R.string.nav_reminder_missed),
                         color = com.dialbird.app.ui.theme.PlexAccentText,
+                        style = TabularTextStyle,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                     )
@@ -383,67 +478,132 @@ fun DialbirdRootApp(
             }
         }
 
-        // Global Toast Overlay
-        state.toastMessage?.let { msg ->
-            val onVideo = state.singlePlayer.isSinglePlayerOpen ||
-                (state.activeSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty())
-            val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
-            var dismissedToast by remember(msg, state.toastAction) { mutableStateOf(false) }
-            var undoFocused by remember(msg, state.toastAction) { mutableStateOf(false) }
-            var dismissFocused by remember(msg, state.toastAction) { mutableStateOf(false) }
-            val toastAnyFocused = undoFocused || dismissFocused
-            LaunchedEffect(toastAnyFocused) {
-                viewModel.setToastDismissPaused(toastAnyFocused)
-            }
-            if (!dismissedToast) {
-                BackHandler(enabled = state.toastAction != null && toastAnyFocused) {
-                    dismissedToast = true
-                    viewModel.setToastDismissPaused(false)
+        val onVideo = state.singlePlayer.isSinglePlayerOpen ||
+            (state.activeSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty())
+        DialbirdToastOverlay(
+            toastStateFlow = viewModel.toastState,
+            isTvDevice = state.isTvDevice,
+            onVideo = onVideo,
+            showMiniCastBar = showMiniCastBar,
+            showPhoneBottomBarGlobal = showPhoneBottomBarGlobal,
+            onSetDismissPaused = viewModel::setToastDismissPaused,
+            onInvokeAction = viewModel::invokeToastAction,
+            onDismiss = viewModel::dismissToast,
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+    }
+}
+
+@Composable
+private fun DialbirdToastOverlay(
+    toastStateFlow: StateFlow<ToastState?>,
+    isTvDevice: Boolean,
+    onVideo: Boolean,
+    showMiniCastBar: Boolean,
+    showPhoneBottomBarGlobal: Boolean,
+    onSetDismissPaused: (Boolean) -> Unit,
+    onInvokeAction: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val activeToast by toastStateFlow.collectAsStateWithLifecycle()
+    val toast = activeToast ?: return
+    val msg = toast.message
+    val action = toast.action
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    val effectivePalette = if (onVideo && !palette.isDark) com.dialbird.app.ui.theme.BroadcastOledDarkPalette else palette
+    val toastDensity = LocalDensity.current
+    val toastIme = WindowInsets.ime
+    val imeVisibleNow by remember(showPhoneBottomBarGlobal, isTvDevice, toastDensity, toastIme) {
+        androidx.compose.runtime.derivedStateOf {
+            !isTvDevice && showPhoneBottomBarGlobal && toastIme.getBottom(toastDensity) > 0
+        }
+    }
+    var undoFocused by remember(msg, action) { mutableStateOf(false) }
+    var dismissFocused by remember(msg, action) { mutableStateOf(false) }
+    val toastAnyFocused = undoFocused || dismissFocused
+    LaunchedEffect(toastAnyFocused) {
+        onSetDismissPaused(toastAnyFocused)
+    }
+    BackHandler(enabled = action != null && toastAnyFocused) {
+        onDismiss()
+    }
+    val toastBottomPad = when {
+        isTvDevice -> 28.dp
+        showMiniCastBar && showPhoneBottomBarGlobal -> 136.dp
+        showMiniCastBar -> 84.dp
+        showPhoneBottomBarGlobal && !imeVisibleNow -> 72.dp
+        else -> 16.dp
+    }
+    val toastHorizontalPad = if (isTvDevice) 48.dp else 20.dp
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    Row(
+        modifier = modifier
+            .safeDrawingPadding().imePadding()
+            .semantics { liveRegion = LiveRegionMode.Polite }
+            .padding(
+                bottom = toastBottomPad,
+                start = toastHorizontalPad,
+                end = toastHorizontalPad,
+            )
+            .clip(DialbirdShapeCard)
+            .drawWithCache {
+                val sw = 1.dp.toPx()
+                val half = sw / 2f
+                val r = 12.dp.toPx()
+                val cr = CornerRadius(r, r)
+                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                val stroke = Stroke(width = sw)
+                val stripeW = 3.dp.toPx()
+                val stripeX = if (isRtl) size.width - stripeW else 0f
+                val fill = if (onVideo) effectivePalette.overlayCard else palette.cardFocused
+                val border = if (onVideo) effectivePalette.overlayBorder else palette.borderSubtle
+                val stripe = effectivePalette.accentText
+                onDrawBehind {
+                    drawRoundRect(fill, cornerRadius = cr)
+                    drawRect(stripe, topLeft = Offset(stripeX, 0f), size = Size(stripeW, size.height))
+                    drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
                 }
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .safeDrawingPadding().imePadding()
-                        .semantics { liveRegion = LiveRegionMode.Polite }
-                        .padding(bottom = if (state.isTvDevice) 28.dp else 72.dp, start = 20.dp, end = 20.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (onVideo) palette.overlayCard else palette.card)
-                        .border(1.dp, if (onVideo) palette.overlayBorder else palette.accentText.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 18.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+            }
+            .padding(start = 18.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = msg,
+            color = if (onVideo) effectivePalette.overlayText else palette.textPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        action?.let { act ->
+            androidx.compose.runtime.CompositionLocalProvider(
+                com.dialbird.app.ui.theme.LocalVideoOverlaySurface provides onVideo,
+            ) {
+                val actionLabel = if (isTvDevice) {
+                    stringResource(R.string.a11y_tv_menu_action_hint, act.label)
+                } else {
+                    act.label
+                }
+                PlexActionPill(
+                    label = actionLabel,
+                    selected = true,
+                    accentTint = effectivePalette.accent,
+                    maxLines = 1,
+                    onPillFocusChanged = { focused -> undoFocused = focused },
                 ) {
-                    Text(
-                        text = msg,
-                        color = if (onVideo) palette.overlayText else palette.textPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    state.toastAction?.let { act ->
-                        androidx.compose.runtime.CompositionLocalProvider(
-                            com.dialbird.app.ui.theme.LocalVideoOverlaySurface provides onVideo,
-                        ) {
-                            PlexActionPill(
-                                label = act.label,
-                                selected = true,
-                                accentTint = PlexGold,
-                                onPillFocusChanged = { focused -> undoFocused = focused },
-                            ) {
-                                viewModel.invokeToastAction()
-                            }
-                            PlexActionPill(
-                                label = stringResource(R.string.common_dismiss),
-                                selected = false,
-                                onPillFocusChanged = { focused -> dismissFocused = focused },
-                            ) {
-                                dismissedToast = true
-                                viewModel.setToastDismissPaused(false)
-                            }
-                        }
-                    }
+                    onInvokeAction()
+                }
+                PlexActionPill(
+                    label = stringResource(R.string.common_dismiss),
+                    selected = false,
+                    maxLines = 1,
+                    onPillFocusChanged = { focused -> dismissFocused = focused },
+                ) {
+                    onDismiss()
                 }
             }
         }
@@ -456,7 +616,8 @@ private fun SectionContentHost(
     viewModel: MainViewModel,
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
-    onAtmosphereChange: (Color, Color) -> Unit,
+    onDemandEntryRequester: FocusRequester? = null,
+    onDemandTabRequester: FocusRequester? = null,
 ) {
     when (state.activeSection) {
         NavSection.TV_GUIDE -> TvGuideScreen(
@@ -470,7 +631,6 @@ private fun SectionContentHost(
             viewModel = viewModel,
             activeTimeZone = activeTimeZone,
             isPhoneCompact = isPhoneCompact,
-            onAtmosphereChange = onAtmosphereChange,
         )
         NavSection.FAVORITES -> FavoritesScreen(
             state = state,
@@ -489,6 +649,13 @@ private fun SectionContentHost(
             viewModel = viewModel,
         )
         NavSection.RECORDINGS -> com.dialbird.app.ui.recording.RecordingsScreen(state, viewModel, activeTimeZone)
+        NavSection.VOD_LIBRARY -> com.dialbird.app.ui.vod.OnDemandScreen(
+            state = state,
+            viewModel = viewModel,
+            isPhoneCompact = isPhoneCompact,
+            contentEntryFocusRequester = onDemandEntryRequester,
+            topTabFocusRequester = onDemandTabRequester,
+        )
         NavSection.SETTINGS -> SettingsScreen(
             state = state,
             viewModel = viewModel,
@@ -501,96 +668,219 @@ private fun SectionContentHost(
 private fun ClubhouseNavigation(
     sections: List<NavSection>,
     selected: NavSection,
-    requester: FocusRequester,
+    sectionRequesters: Map<NavSection, FocusRequester>,
+    activeContentDownRequester: FocusRequester? = null,
     requestInitialFocus: Boolean,
     activeTimeZone: TimeZone,
     use24Hour: Boolean,
     isSyncing: Boolean,
     hasSyncError: Boolean,
+    hasEnabledSources: Boolean,
     onSelect: (NavSection) -> Unit,
 ) {
-    LaunchedEffect(Unit) { if (requestInitialFocus) requester.requestFocus() }
-    var nowSec by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis() / 1000L) }
     LaunchedEffect(Unit) {
-        while (true) {
-            nowSec = System.currentTimeMillis() / 1000L
-            val waitMs = 60_000L - (System.currentTimeMillis() % 60_000L)
-            kotlinx.coroutines.delay(waitMs.coerceAtLeast(1_000L))
+        if (requestInitialFocus) {
+            runCatching { sectionRequesters[selected]?.requestFocus() }
         }
     }
-    val activeLocale = com.dialbird.app.ui.theme.rememberActiveDialbirdLocale()
-    val clockLabel = remember(nowSec, activeTimeZone, use24Hour, activeLocale) {
-        com.dialbird.app.ui.theme.formatEpochClock(nowSec, activeTimeZone, use24Hour, activeLocale)
-    }
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
     Row(
         Modifier.fillMaxWidth().padding(bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
-            Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            Modifier.weight(1f).horizontalScroll(rememberScrollState()).focusGroup().selectableGroup(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Image(painterResource(R.drawable.dialbird_mark), null, Modifier.size(35.dp))
-            Text(stringResource(R.string.app_name), color = com.dialbird.app.ui.theme.PlexAccentText, fontSize = 25.sp, fontFamily = FontFamily.Serif,
-                fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 3.dp, end = 12.dp))
+            Text(
+                stringResource(R.string.app_name),
+                color = com.dialbird.app.ui.theme.PlexAccentText,
+                fontSize = 25.sp,
+                fontFamily = DialbirdWordmarkFontFamily,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.25).sp,
+                modifier = Modifier.padding(start = 3.dp, end = 12.dp),
+            )
             sections.forEach { section ->
-                val active = section == selected
-                var focused by remember(section) { mutableStateOf(false) }
-                val label = stringResource(section.shortTitleRes)
-                Column(Modifier.then(if (active) Modifier.focusRequester(requester) else Modifier)
-                    .border(2.dp, if (focused) ClubhouseFocus else Color.Transparent, RoundedCornerShape(5.dp))
-                    .onFocusChanged { focused = it.isFocused }
-                    .selectable(active, role = Role.Tab, onClick = { onSelect(section) })
-                    .heightIn(min = 44.dp).padding(horizontal = 9.dp),
-                    verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(label, color = if (active || focused) com.dialbird.app.ui.theme.PlexAccentText else PlexTextMuted,
-                        fontSize = 14.sp, fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
-                    Spacer(Modifier.height(3.dp))
-                    Spacer(Modifier.width(20.dp).height(2.dp).background(if (active) com.dialbird.app.ui.theme.PlexAccentText else Color.Transparent))
+                androidx.compose.runtime.key(section) {
+                    ClubhouseNavTab(
+                        section = section,
+                        active = section == selected,
+                        tabRequester = sectionRequesters[section],
+                        activeContentDownRequester = if (section == selected) activeContentDownRequester else null,
+                        onSelect = onSelect,
+                    )
                 }
             }
         }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(end = 6.dp),
-        ) {
-            val dotColor = when {
-                isSyncing -> com.dialbird.app.ui.theme.PlexAccentText
-                hasSyncError -> com.dialbird.app.ui.theme.PlexRose
-                else -> PlexLiveGreen
-            }
-            Box(Modifier.size(8.dp).clip(androidx.compose.foundation.shape.CircleShape).background(dotColor))
-            Text(
-                text = tabularNumbersText(if (isSyncing) stringResource(R.string.common_syncing_clock, clockLabel) else clockLabel),
-                color = PlexTextMuted,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-        }
+        ClubhouseStatusClock(
+            activeTimeZone = activeTimeZone,
+            use24Hour = use24Hour,
+            isSyncing = isSyncing,
+            hasSyncError = hasSyncError,
+            hasEnabledSources = hasEnabledSources,
+        )
     }
-    Spacer(Modifier.fillMaxWidth().height(1.dp).background(com.dialbird.app.ui.theme.PlexAccentText.copy(alpha = 0.35f)))
+    Spacer(Modifier.fillMaxWidth().height(1.dp).background(palette.accentText.copy(alpha = 0.35f)))
+}
+
+@Composable
+private fun ClubhouseNavTab(
+    section: NavSection,
+    active: Boolean,
+    tabRequester: FocusRequester?,
+    activeContentDownRequester: FocusRequester?,
+    onSelect: (NavSection) -> Unit,
+) {
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    var focused by remember { mutableStateOf(false) }
+    val label = stringResource(section.shortTitleRes)
+    val tabBg = when {
+        focused -> palette.cardFocused
+        active -> palette.accentText.copy(alpha = 0.12f)
+        else -> Color.Transparent
+    }
+    val tabFg = when {
+        active -> palette.accentText
+        focused -> palette.textPrimary
+        else -> palette.textMuted
+    }
+    Column(
+        Modifier
+            .then(if (tabRequester != null) Modifier.focusRequester(tabRequester) else Modifier)
+            .then(
+                if (activeContentDownRequester != null) {
+                    Modifier.focusProperties { down = activeContentDownRequester }
+                } else {
+                    Modifier
+                }
+            )
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(DialbirdShapeControl)
+            .drawWithCache {
+                val sw = 2.dp.toPx()
+                val half = sw / 2f
+                val r = 8.dp.toPx()
+                val cr = CornerRadius(r, r)
+                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                val stroke = Stroke(width = sw)
+                val focusColor = palette.focusRing
+                onDrawBehind {
+                    if (tabBg != Color.Transparent) {
+                        drawRoundRect(tabBg, cornerRadius = cr)
+                    }
+                    if (focused) {
+                        drawRoundRect(focusColor, Offset(half, half), insetSize, insetCr, style = stroke)
+                    }
+                }
+            }
+            .onFocusChanged { focused = it.isFocused }
+            .selectable(active, role = Role.Tab, onClick = { onSelect(section) })
+            .padding(horizontal = 10.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = label,
+            color = tabFg,
+            fontSize = 14.sp,
+            fontWeight = if (active || focused) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(3.dp))
+        Spacer(
+            Modifier
+                .width(24.dp)
+                .height(2.5.dp)
+                .clip(CircleShape)
+                .background(if (active) palette.accentText else Color.Transparent),
+        )
+    }
+}
+
+@Composable
+private fun ClubhouseStatusClock(
+    activeTimeZone: TimeZone,
+    use24Hour: Boolean,
+    isSyncing: Boolean,
+    hasSyncError: Boolean,
+    hasEnabledSources: Boolean,
+) {
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    val nowSec = com.dialbird.app.ui.theme.LocalMinuteClockEpoch.current / 1000L
+    val activeLocale = com.dialbird.app.ui.theme.rememberActiveDialbirdLocale()
+    val clockLabel = remember(nowSec, activeTimeZone, use24Hour, activeLocale) {
+        com.dialbird.app.ui.theme.formatEpochClock(nowSec, activeTimeZone, use24Hour, activeLocale)
+    }
+    val statusDesc = when {
+        isSyncing -> stringResource(R.string.a11y_sync_status_syncing, clockLabel)
+        hasSyncError -> stringResource(R.string.a11y_sync_status_error, clockLabel)
+        else -> stringResource(R.string.a11y_sync_status_ready, clockLabel)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .padding(end = 4.dp)
+            .clip(CircleShape)
+            .background(palette.card)
+            .border(1.dp, palette.cardDivider, CircleShape)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .semantics(mergeDescendants = true) {
+                liveRegion = LiveRegionMode.Polite
+                contentDescription = statusDesc
+            },
+    ) {
+        val dotColor = when {
+            isSyncing -> palette.accentText
+            hasSyncError -> palette.error
+            hasEnabledSources -> palette.liveGreen
+            else -> palette.textMuted
+        }
+        PlexSyncStatusGlyph(
+            isSyncing = isSyncing,
+            hasError = hasSyncError,
+            hasEnabledSources = hasEnabledSources,
+            tint = dotColor,
+            size = 10.dp,
+        )
+        Text(
+            text = if (isSyncing) stringResource(R.string.common_syncing_clock, clockLabel) else clockLabel,
+            color = palette.textMuted,
+            style = TabularTextStyle,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
 }
 
 @Composable
 private fun PlexNavigationRail(
-    requestInitialFocus: Boolean,
     sections: List<NavSection>,
     activeSection: NavSection,
     onSelectSection: (NavSection) -> Unit,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
 ) {
-    val selectedRequester = remember { FocusRequester() }
-    val initialSection = activeSection.takeIf { it in sections } ?: sections.firstOrNull()
     val brandName = stringResource(R.string.app_name)
-    LaunchedEffect(Unit) { if (requestInitialFocus && initialSection != null) selectedRequester.requestFocus() }
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Column(
-        modifier = modifier.background(PlexDrawerBlack, RoundedCornerShape(12.dp))
+        modifier = modifier
+            .background(PlexDrawerBlack, DialbirdShapeCard)
+            .drawBehind {
+                val sw = 1.dp.toPx()
+                val edgeX = if (isRtl) sw / 2f else size.width - sw / 2f
+                drawLine(palette.cardDivider, Offset(edgeX, 8.dp.toPx()), Offset(edgeX, size.height - 8.dp.toPx()), strokeWidth = sw)
+            }
             .verticalScroll(rememberScrollState())
+            .selectableGroup()
             .padding(horizontal = if (compact) 4.dp else 9.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -600,14 +890,26 @@ private fun PlexNavigationRail(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Image(painterResource(R.drawable.dialbird_mark), if (compact) brandName else null, Modifier.size(30.dp))
-            if (!compact) Text(brandName, color = PlexWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            if (!compact) {
+                Text(
+                    text = brandName,
+                    color = palette.accentText,
+                    fontFamily = DialbirdWordmarkFontFamily,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.2).sp,
+                )
+            }
         }
         Spacer(Modifier.height(4.dp))
         sections.forEach { section ->
             val selected = section == activeSection
             NavigationItem(
-                section = section, label = stringResource(section.titleRes), selected = selected, stacked = compact,
-                modifier = Modifier.fillMaxWidth().then(if (section == initialSection) Modifier.focusRequester(selectedRequester) else Modifier),
+                section = section,
+                label = stringResource(if (compact) section.shortTitleRes else section.titleRes),
+                selected = selected,
+                stacked = compact,
+                modifier = Modifier.fillMaxWidth(),
                 onClick = { onSelectSection(section) },
             )
         }
@@ -621,45 +923,97 @@ private fun NavigationItem(
 ) {
     var focused by remember { mutableStateOf(false) }
     val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val background = when {
-        focused -> PlexWhite
-        selected -> com.dialbird.app.ui.theme.PlexAccentText.copy(alpha = 0.14f)
+        focused -> palette.cardFocused
+        selected -> palette.accentText.copy(alpha = 0.14f)
         else -> Color.Transparent
     }
-    val focusedFg = if (palette.isDark) Color(0xFF0A110E) else PlexInk
-    val foreground = if (focused) focusedFg else if (selected) com.dialbird.app.ui.theme.PlexAccentText else PlexTextMuted
-    val iconOnly = stacked && LocalDensity.current.fontScale > 1.3f
-    val target = modifier.then(if (iconOnly) Modifier.semantics { contentDescription = label } else Modifier)
-        .clip(RoundedCornerShape(9.dp))
-        .background(background)
+    val foreground = when {
+        selected -> palette.accentText
+        focused -> palette.textPrimary
+        else -> palette.textMuted
+    }
+    val target = modifier
+        .clip(DialbirdShapeControl)
+        .drawWithCache {
+            val sw = 2.dp.toPx()
+            val half = sw / 2f
+            val r = 8.dp.toPx()
+            val cr = CornerRadius(r, r)
+            val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+            val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+            val stroke = Stroke(width = sw)
+            val focusColor = palette.focusRing
+            val accentColor = palette.accentText
+            val barThick = if (stacked) 2.5.dp.toPx() else 3.dp.toPx()
+            val barLen = if (stacked) 24.dp.toPx() else 20.dp.toPx()
+            val barCr = CornerRadius(barThick / 2f)
+            onDrawBehind {
+                if (background != Color.Transparent) {
+                    drawRoundRect(background, cornerRadius = cr)
+                }
+                if (selected) {
+                    if (stacked) {
+                        val bx = ((size.width - barLen) / 2f).coerceAtLeast(0f)
+                        drawRoundRect(accentColor, Offset(bx, 0f), Size(barLen.coerceAtMost(size.width), barThick), barCr)
+                    } else {
+                        val bx = if (isRtl) size.width - barThick else 0f
+                        val by = ((size.height - barLen) / 2f).coerceAtLeast(0f)
+                        drawRoundRect(accentColor, Offset(bx, by), Size(barThick, barLen.coerceAtMost(size.height)), barCr)
+                    }
+                }
+                if (focused) {
+                    drawRoundRect(focusColor, Offset(half, half), insetSize, insetCr, style = stroke)
+                }
+            }
+        }
         .onFocusChanged { focused = it.isFocused }
         .selectable(selected = selected, role = Role.Tab, onClick = onClick)
         .heightIn(min = 48.dp)
     val icon: @Composable () -> Unit = {
-        if (section != null) PlexSectionIcon(section, foreground, size = 20.dp)
-        else Canvas(Modifier.size(20.dp)) {
-            repeat(3) { index ->
-                drawCircle(foreground, size.width * 0.08f, Offset(size.width * (0.2f + index * 0.3f), size.height / 2f))
-            }
-        }
+        if (section != null) PlexSectionIcon(section, foreground, size = 20.dp, active = selected)
+        else PlexMoreGlyph(foreground, size = 20.dp)
     }
+    // UI-P1-01: Never strip navigation labels at high fontScale; gently cap compact stacked nav-bar fontScale to 1.3f.
+    val currentDensity = LocalDensity.current
     val text: @Composable () -> Unit = {
-        Text(label, color = if (selected && !focused && !stacked) PlexWhite else foreground,
-            fontSize = if (stacked) 11.sp else 14.sp, lineHeight = if (stacked) 16.sp else 20.sp,
-            fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val cappedDensity = if (stacked && currentDensity.fontScale > 1.3f) {
+            Density(currentDensity.density, 1.3f)
+        } else {
+            currentDensity
+        }
+        CompositionLocalProvider(LocalDensity provides cappedDensity) {
+            Text(
+                text = label,
+                color = if (selected && !focused && !stacked) PlexWhite else foreground,
+                fontSize = if (stacked) 11.sp else 14.sp,
+                lineHeight = if (stacked) 14.sp else 20.sp,
+                fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
     if (stacked) {
-        Column(target.padding(horizontal = 2.dp, vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
+        Column(
+            target.padding(horizontal = 2.dp, vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+        ) {
             icon()
-            if (!iconOnly) text()
+            text()
         }
     } else {
-        Row(target.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            target.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             icon()
-            if (!iconOnly) text()
+            text()
         }
     }
 }
@@ -671,19 +1025,36 @@ private val phoneTabs = listOf(
     NavSection.ALL_CHANNELS,
 )
 
+private val phoneMoreSections = setOf(
+    NavSection.MULTI_VIEW,
+    NavSection.RECORDINGS,
+    NavSection.VOD_LIBRARY,
+    NavSection.SETTINGS,
+)
+
 @Composable
 private fun PhoneBottomNavBar(
     activeSection: NavSection, onSelectSection: (NavSection) -> Unit, onOpenMore: () -> Unit,
 ) {
+    val dividerColor = PlexCardDivider
     Row(
-        modifier = Modifier.fillMaxWidth().background(PlexDrawerBlack).padding(horizontal = 6.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(PlexDrawerBlack)
+            .drawBehind {
+                val sw = 1.dp.toPx()
+                drawLine(dividerColor, Offset(0f, sw / 2f), Offset(size.width, sw / 2f), strokeWidth = sw)
+            }
+            .selectableGroup()
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         phoneTabs.forEach { section ->
             NavigationItem(section, stringResource(section.shortTitleRes), activeSection == section, stacked = true, modifier = Modifier.weight(1f),
                 onClick = { onSelectSection(section) })
         }
-        NavigationItem(null, stringResource(R.string.common_more), activeSection in setOf(NavSection.MULTI_VIEW, NavSection.RECORDINGS, NavSection.SETTINGS),
+        NavigationItem(null, stringResource(R.string.common_more), activeSection in phoneMoreSections,
             stacked = true, modifier = Modifier.weight(1f), onClick = onOpenMore)
     }
 }
@@ -691,33 +1062,47 @@ private fun PhoneBottomNavBar(
 @Composable
 private fun PhoneMoreDialog(
     multiViewSupported: Boolean,
+    showOnDemand: Boolean = false,
     canSync: Boolean,
+    showCastOption: Boolean = false,
+    isCastConnected: Boolean = false,
     activeSection: NavSection,
     onSelectSection: (NavSection) -> Unit,
+    onOpenCastPicker: () -> Unit = {},
     onSyncNow: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AdaptiveDialog(onDismissRequest = onDismiss, maxWidth = 380.dp) {
+    AdaptiveDialogScaffold(
+        title = stringResource(R.string.common_more),
+        onDismissRequest = onDismiss,
+        maxWidth = 380.dp,
+    ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 380.dp).fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .clip(RoundedCornerShape(14.dp))
-                .background(PlexCardSurface)
-                .border(1.dp, com.dialbird.app.ui.theme.PlexBorderSubtle, RoundedCornerShape(14.dp))
-                .padding(18.dp),
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.common_more), color = PlexWhite, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                PlexActionPill(stringResource(R.string.common_close), onClick = onDismiss)
+            if (showCastOption) {
+                PlexActionPill(
+                    label = stringResource(if (isCastConnected) R.string.cast_manage_device else R.string.cast_to_tv),
+                    modifier = Modifier.fillMaxWidth(),
+                    selected = isCastConnected,
+                    accentTint = PlexGold,
+                    onClick = onOpenCastPicker,
+                )
             }
             PlexActionPill(stringResource(R.string.nav_recordings), selected = activeSection == NavSection.RECORDINGS,
                 modifier = Modifier.fillMaxWidth()) { onSelectSection(NavSection.RECORDINGS) }
+            if (showOnDemand) {
+                PlexActionPill(
+                    label = stringResource(R.string.nav_on_demand),
+                    modifier = Modifier.fillMaxWidth(),
+                    selected = activeSection == NavSection.VOD_LIBRARY,
+                    accentTint = PlexGold,
+                    onClick = { onSelectSection(NavSection.VOD_LIBRARY) },
+                )
+            }
             if (multiViewSupported) {
                 PlexActionPill(
                     label = stringResource(R.string.nav_multi_view), modifier = Modifier.fillMaxWidth(),
@@ -737,25 +1122,6 @@ private fun PhoneMoreDialog(
                 enabled = canSync,
                 onClick = onSyncNow,
             )
-        }
-    }
-}
-
-private fun tabularNumbersText(raw: String): AnnotatedString = buildAnnotatedString {
-    var i = 0
-    while (i < raw.length) {
-        val start = i
-        val isNum = raw[i] in '0'..'9' || raw[i] == ':'
-        while (i < raw.length && (raw[i] in '0'..'9' || raw[i] == ':') == isNum) {
-            i++
-        }
-        val segment = raw.substring(start, i)
-        if (isNum) {
-            withStyle(SpanStyle(fontFeatureSettings = "tnum")) {
-                append(segment)
-            }
-        } else {
-            append(segment)
         }
     }
 }

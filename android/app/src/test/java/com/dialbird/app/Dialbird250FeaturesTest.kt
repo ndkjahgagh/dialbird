@@ -195,12 +195,13 @@ class Dialbird250FeaturesTest {
 
     @Test
     fun liveTimeshiftPolicy_andCommercialSkipPolicy_clampCorrectly() {
-        assertEquals(0, LiveTimeshiftPolicy.clamp(45))
-        assertFalse(LiveTimeshiftPolicy.isDiskBacked(120))
-        assertTrue(LiveTimeshiftPolicy.isDiskBacked(900))
-        assertTrue(LiveTimeshiftPolicy.isDiskBacked(3600))
-        assertEquals(256L * 1024L * 1024L, LiveTimeshiftPolicy.diskCacheBudgetBytes(900))
-        assertEquals(1024L * 1024L * 1024L, LiveTimeshiftPolicy.diskCacheBudgetBytes(3600))
+        assertEquals(0, LiveTimeshiftPolicy.clamp(0))
+        assertEquals(30, LiveTimeshiftPolicy.clamp(45))
+        assertEquals(30, LiveTimeshiftPolicy.clamp(30))
+        assertEquals(120, LiveTimeshiftPolicy.clamp(120))
+        assertEquals(120, LiveTimeshiftPolicy.clamp(900))
+        assertEquals(120, LiveTimeshiftPolicy.clamp(3600))
+        assertEquals(listOf(0, 30, 120), LiveTimeshiftPolicy.OPTIONS_SEC)
 
         assertEquals(CommercialSkipMode.AUTO_SKIP, CommercialSkipMode.fromString("AUTO_SKIP"))
         assertEquals(CommercialSkipMode.PROMPT, CommercialSkipMode.fromString("unknown"))
@@ -210,16 +211,20 @@ class Dialbird250FeaturesTest {
 
     @Test
     fun lanTvCloneClient_discoveryAndFingerprintPinning() {
-        val parsed = LanTvCloneClient.parseDiscoveryReply("DIALBIRD_CLONE_HERE_V1|8765|AABBCCDDEEFF0011|Bedroom TV", "192.168.1.77")
+        val parsed = LanTvCloneClient.parseDiscoveryReply("DIALBIRD_CLONE_HERE_V1|8787|VERIFY_ON_TV|Bedroom TV", "192.168.1.77")
         assertNotNull(parsed)
         assertEquals("192.168.1.77", parsed!!.hostIp)
-        assertEquals(8765, parsed.port)
-        assertEquals("AA:BB:CC:DD:EE:FF:00:11", parsed.fingerprintPrefix)
+        assertEquals(8787, parsed.port)
+        // Security S-H1: UDP discovery must never pre-populate the TLS fingerprint pin.
+        assertEquals("", parsed.fingerprintPrefix)
         assertEquals("Bedroom TV", parsed.deviceLabel)
 
-        assertTrue(LanTvCloneClient.fingerprintMatchesPrefix("AA:BB:CC:DD:EE:FF:00:11:22:33", "aa:bb:cc:dd"))
-        assertFalse(LanTvCloneClient.fingerprintMatchesPrefix("AA:BB:CC:DD:EE:FF:00:11:22:33", "AABB")) // < 8 hex chars
-        assertFalse(LanTvCloneClient.fingerprintMatchesPrefix("AA:BB:CC:DD:EE:FF:00:11:22:33", "11:22:33:44"))
+        val fullFp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+        val pin32 = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"
+        assertTrue(LanTvCloneClient.fingerprintMatchesPrefix(fullFp, pin32))
+        assertFalse(LanTvCloneClient.fingerprintMatchesPrefix(fullFp, "aa:bb:cc:dd")) // < 32 hex chars rejected
+        assertFalse(LanTvCloneClient.fingerprintMatchesPrefix(fullFp, "aa:bb:cc:dd:ee:ff:00:11")) // 16 hex chars rejected
+        assertFalse(LanTvCloneClient.fingerprintMatchesPrefix(fullFp, "11:22:33:44:55:66:77:88:99:00:aa:bb:cc:dd:ee:ff"))
     }
 
     @Test
@@ -252,7 +257,7 @@ class Dialbird250FeaturesTest {
             includeCredentials = true,
         )
         val decoded = ConfigBackupCodec.decodeJson(exported)
-        assertEquals(5, decoded.schemaVersion)
+        assertEquals(ConfigBackupCodec.CURRENT_SCHEMA_VERSION, decoded.schemaVersion)
         assertEquals("192.168.1.42", decoded.sources.single().secrets?.hdhomerunHost)
         assertEquals(src.includedGroupsJson, decoded.sources.single().includedGroupsJson)
         assertEquals("ch_backup", decoded.channelPrefs.single().backupChannelId)

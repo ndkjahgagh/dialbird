@@ -37,16 +37,37 @@ private data class CloneExportResponse(
     val error: String = "",
 )
 
+enum class CloneClientErrorCode {
+    INVALID_HOST,
+    INVALID_PORT,
+    INVALID_PIN,
+    INVALID_FINGERPRINT,
+    FINGERPRINT_MISMATCH,
+    RESPONSE_TOO_LARGE,
+    EMPTY_RESPONSE,
+    SERVER_REJECTED,
+    NETWORK_ERROR,
+}
+
+class CloneClientException(
+    val code: CloneClientErrorCode,
+    val httpStatus: Int = 0,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
 /**
  * LAN-only TV-to-TV Quick Clone ("Easy Setup") client.
- * Discovers sharing Dialbird TVs via local UDP broadcast and fetches the encrypted configuration
- * snapshot over TLS with strict X.509 SHA-256 fingerprint pinning and 6-digit PIN authentication.
+ * Discovers sharing Dialbird TVs via local UDP broadcast (host/port/label hint only) and
+ * fetches the configuration snapshot over TLS with strict >=128-bit X.509 SHA-256 fingerprint
+ * pinning entered from the sharing TV's screen plus 6-digit PIN authentication.
  */
 object LanTvCloneClient {
     const val DISCOVERY_PORT = 49812
     const val DISCOVERY_QUERY = "DIALBIRD_CLONE_DISCOVER_V1"
     const val DISCOVERY_REPLY_PREFIX = "DIALBIRD_CLONE_HERE_V1|"
-    private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+    const val MIN_FINGERPRINT_HEX_CHARS = 32
+    private const val MAX_RESPONSE_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES + 512 * 1024
     private val json = Json { ignoreUnknownKeys = true }
 
     fun normalizeFingerprintHex(raw: String): String =
@@ -55,7 +76,102 @@ object LanTvCloneClient {
     fun fingerprintMatchesPrefix(certSha256ColonHex: String, expectedPrefix: String): Boolean {
         val full = normalizeFingerprintHex(certSha256ColonHex)
         val prefix = normalizeFingerprintHex(expectedPrefix)
-        return prefix.length >= 8 && full.startsWith(prefix)
+        return prefix.length >= MIN_FINGERPRINT_HEX_CHARS && full.startsWith(prefix)
+    }
+
+    /**
+     * Compact 80-bit (20-hex) visual Short Authentication String (SAS) derived from the SHA-256
+     * of the normalized TLS certificate fingerprint (formatted as `XXXX-XXXX-XXXX-XXXX-XXXX`) so
+     * both TVs display the same hard-to-forge confirmation code alongside the 128-bit fingerprint.
+     */
+    fun formatVisualVerificationCode(certSha256ColonHex: String): String {
+        val norm = normalizeFingerprintHex(certSha256ColonHex)
+        if (norm.length < MIN_FINGERPRINT_HEX_CHARS) return ""
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("DIALBIRD_SAS_V1:$norm".toByteArray(Charsets.US_ASCII))
+        return digest.copyOf(10)
+            .joinToString("") { String.format(Locale.US, "%02X", it) }
+            .chunked(4)
+            .joinToString("-")
+    }
+
+    /** Formats the first 32 hex chars (128 bits) of a SHA-256 fingerprint into readable 4-char groups. */
+    fun formatFingerprintPrefix128(certSha256ColonHex: String): String {
+        val norm = normalizeFingerprintHex(certSha256ColonHex)
+        if (norm.length < MIN_FINGERPRINT_HEX_CHARS) return norm
+        return norm.substring(0, MIN_FINGERPRINT_HEX_CHARS).chunked(4).joinToString(" ")
+    }
+
+    /**
+     * Probes the peer LAN TLS server's leaf X.509 certificate over a direct TLS handshake WITHOUT
+     * sending any HTTP request or PIN, returning the full colon-separated SHA-256 fingerprint so
+     * the receiving TV can display the visual SAS code + 128-bit fingerprint for one-click visual
+     * comparison against the sharing TV's screen (UI-P1-14).
+     */
+    fun probeServerCertificateFingerprint(host: String, port: Int): String {
+        val cleanHost = host.trim()
+        if (cleanHost.isEmpty() || !SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)) {
+            throw CloneClientException(
+                CloneClientErrorCode.INVALID_HOST,
+                message = "Clone host must be a private LAN IP address or local hostname.",
+            )
+        }
+        val verifiedLanAddresses = runCatching {
+            val hostOnly = cleanHost.removePrefix("[").removeSuffix("]")
+            InetAddress.getAllByName(hostOnly).toList()
+        }.getOrNull()?.takeIf { list ->
+            list.isNotEmpty() && list.all { SmbRecordingStorage.isAllowedLanInetAddress(it) }
+        } ?: throw CloneClientException(
+            CloneClientErrorCode.INVALID_HOST,
+            message = "Clone host did not resolve exclusively to a private LAN address.",
+        )
+        if (port !in 1024..65535) {
+            throw CloneClientException(CloneClientErrorCode.INVALID_PORT, message = "Invalid port number.")
+        }
+        var capturedSha256: String? = null
+        val probeTrustManager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                throw CertificateException("Client auth not supported")
+            }
+
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull()
+                    ?: throw CertificateException("Missing peer TLS certificate")
+                leaf.checkValidity()
+                leaf.verify(leaf.publicKey)
+                capturedSha256 = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
+                    .joinToString(":") { String.format(Locale.US, "%02X", it) }
+            }
+
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        val sslCtx = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(probeTrustManager), SecureRandom())
+        }
+        try {
+            val rawSock = java.net.Socket()
+            rawSock.connect(java.net.InetSocketAddress(verifiedLanAddresses.first(), port), 6_000)
+            rawSock.soTimeout = 6_000
+            (sslCtx.socketFactory.createSocket(rawSock, cleanHost, port, true) as javax.net.ssl.SSLSocket).use { tlsSock ->
+                tlsSock.startHandshake()
+            }
+        } catch (ssl: javax.net.ssl.SSLHandshakeException) {
+            throw CloneClientException(
+                CloneClientErrorCode.FINGERPRINT_MISMATCH,
+                message = "TLS certificate inspection failed",
+                cause = ssl,
+            )
+        } catch (io: IOException) {
+            throw CloneClientException(
+                CloneClientErrorCode.NETWORK_ERROR,
+                message = io.message ?: "Could not connect to source TV",
+                cause = io,
+            )
+        }
+        return capturedSha256 ?: throw CloneClientException(
+            CloneClientErrorCode.FINGERPRINT_MISMATCH,
+            message = "Peer did not present a TLS certificate",
+        )
     }
 
     fun parseDiscoveryReply(payload: String, senderIp: String): DiscoveredCloneTv? {
@@ -63,12 +179,13 @@ object LanTvCloneClient {
         val parts = payload.removePrefix(DISCOVERY_REPLY_PREFIX).split('|', limit = 3)
         if (parts.size < 3) return null
         val port = parts[0].toIntOrNull()?.takeIf { it in 1024..65535 } ?: return null
-        val fpPrefix = normalizeFingerprintHex(parts[1]).takeIf { it.length >= 8 } ?: return null
+        // Never trust an unauthenticated UDP fingerprint for TLS pinning; callers must require
+        // manual visual verification of >=32 hex chars shown on the sharing TV's screen.
         val label = parts[2].trim().take(48).ifBlank { "Dialbird TV" }
         return DiscoveredCloneTv(
             hostIp = senderIp,
             port = port,
-            fingerprintPrefix = fpPrefix.chunked(2).joinToString(":"),
+            fingerprintPrefix = "",
             deviceLabel = label,
         )
     }
@@ -127,14 +244,35 @@ object LanTvCloneClient {
         expectedFingerprintPrefix: String,
     ): String {
         val cleanHost = host.trim()
-        require(cleanHost.isNotEmpty() && SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)) {
-            "Clone host must be a private LAN IP address or local hostname."
+        if (cleanHost.isEmpty() || !SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)) {
+            throw CloneClientException(
+                CloneClientErrorCode.INVALID_HOST,
+                message = "Clone host must be a private LAN IP address or local hostname.",
+            )
         }
-        require(port in 1024..65535) { "Invalid port number." }
+        val verifiedLanAddresses = runCatching {
+            val hostOnly = cleanHost.removePrefix("[").removeSuffix("]")
+            InetAddress.getAllByName(hostOnly).toList()
+        }.getOrNull()?.takeIf { list ->
+            list.isNotEmpty() && list.all { SmbRecordingStorage.isAllowedLanInetAddress(it) }
+        } ?: throw CloneClientException(
+            CloneClientErrorCode.INVALID_HOST,
+            message = "Clone host did not resolve exclusively to a private LAN address.",
+        )
+        if (port !in 1024..65535) {
+            throw CloneClientException(CloneClientErrorCode.INVALID_PORT, message = "Invalid port number.")
+        }
         val cleanPin = pin.trim()
-        require(cleanPin.length == 6 && cleanPin.all(Char::isDigit)) { "Enter the 6-digit PIN shown on the other TV." }
+        if (cleanPin.length != 6 || !cleanPin.all(Char::isDigit)) {
+            throw CloneClientException(CloneClientErrorCode.INVALID_PIN, message = "Enter the 6-digit PIN shown on the other TV.")
+        }
         val normPrefix = normalizeFingerprintHex(expectedFingerprintPrefix)
-        require(normPrefix.length >= 8) { "Enter at least 8 hex characters of the TLS fingerprint shown on the other TV." }
+        if (normPrefix.length < MIN_FINGERPRINT_HEX_CHARS) {
+            throw CloneClientException(
+                CloneClientErrorCode.INVALID_FINGERPRINT,
+                message = "Enter at least $MIN_FINGERPRINT_HEX_CHARS hex characters of the TLS fingerprint shown on the other TV.",
+            )
+        }
 
         val pinnedTrustManager = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
@@ -144,6 +282,8 @@ object LanTvCloneClient {
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 val leaf = chain?.firstOrNull()
                     ?: throw CertificateException("Missing peer TLS certificate")
+                leaf.checkValidity()
+                leaf.verify(leaf.publicKey)
                 val sha256 = MessageDigest.getInstance("SHA-256").digest(leaf.encoded)
                     .joinToString(":") { String.format(Locale.US, "%02X", it) }
                 if (!fingerprintMatchesPrefix(sha256, normPrefix)) {
@@ -156,9 +296,13 @@ object LanTvCloneClient {
         val sslCtx = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(pinnedTrustManager), SecureRandom())
         }
+        val pinnedDns = object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<InetAddress> = verifiedLanAddresses
+        }
         val client = OkHttpClient.Builder()
+            .dns(pinnedDns)
             .sslSocketFactory(sslCtx.socketFactory, pinnedTrustManager)
-            .hostnameVerifier { _, _ -> true } // Verified strictly via leaf certificate SHA-256 pinning above
+            .hostnameVerifier { _, _ -> true } // Verified strictly via >=128-bit leaf certificate SHA-256 pinning above
             .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(8, TimeUnit.SECONDS)
@@ -174,20 +318,40 @@ object LanTvCloneClient {
             .post("{}".toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            val bodyBytes = resp.body?.source()?.use { src ->
-                if (src.request(MAX_RESPONSE_BYTES.toLong() + 1L)) {
-                    throw IOException("Backup response exceeded 2 MiB limit")
-                }
-                src.readByteArray()
-            } ?: throw IOException("Empty response from source TV")
-            val bodyText = String(bodyBytes, Charsets.UTF_8)
-            val parsed = runCatching { json.decodeFromString<CloneExportResponse>(bodyText) }.getOrNull()
-            if (!resp.isSuccessful || parsed == null || !parsed.ok || parsed.backupJson.isBlank()) {
-                val msg = parsed?.error?.takeIf { it.isNotBlank() } ?: "TV clone failed (HTTP ${resp.code})"
-                throw IOException(msg)
+        try {
+            val resp = try {
+                client.newCall(req).execute()
+            } catch (ssl: javax.net.ssl.SSLHandshakeException) {
+                throw CloneClientException(
+                    CloneClientErrorCode.FINGERPRINT_MISMATCH,
+                    message = "TLS fingerprint verification failed",
+                    cause = ssl,
+                )
+            } catch (io: IOException) {
+                throw CloneClientException(
+                    CloneClientErrorCode.NETWORK_ERROR,
+                    message = io.message ?: "Could not connect to source TV",
+                    cause = io,
+                )
             }
-            return parsed.backupJson
+            resp.use { r ->
+                val bodyBytes = r.body?.source()?.use { src ->
+                    if (src.request(MAX_RESPONSE_BYTES.toLong() + 1L)) {
+                        throw CloneClientException(CloneClientErrorCode.RESPONSE_TOO_LARGE, message = "Backup response exceeded 2 MiB limit")
+                    }
+                    src.readByteArray()
+                } ?: throw CloneClientException(CloneClientErrorCode.EMPTY_RESPONSE, message = "Empty response from source TV")
+                val bodyText = String(bodyBytes, Charsets.UTF_8)
+                val parsed = runCatching { json.decodeFromString<CloneExportResponse>(bodyText) }.getOrNull()
+                if (!r.isSuccessful || parsed == null || !parsed.ok || parsed.backupJson.isBlank()) {
+                    val msg = parsed?.error?.takeIf { it.isNotBlank() } ?: "TV clone failed (HTTP ${r.code})"
+                    throw CloneClientException(CloneClientErrorCode.SERVER_REJECTED, httpStatus = r.code, message = msg)
+                }
+                return parsed.backupJson
+            }
+        } finally {
+            runCatching { client.dispatcher.executorService.shutdown() }
+            runCatching { client.connectionPool.evictAll() }
         }
     }
 }

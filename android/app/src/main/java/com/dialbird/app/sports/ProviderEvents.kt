@@ -7,7 +7,7 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 import java.util.UUID
 
 internal object ProviderEvents {
-    private val prefix = Regex("""(?i)^(?:(?:US|UK|CA)\s*[|:]\s*)?(?:(?:ESPN\+?|PPV|FLOWRESTLING|FLORACING|DAZN|FLO|VI[XZ]|EVENT[S]?)\s*(?:#?\d+\s*)?[|:\-]\s*)+""")
+    private val prefix = Regex("""(?i)^(?:(?:US|UK|CA)\s*(?:\||:)\s*)?(?:(?:ESPN\+?|PPV|FLOWRESTLING|FLORACING|DAZN|FLO|VI[XZ]|EVENT[S]?)\s*(?:#?\d+\s*)?[|:\-]\s*)+""")
     private val quality = Regex("""(?i)\s*(?:[|(]\s*)?(?:FHD|UHD|HD|4K|1080P|720P)\s*\)?\s*$""")
     private val unsuitable = Regex("""(?i)\b(?:adult|xxx|porn|erotic|movie|cinema|series|24\s*/\s*7)\b""")
     fun candidate(channel: ChannelEntity): Boolean =

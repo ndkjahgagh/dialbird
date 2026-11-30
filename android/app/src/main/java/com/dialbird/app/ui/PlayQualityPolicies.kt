@@ -24,14 +24,18 @@ object PlayQualityPolicies {
     private const val MIN_TABLETOP_PANE_PX = 120
 
     fun tvOverscanHorizontalDp(maxWidthDp: Float, immersive: Boolean): Float =
-        if (immersive || maxWidthDp <= 0f) 0f else maxWidthDp * TV_OVERSCAN_RATIO
+        if (immersive || !maxWidthDp.isFinite() || maxWidthDp <= 0f) 0f else maxWidthDp * TV_OVERSCAN_RATIO
 
     fun tvOverscanVerticalDp(maxHeightDp: Float, immersive: Boolean): Float =
-        if (immersive || maxHeightDp <= 0f) 0f else maxHeightDp * TV_OVERSCAN_RATIO
+        if (immersive || !maxHeightDp.isFinite() || maxHeightDp <= 0f) 0f else maxHeightDp * TV_OVERSCAN_RATIO
 
     /** Media playback PiP is allowed on phones/tablets only, never on Android TV. */
     fun isPipAllowedForDevice(isTvDevice: Boolean, hasPipFeature: Boolean): Boolean =
         !isTvDevice && hasPipFeature
+
+    /** Google Cast sender is strictly for handheld phones/tablets with working Google Play Services, never TV. */
+    fun isCastAllowedForDevice(isTvDevice: Boolean, hasGooglePlayServices: Boolean): Boolean =
+        !isTvDevice && hasGooglePlayServices
 
     /**
      * Root Back must remain strictly linear: dismiss active overlays/drawers or return to TV_GUIDE,

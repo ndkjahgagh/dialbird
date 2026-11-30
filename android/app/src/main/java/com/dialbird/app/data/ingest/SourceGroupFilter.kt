@@ -15,11 +15,20 @@ data class SourceGroupSummary(
  * trimmed `rawGroup` matches one of the selected group names (case-insensitively) are ingested into Room.
  */
 object SourceGroupFilter {
-    private const val MAX_ALLOWED_GROUPS = 500
+    const val MAX_ALLOWED_GROUPS = 500
+    const val UNGROUPED_LABEL = "(No group)"
+    private const val UNGROUPED_KEY = "__dialbird_ungrouped__"
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun normalizeKey(rawGroup: String): String =
-        rawGroup.trim().lowercase(Locale.US)
+    fun normalizeKey(rawGroup: String): String {
+        val clean = rawGroup.trim()
+        if (clean.isEmpty() || clean.equals(UNGROUPED_LABEL, ignoreCase = true) || clean == UNGROUPED_KEY) {
+            return UNGROUPED_KEY
+        }
+        return clean.lowercase(Locale.US)
+    }
+
+    fun isUngrouped(rawGroup: String): Boolean = normalizeKey(rawGroup) == UNGROUPED_KEY
 
     fun parseDisplayGroups(includedGroupsJson: String?): List<String> {
         val raw = includedGroupsJson?.trim().orEmpty()

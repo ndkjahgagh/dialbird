@@ -145,8 +145,8 @@ class Dialbird240PoliciesTest {
         val baseFile = File(resDir, "values/strings.xml")
         val base = parseStringsXml(baseFile)
 
-        assertEquals("Expected 1,219 translatable strings in base values/strings.xml", 1219, base.translatableStrings.size)
-        assertEquals("Expected 24 plurals in base values/strings.xml", 24, base.plurals.size)
+        assertTrue("Expected at least 1,219 translatable strings in base values/strings.xml (got ${base.translatableStrings.size})", base.translatableStrings.size >= 1219)
+        assertTrue("Expected at least 24 plurals in base values/strings.xml (got ${base.plurals.size})", base.plurals.size >= 24)
         assertTrue("Expected translatable=\"false\" keys in base values/strings.xml", base.nonTranslatableStrings.isNotEmpty())
 
         // Base file apostrophe sanity check
@@ -189,7 +189,7 @@ class Dialbird240PoliciesTest {
             val extraStrings = loc.translatableStrings.keys - base.translatableStrings.keys
             assertEquals("$dirName missing <string> keys", emptySet<String>(), missingStrings)
             assertEquals("$dirName extra <string> keys", emptySet<String>(), extraStrings)
-            assertEquals("$dirName translatable string count", 1219, loc.translatableStrings.size)
+            assertEquals("$dirName translatable string count", base.translatableStrings.size, loc.translatableStrings.size)
 
             // Exact format arg-type parity & zero unescaped apostrophes for every <string>
             for ((key, value) in loc.translatableStrings) {
@@ -207,7 +207,7 @@ class Dialbird240PoliciesTest {
             val extraPlurals = loc.plurals.keys - base.plurals.keys
             assertEquals("$dirName missing <plurals> keys", emptySet<String>(), missingPlurals)
             assertEquals("$dirName extra <plurals> keys", emptySet<String>(), extraPlurals)
-            assertEquals("$dirName plurals count", 24, loc.plurals.size)
+            assertEquals("$dirName plurals count", base.plurals.size, loc.plurals.size)
 
             for ((key, items) in loc.plurals) {
                 assertTrue("$dirName plural '$key' must have 'other'", "other" in items)

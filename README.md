@@ -8,12 +8,13 @@ No companion server or user account is required: all playlist ingestion, XMLTV g
 
 ---
 
-## Key Features (`v2.5.2`)
+## Key Features (`v2.5.4`)
 
 - **100% Standalone Play Store App (`com.dialbird.app`)**
-  - Direct on-device **M3U/M3U8** (remote URL or local document), **Xtream Codes** (`player_api.php` with optional custom XMLTV override), **Stalker Portal**, **HDHomeRun OTA Network Tuner** (LAN UDP discovery + `/discover.json` + `/lineup.json`, DRM channels skipped, strict private-LAN guard), and **Extra XMLTV EPG** ingestion with HTTP 304 conditional caching, 90s IPv4 DNS caching, and atomic Room catalog swaps.
+  - Direct on-device **M3U/M3U8** (remote URL or local document), **Xtream Codes** (`player_api.php` with optional custom XMLTV override), **Stalker Portal**, **HDHomeRun OTA Network Tuner** (LAN UDP discovery + `/discover.json` + `/lineup.json`, DRM channels skipped, strict private-LAN guard), and **Extra XMLTV EPG** ingestion with HTTP 304 conditional caching, 90s IPv4 DNS caching, atomic Room catalog swaps, **Fast Startup Channel Cache** (`StartupCatalogCache`, secret-free instant launch), and configurable **Background EPG / Playlist Auto-Refresh** (`2h–24h`, Full Catalog vs. EPG-Only, metered & launch-sync toggles).
   - **Selective Channel-Group Sync**: Pre-database channel-group allowlist (`includedGroupsJson`) with searchable group picker and channel counts so huge playlists sync only the groups you actually watch.
-  - Encrypted local credential storage (`CredentialStore` via Android Keystore AES-256 + `StreamFieldCipher`), strict private-LAN enforcement, zero ads, and zero third-party tracking SDKs.
+  - **Handheld-Only Google Chromecast**: Direct Chromecast casting on phones and tablets via Google Default Media Receiver (palette-aware route picker, persistent mini-controller bar, Broadcast-Dark remote overlay, Xtream live `.ts` → `.m3u8` adaptation, hardware volume routing, and 1-connection quota handoff) — automatically hidden and completely uninitialized on Android TV / Google TV / Fire TV.
+  - Encrypted local credential storage (`CredentialStore` via Android Keystore AES-256 + `StreamFieldCipher`), strict private-LAN enforcement, zero ads, and zero ad-ID permissions.
 - **7 Languages & Full Arabic RTL**
   - Complete native localization in **English**, **Español**, **简体中文**, **हिन्दी**, **العربية** (full RTL layout mirroring + Western `0–9` numerals), **Português (Brasil)**, and **Français**.
   - Instant switching from Onboarding Step 0, Settings → Appearance, or Android 13+ per-app language settings (`locales_config.xml`), with script-aware typography, Unicode channel/guide search, and a 7-language LAN QR setup web UI.
@@ -29,14 +30,14 @@ No companion server or user account is required: all playlist ingestion, XMLTV g
 - **Live Sports Center & Multi-View**
   - ESPN scoreboard sync across 13 leagues, date-aware Sports Replay matching, live feed matching with `FeedHealthStore` & `FailoverCircuitBreaker` protection, and **Android TV Home "Watch Next"** channel integration.
   - **Multi-View** (`2-Split`, `2x2`, `1+3`) with saved presets, per-tile audio isolation, and automatic `<= 1080p` peer preference when active sources supply `>= 2` concurrent connections and hardware decoders permit (`MultiViewBudgetPolicy`).
-- **Broadcast-Grade Playback Engine & Disk-Backed Live Timeshift**
+- **Broadcast-Grade Playback Engine & Live Timeshift**
   - **HDR Format Detection**: Real-time **Stats for Nerds** telemetry displaying `Dolby Vision`, `HDR10+`, `HDR10`, `HLG`, or `SDR` alongside resolution, codec, bitrate, FPS, and buffer health.
   - **True Auto Frame Rate (AFR)**: `Off`, `Seamless Only`, and `Always Match` display mode switching synced cleanly in `MainActivity`.
-  - **Disk-Backed Live Timeshift (`0 / 30s / 2m / 15m / 30m / 60m`)**: Bounded Media3 LRU disk ring (`LiveTimeshiftCache`, `256 MB`–`1 GB` cap in app cache) with `-MM:SS` behind-live badge, `-15s/+15s` live scrubbing, and one-tap **Jump to Live**.
+  - **In-Memory Live Timeshift (`0 / 30s / 2m`)**: Bounded ExoPlayer live back-buffer with `-MM:SS` behind-live badge, `-15s/+15s` live scrubbing, and one-tap **Jump to Live** across HLS and progressive MPEG-TS streams.
   - **Continue Watching, Speed & Catch-Up**: Persisted resume positions across Replays, Catch-Up, and Recordings, `0.75x–2.0x` playback speed, and one-tap Catch-Up **Start Over**.
-  - **Audio, Captions & Hardware Controls**: System `CaptioningManager` default caption styling + custom in-app caption styling, `Auto` / `HDMI Passthrough` / `Software PCM` audio routing, per-stream audio sync offset, Stereo Downmix, Hardware/Software codec preference (with Jellyfin FFmpeg fallback), Tunneled Playback, handheld Picture-in-Picture (phones & tablets), foldable tabletop split playback, opt-in mobile background live audio, desktop `Space`/`Escape` shortcuts, TV `focusRestorer()`, 5% TV overscan margins, visible 5-way D-pad channel options + TalkBack `customActions`, and customizable TV remote key bindings + **TV Voice Search**.
-- **TV Guide, Background Reminders & Portable Backup (v5)**
-  - Virtualized EPG grid with Preview-in-Guide, Date Jump, Guide Program Search (with Voice Search), long-press OK / `MENU` channel actions, Sleep Timer, background alarm-backed broadcast reminders (`ReminderScheduler`) with tune-in deep-links, and portable JSON backup/restore (`ConfigBackupCodec` v5 with backward-compatible v3/v4 import).
+  - **Audio, Captions & Hardware Controls**: System `CaptioningManager` default caption styling + custom in-app caption styling (including live caption timing offset), `Auto` / `HDMI Passthrough` / `Software PCM` audio routing, per-stream audio sync offset, Stereo Downmix, Hardware/Software codec preference (with Jellyfin FFmpeg fallback), Tunneled Playback, handheld Picture-in-Picture (phones & tablets), foldable tabletop split playback, opt-in mobile background live audio, desktop `Space`/`Escape` shortcuts, TV `focusRestorer()`, 5% TV overscan margins, visible 5-way D-pad channel options + TalkBack `customActions`, and customizable TV remote key bindings + **TV Voice Search**.
+- **TV Guide, Background Reminders & Encrypted Portable Backup (v6)**
+  - Virtualized EPG grid with edge-to-edge D-pad time paging, `CH±`/`PgUp`/`PgDn` row paging, Preview-in-Guide, Date Jump, Guide Program Search (with Voice Search), long-press OK / `MENU` channel actions, Sleep Timer, background alarm-backed broadcast reminders (`ReminderScheduler`) with tune-in deep-links, and portable JSON backup/restore (`ConfigBackupCodec` v6 passphrase-encrypted `PBKDF2-HMAC-SHA256` + `AES-256-GCM` for credentialed exports, sanitized plaintext for settings-only, with backward-compatible v1–v5 import).
 
 ---
 
@@ -65,11 +66,11 @@ In source setup or encrypted LAN QR pairing, select **Stalker Portal**, enter th
 
 ## Build & Release Output
 
-Dialbird `v2.5.2` (`com.dialbird.app`, `versionCode = 252`, `minSdk = 29`, `targetSdk = 36`) is built and verified locally on Windows via [`android/build-local.ps1`](android/build-local.ps1):
+Dialbird `v2.5.4` (`com.dialbird.app`, `versionCode = 254`, `minSdk = 29`, `targetSdk = 36`) is built and verified locally on Windows via [`android/build-local.ps1`](android/build-local.ps1):
 
 | Artifact | Path | Purpose |
 | :--- | :--- | :--- |
-| **Play Store App Bundle** | `dist/Dialbird-2.5.2.aab` | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
-| **Release APK** | `dist/Dialbird-2.5.2.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
+| **Play Store App Bundle** | `dist/dialbird-release.aab` | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
+| **Release APK** | `dist/dialbird-release.apk` | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for package and design details, [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for local build and verification steps, and [docs/PLAY_STORE_SUBMISSION.md](docs/PLAY_STORE_SUBMISSION.md) for ready-to-paste Google Play Console listing copy, Data Safety mapping, and domain swap instructions.

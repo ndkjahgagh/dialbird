@@ -6,6 +6,136 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.0.2] - 2026-11-29 (`versionCode 302`)
+
+Stability hotfix, HLS DVR remediation, and full living-room UI polish + Compose efficiency pass across 20 UI files (verified at 216/216 JVM unit tests, 0 release lint errors, and 23/23 Android TV 16 instrumentation tests).
+
+### Fixed
+- **Feedback Dialog Crash on Android 16 (`FeedbackDialog`, `FeedbackDialogDeviceTest`):** Replaced Android ICU-unsafe `[:` / `:]` character-class regex syntax that caused a main-thread `PatternSyntaxException` when opening **Settings → Backup & Privacy → Send feedback**, cached active secret matchers per dialog session, removed the duplicate `"Close"` pill, and added instrumentation test coverage.
+- **HLS DVR Live Capture & Android TV Instrumentation Suite (`LiveCapture`, `RecorderDeviceTest`, `AdaptiveUiTest`, `SourceEditorWindowTest`):** Resolved HLS live recording startup timeout so HLS DVR reliably writes playable media alongside MPEG-TS, aligned onboarding/source-editor test selectors, and restored deterministic keyboard/TV initial dialog focus in `AdaptiveDialogScaffold` and `BroadcastPickerDialog`.
+- **3-Theme Dark-Video Contrast & Parental Window Hardening (`PlexTheme`, `PlayerScreen`, `MultiViewScreen`, `RecordingsScreen`, `CastUiComponents`, `DialbirdRootApp`, `ParentalSettings`, `OnDemandScreen`):** Prevented Clubhouse Light dark ink/focus tokens from bleeding onto dark video overlays (`BroadcastOledDarkPalette` dark-room isolation), upgraded dark-theme `PlexMetadataTag` badges to WCAG AA `PlexAccentText`, added `FLAG_SECURE` to `ParentRestrictions`, fixed duplicate/stale `FocusRequester` bindings in VOD detail dialogs, and added RTL `bidiWrap` on player EPG time ranges.
+
+### Improved (UI Polish & Compose Efficiency)
+- **Zero-Regression Compose Efficiency (`MainActivity`, `PlexTheme`, `TvGuideScreen`, `PlayerScreen`, `MultiViewScreen`, `SportsScreen`, `OnDemandScreen`, `RecordingsScreen`, `SettingsScreen`, `ClubhouseTextField`, `DialbirdRootApp`):**
+  - Removed redundant full-screen opaque black overdraw behind live hardware video in `PlayerScreen` and `MultiViewScreen`, and redundant poster/caption overdraw in `OnDemandScreen`.
+  - Scoped 500ms/10s/30s/60s clocks, `TvFocusRestoreScope`, Sports spotlight focus, Settings category-rail scroll tracking, `WindowInsets.ime`, and 60–120fps swipe-gesture HUDs to leaf composables; replaced tick counters with conflated `Channel<Unit>` timers and moved non-UI key flags out of `mutableStateOf`.
+  - Offloaded O(20k) modal channel searches (`ChannelContextMenuDialog`, `MultiViewPickerOverlay`, `ParentRestrictions`, `RecordingChannelPickerDialog`) to `Dispatchers.Default`, cut IPTV VOD poster bitmap decode RAM by ~40% (`280×420`), and upgraded custom badges/shimmers/glyphs to zero-allocation `drawWithCache`.
+- **Living-Room Visual Polish:** Unified Clubhouse dialog accents & header/footer hairlines, crisp vector glyphs (`PlexCheckGlyph`, `PlexMoreGlyph`, `PlexChevronGlyph`, championship trophy `SPORTS` icon), RTL-safe live/status rails across Guide/Sports/DVR, draw-phase airing progress bars across Guide/Recents/Mini-Guide, floating Multi-View HUD & audio badges, two-deck Cast remote layout, and structured TV PIN keypad & feedback confirmation cards.
+
+---
+
+## [3.0.1] - 2026-11-28 (`versionCode 301`)
+
+Hotfix & security-hardening release integrating Jellyfin artwork/TV card fixes with all findings from the 5-model Google max-effort adversarial review while preserving zero new Gradle dependencies, zero new Android permissions, and Room schema v8.
+
+### Fixed & Improved
+- **Jellyfin Artwork Rendering & Compact TV Cards (`OnDemandScreen`, `IptvHttpClient`, `JellyfinClient`, `MainViewModel`):**
+  - Removed `image/avif` from `COIL_ACCEPT_HEADER` and added `&format=jpg`, `Bitmap.Config.ARGB_8888`, `.allowHardware(false)`, and `rememberAsyncImagePainter` state gating so Jellyfin posters decode reliably without black GPU textures or empty cards.
+  - Added multi-type Jellyfin artwork fallbacks (`Thumb`, `Backdrop`, parent `SeriesId`/`ParentBackdropItemId`, and tagless `Episode` primary), preserved `Authorization` headers across same-host HTTP->HTTPS redirects, and keyed UI artwork fetches with `sessionRevision`.
+  - Compacted Android TV VOD/Jellyfin poster card sizing (`114.dp` shelf cards, `118.dp` grid cards) and wired deterministic TV D-Pad focus targets (`refreshFocusRequester`, active source/view pills, and empty state).
+- **Parental Gate & Jellyfin / IPTV VOD Isolation (`ParentalGate`, `JellyfinClient`, `MainViewModel`):**
+  - Enforced `ParentRules.groups` across IPTV VOD and Jellyfin even when `lockReplays == false` (`allowsVodCategory` fails closed on blank categories, Home feed suppresses cross-library rails when any library is excluded, wildcard `"*"` searches scope strictly to allowed libraries, `libraryViewName` propagates through Series/Season/Episode detail & playback, and relock clears/cancels restricted jobs & playback).
+  - Fixed `applyParentRules` so `shutdownJellyfinImageLoader` only runs when `rules.restricted` is true (never tearing down image auth on unlock), and closed config-mutation TOCTOU races inside `configMutex.withLock` and `NonCancellable` transactions.
+- **LAN Web Editor, SSRF, SMB NAS DVR & Playback Polish (`LanPlaylistEditorHandler`, `assets/lan_editor.html`, `IptvHttpClient`, `SyncRepository`, `RecordingScheduler`, `SmbSharedDvrIndex`, `VerifiedStreamStatsStore`, `ScoreAlertMonitor`, `TvGuideScreen`, `IptvPlayerPool`):**
+  - Fixed `/editor` DOM escaping & 250-item batch chunking, probe redirect/SSRF pinning (`.followRedirects(false)`, `OriginZonePolicy`), per-URL EPG private-LAN checks, and synchronous Jellyfin disk-cache deletion fallback.
+  - Allowed deletion of expired stale `ACTIVE` shared-NAS DVR recordings without remote sync resurrection, enforced strict SMB password reuse & TLS downgrade guards, bounded `VerifiedStreamStatsStore` to `128 KB` with raw title hashing, and fixed `ScoreAlertMonitor` multi-game deltas, EPG `<60s` sliver gaps, and live edge offsets.
+
+---
+
+## [3.0.0] - 2026-11-28 (`versionCode 300`)
+
+Major quality, stability, performance, and feature release combining full remediation of all 18 P1 and 40 high-ROI P2 audit findings with four VesperTV-inspired upgrades while preserving zero new Gradle dependencies, zero new Android permissions, and Room schema v8.
+
+### Added
+- **LAN Web Playlist & EPG Editor + SMB NAS Tab (`LanPlaylistEditorHandler`, `assets/lan_editor.html`):** Built-in dark OLED web editor served over LAN HTTPS at `/editor` with secret-free DTOs, 5 tabs (Channels, Groups, EPG Sources, Duplicates & Bounded Probe, Undo), parental-lock enforcement, and SMB NAS DVR configuration at `/api/smb`.
+- **Android TV Home Live-Card Auto-Expiry (`TvHomeLiveExpiryReceiver`):** Schedules an inexact alarm when live sports cards are published to the Leanback channel row and prunes expired cards automatically.
+- **Health-Aware & Title-Copy Auto-Failover + Verified Stream Badges (`VerifiedStreamStatsStore`):** Records actual decoded resolution, frame rate, and HDR/Dolby Vision format per channel (bounded 500-LRU, `< 25 KB` JSON, invalidated on rename), prefers healthy/verified peers on failover including `normalizeCopyFallbackKey` title-copy clusters, and renders verified badges (`4K60 ✓ · DV`, `1080p60 ✓ · HDR`) in the TV Guide and Player OSD.
+- **Opt-In Play-Safe Live Score Alert Pill (`ScoreAlertMonitor`):** Disabled by default; shows non-focus-stealing top-end score update pills for followed teams during playback with silent initial seeding, 15s cooldown, and a Spoiler-Safe toggle.
+
+### Fixed & Improved
+- **Security & Parental Controls:** Hardened literal credential placeholder validation (`P1-SEC-01`), expanded TV-Clone SAS verification code to 80 bits (`P1-LAN-01`), gated external player handoffs & secondary raw-channel lookups (`P1-PAR-01`, `P2-PAR-01`), and bound biometric parental unlock to a hardware Keystore key invalidated on new enrollment (`P1-PAR-02`).
+- **Config, I18N, Sync & Guide Stability:** Fixed snake/camel team-config restore parity (`P1-CFG-01`), preserved combining marks/accents in Hindi/French/Arabic titles with diacritic-folded search (`P1-I18N-01`), stabilized channel IDs across Xtream/HDHR/M3U syncs (`P1-SYNC-01/02`), tightened single-claimant XMLTV alias mapping (`P1-EPG-01`), stabilized timeline cell keys (`P1-GUIDE-01`), and reduced EPG/Auto-DVR/TV-Home CPU/heap work (`P1-STATE-01`, `P1-PERF-01`, `P2-PERF-01..12`, `P2-TVHOME-01/02`).
+- **Playback, Jellyfin, DVR & SMB:** Restored legacy ASS/SSA/SRT/WebVTT subtitle decoding for Jellyfin side-loaded subtitles on Media3 1.8.0 (`P1-PLAY-01`), improved Jellyfin 120 Mbps auto direct-play + reverse-proxy path handling (`P1-JF-01`), prevented failover recording overwrites & added HLS live capture recovery (`P1-DVR-02/03`), and enforced stale-active/terminal monotonicity for shared NAS DVR indexes (`P2-SMB-03/07`).
+- **TV D-Pad Navigation:** Fixed TV remote `DPAD_DOWN` focus bounce when moving from On-Demand to Jellyfin controls in both the top Navigation / `OnDemandScreen` header and the `SettingsScreen` category anchor rail.
+
+---
+
+## [2.5.5] - 2026-11-27 (`versionCode 255`)
+
+Manual source expiration date tracking (Room schema v6) plus comprehensive remediation of all 48 UI & UX audit findings across Android TV, mobile phones, tablets, foldables, Arabic RTL, accessibility, Chromecast remote ergonomics, and the LAN Phone Setup web UI.
+
+### Added
+- **Source Expiration Dates (Room v6):** Added optional `manualExpiryEpochSec` support across Xtream, M3U, Stalker, and HDHomeRun sources (`SourceExpiryPolicy`, DB v5→v6 migration, backup codec persistence, quick `+30d / +90d / +6m / +1y` presets, and live midnight-ticking `Expired` / `Expires soon` status badges).
+- **Adaptive Launcher Icon & Android 16 Monochrome Layer:** Added `mipmap-anydpi-v26/ic_launcher.xml` and `ic_launcher_round.xml` with crisp vector foreground (`ic_launcher_foreground.xml`), brand `#101217` background, and Material You `<monochrome>` silhouette (`ic_launcher_monochrome.xml`).
+- **Interactive Touch Scrubbing & Handheld Polish:** Replaced static VOD/catch-up/replay timelines and Cast timeline/volume bars with interactive Material 3 `Slider`s (`48dp` targets, scrub-preview tooltip, haptic detents); added `PullToRefreshBox` on Guide/Sports/Channels, swipe-down collapse + drag handle on `CastRemotePlayerOverlay`, and a Settings quick-jump category chip rail.
+- **Zero-Typing TV Quick Clone SAS Verification:** Added LAN-only TLS certificate probing (`LanTvCloneClient.probeServerCertificateFingerprint`) and an 8-character visual Security Code (`XXXX-XXXX`) + 128-bit prefix shown on both TVs for one-click verified cloning without 32-character hex typing, while preserving strict TLS certificate pinning and manual entry fallback.
+- **True Negative Subtitle Timing Offset (`CaptionLeadOffsetTextRenderer`):** Wired negative caption offsets directly into Media3's `TextRenderer` via `IptvPlayerPool` and unified caption presets across Player Quick Options and Settings (`CaptionStylePresets`).
+
+### Changed & Fixed
+- **Critical P0 Fixes (TV, Phone, Tablet, Foldable, RTL):**
+  - Fixed Arabic OS → LTR in-app language trap (`PlexTheme.kt` explicit `LayoutDirection.Ltr`).
+  - Eliminated double IME subtraction and recursive nested-dialog shrinkage in `AdaptiveDialog` (measuring activity `WindowMetrics` + static system/cutout insets once) and kept Source Editor validation errors & HTTP warnings always visible in landscape.
+  - Fixed Source Editor TV `focusProperties { down }` chain so `authHeaderValue` and `epgOffset` are never skipped.
+  - Fixed TV EPG catch-up left paging (`windowStepOffset > -144`), focus-preserving `CH±`/`PG±` jumps, and persistent `anchorTimeEpoch` vertical navigation.
+  - Split `PlaybackFrame` into `videoOverlays` + `content` so Foldable Tabletop Mode keeps subtitles, buffering, error recovery, corner clock, gesture HUD, and Stats for Nerds over the upper video pane.
+  - Fixed TV Onboarding step focus (focusing step content on Steps 1–4), TV Back-to-Guide focus race (`pendingGuideTabFocus`), Multi-View TV Back trap (`BackHandler`), nested TV tile Fullscreen pill, and silent 150-channel picker truncation.
+  - Migrated Player dialogs (`SleepTimerDialog`, `PlayerQuickOptionsDialog`, `TrackSelectionDialog`), `RecordDialog`, `AddAutoDvrRuleDialog` (inline channel picker step, no nested dialog), and Settings dialogs onto `AdaptiveDialogScaffold` with guaranteed initial TV focus and `TvFocusRestoreScope` restoration across all screens; fixed `SavedPlayer` top-bar focus auto-hide and narrow-phone clipping.
+  - Fixed `CastRemotePlayerOverlay` Light Mode contrast collapse (`BroadcastOledDarkPalette` + `PlexAccentText`) and replaced `showTvCloneShareDialog` with a 3-option `AdaptiveDialogScaffold` including an explicit `Cancel` button focused first on TV.
+- **Accessibility, Contrast, Typography & Layout Hygiene (P1–P3):**
+  - Preserved navigation labels above `1.3x` font scale; added permanent `84dp` compact rail on medium tablets (`600–839dp`) and slim top utility bar in short landscape windows; upgraded global Toast with TV overscan margins, `MENU`/`Y` Undo shortcut, and ViewModel dismissal.
+  - Standardized `ClubhouseFocus` rings, `dialbirdSwitchColors()`, HDR-safe BT.2408 `#E6E3DA` player white, `12sp` TV metadata tags, luminance-aware grapheme-safe `LocalVectorBadge`, non-color-only status glyphs (`PlexSyncStatusGlyph`, Grid `OFFLINE` tag, Mini-Guide `Now playing` glyph), and light/dark status-bar sync over fullscreen video.
+  - Upgraded `ClubhouseTextField` with TV Browse/Edit mode indicators, hardware keyboard passthrough, and `isError` semantics; added TV-safe masked PIN keypad & localized group filtering in `ParentalSettings`; consolidated Player Bottom OSD, auto-faded Touch-Lock Unlock pill, enabled timeshift double-tap seek, and hid unsupported Rotate pills on Android 16+ large screens.
+  - Added `selectableGroup()`, `heading()`, `LiveRegionMode.Polite`, Arabic BiDi wrapping & sign isolates, ESPN status token localization, Dialbird-themed Compose Date/Time & Confirm dialogs replacing legacy Holo/raw `AlertDialog`s, progressive disclosure in `ChannelContextMenuDialog`, and gated destructive Turn-off-PIN / SMB-Clear confirmations.
+  - Hardened `LanOnboardingServer` web UI with `color-scheme: dark`, `#626E69` borders, `:focus-visible` outlines, `<label for>`, `type="url"`, `#restoreMsg` inside Card 2, `sessionStorage` draft persistence on language switches, quick expiry chips, password visibility toggles, safe-area viewport inset, and 7-language localized API error responses.
+
+---
+
+## [2.5.4] - 2026-11-27 (`versionCode 254`)
+
+Fast cold-startup channel cache, configurable background EPG/playlist refresh, full line-by-line codebase hygiene audit, and handheld-only Google Chromecast support (strictly hidden and uninitialized on Android TV / Google TV / Fire TV).
+
+### Added
+- **Fast Startup Playlist/Channel Cache (`StartupCatalogCache`):** Added an atomic, secret-free JSON snapshot in `noBackupFilesDir/cache/startup_catalog_v1.json` (up to 2,500 channels prioritizing favorites & recents + 300 EPG summaries, `streamRef`/headers stripped, automatically paused & wiped whenever Parental Controls are enabled) for instant Frame-1 catalog rendering with seamless Room hydration on channel tune, lazy Coil/OkHttp/client initialization, combined DB observer, non-blocking Keystore connection-budget refresh, and shimmer loading skeletons before first catalog hydration.
+- **Configurable Background EPG / Playlist / Channel Refresh:** Added dedicated **Background Refresh & Startup Cache** Settings card (localized across all 7 languages) with Background Auto-Refresh ON/OFF toggle, Scope (`Playlists, Channels & EPG` vs. `EPG Guide Only` via `SyncRepository.syncEpgOnlyEnabledSources`), refresh interval (`2h / 4h / 6h / 12h / 24h`), Refresh Stale Sources on Startup toggle, Metered Network toggle, Fast Startup Channel Cache toggle with live stats & Clear Cache action, and one-tap **Refresh EPG Only** button, persisted in `ConfigBackupCodec` backups and handled by `PeriodicSyncWorker`.
+- **Handheld-Only Google Chromecast Support (`com.dialbird.app.cast`):**
+  - Free Direct Casting via Google Default Media Receiver (`CC1AD845`) using `play-services-cast-framework:22.2.0` + `androidx.mediarouter:mediarouter:1.8.1` with zero native `.so` additions and `AD_ID` stripped via `tools:node="remove"` (zero `ACCESS_FINE_LOCATION` or TV-blocking `<uses-feature>` flags).
+  - **Strict TV Detection & Zero TV Footprint:** Hardened `isTvDevice` (`UI_MODE_TYPE_TELEVISION || FEATURE_LEANBACK || FEATURE_TELEVISION`) and `PlayQualityPolicies.isCastAllowedForDevice`; on Android TV / Google TV / Fire TV devices, the Cast SDK and `MediaRouter` are never initialized and no Cast controls ever appear.
+  - **Mobile & Tablet Cast UX:** Palette-aware route picker, top utility bar Cast button, landscape phone More sheet action, channel context menu **Cast to TV**, persistent mini-controller bar (with toast bottom-inset offset), in-player Broadcast-Dark **Cast Remote Controller** (play/pause, seek, TV volume/mute, CH±, Mini-Guide, Recents, Feed Picker, Sleep Timer, **Play on This Device** handoff), hardware volume key routing, one-time Direct Cast credential disclosure dialog, Xtream live `.ts` → `.m3u8` rewrite (`CastStreamPlanner`), `StreamCapacity` + `ViewerTransport.remoteCastClosed()` 1-connection handoff, Media3 `MediaSession` release on cast handoff, and PiP/AFR/orientation/parental-lock coordination.
+
+### Changed & Fixed
+- **Full Line-by-Line Hygiene Pass:** Cached `CredentialStore.allSecrets()` and `smbConfig`, eliminated per-card `Settings.Global` / `PackageManager` IPCs via `LocalMotionEnabled` / `LocalIsTvDevice`, moved `ConfigBackupCodec.decodeJson` off Main thread (preventing 600k PBKDF2 ANRs), deduplicated `StreamUrlResolver.sanitizePublicLogoUrl`, switched EPG search to `ASC` upcoming ordering, replaced deprecated `AudioCapabilities` / `SOFT_INPUT_ADJUST_RESIZE` APIs, cleaned dead code/unused strings across all 7 locales, and tightened `build-local.ps1` manifest checks against `AD_ID` and TV-blocking required features.
+- **Privacy & Play Console Docs:** Updated `PrivacyPolicyDialog` across all 7 locales and `docs/PLAY_STORE_SUBMISSION.md` Data Safety disclosures for optional mobile/tablet Google Cast SDK telemetry.
+
+---
+
+## [2.5.3] - 2026-11-26 (`versionCode 253`)
+
+Comprehensive Play Store release-readiness audit remediation across security, catalog ingestion, live playback & DVR resilience, state architecture, TV D-pad ergonomics, accessibility, 7-locale polish, and build verification.
+
+### Security, Privacy & Parental Controls
+- **Quick Clone Hardening:** Removed TLS certificate fingerprint broadcasting from unauthenticated LAN UDP discovery (`LanOnboardingServer` / `LanTvCloneClient`), raised mandatory on-screen fingerprint verification to `>= 32` hex characters (`>= 128` bits), rotated ephemeral clone keys per session, enforced clone-mode route isolation (`403` on non-clone endpoints), and added response-size caps.
+- **Encrypted Credential Backups (`ConfigBackupCodec` v6):** Credentialed backup exports now require an `>= 8`-character passphrase encrypted with `PBKDF2-HMAC-SHA256` (600,000 iterations) + `AES-256-GCM`; plaintext clipboard/share of credentials is blocked while retaining backward-compatible v1–v5 import and stricter credential redaction on sanitized exports.
+- **Transport, SSRF & Parental Gate:** Scoped HTTP allowlisting per configured source URL, initialized cold-worker secrets before network sync, blocked IPv6/IPv4-mapped/ULA/CGNAT/metadata redirects across public→LAN zones and Coil image loads, migrated `ParentalGate` to enforce locked rules on Android TV Home / Watch Next even while temporarily unlocked in-app, and sanitized `LanOnboardingServer` error responses and CSP headers.
+
+### Catalog Ingest, EPG & Sports Hub
+- **Empty-Catalog Protection & Atomic Swaps:** Prevented temporary empty Xtream/M3U/HDHomeRun/Stalker responses from wiping previously synced channels, favorites, or schedules; fixed streaming staging swaps, HTTP `304` handling, XMLTV entity/timezone edge cases, and ungrouped channel preservation in `SourceGroupFilter`.
+- **Sports Matching & Replay Precision:** Tightened `SportsChannelMatcher` so bare pro city names no longer false-match unrelated sports/teams while preserving college university matches; routed `US| NBC SPORTS` / RSN groups cleanly into `US Sports`; preserved `NASCAR Cup Series`, `World Series`, and `Music City Bowl` replays in `SportsReplayFilter`.
+
+### Playback, Timeshift, Audio & DVR/NAS Resilience
+- **Live Timeshift & Progressive TS Edge Handling:** Retired URI-keyed disk `SimpleCache` on live streams (clamping legacy `> 120s` prefs safely to `2m` in-memory back-buffer and cleaning leftover cache dirs off-Main), and fixed progressive MPEG-TS Jump-to-Live and behind-live offset calculations.
+- **DVR Foreground Service & SMB NAS Safety:** Migrated `RecordingService` from `FOREGROUND_SERVICE_DATA_SYNC` to `FOREGROUND_SERVICE_SPECIAL_USE` with explicit manifest subtype declaration; added SMB write reconnect-and-append recovery, opt-in SMB2 unencrypted LAN compatibility toggle (SMB3 encryption default), advisory lock + read-error abort protection on `dialbird-dvr-index.json`, `nas_shared` source isolation from local alarm scheduling, NFKD ASCII filename parity, HLS failover `#EXT-X-DISCONTINUITY` continuation, unpadded Auto-DVR overlap deduplication with back-to-back padding trim, and 90 kHz PTS + `time_signal` `CUEI` SCTE-35 commercial break detection.
+- **Multi-View Hardware Decoder Budget:** Prevented single-instance experimental AV1 decoders from artificially capping 4-tile H.264/HEVC Multi-View on capable hardware.
+
+### State Architecture, UI / TV D-Pad Ergonomics & Localization
+- **Hot-State Isolation & Process-Death Persistence:** Split live subtitle cues and sleep-timer countdown into dedicated StateFlows, persisted active navigation/player/Multi-View IDs via `SavedStateHandle` (re-checked against `ParentalGate`), moved hardware codec probing & bundled sports config loading off the Main thread, and serialized source/backup writes with `configMutex`.
+- **TV D-Pad Blockers & Focus Craft:** Added edge-to-edge D-pad time paging + `CH±`/`PgUp`/`PgDn` row paging + `focusRestorer()` to TV Guide (with exact absolute-positioned cell layout), fixed Player Recent Channels strip initial focus, wrapped Source Group Filter / Clone / Preset modals in pinned-footer `AdaptiveDialogScaffold`, added `RestoreFocusOnOverlayDismiss` across overlays/banners/Recordings player, and resolved OK long-press orphan key-up pauses.
+- **Contrast, Accessibility & 7-Locale Polish:** Raised `BroadcastOledDarkPalette.accent` to `#2E946B` (`5.06:1` WCAG AA) and light-mode warning amber to `#A14A08`, separated focused vs selected pill styling with `✓` + `RadioButton` / `heading()` semantics, added accessibility-aware OSD timeouts, timestamped caption delay queue, scrollable TV Privacy Policy + QR, single-column TV Source Editor & tablet Settings layout, RTL `ClubhouseTextField` label alignment, destructive delete confirmations, and 7-locale `<plurals>` + localized error codes.
+
+### Build, Docs & Regression Verification
+- Upgraded matched Media3 `1.8.0` + Jellyfin FFmpeg `1.8.0+1`, pinned `bcprov-jdk18on:1.80`, tightened `proguard-rules.pro` and `verifyReleaseBuildConfig`, updated `android/build-local.ps1` manifest verification for `FOREGROUND_SERVICE_SPECIAL_USE`, updated `docs/PLAY_STORE_SUBMISSION.md` (ESPN Data Safety, `specialUse` FGS, notification rationale, ARM release ABIs), and added targeted regression suites (`SsrfAndTransportPolicyTest`, `QuickCloneAndBackupSecurityTest`, `CatalogAndSportsRegressionTest`, `DvrAndTimeshiftRegressionTest`, `ParentalGateAndWatchNextTest`, and `DialbirdMigrationTest`).
+
+---
+
 ## [2.4.0] - 2026-11-26 (`versionCode 240`)
 
 Major release finalizing the `com.dialbird.app` standalone architecture, full 7-language internationalization with Arabic RTL, HDR stream telemetry, recurring Team Auto-DVR, LAN SMB2/SMB3 NAS + SAF external DVR storage, background alarm-backed reminders, Continue Watching with playback speed, Android 16 edge-to-edge polish, and multi-model adversarial review hardening.

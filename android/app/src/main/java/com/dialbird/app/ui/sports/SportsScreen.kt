@@ -1,6 +1,14 @@
 package com.dialbird.app.ui.sports
 
-import com.dialbird.app.ui.AdaptiveDialog
+import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.rememberTvFocusRestoreScope
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.ui.semantics.heading
+import com.dialbird.app.ui.theme.ClubhouseFocus
+import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
+import com.dialbird.app.ui.theme.PlexAccentText
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.selectable
@@ -51,6 +59,7 @@ import com.dialbird.app.ui.theme.PlexDrawerBlack
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,8 +67,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -91,10 +105,12 @@ import com.dialbird.app.sports.PrimaryActionKind
 import com.dialbird.app.sports.selectHealthyFeedIndex
 import com.dialbird.app.ui.LocalVectorBadge
 import com.dialbird.app.ui.parseHexColor
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.PlexActionPill
 import com.dialbird.app.ui.theme.PlexBorderSubtle
 import com.dialbird.app.ui.theme.PlexCardDivider
 import com.dialbird.app.ui.theme.PlexCardSurface
+import com.dialbird.app.ui.theme.PlexCardSurfaceFocused
 import com.dialbird.app.ui.theme.PlexDoubleRingCard
 import com.dialbird.app.ui.theme.PlexGold
 import com.dialbird.app.ui.theme.PlexInfoCard
@@ -108,9 +124,33 @@ import com.dialbird.app.ui.theme.PlexWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.confidenceColor
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
-import com.dialbird.app.ui.theme.rememberEpgNowBucketSec
+import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import kotlinx.coroutines.delay
 import java.util.TimeZone
+
+private val SportsSubTabShape = RoundedCornerShape(8.dp)
+private val SportsIndicatorShape = RoundedCornerShape(1.5.dp)
+private val SportsProgressShape = RoundedCornerShape(2.dp)
+private val SportsLeagueBarShape = RoundedCornerShape(10.dp)
+private val SportsSpotlightShape = RoundedCornerShape(12.dp)
+private val SportsTeamDialogCardShape = RoundedCornerShape(10.dp)
+private val SPORTS_CFB_FILTERS = listOf(
+    "top25" to R.string.sports_cfb_top25,
+    "sec" to R.string.sports_cfb_sec,
+    "live" to R.string.sports_cfb_live,
+    "all" to R.string.sports_cfb_all,
+)
+private val SPORTS_TABS_ALL = SportsSubTab.entries
+private val SPORTS_TABS_NO_REPLAYS = SportsSubTab.entries.filter { it != SportsSubTab.REPLAYS }
+
+@Stable
+private class MyTeamsSpotlightState(
+    initialTeamKey: String,
+    initialGameId: String,
+) {
+    var focusedTeamKey by mutableStateOf(initialTeamKey)
+    var focusedGameId by mutableStateOf(initialGameId)
+}
 
 @Composable
 private fun primaryActionDisplayLabel(kind: PrimaryActionKind): String =
@@ -122,9 +162,8 @@ fun SportsScreen(
     viewModel: MainViewModel,
     activeTimeZone: TimeZone = TimeZone.getDefault(),
     isPhoneCompact: Boolean = false,
-    onAtmosphereChange: (Color, Color) -> Unit = { _, _ -> },
 ) {
-    val now = rememberEpgNowBucketSec()
+    val nowSecState = rememberEpgNowBucketSecState()
     val availableChannels = remember(state.visibleChannels, state.sources, state.parent) {
         val sources = state.sources.filter { it.enabled }.mapTo(hashSetOf()) { it.id }
         state.visibleChannels.filter { it.sourceId in sources && state.parent.allows(it) }.associateBy { it.channelId }
@@ -135,19 +174,35 @@ fun SportsScreen(
             if (feeds.isEmpty()) null else event.copy(feeds = feeds, primaryChannelId = feeds.first().channelId)
         }
     }
-    val catchup = remember(providerEvents, state.myTeams, state.games, availableChannels, state.parent, now) {
-        if (state.parent.restricted && state.parent.lockReplays) emptyList() else
-            (providerEvents + state.myTeams.flatMap { it.upcoming14d } + state.games).filter { event ->
-                val channel = availableChannels[event.catchupChannelId]
-                val program = event.catchupProgram
-                event.isCompleted && channel != null && program != null &&
-                    com.dialbird.app.data.config.StreamUrlResolver.isCatchupAvailable(channel, program, now)
-            }.distinctBy { it.catchupChannelId to it.catchupProgram?.startEpochSec }
+    val catchup by remember(providerEvents, state.myTeams, state.games, availableChannels, state.parent, nowSecState) {
+        androidx.compose.runtime.derivedStateOf {
+            if (state.parent.restricted && state.parent.lockReplays) {
+                emptyList()
+            } else {
+                val now = nowSecState.value
+                val seen = LinkedHashMap<Pair<String?, Long?>, GameEventItem>()
+                fun consider(event: GameEventItem) {
+                    if (!event.isCompleted) return
+                    val channel = availableChannels[event.catchupChannelId] ?: return
+                    val program = event.catchupProgram ?: return
+                    if (!com.dialbird.app.data.config.StreamUrlResolver.isCatchupAvailable(channel, program, now)) return
+                    seen.putIfAbsent(event.catchupChannelId to program.startEpochSec, event)
+                }
+                providerEvents.forEach(::consider)
+                state.myTeams.forEach { team -> team.upcoming14d.forEach(::consider) }
+                state.games.forEach(::consider)
+                seen.values.toList()
+            }
+        }
     }
-    val hasContinueWatchingReplays = remember(state.continueWatching) {
+    val hasContinueWatchingReplays = remember(state.continueWatching, state.sportsReplays) {
+        val availableReplayIds = state.sportsReplays.mapTo(HashSet()) { it.replayId }
         state.continueWatching.any {
-            val t = it.itemType.lowercase(Locale.ROOT)
-            t == "replay" || t == "vod" || t == "catchup"
+            when (it.itemType.lowercase(Locale.ROOT)) {
+                "replay", "vod" -> it.itemId in availableReplayIds
+                "catchup" -> true
+                else -> false
+            }
         }
     }
     val hasReplays = catchup.isNotEmpty() || state.sportsReplays.isNotEmpty() || hasContinueWatchingReplays
@@ -155,32 +210,27 @@ fun SportsScreen(
     LaunchedEffect(activeTab, state.activeSportsTab) {
         if (activeTab != state.activeSportsTab) viewModel.selectSportsSubTab(activeTab)
     }
+    val visibleSubTabs = if (hasReplays) SPORTS_TABS_ALL else SPORTS_TABS_NO_REPLAYS
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Row(
-                Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                SportsSubTab.entries.filter { it != SportsSubTab.REPLAYS || hasReplays }.forEach { tab ->
-                    val active = tab == activeTab
-                    var focused by remember { mutableStateOf(false) }
-                    val label = stringResource(tab.shortLabelRes)
-                    Box(
-                        Modifier.defaultMinSize(minHeight = 48.dp, minWidth = 48.dp)
-                            .border(if (focused) 2.dp else 0.dp, if (focused) PlexWhite else Color.Transparent, RoundedCornerShape(6.dp))
-                            .onFocusChanged { focused = it.isFocused }
-                            .selectable(selected = active, role = Role.Tab, onClick = { viewModel.selectSportsSubTab(tab) }),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(Modifier.padding(horizontal = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(label, color = if (active || focused) PlexWhite else PlexTextMuted, fontSize = 15.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
-                            if (active) Box(Modifier.padding(top = 3.dp).width(24.dp).height(2.dp).background(PlexGold))
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.weight(1f).horizontalScroll(rememberScrollState()).selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    visibleSubTabs.forEach { tab ->
+                        androidx.compose.runtime.key(tab) {
+                            SportsSubTabItem(
+                                tab = tab,
+                                active = tab == activeTab,
+                                onSelect = { viewModel.selectSportsSubTab(tab) },
+                            )
                         }
                     }
                 }
+                PlexActionPill(stringResource(R.string.common_refresh)) { viewModel.refreshSportsData(force = true) }
             }
-            PlexActionPill(stringResource(R.string.common_refresh)) { viewModel.refreshSportsData(force = true) }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
         }
 
         when (activeTab) {
@@ -189,7 +239,6 @@ fun SportsScreen(
                 viewModel = viewModel,
                 activeTimeZone = activeTimeZone,
                 isPhoneCompact = isPhoneCompact,
-                onAtmosphereChange = onAtmosphereChange,
             )
             SportsSubTab.GAME_HUB -> GameHubTab(
                 providerEvents = providerEvents,
@@ -207,19 +256,21 @@ fun SportsScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MyTeamsTab(
     state: MainUiState,
     viewModel: MainViewModel,
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
-    onAtmosphereChange: (Color, Color) -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
     val tomorrowLabel = stringResource(R.string.common_tomorrow)
     val noMatchingBroadcastToast = stringResource(R.string.sports_no_matching_broadcast_toast)
     val feedOfflineToast = stringResource(R.string.sports_feed_offline_toast)
-    val nowSec = rememberEpgNowBucketSec()
+    val nowSec = LocalMinuteClockEpoch.current / 1000L
+    val focusRestore = rememberTvFocusRestoreScope()
+    val fallbackFocus = remember { FocusRequester() }
     val schedule = remember(state.myTeams, nowSec / 60L, activeTimeZone, activeLocale, tomorrowLabel) {
         MyTeamsSchedulePolicy.buildSchedule(
             state.myTeams,
@@ -240,36 +291,34 @@ private fun MyTeamsTab(
         } ?: state.lastReturnedTeamKey?.takeIf { key -> state.myTeams.any { it.key == key } }?.let { "team_$it" }
             ?: state.myTeams.firstOrNull()?.let { "team_${it.key}" }
     } else null
-    var focusedTeamKey by remember { mutableStateOf(state.lastReturnedTeamKey ?: state.myTeams.firstOrNull()?.key.orEmpty()) }
-    var focusedGameId by remember { mutableStateOf(state.lastReturnedGameId ?: allScheduledGames.firstOrNull()?.game?.gameId.orEmpty()) }
+    val spotlightState = remember {
+        MyTeamsSpotlightState(
+            initialTeamKey = state.lastReturnedTeamKey ?: state.myTeams.firstOrNull()?.key.orEmpty(),
+            initialGameId = state.lastReturnedGameId ?: allScheduledGames.firstOrNull()?.game?.gameId.orEmpty(),
+        )
+    }
 
     LaunchedEffect(state.myTeams, allScheduledGames) {
-        if (focusedTeamKey.isBlank() || state.myTeams.none { it.key == focusedTeamKey }) {
-            focusedTeamKey = state.lastReturnedTeamKey?.takeIf { tk -> state.myTeams.any { it.key == tk } }
+        if (spotlightState.focusedTeamKey.isBlank() || state.myTeams.none { it.key == spotlightState.focusedTeamKey }) {
+            spotlightState.focusedTeamKey = state.lastReturnedTeamKey?.takeIf { tk -> state.myTeams.any { it.key == tk } }
                 ?: schedule.gamesToday.firstOrNull()?.matchedTeams?.firstOrNull()?.key
                 ?: state.myTeams.firstOrNull()?.key
                 ?: ""
         }
-        if (focusedGameId.isBlank() || allScheduledGames.none { it.game.gameId == focusedGameId }) {
-            focusedGameId = allScheduledGames.firstOrNull()?.game?.gameId.orEmpty()
+        if (spotlightState.focusedGameId.isBlank() || allScheduledGames.none { it.game.gameId == spotlightState.focusedGameId }) {
+            spotlightState.focusedGameId = allScheduledGames.firstOrNull()?.game?.gameId.orEmpty()
         }
     }
 
     var broadcastPickerGame by remember { mutableStateOf<GameEventItem?>(null) }
     var scheduleDialogTeam by remember { mutableStateOf<MyTeamCard?>(null) }
 
-    val activeTeam = state.myTeams.firstOrNull { it.key == focusedTeamKey } ?: state.myTeams.firstOrNull()
-    val focusedGame = allScheduledGames.firstOrNull { it.game.gameId == focusedGameId }?.game
-        ?: activeTeam?.let { MyTeamsSchedulePolicy.collectTeamUpcomingGames(it, nowSec).firstOrNull() }
-
-    LaunchedEffect(activeTeam?.key) {
-        if (activeTeam != null) {
-            onAtmosphereChange(
-                parseHexColor(activeTeam.primaryColor) ?: Color(0xFF3E2232),
-                parseHexColor(activeTeam.accentColor) ?: Color(0xFF1A2A48),
-            )
-        }
-    }
+    // UI-P0-13: Restore TV focus when dismissing BroadcastPickerDialog or TeamScheduleDialog (0 D-pad recompositions).
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = broadcastPickerGame != null || scheduleDialogTeam != null,
+        restoreTargetProvider = { focusRestore.lastFocused ?: fallbackFocus },
+        enabled = state.isTvDevice,
+    )
 
     if (state.myTeams.isEmpty()) {
         val noneEnabled = state.myTeamEntities.none { it.enabled }
@@ -295,28 +344,31 @@ private fun MyTeamsTab(
     LaunchedEffect(restoreTeamTarget, restoreGroupIndex) {
         if (restoreGroupIndex >= 0) outerState.scrollToItem(restoreGroupIndex)
     }
+    val myTeamsBody: @Composable () -> Unit = {
     LazyColumn(
         state = outerState,
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(16.dp),
         contentPadding = PaddingValues(bottom = 28.dp),
     ) {
-        item(key = "spotlight") {
+        item(key = "spotlight", contentType = "sports_spotlight") {
             MyTeamsSpotlightBanner(
-                activeTeam = activeTeam,
-                focusedGame = focusedGame,
+                spotlightState = spotlightState,
+                myTeams = state.myTeams,
+                allScheduledGames = allScheduledGames,
+                nowSec = nowSec,
                 unhealthyIds = state.unhealthyChannelIds,
                 reminders = state.reminders,
                 activeTimeZone = activeTimeZone,
                 use24Hour = state.use24HourTime,
                 isPhoneCompact = isPhoneCompact,
-                onOpenGame = { g, idx ->
+                onOpenGame = { g, idx, originKey ->
                     lastTeamTarget = g.gameId
-                    viewModel.openGameInSinglePlayer(g, idx, originTeamKey = activeTeam?.key)
+                    viewModel.openGameInSinglePlayer(g, idx, originTeamKey = originKey)
                 },
-                onOpenReplay = { g ->
+                onOpenReplay = { g, originKey ->
                     lastTeamTarget = g.gameId
-                    viewModel.openGameReplayIfAvailable(g, originTeamKey = activeTeam?.key)
+                    viewModel.openGameReplayIfAvailable(g, originTeamKey = originKey)
                 },
                 onChooseBroadcast = { g ->
                     lastTeamTarget = g.gameId
@@ -338,23 +390,29 @@ private fun MyTeamsTab(
             )
         }
 
-        item(key = "games_today") {
+        item(key = "games_today", contentType = "sports_day_section") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(stringResource(R.string.sports_games_today), color = PlexWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        stringResource(R.string.sports_games_today),
+                        color = PlexWhite,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
                     if (schedule.gamesToday.isNotEmpty()) {
-                        val liveCount = schedule.gamesToday.count { it.game.isLive }
+                        val liveCount = remember(schedule.gamesToday) { schedule.gamesToday.count { it.game.isLive } }
                         PlexMetadataTag(
                             text = if (liveCount > 0) {
                                 stringResource(R.string.sports_today_live_count, liveCount, schedule.gamesToday.size)
                             } else {
                                 stringResource(R.string.sports_today_count, schedule.gamesToday.size)
                             },
-                            tint = if (liveCount > 0) PlexLiveGreen else PlexGold,
+                            tint = if (liveCount > 0) PlexLiveGreen else PlexAccentText,
                         )
                     }
                 }
@@ -371,32 +429,63 @@ private fun MyTeamsTab(
                         if (index >= 0) rowState.scrollToItem(index)
                     }
                     LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(schedule.gamesToday, key = { "today_${it.game.gameId}" }) { item ->
+                        items(schedule.gamesToday, key = { "today_${it.game.gameId}" }, contentType = { "sports_scorecard" }) { item ->
+                            val cardFocus = remember(item.game.gameId) { FocusRequester() }
+                            val matchedNames = remember(item.matchedTeams) { item.matchedTeams.map { it.shortName } }
                             GameScorecard(
                                 game = item.game,
                                 unhealthyIds = state.unhealthyChannelIds,
                                 includeDateForScheduled = false,
                                 sportDisambiguationLabel = item.sportDisambiguationLabel,
-                                matchedTeamNames = item.matchedTeams.map { it.shortName },
+                                matchedTeamNames = matchedNames,
                                 activeTimeZone = activeTimeZone,
                                 use24Hour = state.use24HourTime,
                                 modifier = Modifier.width(if (isPhoneCompact) 280.dp else 320.dp)
+                                    .focusRequester(cardFocus)
                                     .then(restoredSportsFocus(restoreTeamTarget == item.game.gameId, viewModel)),
                                 onFocused = {
-                                    focusedGameId = item.game.gameId
-                                    item.matchedTeams.firstOrNull()?.let { focusedTeamKey = it.key }
+                                    focusRestore.record(cardFocus)
+                                    spotlightState.focusedGameId = item.game.gameId
+                                    item.matchedTeams.firstOrNull()?.let { spotlightState.focusedTeamKey = it.key }
+                                },
+                                onLongClick = {
+                                    focusRestore.record(cardFocus)
+                                    val g = item.game
+                                    lastTeamTarget = g.gameId
+                                    when {
+                                        g.feeds.size > 1 -> broadcastPickerGame = g
+                                        !g.isLive && !g.isCompleted && g.startTs > nowSec -> {
+                                            val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
+                                            if (rem != null) {
+                                                viewModel.cancelReminder(rem.reminderId)
+                                            } else {
+                                                val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
+                                                viewModel.scheduleReminder(
+                                                    title = g.title.ifBlank { g.shortTitle },
+                                                    subtitle = g.broadcastNetworks.firstOrNull().orEmpty(),
+                                                    channelId = topId,
+                                                    gameId = g.gameId,
+                                                    triggerEpochSec = g.startTs,
+                                                )
+                                            }
+                                        }
+                                        g.isCompleted -> viewModel.openGameReplayIfAvailable(g, item.matchedTeams.firstOrNull()?.key)
+                                    }
                                 },
                                 onClick = {
+                                    focusRestore.record(cardFocus)
                                     val g = item.game
                                     lastTeamTarget = g.gameId
                                     val bestIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
                                     val topFeed = g.feeds.getOrNull(bestIdx)
                                     val allOffline = g.feeds.isNotEmpty() && g.feeds.all { it.channelId in state.unhealthyChannelIds }
                                     val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(g, topFeed, allOffline)
-                                    when (actionKind) {
-                                        PrimaryActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g, item.matchedTeams.firstOrNull()?.key)
-                                        PrimaryActionKind.NONE -> viewModel.showToast(noMatchingBroadcastToast)
-                                        else -> viewModel.openGameInSinglePlayer(g, bestIdx, item.matchedTeams.firstOrNull()?.key)
+                                    // UI-P1-18: Unify card click behavior with Event Guide (open BroadcastPickerDialog when feeds.size > 1).
+                                    when {
+                                        actionKind == PrimaryActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g, item.matchedTeams.firstOrNull()?.key)
+                                        g.feeds.size > 1 -> broadcastPickerGame = g
+                                        actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() -> viewModel.openGameInSinglePlayer(g, bestIdx, item.matchedTeams.firstOrNull()?.key)
+                                        else -> viewModel.showToast(noMatchingBroadcastToast)
                                     }
                                 },
                             )
@@ -406,16 +495,24 @@ private fun MyTeamsTab(
             }
         }
 
-        items(schedule.next7Days, key = { "day_${it.dayKey}" }) { dayGroup ->
+        items(schedule.next7Days, key = { "day_${it.dayKey}" }, contentType = { "sports_day_section" }) { dayGroup ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(dayGroup.dayHeader, color = PlexWhite, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    dayGroup.dayHeader,
+                    color = PlexWhite,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
                 val rowState = rememberLazyListState()
                 LaunchedEffect(restoreTeamTarget, dayGroup.games) {
                     val index = dayGroup.games.indexOfFirst { it.game.gameId == restoreTeamTarget }
                     if (index >= 0) rowState.scrollToItem(index)
                 }
                 LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(dayGroup.games, key = { "${dayGroup.dayKey}_${it.game.gameId}" }) { item ->
+                    items(dayGroup.games, key = { "${dayGroup.dayKey}_${it.game.gameId}" }, contentType = { "sports_scorecard" }) { item ->
+                        val cardFocus = remember("${dayGroup.dayKey}_${item.game.gameId}") { FocusRequester() }
+                        val matchedNames = remember(item.matchedTeams) { item.matchedTeams.map { it.shortName } }
                         val topStatusLabel = DialbirdStringMappers.localizedGameTopStatus(
                             item.game,
                             includeDateForScheduled = true,
@@ -429,23 +526,49 @@ private fun MyTeamsTab(
                             unhealthyIds = state.unhealthyChannelIds,
                             includeDateForScheduled = false,
                             sportDisambiguationLabel = item.sportDisambiguationLabel,
-                            matchedTeamNames = item.matchedTeams.map { it.shortName },
+                            matchedTeamNames = matchedNames,
                             activeTimeZone = activeTimeZone,
                             use24Hour = state.use24HourTime,
                             modifier = Modifier.width(if (isPhoneCompact) 280.dp else 320.dp)
-                                    .then(restoredSportsFocus(restoreTeamTarget == item.game.gameId, viewModel)),
+                                .focusRequester(cardFocus)
+                                .then(restoredSportsFocus(restoreTeamTarget == item.game.gameId, viewModel)),
                             onFocused = {
-                                focusedGameId = item.game.gameId
-                                item.matchedTeams.firstOrNull()?.let { focusedTeamKey = it.key }
+                                focusRestore.record(cardFocus)
+                                spotlightState.focusedGameId = item.game.gameId
+                                item.matchedTeams.firstOrNull()?.let { spotlightState.focusedTeamKey = it.key }
+                            },
+                            onLongClick = {
+                                focusRestore.record(cardFocus)
+                                val g = item.game
+                                lastTeamTarget = g.gameId
+                                when {
+                                    g.feeds.size > 1 -> broadcastPickerGame = g
+                                    !g.isLive && !g.isCompleted && g.startTs > nowSec -> {
+                                        val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
+                                        if (rem != null) {
+                                            viewModel.cancelReminder(rem.reminderId)
+                                        } else {
+                                            val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
+                                            viewModel.scheduleReminder(
+                                                title = g.title.ifBlank { g.shortTitle },
+                                                subtitle = g.broadcastNetworks.firstOrNull().orEmpty(),
+                                                channelId = topId,
+                                                gameId = g.gameId,
+                                                triggerEpochSec = g.startTs,
+                                            )
+                                        }
+                                    }
+                                }
                             },
                             onClick = {
+                                focusRestore.record(cardFocus)
                                 val g = item.game
                                 lastTeamTarget = g.gameId
                                 val bestIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
-                                if (g.feeds.isNotEmpty()) {
-                                    viewModel.openGameInSinglePlayer(g, bestIdx, item.matchedTeams.firstOrNull()?.key)
-                                } else {
-                                    viewModel.showToast(scheduledToast)
+                                when {
+                                    g.feeds.size > 1 -> broadcastPickerGame = g
+                                    g.feeds.isNotEmpty() -> viewModel.openGameInSinglePlayer(g, bestIdx, item.matchedTeams.firstOrNull()?.key)
+                                    else -> viewModel.showToast(scheduledToast)
                                 }
                             },
                         )
@@ -454,21 +577,37 @@ private fun MyTeamsTab(
             }
         }
 
-        item(key = "all_teams_row") {
+        item(key = "all_teams_row", contentType = "sports_teams_section") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.sports_all_my_teams), color = PlexWhite, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    stringResource(R.string.sports_all_my_teams),
+                    color = PlexWhite,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.semantics { heading() },
+                )
                 val rowState = rememberLazyListState()
                 LaunchedEffect(restoreTeamTarget, state.myTeams) {
                     val index = state.myTeams.indexOfFirst { "team_${it.key}" == restoreTeamTarget }
                     if (index >= 0) rowState.scrollToItem(index)
                 }
                 LazyRow(state = rowState, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    items(state.myTeams, key = { "team_${it.key}" }) { team ->
+                    itemsIndexed(state.myTeams, key = { _, it -> "team_${it.key}" }, contentType = { _, _ -> "sports_team_card" }) { idx, team ->
+                        val teamFocus = remember(team.key) { FocusRequester() }
                         val nextOrLive = team.liveGame ?: team.nextGame
                         PlexDoubleRingCard(
-                            modifier = Modifier.width(210.dp).then(restoredSportsFocus(restoreTeamTarget == "team_${team.key}", viewModel)),
-                            onFocused = { focusedTeamKey = team.key },
-                            onClick = { lastTeamTarget = "team_${team.key}"; scheduleDialogTeam = team },
+                            modifier = Modifier.width(210.dp)
+                                .focusRequester(if (idx == 0) fallbackFocus else teamFocus)
+                                .then(restoredSportsFocus(restoreTeamTarget == "team_${team.key}", viewModel)),
+                            onFocused = {
+                                focusRestore.record(if (idx == 0) fallbackFocus else teamFocus)
+                                spotlightState.focusedTeamKey = team.key
+                            },
+                            onClick = {
+                                focusRestore.record(if (idx == 0) fallbackFocus else teamFocus)
+                                lastTeamTarget = "team_${team.key}"
+                                scheduleDialogTeam = team
+                            },
                         ) {
                             Column(
                                 modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -515,6 +654,16 @@ private fun MyTeamsTab(
             }
         }
     }
+    }
+    if (!state.isTvDevice) {
+        PullToRefreshBox(
+            isRefreshing = state.isSyncing,
+            onRefresh = { viewModel.refreshSportsData(force = true) },
+            modifier = Modifier.fillMaxSize(),
+        ) { myTeamsBody() }
+    } else {
+        myTeamsBody()
+    }
 
     broadcastPickerGame?.let { g ->
         val recIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
@@ -527,7 +676,8 @@ private fun MyTeamsTab(
             unhealthyIds = state.unhealthyChannelIds,
             onSelectFeed = { idx ->
                 broadcastPickerGame = null
-                viewModel.openGameInSinglePlayer(g, idx, originTeamKey = activeTeam?.key)
+                val originKey = spotlightState.focusedTeamKey.ifBlank { state.myTeams.firstOrNull()?.key }
+                viewModel.openGameInSinglePlayer(g, idx, originTeamKey = originKey)
             },
             onOfflineSelected = { viewModel.showToast(feedOfflineToast) },
             onDismiss = { broadcastPickerGame = null },
@@ -574,50 +724,100 @@ private fun MyTeamsTab(
 
 @Composable
 private fun MyTeamsSpotlightBanner(
-    activeTeam: MyTeamCard?,
-    focusedGame: GameEventItem?,
+    spotlightState: MyTeamsSpotlightState,
+    myTeams: List<MyTeamCard>,
+    allScheduledGames: List<com.dialbird.app.sports.ScheduledMyTeamGame>,
+    nowSec: Long,
     unhealthyIds: Set<String>,
     reminders: List<ReminderEntity>,
     activeTimeZone: TimeZone,
     use24Hour: Boolean,
     isPhoneCompact: Boolean,
-    onOpenGame: (GameEventItem, Int) -> Unit,
-    onOpenReplay: (GameEventItem) -> Unit,
+    onOpenGame: (GameEventItem, Int, String?) -> Unit,
+    onOpenReplay: (GameEventItem, String?) -> Unit,
     onChooseBroadcast: (GameEventItem) -> Unit,
     onToggleReminder: (GameEventItem, String, ReminderEntity?) -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
+    val palette = LocalDialbirdColors.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val primaryColor = parseHexColor(activeTeam?.primaryColor) ?: Color(0xFF1F2937)
-    val accentColor = parseHexColor(activeTeam?.accentColor) ?: PlexGold
-    val bestIdx = focusedGame?.let { selectHealthyFeedIndex(it.feeds, unhealthyIds) } ?: 0
+    val focusedTeamKey = spotlightState.focusedTeamKey
+    val focusedGameId = spotlightState.focusedGameId
+    val activeTeam = remember(myTeams, focusedTeamKey) {
+        myTeams.firstOrNull { it.key == focusedTeamKey } ?: myTeams.firstOrNull()
+    }
+    val focusedGame = remember(allScheduledGames, focusedGameId, activeTeam, nowSec / 60L) {
+        allScheduledGames.firstOrNull { it.game.gameId == focusedGameId }?.game
+            ?: activeTeam?.let { MyTeamsSchedulePolicy.collectTeamUpcomingGames(it, nowSec).firstOrNull() }
+    }
+    val defaultAccent = PlexGold
+    val primaryColor = remember(activeTeam?.primaryColor) { parseHexColor(activeTeam?.primaryColor) ?: Color(0xFF1F2937) }
+    val accentColor = remember(activeTeam?.accentColor, defaultAccent) { parseHexColor(activeTeam?.accentColor) ?: defaultAccent }
+    val bestIdx = remember(focusedGame, unhealthyIds) { focusedGame?.let { selectHealthyFeedIndex(it.feeds, unhealthyIds) } ?: 0 }
     val topFeed = focusedGame?.feeds?.getOrNull(bestIdx)
     val allOffline = focusedGame != null && focusedGame.feeds.isNotEmpty() && focusedGame.feeds.all { it.channelId in unhealthyIds }
     val actionKind = focusedGame?.let { GameScorecardPolicy.resolvePrimaryActionKind(it, topFeed, allOffline) } ?: PrimaryActionKind.NONE
-    val bannerColors = if (isRtl) {
-        listOf(PlexCardSurface, primaryColor.copy(alpha = 0.14f))
-    } else {
-        listOf(primaryColor.copy(alpha = 0.14f), PlexCardSurface)
+    val statusCategory = focusedGame?.let(GameScorecardPolicy::classifyGameStatus)
+    val cardBg = PlexCardSurface
+    val bannerBrush = remember(primaryColor, cardBg, isRtl) {
+        val stops = if (isRtl) {
+            listOf(cardBg, primaryColor.copy(alpha = 0.16f))
+        } else {
+            listOf(primaryColor.copy(alpha = 0.16f), cardBg)
+        }
+        Brush.horizontalGradient(colors = stops)
     }
+    val borderColor = if (palette.isDark) accentColor.copy(alpha = 0.48f) else PlexBorderSubtle
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(
-                Brush.horizontalGradient(
-                    colors = bannerColors,
-                )
-            )
-            .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .clip(SportsSpotlightShape)
+            .background(bannerBrush)
+            .border(1.dp, borderColor, SportsSpotlightShape)
             .padding(if (isPhoneCompact) 14.dp else 18.dp),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (activeTeam != null) {
-                    LocalVectorBadge(activeTeam.badgeCode, activeTeam.primaryColor, activeTeam.accentColor, 40.dp)
+                    LocalVectorBadge(activeTeam.badgeCode, activeTeam.primaryColor, activeTeam.accentColor, 42.dp)
                 }
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    if (focusedGame != null) {
+                        val stat = DialbirdStringMappers.localizedGameTopStatus(focusedGame, true, activeTimeZone, use24Hour, activeLocale)
+                        val awayScore = GameScorecardPolicy.formatTeamScore(focusedGame, isHome = false)
+                        val homeScore = GameScorecardPolicy.formatTeamScore(focusedGame, isHome = true)
+                        val showScorePill = (focusedGame.isLive || focusedGame.isCompleted) && awayScore.isNotBlank() && homeScore.isNotBlank()
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            PlexMetadataTag(
+                                text = stat,
+                                tint = when (statusCategory) {
+                                    GameStatusCategory.LIVE -> PlexLiveGreen
+                                    GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> PlexRose
+                                    else -> PlexAccentText
+                                },
+                            )
+                            if (showScorePill) {
+                                val awayCode = focusedGame.awayTeam.abbreviation
+                                    .ifBlank { focusedGame.awayTeam.shortName.ifBlank { focusedGame.awayTeam.name }.take(4) }
+                                    .uppercase(Locale.ROOT)
+                                val homeCode = focusedGame.homeTeam.abbreviation
+                                    .ifBlank { focusedGame.homeTeam.shortName.ifBlank { focusedGame.homeTeam.name }.take(4) }
+                                    .uppercase(Locale.ROOT)
+                                Text(
+                                    text = "$awayCode $awayScore – $homeScore $homeCode".trim(),
+                                    color = if (focusedGame.isLive) PlexLiveGreen else PlexWhite,
+                                    style = TabularTextStyle,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = focusedGame?.title ?: activeTeam?.displayName ?: stringResource(R.string.nav_sports_my_teams),
                         color = PlexWhite,
@@ -628,15 +828,17 @@ private fun MyTeamsSpotlightBanner(
                     )
                     if (focusedGame != null) {
                         val net = GameScorecardPolicy.formatPrimaryNetwork(focusedGame, topFeed)
-                        val stat = DialbirdStringMappers.localizedGameTopStatus(focusedGame, true, activeTimeZone, use24Hour, activeLocale)
-                        val feedName = topFeed?.title?.let { " · $it" }.orEmpty()
-                        Text(
-                            text = listOfNotNull(stat, net.takeIf { it.isNotBlank() }).joinToString(" · ") + feedName,
-                            color = PlexTextMuted,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        val feedName = topFeed?.title?.takeIf { it.isNotBlank() && !it.equals(net, ignoreCase = true) }
+                        val sub = listOfNotNull(net.takeIf { it.isNotBlank() }, feedName).joinToString(" · ")
+                        if (sub.isNotBlank()) {
+                            Text(
+                                text = sub,
+                                color = PlexTextMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }
@@ -651,7 +853,7 @@ private fun MyTeamsSpotlightBanner(
                                 label = stringResource(R.string.sports_action_watch_replay_title),
                                 selected = true,
                                 accentTint = PlexGold,
-                                onClick = { onOpenReplay(focusedGame) },
+                                onClick = { onOpenReplay(focusedGame, activeTeam?.key) },
                             )
                         }
                         PrimaryActionKind.WATCH_LIVE,
@@ -662,7 +864,7 @@ private fun MyTeamsSpotlightBanner(
                                     label = primaryActionDisplayLabel(actionKind),
                                     selected = true,
                                     accentTint = if (actionKind == PrimaryActionKind.WATCH_LIVE) PlexLiveGreen else PlexGold,
-                                    onClick = { onOpenGame(focusedGame, bestIdx) },
+                                    onClick = { onOpenGame(focusedGame, bestIdx, activeTeam?.key) },
                                 )
                             }
                         }
@@ -674,23 +876,39 @@ private fun MyTeamsSpotlightBanner(
                             onClick = { onChooseBroadcast(focusedGame) },
                         )
                     }
-                    val nowSec = System.currentTimeMillis() / 1000L
-                    if (!focusedGame.isLive && !focusedGame.isCompleted && focusedGame.startTs > nowSec) {
-                        val existingRem = reminders.firstOrNull { it.gameId == focusedGame.gameId }
-                        val chId = topFeed?.channelId.orEmpty()
-                        PlexActionPill(
-                            label = stringResource(if (existingRem != null) R.string.sports_reminder_set_check else R.string.guide_set_reminder),
-                            selected = existingRem != null,
-                            accentTint = PlexGold,
-                            onClick = { onToggleReminder(focusedGame, chId, existingRem) },
-                        )
-                    }
+                    SpotlightReminderPill(
+                        focusedGame = focusedGame,
+                        topFeed = topFeed,
+                        reminders = reminders,
+                        onToggleReminder = onToggleReminder,
+                    )
                 }
             }
         }
     }
 }
 
+@Composable
+private fun SpotlightReminderPill(
+    focusedGame: GameEventItem,
+    topFeed: GameFeedOption?,
+    reminders: List<ReminderEntity>,
+    onToggleReminder: (GameEventItem, String, ReminderEntity?) -> Unit,
+) {
+    if (focusedGame.isLive || focusedGame.isCompleted) return
+    val nowSec = LocalMinuteClockEpoch.current / 1000L
+    if (focusedGame.startTs <= nowSec) return
+    val existingRem = reminders.firstOrNull { it.gameId == focusedGame.gameId }
+    val chId = topFeed?.channelId.orEmpty()
+    PlexActionPill(
+        label = stringResource(if (existingRem != null) R.string.sports_reminder_set_check else R.string.guide_set_reminder),
+        selected = existingRem != null,
+        accentTint = PlexGold,
+        onClick = { onToggleReminder(focusedGame, chId, existingRem) },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun GameHubTab(
     providerEvents: List<GameEventItem>,
@@ -700,6 +918,13 @@ private fun GameHubTab(
     isPhoneCompact: Boolean,
 ) {
     var broadcastPickerGame by remember { mutableStateOf<GameEventItem?>(null) }
+    val focusRestore = rememberTvFocusRestoreScope()
+    val allEventsFocus = remember { FocusRequester() }
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = broadcastPickerGame != null,
+        restoreTargetProvider = { focusRestore.lastFocused ?: allEventsFocus },
+        enabled = state.isTvDevice,
+    )
     val gridState = rememberLazyGridState()
     val restoreGame = state.lastReturnedGameId.takeIf { state.pendingContentFocusRestore }
     val leagueRowState = rememberLazyListState()
@@ -731,43 +956,60 @@ private fun GameHubTab(
         LazyRow(
             state = leagueRowState,
             modifier = Modifier
-                .clip(RoundedCornerShape(10.dp))
+                .fillMaxWidth()
+                .selectableGroup()
+                .clip(SportsLeagueBarShape)
                 .background(PlexDrawerBlack)
-                .border(1.dp, PlexBorderSubtle, RoundedCornerShape(10.dp))
-                .padding(4.dp),
+                .border(1.dp, PlexCardDivider, SportsLeagueBarShape),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            item {
+            item(key = "lg_all", contentType = "league_chip") {
                 PlexActionPill(
                     label = stringResource(R.string.sports_all_events),
                     modifier = restoredSportsFocus(restoreLeague, viewModel),
+                    focusRequester = allEventsFocus,
                     selected = state.selectedLeague == "all",
+                    selectable = true,
+                    maxLines = 1,
                     onClick = { viewModel.selectLeague("all") },
                 )
             }
-            items(visibleLeagues, key = { it.key }) { lg ->
+            if (visibleLeagues.isNotEmpty()) {
+                item(key = "lg_sep", contentType = "league_sep") {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(24.dp)
+                            .background(PlexCardDivider),
+                    )
+                }
+            }
+            items(visibleLeagues, key = { it.key }, contentType = { "league_chip" }) { lg ->
                 PlexActionPill(
                     label = DialbirdStringMappers.localizedLeagueLabel(lg.key, lg.label),
                     selected = state.selectedLeague == lg.key,
+                    selectable = true,
                     accentTint = PlexGold,
+                    maxLines = 1,
                     onClick = { viewModel.selectLeague(lg.key) },
                 )
             }
         }
 
         if (visibleLeagues.isNotEmpty() && state.selectedLeague == "cfb") {
-            val cfbFilters = listOf(
-                "top25" to stringResource(R.string.sports_cfb_top25),
-                "sec" to stringResource(R.string.sports_cfb_sec),
-                "live" to stringResource(R.string.sports_cfb_live),
-                "all" to stringResource(R.string.sports_cfb_all),
-            )
-            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                cfbFilters.forEach { (k, lbl) ->
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()).selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                SPORTS_CFB_FILTERS.forEach { (k, labelRes) ->
                     PlexActionPill(
-                        label = lbl,
+                        label = stringResource(labelRes),
                         selected = state.selectedSubfilter == k,
+                        selectable = true,
                         accentTint = PlexGold,
+                        maxLines = 1,
                         onClick = { viewModel.selectSubfilter(k) },
                     )
                 }
@@ -809,7 +1051,7 @@ private fun GameHubTab(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(6) {
+                    items(6, key = { "shimmer_$it" }, contentType = { "shimmer" }) {
                         com.dialbird.app.ui.theme.DialbirdShimmerBox(Modifier.fillMaxWidth().height(128.dp), cornerRadius = 10.dp)
                     }
                 }
@@ -828,35 +1070,75 @@ private fun GameHubTab(
                 onAction = { viewModel.refreshSportsData(force = true) },
             )
         } else {
-            LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Adaptive(minSize = if (isPhoneCompact) 300.dp else 260.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(bottom = 28.dp),
-            ) {
-                itemsIndexed(events, key = { _, g -> g.gameId }) { _, g ->
-                    GameScorecard(
-                        modifier = restoredSportsFocus(restoreGame == g.gameId, viewModel),
-                        game = g,
-                        unhealthyIds = state.unhealthyChannelIds,
-                        includeDateForScheduled = true,
-                        activeTimeZone = activeTimeZone,
-                        use24Hour = state.use24HourTime,
-                        onClick = {
-                            val bestIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
-                            val topFeed = g.feeds.getOrNull(bestIdx)
-                            val allOffline = g.feeds.isNotEmpty() && g.feeds.all { it.channelId in state.unhealthyChannelIds }
-                            val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(g, topFeed, allOffline)
-                            when {
-                                actionKind == PrimaryActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g)
-                                g.feeds.size > 1 -> broadcastPickerGame = g
-                                actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() -> viewModel.openGameInSinglePlayer(g, bestIdx)
-                                else -> viewModel.showToast(noChannelMatchedToast)
-                            }
-                        },
-                    )
+            val gridBody: @Composable () -> Unit = {
+                LazyVerticalGrid(
+                    state = gridState,
+                    modifier = Modifier.fillMaxSize(),
+                    columns = GridCells.Adaptive(minSize = if (isPhoneCompact) 300.dp else 260.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 28.dp),
+                ) {
+                    itemsIndexed(events, key = { _, g -> g.gameId }, contentType = { _, _ -> "sports_scorecard" }) { _, g ->
+                        val cardFocus = remember(g.gameId) { FocusRequester() }
+                        GameScorecard(
+                            modifier = Modifier
+                                .focusRequester(cardFocus)
+                                .then(restoredSportsFocus(restoreGame == g.gameId, viewModel)),
+                            game = g,
+                            unhealthyIds = state.unhealthyChannelIds,
+                            includeDateForScheduled = true,
+                            activeTimeZone = activeTimeZone,
+                            use24Hour = state.use24HourTime,
+                            onFocused = { focusRestore.record(cardFocus) },
+                            onLongClick = {
+                                focusRestore.record(cardFocus)
+                                val clickNowSec = System.currentTimeMillis() / 1000L
+                                when {
+                                    g.feeds.size > 1 -> broadcastPickerGame = g
+                                    !g.isLive && !g.isCompleted && g.startTs > clickNowSec -> {
+                                        val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
+                                        if (rem != null) {
+                                            viewModel.cancelReminder(rem.reminderId)
+                                        } else {
+                                            val topId = g.feeds.getOrNull(selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds))?.channelId.orEmpty()
+                                            viewModel.scheduleReminder(
+                                                title = g.title.ifBlank { g.shortTitle },
+                                                subtitle = g.broadcastNetworks.firstOrNull().orEmpty(),
+                                                channelId = topId,
+                                                gameId = g.gameId,
+                                                triggerEpochSec = g.startTs,
+                                            )
+                                        }
+                                    }
+                                    g.isCompleted -> viewModel.openGameReplayIfAvailable(g)
+                                }
+                            },
+                            onClick = {
+                                focusRestore.record(cardFocus)
+                                val bestIdx = selectHealthyFeedIndex(g.feeds, state.unhealthyChannelIds)
+                                val topFeed = g.feeds.getOrNull(bestIdx)
+                                val allOffline = g.feeds.isNotEmpty() && g.feeds.all { it.channelId in state.unhealthyChannelIds }
+                                val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(g, topFeed, allOffline)
+                                when {
+                                    actionKind == PrimaryActionKind.WATCH_REPLAY -> viewModel.openGameReplayIfAvailable(g)
+                                    g.feeds.size > 1 -> broadcastPickerGame = g
+                                    actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() -> viewModel.openGameInSinglePlayer(g, bestIdx)
+                                    else -> viewModel.showToast(noChannelMatchedToast)
+                                }
+                            },
+                        )
+                    }
                 }
+            }
+            if (!state.isTvDevice) {
+                PullToRefreshBox(
+                    isRefreshing = state.isSyncing,
+                    onRefresh = { viewModel.refreshSportsData(force = true) },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) { gridBody() }
+            } else {
+                Box(Modifier.weight(1f).fillMaxWidth()) { gridBody() }
             }
         }
     }
@@ -927,9 +1209,18 @@ private fun GameReplaysTab(
     }
 
     val replayMissing = state.pendingContentFocusRestore &&
-        catchupGames.none { "cu_${it.gameId}" == restoreReplay } && filteredVod.none { it.replayId == restoreReplay }
-    LaunchedEffect(restoreReplay, continueWatchingReplays.size, catchupGames, filteredVod) {
+        continueWatchingReplays.none { "cw_${it.itemKey}" == restoreReplay } &&
+        catchupGames.none { "cu_${it.gameId}" == restoreReplay } &&
+        filteredVod.none { it.replayId == restoreReplay }
+    val cwRowState = rememberLazyListState()
+    LaunchedEffect(restoreReplay, continueWatchingReplays, catchupGames, filteredVod) {
         if (restoreReplay == null) return@LaunchedEffect
+        val cwIdx = continueWatchingReplays.indexOfFirst { "cw_${it.itemKey}" == restoreReplay }
+        if (cwIdx >= 0) {
+            replayListState.scrollToItem(1)
+            cwRowState.scrollToItem(cwIdx)
+            return@LaunchedEffect
+        }
         val cwOffset = if (continueWatchingReplays.isNotEmpty()) 2 else 0
         val cuIndex = catchupGames.indexOfFirst { "cu_${it.gameId}" == restoreReplay }
         val vodIndex = filteredVod.indexOfFirst { it.replayId == restoreReplay }
@@ -947,7 +1238,7 @@ private fun GameReplaysTab(
             ClubhouseTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = { Text(stringResource(R.string.sports_search_replays), color = PlexTextMuted, fontSize = 12.sp) },
+                label = { Text(stringResource(R.string.sports_search_replays)) },
                 singleLine = true,
                 modifier = Modifier.weight(1f).then(restoredSportsFocus(replayMissing, viewModel)),
             )
@@ -955,7 +1246,7 @@ private fun GameReplaysTab(
                 PlexActionPill(
                     label = stringResource(R.string.common_voice),
                     accentTint = PlexGold,
-                    modifier = Modifier.semantics { contentDescription = voiceSearchReplaysDesc },
+                    contentDescription = voiceSearchReplaysDesc,
                     onClick = { launchVoice(voiceSearchReplaysPrompt) { spoken -> query = spoken } },
                 )
             }
@@ -980,19 +1271,29 @@ private fun GameReplaysTab(
             contentPadding = PaddingValues(bottom = 28.dp),
         ) {
             if (continueWatchingReplays.isNotEmpty()) {
-                item(key = "cw_header") {
-                    Text(stringResource(R.string.sports_continue_watching), color = PlexGold, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                item(key = "cw_header", contentType = "replays_header") {
+                    Text(
+                        stringResource(R.string.sports_continue_watching),
+                        color = PlexAccentText,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
                 }
-                item(key = "cw_row") {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(continueWatchingReplays, key = { "cw_${it.itemKey}" }) { item ->
+                item(key = "cw_row", contentType = "replays_cw_row") {
+                    LazyRow(state = cwRowState, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(continueWatchingReplays, key = { "cw_${it.itemKey}" }, contentType = { "cw_card" }) { item ->
                             val frac = if (item.durationMs > 0L) {
                                 (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0f, 1f)
                             } else 0f
                             val isCatchup = item.itemType.equals("catchup", ignoreCase = true)
+                            val cwTargetKey = "cw_${item.itemKey}"
                             PlexDoubleRingCard(
-                                modifier = Modifier.width(248.dp),
-                                onClick = { viewModel.openContinueWatchingItem(item) },
+                                modifier = Modifier.width(248.dp).then(restoredSportsFocus(restoreReplay == cwTargetKey, viewModel)),
+                                onClick = {
+                                    replayTarget = cwTargetKey
+                                    viewModel.openContinueWatchingItem(item)
+                                },
                             ) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -1013,7 +1314,7 @@ private fun GameReplaysTab(
                                     ) {
                                         PlexMetadataTag(
                                             text = stringResource(if (isCatchup) R.string.common_catchup else R.string.common_replay),
-                                            tint = if (isCatchup) PlexLiveGreen else PlexGold,
+                                            tint = if (isCatchup) PlexLiveGreen else PlexAccentText,
                                         )
                                         val timeLabel = if (item.durationMs > 0L) {
                                             "${LocaleFormatters.formatDuration(item.positionMs, isRtl)} / ${LocaleFormatters.formatDuration(item.durationMs, isRtl)}"
@@ -1034,7 +1335,7 @@ private fun GameReplaysTab(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .height(3.dp)
-                                                    .clip(RoundedCornerShape(2.dp))
+                                                    .clip(SportsProgressShape)
                                                     .background(PlexCardDivider),
                                             ) {
                                                 Box(
@@ -1053,8 +1354,14 @@ private fun GameReplaysTab(
                 }
             }
             if (catchupGames.isNotEmpty()) {
-                item {
-                    Text(stringResource(R.string.sports_catchup_game_replays), color = PlexGold, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                item(key = "cu_header") {
+                    Text(
+                        stringResource(R.string.sports_catchup_game_replays),
+                        color = PlexAccentText,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
                 }
                 items(catchupGames, key = { "cu_${it.gameId}" }) { g ->
                     PlexDoubleRingCard(modifier = restoredSportsFocus(restoreReplay == "cu_${g.gameId}", viewModel), onClick = { replayTarget = "cu_${g.gameId}"; viewModel.openGameReplayIfAvailable(g) }) {
@@ -1080,10 +1387,16 @@ private fun GameReplaysTab(
                 }
             }
             if (filteredVod.isNotEmpty()) {
-                item {
-                    Text(stringResource(R.string.sports_provider_replay_archive, filteredVod.size), color = PlexGold, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                item(key = "vod_header", contentType = "replays_header") {
+                    Text(
+                        stringResource(R.string.sports_provider_replay_archive, filteredVod.size),
+                        color = PlexAccentText,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
+                    )
                 }
-                items(filteredVod, key = { it.replayId }) { rep: SportsReplayEntity ->
+                items(filteredVod, key = { it.replayId }, contentType = { "vod_replay_card" }) { rep: SportsReplayEntity ->
                     val progress = state.progressByKey[PlaybackProgressEntity.buildKey("replay", rep.replayId)]
                     PlexDoubleRingCard(modifier = restoredSportsFocus(restoreReplay == rep.replayId, viewModel), onClick = { replayTarget = rep.replayId; viewModel.openSportsReplay(rep) }) {
                         Row(
@@ -1101,7 +1414,7 @@ private fun GameReplaysTab(
                                             modifier = Modifier
                                                 .fillMaxWidth(0.6f)
                                                 .height(3.dp)
-                                                .clip(RoundedCornerShape(2.dp))
+                                                .clip(SportsProgressShape)
                                                 .background(PlexCardDivider),
                                         ) {
                                             Box(
@@ -1114,7 +1427,8 @@ private fun GameReplaysTab(
                                     }
                                 }
                             }
-                            PlexMetadataTag(rep.containerExt.uppercase(), PlexGold)
+                            // UI-P2-07 & UI-P1-09: Clean localized replay badge with WCAG AA PlexAccentText (no raw MP4/MKV/TS).
+                            PlexMetadataTag(stringResource(R.string.common_replay), PlexAccentText)
                         }
                     }
                 }
@@ -1134,30 +1448,59 @@ private fun GameScorecard(
     use24Hour: Boolean = false,
     modifier: Modifier = Modifier,
     onFocused: () -> Unit = {},
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
-    val bestIdx = selectHealthyFeedIndex(game.feeds, unhealthyIds)
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val liveRailColor = PlexLiveGreen
+    val bestIdx = remember(game.feeds, unhealthyIds) { selectHealthyFeedIndex(game.feeds, unhealthyIds) }
     val topFeed = game.feeds.getOrNull(bestIdx)
-    val allOffline = game.feeds.isNotEmpty() && game.feeds.all { it.channelId in unhealthyIds }
-    val statusCategory = GameScorecardPolicy.classifyGameStatus(game)
+    val allOffline = remember(game.feeds, unhealthyIds) {
+        game.feeds.isNotEmpty() && game.feeds.all { it.channelId in unhealthyIds }
+    }
+    val statusCategory = remember(game) { GameScorecardPolicy.classifyGameStatus(game) }
     val statusText = DialbirdStringMappers.localizedGameTopStatus(game, includeDateForScheduled, activeTimeZone, use24Hour, activeLocale)
-    val networkText = GameScorecardPolicy.formatPrimaryNetwork(game, topFeed)
-    val awayName = GameScorecardPolicy.formatTeamDisplayName(game.awayTeam)
-    val homeName = GameScorecardPolicy.formatTeamDisplayName(game.homeTeam)
-    val awayScore = GameScorecardPolicy.formatTeamScore(game, isHome = false)
-    val homeScore = GameScorecardPolicy.formatTeamScore(game, isHome = true)
-    val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(game, topFeed, allOffline)
+    val networkText = remember(game, topFeed) { GameScorecardPolicy.formatPrimaryNetwork(game, topFeed) }
+    val awayName = remember(game.awayTeam) { GameScorecardPolicy.formatTeamDisplayName(game.awayTeam) }
+    val homeName = remember(game.homeTeam) { GameScorecardPolicy.formatTeamDisplayName(game.homeTeam) }
+    val awayScore = remember(game) { GameScorecardPolicy.formatTeamScore(game, isHome = false) }
+    val homeScore = remember(game) { GameScorecardPolicy.formatTeamScore(game, isHome = true) }
+    val awayNum = remember(awayScore) { awayScore.trim().toIntOrNull() }
+    val homeNum = remember(homeScore) { homeScore.trim().toIntOrNull() }
+    val hasNumericDiff = awayNum != null && homeNum != null && awayNum != homeNum
+    val awayLeading = hasNumericDiff && awayNum!! > homeNum!!
+    val homeLeading = hasNumericDiff && homeNum!! > awayNum!!
+    val actionKind = remember(game, topFeed, allOffline) { GameScorecardPolicy.resolvePrimaryActionKind(game, topFeed, allOffline) }
     val actionLabel = primaryActionDisplayLabel(actionKind)
+
+    val liveRailMod = if (statusCategory == GameStatusCategory.LIVE) {
+        Modifier.drawWithCache {
+            val railW = 3.dp.toPx()
+            val x = if (isRtl) size.width - railW else 0f
+            val railOrigin = Offset(x, 0f)
+            val railSize = Size(railW, size.height)
+            onDrawBehind {
+                drawRect(color = liveRailColor, topLeft = railOrigin, size = railSize)
+            }
+        }
+    } else {
+        Modifier
+    }
 
     PlexDoubleRingCard(
         modifier = modifier.heightIn(min = 128.dp),
         onFocused = onFocused,
+        onLongClick = onLongClick,
+        longClickLabel = stringResource(R.string.sports_card_options),
         onClick = onClick,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(liveRailMod)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1178,20 +1521,21 @@ private fun GameScorecard(
                         },
                     )
                     if (!sportDisambiguationLabel.isNullOrBlank()) {
-                        PlexMetadataTag(text = DialbirdStringMappers.localizedSportDisambiguationLabel(sportDisambiguationLabel), tint = PlexGold)
+                        PlexMetadataTag(text = DialbirdStringMappers.localizedSportDisambiguationLabel(sportDisambiguationLabel), tint = PlexAccentText)
                     } else if (matchedTeamNames.size >= 2) {
                         val vsTag = if (matchedTeamNames.size == 2) {
                             stringResource(R.string.sports_vs_joiner, matchedTeamNames[0], matchedTeamNames[1])
                         } else {
                             matchedTeamNames.joinToString(" · ")
                         }
-                        PlexMetadataTag(text = vsTag, tint = PlexGold)
+                        PlexMetadataTag(text = vsTag, tint = PlexAccentText)
                     }
                 }
                 if (networkText.isNotBlank()) {
+                    // UI-P1-09: Use PlexAccentText instead of PlexGold directly for text (passes WCAG AA on focused dark cards).
                     Text(
                         text = networkText,
-                        color = PlexGold,
+                        color = PlexAccentText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -1205,10 +1549,24 @@ private fun GameScorecard(
                     Text(game.title, color = PlexWhite, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 } else {
-                    ScorecardTeamRow(awayName, awayScore, game.isLive)
-                    ScorecardTeamRow(homeName, homeScore, game.isLive)
+                    ScorecardTeamRow(
+                        teamName = awayName,
+                        score = awayScore,
+                        isLive = game.isLive,
+                        isLeading = awayLeading,
+                        isTrailingFinal = game.isCompleted && homeLeading,
+                    )
+                    ScorecardTeamRow(
+                        teamName = homeName,
+                        score = homeScore,
+                        isLive = game.isLive,
+                        isLeading = homeLeading,
+                        isTrailingFinal = game.isCompleted && awayLeading,
+                    )
                 }
             }
+
+            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1221,7 +1579,7 @@ private fun GameScorecard(
                         PrimaryActionKind.WATCH_LIVE -> PlexLiveGreen
                         PrimaryActionKind.TUNE_PREGAME,
                         PrimaryActionKind.WATCH_REPLAY,
-                        PrimaryActionKind.VIEW_BROADCASTS -> PlexGold
+                        PrimaryActionKind.VIEW_BROADCASTS -> PlexAccentText
                         else -> PlexTextSubtle
                     },
                     fontSize = 11.sp,
@@ -1230,6 +1588,7 @@ private fun GameScorecard(
                 )
                 val detail = when {
                     allOffline -> stringResource(R.string.sports_feed_offline)
+                    game.feeds.size > 1 -> stringResource(R.string.sports_action_broadcasts_count, game.feeds.size)
                     topFeed != null -> {
                         val cand = topFeed.callSign.ifBlank { topFeed.network.ifBlank { topFeed.title } }.trim()
                         if (cand.equals(networkText, ignoreCase = true)) "" else cand
@@ -1252,7 +1611,21 @@ private fun GameScorecard(
 }
 
 @Composable
-private fun ScorecardTeamRow(teamName: String, score: String, isLive: Boolean) {
+private fun ScorecardTeamRow(
+    teamName: String,
+    score: String,
+    isLive: Boolean,
+    isLeading: Boolean = false,
+    isTrailingFinal: Boolean = false,
+) {
+    val nameColor = if (isTrailingFinal) PlexTextMuted else PlexWhite
+    val nameWeight = if (isTrailingFinal) FontWeight.Medium else FontWeight.Bold
+    val scoreColor = when {
+        isLive && isLeading -> PlexLiveGreen
+        isLive -> PlexWhite
+        isTrailingFinal -> PlexTextMuted
+        else -> PlexWhite
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1260,26 +1633,28 @@ private fun ScorecardTeamRow(teamName: String, score: String, isLive: Boolean) {
     ) {
         Text(
             text = teamName,
-            color = PlexWhite,
+            color = nameColor,
             fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
+            fontWeight = nameWeight,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).padding(end = 8.dp),
         )
+        // UI-P1-07: widthIn(min = 44.dp) prevents 3-digit NBA/CFB scores from clipping at 1.5x-2.0x font scale.
         Text(
             text = score,
-            color = if (isLive) PlexLiveGreen else PlexWhite,
-            style = com.dialbird.app.ui.theme.TabularTextStyle,
+            color = scoreColor,
+            style = TabularTextStyle,
             fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
+            fontWeight = if (isTrailingFinal) FontWeight.Medium else FontWeight.Bold,
             textAlign = TextAlign.End,
             maxLines = 1,
-            modifier = Modifier.width(44.dp),
+            modifier = Modifier.widthIn(min = 44.dp),
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun BroadcastPickerDialog(
     title: String,
@@ -1292,87 +1667,85 @@ fun BroadcastPickerDialog(
     onOfflineSelected: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
+    val isTv = com.dialbird.app.ui.theme.LocalIsTvDevice.current
     val activeFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
     val safeActive = activeIndex.coerceIn(0, (feeds.size - 1).coerceAtLeast(0))
     val targetIdx = if (isInPlayer) safeActive else recommendedIndex.coerceIn(0, (feeds.size - 1).coerceAtLeast(0))
 
-    AdaptiveDialog(onDismissRequest = onDismiss, maxWidth = 560.dp) {
-        androidx.compose.runtime.CompositionLocalProvider(
-            com.dialbird.app.ui.theme.LocalVideoOverlaySurface provides false,
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(PlexCardSurface)
-                    .border(1.dp, PlexBorderSubtle, RoundedCornerShape(12.dp))
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.sports_choose_broadcast), color = PlexWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text(title, color = PlexTextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    PlexActionPill(label = stringResource(R.string.common_close), focusRequester = activeFocusRequester.takeIf { feeds.isEmpty() }, onClick = onDismiss)
-                    if (feeds.isEmpty()) LaunchedEffect(Unit) { activeFocusRequester.requestFocus() }
-                }
+    AdaptiveDialogScaffold(
+        title = stringResource(R.string.sports_choose_broadcast),
+        onDismissRequest = onDismiss,
+        maxWidth = 560.dp,
+        closeFocusRequester = activeFocusRequester.takeIf { feeds.isEmpty() },
+        initialFocusRequester = activeFocusRequester.takeIf { feeds.isEmpty() },
+        autoFocusCloseOnTv = feeds.isEmpty(),
+    ) {
+        Text(title, color = PlexTextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
-                LaunchedEffect(targetIdx, feeds.size) {
-                    if (feeds.isNotEmpty()) listState.scrollToItem(targetIdx)
+        val isKeyboardMode = androidx.compose.ui.platform.LocalInputModeManager.current.inputMode == androidx.compose.ui.input.InputMode.Keyboard
+        LaunchedEffect(isTv, isKeyboardMode, targetIdx, feeds.size) {
+            if (feeds.isNotEmpty()) {
+                listState.scrollToItem(targetIdx)
+                if (isTv || isKeyboardMode) {
+                    androidx.compose.runtime.withFrameNanos { }
+                    runCatching { activeFocusRequester.requestFocus() }
                 }
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+            }
+        }
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            itemsIndexed(feeds, key = { idx, f -> "${f.channelId}_$idx" }, contentType = { _, _ -> "broadcast_feed" }) { idx, feed ->
+                val isCurrent = isInPlayer && idx == safeActive
+                val isOffline = feed.channelId in unhealthyIds
+                val isRec = !isOffline && idx == recommendedIndex
+                val dimmed = isOffline && !isCurrent
+                PlexDoubleRingCard(
+                    modifier = Modifier.fillMaxWidth().let {
+                        if (idx == targetIdx) it.focusRequester(activeFocusRequester) else it
+                    },
+                    onClick = {
+                        if (dimmed) onOfflineSelected() else onSelectFeed(idx)
+                    },
                 ) {
-                    itemsIndexed(feeds, key = { idx, f -> "${f.channelId}_$idx" }) { idx, feed ->
-                        if (idx == targetIdx) LaunchedEffect(activeFocusRequester) { activeFocusRequester.requestFocus() }
-                        val isCurrent = isInPlayer && idx == safeActive
-                        val isOffline = feed.channelId in unhealthyIds
-                        val isRec = !isOffline && idx == recommendedIndex
-                        PlexDoubleRingCard(
-                            modifier = Modifier.fillMaxWidth().let {
-                                if (idx == targetIdx) it.focusRequester(activeFocusRequester) else it
-                            },
-                            onClick = {
-                                if (isOffline && !isCurrent) onOfflineSelected() else onSelectFeed(idx)
-                            },
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f).padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                            Text(
+                                text = feed.title,
+                                color = if (dimmed) PlexTextMuted else PlexWhite,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        if (isOffline) PlexMetadataTag(stringResource(R.string.common_offline), PlexRose)
-                                        if (isCurrent) PlexMetadataTag(stringResource(R.string.sports_active_check), PlexLiveGreen)
-                                        else if (isRec) PlexMetadataTag(stringResource(R.string.sports_recommended_badge), com.dialbird.app.ui.theme.PlexAccentText)
-                                        PlexMetadataTag(DialbirdStringMappers.localizedFeedBadgeLabel(feed), confidenceColor(feed.carriageConfidence))
-                                        PlexMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(feed.heightPx, feed.fpsTier), PlexTextMuted)
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(feed.title, color = PlexWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                Text(
-                                    text = stringResource(
-                                        when {
-                                            isCurrent -> R.string.common_active_title
-                                            isOffline -> R.string.common_offline_title
-                                            isRec -> R.string.sports_recommended_title
-                                            else -> R.string.common_watch
-                                        }
-                                    ),
-                                    color = if (isCurrent) PlexLiveGreen else PlexTextMuted,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                if (isOffline) PlexMetadataTag(stringResource(R.string.common_offline), PlexRose)
+                                if (isCurrent) PlexMetadataTag(stringResource(R.string.sports_active_check), PlexLiveGreen)
+                                else if (isRec) PlexMetadataTag(stringResource(R.string.sports_recommended_badge), PlexAccentText)
+                                PlexMetadataTag(DialbirdStringMappers.localizedFeedBadgeLabel(feed), confidenceColor(feed.carriageConfidence))
+                                PlexMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(feed.heightPx, feed.fpsTier), PlexTextMuted)
                             }
+                        }
+                        if (!isCurrent && !isOffline) {
+                            Text(
+                                text = stringResource(R.string.common_watch),
+                                color = if (isRec) PlexAccentText else PlexTextMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }
@@ -1397,100 +1770,94 @@ private fun TeamScheduleDialog(
     onDismiss: () -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
-    val games = remember(team) { MyTeamsSchedulePolicy.collectTeamUpcomingGames(team) }
-    AdaptiveDialog(onDismissRequest = onDismiss, maxWidth = 620.dp) {
-        Column(
-            modifier = Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(PlexCardSurface)
-                .border(1.dp, PlexCardDivider, RoundedCornerShape(12.dp))
-                .padding(if (isPhoneCompact) 14.dp else 20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+    // UI-P2-01: Derive team schedule & kickoff statuses from ticking LocalMinuteClockEpoch instead of stale remember(team).
+    val nowSec = LocalMinuteClockEpoch.current / 1000L
+    val games = remember(team, nowSec / 60L) { MyTeamsSchedulePolicy.collectTeamUpcomingGames(team, nowSec) }
+    val closeFocus = remember { FocusRequester() }
+    // UI-P0-13: AdaptiveDialogScaffold with initial TV focus on Close & heading semantics.
+    AdaptiveDialogScaffold(
+        title = team.displayName,
+        onDismissRequest = onDismiss,
+        maxWidth = 620.dp,
+        closeFocusRequester = closeFocus,
+        initialFocusRequester = closeFocus,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            LocalVectorBadge(team.badgeCode, team.primaryColor, team.accentColor, 40.dp)
+            Text(pluralStringResource(R.plurals.sports_team_games_count, games.size, games.size), color = PlexTextMuted, fontSize = 12.sp)
+        }
+        if (games.isEmpty()) {
+            Text(stringResource(R.string.sports_no_upcoming_for_team, team.displayName), color = PlexTextMuted, fontSize = 14.sp)
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LocalVectorBadge(team.badgeCode, team.primaryColor, team.accentColor, 40.dp)
-                    Column {
-                        Text(team.displayName, color = PlexWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text(pluralStringResource(R.plurals.sports_team_games_count, games.size, games.size), color = PlexTextMuted, fontSize = 12.sp)
-                    }
-                }
-                PlexActionPill(label = stringResource(R.string.common_close), onClick = onDismiss)
-            }
-            if (games.isEmpty()) {
-                Text(stringResource(R.string.sports_no_upcoming_for_team, team.displayName), color = PlexTextMuted, fontSize = 14.sp)
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(games, key = { it.gameId }) { g ->
-                        val bestIdx = selectHealthyFeedIndex(g.feeds, unhealthyIds)
-                        val topFeed = g.feeds.getOrNull(bestIdx)
-                        val allOffline = g.feeds.isNotEmpty() && g.feeds.all { it.channelId in unhealthyIds }
-                        val statusCategory = GameScorecardPolicy.classifyGameStatus(g)
-                        val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(g, topFeed, allOffline)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(PlexObsidian)
-                                .border(1.dp, PlexCardDivider, RoundedCornerShape(8.dp))
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                PlexMetadataTag(
-                                    DialbirdStringMappers.localizedGameTopStatus(g, true, activeTimeZone, use24Hour, activeLocale),
-                                    when (statusCategory) {
-                                        GameStatusCategory.LIVE -> PlexLiveGreen
-                                        GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> PlexRose
-                                        else -> PlexGold
-                                    },
-                                )
-                                val net = GameScorecardPolicy.formatPrimaryNetwork(g, topFeed)
-                                if (net.isNotBlank()) PlexMetadataTag(net, PlexTextMuted)
-                            }
-                            Text(
-                                text = "${GameScorecardPolicy.formatTeamDisplayName(g.awayTeam)} @ ${GameScorecardPolicy.formatTeamDisplayName(g.homeTeam)}",
-                                color = PlexWhite,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                items(games, key = { it.gameId }, contentType = { "team_schedule_game" }) { g ->
+                    val bestIdx = selectHealthyFeedIndex(g.feeds, unhealthyIds)
+                    val topFeed = g.feeds.getOrNull(bestIdx)
+                    val allOffline = g.feeds.isNotEmpty() && g.feeds.all { it.channelId in unhealthyIds }
+                    val statusCategory = GameScorecardPolicy.classifyGameStatus(g)
+                    val actionKind = GameScorecardPolicy.resolvePrimaryActionKind(g, topFeed, allOffline)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(SportsSubTabShape)
+                            .background(PlexObsidian)
+                            .border(1.dp, PlexCardDivider, SportsSubTabShape)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            PlexMetadataTag(
+                                DialbirdStringMappers.localizedGameTopStatus(g, true, activeTimeZone, use24Hour, activeLocale),
+                                when (statusCategory) {
+                                    GameStatusCategory.LIVE -> PlexLiveGreen
+                                    GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> PlexRose
+                                    else -> PlexAccentText
+                                },
                             )
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                when {
-                                    actionKind == PrimaryActionKind.WATCH_REPLAY -> {
-                                        PlexActionPill(primaryActionDisplayLabel(actionKind), selected = true, accentTint = PlexGold) { onOpenReplay(g) }
-                                    }
-                                    actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() && !allOffline -> {
-                                        PlexActionPill(
-                                            label = primaryActionDisplayLabel(actionKind),
-                                            selected = true,
-                                            accentTint = if (actionKind == PrimaryActionKind.WATCH_LIVE) PlexLiveGreen else PlexGold,
-                                        ) { onSelectGame(g, bestIdx) }
-                                        if (g.feeds.size > 1) {
-                                            PlexActionPill(stringResource(R.string.sports_action_broadcasts_count, g.feeds.size)) { onChooseBroadcast(g) }
-                                        }
-                                    }
-                                    else -> {
-                                        PlexMetadataTag(primaryActionDisplayLabel(PrimaryActionKind.NONE), PlexTextMuted)
-                                    }
+                            val net = GameScorecardPolicy.formatPrimaryNetwork(g, topFeed)
+                            if (net.isNotBlank()) PlexMetadataTag(net, PlexTextMuted)
+                        }
+                        Text(
+                            text = stringResource(
+                                R.string.sports_matchup_at,
+                                GameScorecardPolicy.formatTeamDisplayName(g.awayTeam),
+                                GameScorecardPolicy.formatTeamDisplayName(g.homeTeam),
+                            ),
+                            color = PlexWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            when {
+                                actionKind == PrimaryActionKind.WATCH_REPLAY -> {
+                                    PlexActionPill(primaryActionDisplayLabel(actionKind), selected = true, accentTint = PlexGold) { onOpenReplay(g) }
                                 }
-                                val nowSec = System.currentTimeMillis() / 1000L
-                                if (!g.isLive && !g.isCompleted && g.startTs > nowSec) {
-                                    val rem = reminders.firstOrNull { it.gameId == g.gameId }
+                                actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() && !allOffline -> {
                                     PlexActionPill(
-                                        label = stringResource(if (rem != null) R.string.sports_reminder_short_check else R.string.sports_remind_me),
-                                        selected = rem != null,
-                                        accentTint = PlexGold,
-                                    ) { onToggleReminder(g, topFeed?.channelId.orEmpty(), rem) }
+                                        label = primaryActionDisplayLabel(actionKind),
+                                        selected = true,
+                                        accentTint = if (actionKind == PrimaryActionKind.WATCH_LIVE) PlexLiveGreen else PlexGold,
+                                    ) { onSelectGame(g, bestIdx) }
+                                    if (g.feeds.size > 1) {
+                                        PlexActionPill(stringResource(R.string.sports_action_broadcasts_count, g.feeds.size)) { onChooseBroadcast(g) }
+                                    }
                                 }
+                                else -> {
+                                    PlexMetadataTag(primaryActionDisplayLabel(PrimaryActionKind.NONE), PlexTextMuted)
+                                }
+                            }
+                            if (!g.isLive && !g.isCompleted && g.startTs > nowSec) {
+                                val rem = reminders.firstOrNull { it.gameId == g.gameId }
+                                PlexActionPill(
+                                    label = stringResource(if (rem != null) R.string.sports_reminder_short_check else R.string.sports_remind_me),
+                                    selected = rem != null,
+                                    accentTint = PlexGold,
+                                ) { onToggleReminder(g, topFeed?.channelId.orEmpty(), rem) }
                             }
                         }
                     }
@@ -1501,11 +1868,52 @@ private fun TeamScheduleDialog(
 }
 
 @Composable
+private fun SportsSubTabItem(
+    tab: SportsSubTab,
+    active: Boolean,
+    onSelect: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val label = stringResource(tab.shortLabelRes)
+    Box(
+        Modifier.defaultMinSize(minHeight = 48.dp, minWidth = 48.dp)
+            .clip(SportsSubTabShape)
+            .background(if (focused) PlexCardSurfaceFocused else Color.Transparent)
+            // UI-P2-02: Unified ClubhouseFocus border instead of solid white border.
+            .border(if (focused) 2.5.dp else 0.dp, if (focused) ClubhouseFocus else Color.Transparent, SportsSubTabShape)
+            .onFocusChanged { focused = it.isFocused }
+            .selectable(selected = active, role = Role.Tab, onClick = onSelect),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = label,
+                color = if (active || focused) PlexWhite else PlexTextMuted,
+                fontSize = 15.sp,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            )
+            Box(
+                Modifier
+                    .width(32.dp)
+                    .height(3.dp)
+                    .clip(SportsIndicatorShape)
+                    .background(if (active) PlexAccentText else Color.Transparent),
+            )
+        }
+    }
+}
+
+@Composable
 private fun restoredSportsFocus(restore: Boolean, viewModel: MainViewModel): Modifier {
     if (!restore) return Modifier
     val requester = remember { FocusRequester() }
     LaunchedEffect(requester) {
-        requester.requestFocus()
+        androidx.compose.runtime.withFrameNanos { }
+        runCatching { requester.requestFocus() }
         viewModel.consumePendingContentFocusRestore()
     }
     return Modifier.focusRequester(requester)

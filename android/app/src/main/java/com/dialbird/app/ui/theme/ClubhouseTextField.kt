@@ -1,71 +1,116 @@
 package com.dialbird.app.ui.theme
 
-import android.app.UiModeManager
-import android.content.pm.PackageManager
-import android.content.res.Configuration
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDirection
-import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.R
 
 @Composable
-fun clubhouseFieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
-    focusedTextColor = PlexWhite,
-    unfocusedTextColor = PlexWhite,
-    disabledTextColor = PlexTextSubtle,
-    focusedLabelColor = PlexAccentText,
-    unfocusedLabelColor = PlexTextMuted,
-    focusedPlaceholderColor = PlexTextMuted,
-    unfocusedPlaceholderColor = PlexTextMuted,
-    focusedSupportingTextColor = PlexTextMuted,
-    unfocusedSupportingTextColor = PlexTextMuted,
-    focusedBorderColor = ClubhouseFocus,
-    unfocusedBorderColor = PlexBorderSubtle,
-    cursorColor = PlexAccentText,
-    focusedContainerColor = PlexCardSurface,
-    unfocusedContainerColor = PlexCardSurface,
-    disabledContainerColor = PlexObsidian,
-)
+fun clubhouseFieldColors(): TextFieldColors {
+    val palette = LocalDialbirdColors.current
+    val idleContainer = if (palette.isDark) palette.drawer else palette.pillIdle
+    val focusedContainer = if (palette.isDark) palette.cardFocused else palette.card
+    return OutlinedTextFieldDefaults.colors(
+        focusedTextColor = PlexWhite,
+        unfocusedTextColor = PlexWhite,
+        disabledTextColor = PlexTextSubtle,
+        errorTextColor = PlexWhite,
+        focusedLabelColor = PlexAccentText,
+        unfocusedLabelColor = PlexTextMuted,
+        errorLabelColor = PlexRose,
+        focusedPlaceholderColor = PlexTextMuted,
+        unfocusedPlaceholderColor = PlexTextMuted,
+        focusedSupportingTextColor = PlexTextMuted,
+        unfocusedSupportingTextColor = PlexTextMuted,
+        errorSupportingTextColor = PlexRose,
+        focusedBorderColor = ClubhouseFocus,
+        unfocusedBorderColor = PlexBorderSubtle,
+        errorBorderColor = PlexRose,
+        cursorColor = PlexAccentText,
+        errorCursorColor = PlexRose,
+        focusedContainerColor = focusedContainer,
+        unfocusedContainerColor = idleContainer,
+        errorContainerColor = idleContainer,
+        disabledContainerColor = PlexObsidian,
+    )
+}
 
 /**
- * TV-safe OutlinedTextField with explicit Browse Mode vs. Edit Mode on Android TV.
- * - On TV, D-pad traversal moves freely Up/Down/Left/Right without popping the IME.
- * - Pressing OK/Enter enters Edit Mode and shows the keyboard (also works with hardware keyboards).
+ * TV-safe OutlinedTextField with explicit Browse Mode vs. Edit Mode on Android TV (UI-P1-10, UI-P2-06).
+ * - On TV, D-pad traversal moves freely Up/Down/Left/Right without popping the IME, and displays a
+ *   clear "OK to edit" / "Editing" visual & TalkBack state signifier.
+ * - Pressing OK/Enter or typing a printable hardware key enters Edit Mode immediately.
  * - Pressing Back/Escape or IME Done exits Edit Mode back to Browse Mode without dismissing dialogs.
- * - On phones/tablets, behaves as a standard Material 3 OutlinedTextField using Dialbird theme colors.
+ * - Supports [isError] / [errorMessage] semantics and [editTrigger] (for Ctrl+F hardware shortcut).
  */
+private class ClubhouseFieldKeyState {
+    var imeRequestedThisEdit: Boolean = false
+    var imeSeenWhileEditing: Boolean = false
+    var confirmArmed: Boolean = false
+    var backArmed: Boolean = false
+
+    fun resetIme() {
+        imeRequestedThisEdit = false
+        imeSeenWhileEditing = false
+    }
+
+    fun resetAll() {
+        resetIme()
+        confirmArmed = false
+        backArmed = false
+    }
+}
+
 @Composable
 fun ClubhouseTextField(
     value: String,
@@ -78,6 +123,10 @@ fun ClubhouseTextField(
     label: @Composable (() -> Unit)? = null,
     placeholder: @Composable (() -> Unit)? = null,
     supportingText: @Composable (() -> Unit)? = null,
+    trailingIcon: @Composable (() -> Unit)? = null,
+    isError: Boolean = false,
+    errorMessage: String? = null,
+    editTrigger: Int = 0,
     colors: TextFieldColors = clubhouseFieldColors(),
     keyboardOptions: KeyboardOptions = KeyboardOptions(
         imeAction = if (singleLine) ImeAction.Done else ImeAction.Default,
@@ -86,35 +135,64 @@ fun ClubhouseTextField(
     visualTransformation: VisualTransformation = VisualTransformation.None,
     forceLtr: Boolean = false,
 ) {
-    val context = LocalContext.current
-    val isTv = remember(context) {
-        val uiModeMgr = context.getSystemService(UiModeManager::class.java)
-        uiModeMgr?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-            context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-    }
+    val isTv = LocalIsTvDevice.current
 
     var editing by remember { mutableStateOf(false) }
-    var imeRequestedThisEdit by remember { mutableStateOf(false) }
-    var imeSeenWhileEditing by remember { mutableStateOf(false) }
-    var confirmArmed by remember { mutableStateOf(false) }
-    var backArmed by remember { mutableStateOf(false) }
+    var hasFocus by remember { mutableStateOf(false) }
+    val keyState = remember { ClubhouseFieldKeyState() }
     var textFieldValue by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
-    if (textFieldValue.text != value) {
-        val clampedStart = textFieldValue.selection.start.coerceIn(0, value.length)
-        val clampedEnd = textFieldValue.selection.end.coerceIn(0, value.length)
-        textFieldValue = textFieldValue.copy(text = value, selection = TextRange(clampedStart, clampedEnd))
+
+    // UI-P2-06: Synchronize external value updates outside composition, placing caret at end of new text.
+    LaunchedEffect(value) {
+        if (textFieldValue.text != value) {
+            textFieldValue = TextFieldValue(text = value, selection = TextRange(value.length))
+        }
     }
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    // Re-sync after one frame if the caller rejected/filtered an edit so internal TextFieldValue
+    // never stays permanently out of sync without breaking async StateFlow-backed fields.
+    LaunchedEffect(textFieldValue.text, value) {
+        if (textFieldValue.text != value) {
+            withFrameNanos { }
+            if (textFieldValue.text != value) {
+                val selStart = textFieldValue.selection.start.coerceIn(0, value.length)
+                val selEnd = textFieldValue.selection.end.coerceIn(0, value.length)
+                textFieldValue = TextFieldValue(text = value, selection = TextRange(selStart, selEnd))
+            }
+        }
+    }
+    LaunchedEffect(editTrigger) {
+        if (editTrigger > 0 && isTv && enabled) {
+            keyState.resetIme()
+            editing = true
+        }
+    }
+
+    val displayedValue = if (textFieldValue.text == value) {
+        textFieldValue
+    } else {
+        TextFieldValue(
+            text = value,
+            selection = TextRange(
+                textFieldValue.selection.start.coerceIn(0, value.length),
+                textFieldValue.selection.end.coerceIn(0, value.length),
+            ),
+        )
+    }
+
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(isTv, editing, density, imeInsets) {
+        androidx.compose.runtime.derivedStateOf { isTv && editing && imeInsets.getBottom(density) > 0 }
+    }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
     // Under targetSdk 36 Predictive Back, ComponentDialog dispatches TV Back via OnBackInvokedDispatcher
     // rather than KeyEvent.KEYCODE_BACK; intercept here so Back exits Edit Mode without dismissing dialogs.
     BackHandler(enabled = isTv && editing) {
-        backArmed = false
+        keyState.backArmed = false
         editing = false
-        imeRequestedThisEdit = false
-        imeSeenWhileEditing = false
+        keyState.resetIme()
         keyboard?.hide()
     }
 
@@ -122,44 +200,42 @@ fun ClubhouseTextField(
         if (!isTv) return@LaunchedEffect
         if (!enabled) {
             editing = false
-            imeRequestedThisEdit = false
-            imeSeenWhileEditing = false
-            confirmArmed = false
-            backArmed = false
+            keyState.resetAll()
             return@LaunchedEffect
         }
         if (editing) {
-            if (!imeRequestedThisEdit) {
+            if (!keyState.imeRequestedThisEdit) {
                 // Wait one frame after readOnly flips false before requesting IME so a prior field's
                 // closing IME animation cannot prematurely latch imeSeenWhileEditing.
                 withFrameNanos { }
                 keyboard?.show()
-                imeRequestedThisEdit = true
+                keyState.imeRequestedThisEdit = true
             } else if (imeVisible) {
-                imeSeenWhileEditing = true
-            } else if (imeSeenWhileEditing) {
+                keyState.imeSeenWhileEditing = true
+            } else if (keyState.imeSeenWhileEditing) {
                 // Soft IME dismissed via Done or Back consumed by IME -> return to TV Browse Mode.
                 editing = false
-                imeRequestedThisEdit = false
-                imeSeenWhileEditing = false
+                keyState.resetIme()
             }
         } else {
-            imeRequestedThisEdit = false
-            imeSeenWhileEditing = false
+            keyState.resetIme()
         }
     }
 
+    val browseHintDesc = stringResource(R.string.a11y_tv_field_browse_hint)
+    val editHintDesc = stringResource(R.string.a11y_tv_field_edit_hint)
     val tvBehavior = if (!isTv) {
         Modifier
     } else {
         Modifier
+            .semantics {
+                stateDescription = if (editing) editHintDesc else browseHintDesc
+            }
             .onFocusChanged { focusState ->
+                hasFocus = focusState.hasFocus
                 if (!focusState.hasFocus) {
                     editing = false
-                    imeRequestedThisEdit = false
-                    imeSeenWhileEditing = false
-                    confirmArmed = false
-                    backArmed = false
+                    keyState.resetAll()
                 }
             }
             .onPreviewKeyEvent { ev ->
@@ -171,14 +247,14 @@ fun ClubhouseTextField(
                         KeyEvent.KEYCODE_NUMPAD_ENTER -> {
                             when (key.action) {
                                 KeyEvent.ACTION_DOWN -> {
-                                    if (key.repeatCount == 0 && enabled) confirmArmed = true
+                                    if (key.repeatCount == 0 && enabled) keyState.confirmArmed = true
                                     true
                                 }
                                 KeyEvent.ACTION_UP -> {
-                                    if (confirmArmed && enabled) {
-                                        confirmArmed = false
-                                        imeRequestedThisEdit = false
-                                        imeSeenWhileEditing = false
+                                    val fire = keyState.confirmArmed && enabled && !key.isCanceled
+                                    keyState.confirmArmed = false
+                                    if (fire) {
+                                        keyState.resetIme()
                                         editing = true
                                     }
                                     true
@@ -210,7 +286,46 @@ fun ClubhouseTextField(
                             }
                             true
                         }
-                        else -> false
+                        KeyEvent.KEYCODE_DEL -> {
+                            if (key.action == KeyEvent.ACTION_DOWN && enabled) {
+                                editing = true
+                                keyState.imeRequestedThisEdit = true
+                                if (displayedValue.text.isNotEmpty()) {
+                                    val trimmed = displayedValue.text.dropLast(1)
+                                    textFieldValue = TextFieldValue(trimmed, TextRange(trimmed.length))
+                                    onValueChange(trimmed)
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        else -> {
+                            // UI-P1-10: Auto-enter Edit Mode on printable hardware keyboard keystrokes.
+                            val ch = key.unicodeChar
+                            if (enabled && key.action == KeyEvent.ACTION_DOWN &&
+                                !key.isCtrlPressed && !key.isAltPressed && !key.isMetaPressed
+                            ) {
+                                if ((ch and KeyCharacterMap.COMBINING_ACCENT) != 0) {
+                                    // Dead key diacritic: hand off to native OutlinedTextField composition.
+                                    keyState.imeRequestedThisEdit = true
+                                    editing = true
+                                    false
+                                } else if (ch > 0 && Character.isValidCodePoint(ch) && !Character.isISOControl(ch)) {
+                                    val inserted = String(Character.toChars(ch))
+                                    val nextText = displayedValue.text + inserted
+                                    textFieldValue = TextFieldValue(nextText, TextRange(nextText.length))
+                                    onValueChange(nextText)
+                                    keyState.imeRequestedThisEdit = true
+                                    editing = true
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
                     }
                 } else {
                     when (key.keyCode) {
@@ -218,15 +333,15 @@ fun ClubhouseTextField(
                         KeyEvent.KEYCODE_ESCAPE -> {
                             when (key.action) {
                                 KeyEvent.ACTION_DOWN -> {
-                                    if (key.repeatCount == 0) backArmed = true
+                                    if (key.repeatCount == 0) keyState.backArmed = true
                                     true
                                 }
                                 KeyEvent.ACTION_UP -> {
-                                    if (backArmed) {
-                                        backArmed = false
+                                    val fire = keyState.backArmed && !key.isCanceled
+                                    keyState.backArmed = false
+                                    if (fire) {
                                         editing = false
-                                        imeRequestedThisEdit = false
-                                        imeSeenWhileEditing = false
+                                        keyState.resetIme()
                                         keyboard?.hide()
                                     }
                                     true
@@ -235,13 +350,12 @@ fun ClubhouseTextField(
                             }
                         }
                         KeyEvent.KEYCODE_DPAD_DOWN -> {
-                            val cursorEnd = textFieldValue.selection.end.coerceIn(0, textFieldValue.text.length)
-                            val onLastLine = singleLine || '\n' !in textFieldValue.text.substring(cursorEnd)
+                            val cursorEnd = displayedValue.selection.end.coerceIn(0, displayedValue.text.length)
+                            val onLastLine = singleLine || '\n' !in displayedValue.text.substring(cursorEnd)
                             if (!imeVisible && onLastLine) {
                                 if (key.action == KeyEvent.ACTION_DOWN) {
                                     editing = false
-                                    imeRequestedThisEdit = false
-                                    imeSeenWhileEditing = false
+                                    keyState.resetIme()
                                     focusManager.moveFocus(FocusDirection.Down)
                                 }
                                 true
@@ -250,14 +364,28 @@ fun ClubhouseTextField(
                             }
                         }
                         KeyEvent.KEYCODE_DPAD_UP -> {
-                            val cursorStart = textFieldValue.selection.start.coerceIn(0, textFieldValue.text.length)
-                            val onFirstLine = singleLine || '\n' !in textFieldValue.text.substring(0, cursorStart)
+                            val cursorStart = displayedValue.selection.start.coerceIn(0, displayedValue.text.length)
+                            val onFirstLine = singleLine || '\n' !in displayedValue.text.substring(0, cursorStart)
                             if (!imeVisible && onFirstLine) {
                                 if (key.action == KeyEvent.ACTION_DOWN) {
                                     editing = false
-                                    imeRequestedThisEdit = false
-                                    imeSeenWhileEditing = false
+                                    keyState.resetIme()
                                     focusManager.moveFocus(FocusDirection.Up)
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            if (!imeVisible && singleLine && displayedValue.text.isEmpty()) {
+                                if (key.action == KeyEvent.ACTION_DOWN && key.repeatCount == 0) {
+                                    editing = false
+                                    keyState.resetIme()
+                                    keyboard?.hide()
+                                    focusManager.moveFocus(
+                                        if (key.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) FocusDirection.Left else FocusDirection.Right,
+                                    )
                                 }
                                 true
                             } else {
@@ -272,29 +400,28 @@ fun ClubhouseTextField(
                 if (enabled) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
-                        imeRequestedThisEdit = false
-                        imeSeenWhileEditing = false
+                        keyState.resetIme()
                         editing = true
                     }
                 }
             }
     }
 
-    val resolvedActions = keyboardActions ?: KeyboardActions(
-        onDone = {
-            editing = false
-            imeRequestedThisEdit = false
-            imeSeenWhileEditing = false
-            keyboard?.hide()
-        },
-        onNext = {
-            editing = false
-            imeRequestedThisEdit = false
-            imeSeenWhileEditing = false
-            keyboard?.hide()
-            focusManager.moveFocus(FocusDirection.Down)
-        },
-    )
+    val resolvedActions = remember(keyboardActions, keyboard, focusManager) {
+        keyboardActions ?: KeyboardActions(
+            onDone = {
+                editing = false
+                keyState.resetIme()
+                keyboard?.hide()
+            },
+            onNext = {
+                editing = false
+                keyState.resetIme()
+                keyboard?.hide()
+                focusManager.moveFocus(FocusDirection.Down)
+            },
+        )
+    }
 
     val baseTextStyle = LocalTextStyle.current
     val effectiveTextStyle = if (forceLtr) {
@@ -302,30 +429,111 @@ fun ClubhouseTextField(
     } else {
         baseTextStyle
     }
-    val effectiveLayoutDirection = if (forceLtr) LayoutDirection.Ltr else LocalLayoutDirection.current
 
-    CompositionLocalProvider(LocalLayoutDirection provides effectiveLayoutDirection) {
-        OutlinedTextField(
-            value = textFieldValue,
-            onValueChange = { next ->
-                val textChanged = next.text != textFieldValue.text
-                textFieldValue = next
-                if (textChanged) onValueChange(next.text)
-            },
-            modifier = modifier.then(tvBehavior),
-            enabled = enabled,
-            readOnly = isTv && !editing,
-            textStyle = effectiveTextStyle,
-            singleLine = singleLine,
-            minLines = minLines,
-            maxLines = maxLines,
-            label = label,
-            placeholder = placeholder,
-            supportingText = supportingText,
-            keyboardOptions = keyboardOptions,
-            keyboardActions = resolvedActions,
-            visualTransformation = visualTransformation,
-            colors = colors,
+    val resolvedColors = if (isTv && editing && !isError) {
+        colors.copy(
+            focusedIndicatorColor = PlexAccentText,
+            cursorColor = PlexAccentText,
+        )
+    } else {
+        colors
+    }
+
+    val showTvModeBadge = isTv && enabled && (hasFocus || editing)
+    val resolvedTrailingIcon: (@Composable () -> Unit)? = when {
+        trailingIcon != null && showTvModeBadge -> {
+            {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(end = 4.dp),
+                ) {
+                    TvFieldModeBadge(editing = editing)
+                    trailingIcon()
+                }
+            }
+        }
+        trailingIcon != null -> trailingIcon
+        showTvModeBadge -> {
+            {
+                Box(modifier = Modifier.padding(end = 6.dp)) {
+                    TvFieldModeBadge(editing = editing)
+                }
+            }
+        }
+        else -> null
+    }
+
+    val resolvedSupportingText: (@Composable () -> Unit)? = when {
+        supportingText != null -> supportingText
+        isError && !errorMessage.isNullOrBlank() -> {
+            { Text(errorMessage, color = PlexRose, fontSize = 12.sp) }
+        }
+        else -> null
+    }
+
+    val errorSemanticsMod = if (isError && !errorMessage.isNullOrBlank()) {
+        Modifier.semantics { error(errorMessage) }
+    } else {
+        Modifier
+    }
+
+    OutlinedTextField(
+        value = displayedValue,
+        onValueChange = { next ->
+            val textChanged = next.text != displayedValue.text
+            textFieldValue = next
+            if (textChanged) onValueChange(next.text)
+        },
+        modifier = modifier.then(errorSemanticsMod).then(tvBehavior),
+        enabled = enabled,
+        readOnly = isTv && !editing,
+        isError = isError,
+        textStyle = effectiveTextStyle,
+        singleLine = singleLine,
+        minLines = minLines,
+        maxLines = maxLines,
+        label = label,
+        placeholder = placeholder,
+        supportingText = resolvedSupportingText,
+        trailingIcon = resolvedTrailingIcon,
+        keyboardOptions = keyboardOptions,
+        keyboardActions = resolvedActions,
+        visualTransformation = visualTransformation,
+        shape = DialbirdShapeControl,
+        colors = resolvedColors,
+    )
+}
+
+@Composable
+private fun TvFieldModeBadge(editing: Boolean) {
+    val badgeText = stringResource(if (editing) R.string.a11y_tv_editing_badge else R.string.a11y_tv_ok_to_edit)
+    val badgeTint = if (editing) PlexAccentText else ClubhouseFocus
+    Box(
+        modifier = Modifier
+            .drawWithCache {
+                val sw = 1.dp.toPx()
+                val half = sw / 2f
+                val r = 6.dp.toPx()
+                val cr = CornerRadius(r, r)
+                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                val stroke = Stroke(width = sw)
+                val fill = badgeTint.copy(alpha = 0.14f)
+                val outline = badgeTint.copy(alpha = 0.7f)
+                onDrawBehind {
+                    drawRoundRect(fill, cornerRadius = cr)
+                    drawRoundRect(outline, Offset(half, half), insetSize, insetCr, style = stroke)
+                }
+            }
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = badgeText,
+            color = badgeTint,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
         )
     }
 }

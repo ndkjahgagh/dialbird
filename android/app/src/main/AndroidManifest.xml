@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
@@ -11,6 +12,10 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Strip AD_ID if transitively pulled by Google Play Services so Dialbird stays No-Ads / No-Ad-ID. -->
+    <uses-permission
+        android:name="com.google.android.gms.permission.AD_ID"
+        tools:node="remove" />
 
     <uses-feature
         android:name="android.software.leanback"
@@ -22,12 +27,20 @@
         android:name="android.hardware.wifi"
         android:required="false" />
 
+    <queries>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+    </queries>
+
     <application
+        android:name=".DialbirdApplication"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:banner="@drawable/dialbird_banner"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:icon="@drawable/dialbird_mark"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:largeHeap="true"
         android:localeConfig="@xml/locales_config"
@@ -35,6 +48,23 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Dialbird"
         android:usesCleartextTraffic="true">
+
+        <!-- Defer eager WorkManager init off cold start (lazy via DialbirdApplication Configuration.Provider). -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            android:exported="false"
+            tools:node="merge">
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                android:value="androidx.startup"
+                tools:node="remove" />
+        </provider>
+
+        <!-- Inert until CastContext.getSharedInstance() is explicitly invoked on handheld phones/tablets only. -->
+        <meta-data
+            android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME"
+            android:value="com.dialbird.app.cast.DialbirdCastOptionsProvider" />
 
         <service
             android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
@@ -45,7 +75,14 @@
                 android:value="true" />
         </service>
         <service android:name=".player.MediaPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
-        <service android:name=".recording.RecordingService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service
+            android:name=".recording.RecordingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-initiated and user-scheduled local/LAN DVR live television stream recording to device, external USB/SAF, or private LAN SMB NAS storage." />
+        </service>
         <receiver android:name=".recording.RecordingAlarmReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
@@ -62,6 +99,17 @@
                 <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
+        <receiver android:name=".tvhome.TvHomeInitializeReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.media.tv.action.INITIALIZE_PROGRAMS" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".tvhome.TvHomeLiveExpiryReceiver" android:exported="false" />
+        <provider
+            android:name=".tvhome.TvPosterContentProvider"
+            android:authorities="${applicationId}.tvposters"
+            android:exported="true" />
         <activity
             android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|colorMode|density|fontScale|mcc|mnc|touchscreen"
@@ -73,6 +121,16 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="dialbird" android:host="channel" />
+                <data android:scheme="dialbird" android:host="replay" />
+                <data android:scheme="dialbird" android:host="recording" />
+                <data android:scheme="dialbird" android:host="catchup" />
+                <data android:scheme="dialbird" android:host="home" />
             </intent-filter>
         </activity>
 

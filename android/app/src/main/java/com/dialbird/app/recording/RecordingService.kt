@@ -3,6 +3,7 @@ package com.dialbird.app.recording
 import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
@@ -34,11 +35,13 @@ class RecordingService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val tasks = mutableMapOf<String, Task>()
+    private var lastStartId: Int = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        StreamUrlResolver.hydrateStrictHttpsPref(this)
         ensureNotificationChannel()
     }
 
@@ -62,6 +65,10 @@ class RecordingService : Service() {
             1,
             Intent(this, MainActivity::class.java)
                 .setAction(OPEN_LIBRARY)
+                .putExtra(
+                    com.dialbird.app.reminder.ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN,
+                    com.dialbird.app.reminder.ReminderAlarmReceiver.internalIntentToken(this),
+                )
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
@@ -87,22 +94,27 @@ class RecordingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         val id = intent?.getStringExtra("id")
         if (intent?.action == RecordingScheduler.STOP) {
             tasks[id]?.let { it.stopped = true; it.stopNetwork() }
-            if (tasks.isEmpty()) stopSelf()
+            if (tasks.isEmpty()) stopSelfResult(lastStartId)
             return START_NOT_STICKY
         }
         if (id.isNullOrBlank() || intent?.action != RecordingScheduler.START) {
-            if (tasks.isEmpty()) stopSelf()
+            if (tasks.isEmpty()) stopSelfResult(lastStartId)
             return START_NOT_STICKY
         }
         if (tasks.containsKey(id)) return START_REDELIVER_INTENT
         if (tasks.isEmpty()) {
             try {
-                startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIFICATION, notification())
+                }
             } catch (_: RuntimeException) {
-                // A scheduled alarm can create this service even when promotion to dataSync is denied.
+                // A scheduled alarm can create this service even when promotion to specialUse FGS is denied.
                 val app = applicationContext
                 scope.launch {
                     try {
@@ -137,12 +149,24 @@ class RecordingService : Service() {
         var fallbackMessage = ""
         val activeSafUri = AtomicReference<String?>(null)
         val activeSmbPath = AtomicReference<String?>(null)
+        val activeSmbTargetId = AtomicReference<String?>(null)
+        val clearedSmbPathOnFallback = AtomicReference<String?>(null)
+        val clearedSafUriOnFallback = AtomicReference<String?>(null)
+        val activeIndexPublishJob = AtomicReference<Job?>(null)
+        val fallbackCleanupJob = AtomicReference<Job?>(null)
+        val fellBackToInternal = java.util.concurrent.atomic.AtomicBoolean(false)
+        val externalBytesAtFallback = java.util.concurrent.atomic.AtomicLong(0L)
         val latestAdMarkersJson = AtomicReference<String?>(null)
         val failoverCountRef = java.util.concurrent.atomic.AtomicInteger(0)
+        val activeQuotaRef = AtomicReference<ProviderQuota?>(null)
         var smbConfigSnapshot = com.dialbird.app.data.config.SmbDvrConfig()
+        var smbTargetIdSnapshot: String? = null
         var wake: PowerManager.WakeLock? = null
         try {
+            StreamUrlResolver.hydrateStrictHttpsPref(this)
             val item = dao.find(id) ?: return
+            // Remote household NAS index rows belong to the peer TV that is recording them — never capture locally.
+            if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return
             // Only this instance can own an id in tasks. ACTIVE here means Android redelivered
             // the original intent after the recording process died.
             if (item.status != Recording.ACTIVE &&
@@ -150,8 +174,13 @@ class RecordingService : Service() {
             record = item
             activeSafUri.set(item.safDocumentUri)
             activeSmbPath.set(item.smbRelativePath)
+            activeSmbTargetId.set(item.smbTargetId)
             task.endMs = item.endMs
             val resumedAfterRestart = item.status == Recording.ACTIVE || RecordingScheduler.isAfterBoot(item)
+            val preservePriorAdMarkers = resumedAfterRestart && !item.adMarkersJson.isNullOrBlank()
+            if (preservePriorAdMarkers) {
+                latestAdMarkersJson.set(item.adMarkersJson)
+            }
             if (resumedAfterRestart) {
                 detail = locStr(R.string.recordings_detail_interrupted_resumed)
                 incomplete = true
@@ -181,16 +210,27 @@ class RecordingService : Service() {
                 throw CaptureError(locStr(R.string.recordings_detail_channel_removed), RecordingDetailCodes.STREAM_ERROR)
             }
             val store = CredentialStore.getInstance(this)
+            if (!StreamUrlResolver.areConfiguredSecretsInitialized()) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        StreamUrlResolver.updateActiveConfiguredSecrets(
+                            allSecrets = store.allSecrets().values,
+                            extraEpgUrls = store.allExtraEpgUrls().values,
+                        )
+                    }
+                }
+            }
             val groups = withContext(Dispatchers.IO) { MultiViewBudgetPolicy.groupAccounts(sources, store::getSecrets) }
             val quota = ProviderQuota.forSource(source.id, sources, groups)
+            activeQuotaRef.set(quota)
             claimed = StreamCapacity.device.record(task, quota)
-            // Exact alarms may deliver the next programme while the previous writer is
-            // still closing its response at their shared boundary. Never open a second
-            // connection until the previous writer has actually returned its lease.
+            // Exact alarms may deliver the next programme slightly before the boundary while
+            // the previous writer is still closing its response. Never open a second connection
+            // until the previous writer has actually returned its lease.
             val closeDeadline = android.os.SystemClock.elapsedRealtime() + 8000L
             while (!claimed && !task.stopped && System.currentTimeMillis() < item.endMs &&
                 android.os.SystemClock.elapsedRealtime() < closeDeadline &&
-                tasks.values.any { it !== task && it.endMs <= System.currentTimeMillis() }) {
+                tasks.values.any { it !== task && it.endMs <= System.currentTimeMillis() + 5_000L }) {
                 delay(100)
                 claimed = StreamCapacity.device.record(task, quota)
             }
@@ -219,13 +259,20 @@ class RecordingService : Service() {
             val backupQueue = ArrayDeque<Pair<com.dialbird.app.data.db.ChannelEntity, com.dialbird.app.data.db.PlaylistSourceEntity>>()
             withContext(Dispatchers.IO) {
                 val parentalRules = com.dialbird.app.data.config.ParentalControls(this@RecordingService).rules()
+                val channelPrefsById = db.channelPrefDao().getAll().associateBy { it.channelId }
                 val enabledById = sources.associateBy { it.id }
                 val seenBackupIds = HashSet<String>().apply { add(channel.channelId) }
-                val explicitId = db.channelPrefDao().getById(channel.channelId)?.backupChannelId?.trim()
+                val explicitId = channelPrefsById[channel.channelId]?.backupChannelId?.trim()
                 if (!explicitId.isNullOrEmpty() && seenBackupIds.add(explicitId)) {
                     val explicitCh = db.channelDao().getById(explicitId)
                     val explicitSrc = explicitCh?.let { enabledById[it.sourceId] }
-                    if (explicitCh != null && explicitSrc != null && parentalRules.allows(explicitCh)) {
+                    if (explicitCh != null && explicitSrc != null &&
+                        com.dialbird.app.data.config.ParentalGate.allowsChannel(
+                            explicitCh,
+                            parentalRules,
+                            channelPrefsById[explicitCh.channelId]?.customGroup,
+                        )
+                    ) {
                         backupQueue.add(explicitCh to explicitSrc)
                     }
                 }
@@ -235,7 +282,11 @@ class RecordingService : Service() {
                             it.channelId !in seenBackupIds &&
                                 it.canonicalKey == channel.canonicalKey &&
                                 it.sourceId != channel.sourceId &&
-                                parentalRules.allows(it)
+                                com.dialbird.app.data.config.ParentalGate.allowsChannel(
+                                    it,
+                                    parentalRules,
+                                    channelPrefsById[it.channelId]?.customGroup,
+                                )
                         }
                         .take(2)
                     for (peer in peers) {
@@ -248,24 +299,69 @@ class RecordingService : Service() {
             }
             val backupRequestProvider: () -> com.dialbird.app.data.config.ResolvedPlaybackRequest? = {
                 var resolvedBackup: com.dialbird.app.data.config.ResolvedPlaybackRequest? = null
-                while (backupQueue.isNotEmpty() && resolvedBackup == null) {
+                while (backupQueue.isNotEmpty() && resolvedBackup == null && !task.stopped) {
                     val (bCh, bSrc) = backupQueue.removeFirst()
-                    resolvedBackup = runCatching {
+                    val bQuota = ProviderQuota.forSource(bSrc.id, sources, groups)
+                    val currentQuota = activeQuotaRef.get() ?: quota
+                    var transferredAccount = false
+                    if (bQuota.account != currentQuota.account) {
+                        val transferred = runCatching {
+                            runBlocking(Dispatchers.Main.immediate) {
+                                StreamCapacity.device.transferRecording(task, bQuota)
+                            }
+                        }.getOrDefault(false)
+                        if (!transferred) continue
+                        val handedOff = runCatching {
+                            runBlocking(Dispatchers.Main.immediate) {
+                                com.dialbird.app.player.ViewerTransport.awaitHandoff(bQuota.account)
+                            }
+                        }.getOrDefault(false)
+                        if (!handedOff) {
+                            val rolledBack = runCatching {
+                                runBlocking(Dispatchers.Main.immediate) {
+                                    StreamCapacity.device.transferRecording(task, currentQuota)
+                                }
+                            }.getOrDefault(false)
+                            if (!rolledBack) {
+                                activeQuotaRef.set(bQuota)
+                            }
+                            continue
+                        }
+                        com.dialbird.app.player.ViewerTransport.captureClosed(currentQuota.account)
+                        transferredAccount = true
+                        activeQuotaRef.set(bQuota)
+                    }
+                    val candidate = runCatching {
                         runBlocking {
                             com.dialbird.app.data.ingest.SyncRequests.run {
                                 StreamUrlResolver.resolveLivePlayback(bCh, bSrc, store.getSecrets(bSrc.id), uaPref).materialize()
                             }
                         }
                     }.getOrNull()
+                    if (candidate != null) {
+                        resolvedBackup = candidate
+                    } else if (transferredAccount) {
+                        val rolledBack = runCatching {
+                            runBlocking(Dispatchers.Main.immediate) {
+                                StreamCapacity.device.transferRecording(task, currentQuota)
+                            }
+                        }.getOrDefault(false)
+                        if (rolledBack) {
+                            activeQuotaRef.set(currentQuota)
+                        }
+                    }
                 }
                 resolvedBackup
             }
             val directory = withContext(Dispatchers.IO) { item.newCaptureDirectory(this@RecordingService) }
-            val smbConfig = withContext(Dispatchers.IO) { store.getSmbDvrConfig() }
+            val (smbConfig, smbHostAllowed) = withContext(Dispatchers.IO) {
+                val cfg = store.getSmbDvrConfig()
+                cfg to (cfg.isConfigured && SmbRecordingStorage.isAllowedLanSmbHost(cfg.host))
+            }
             smbConfigSnapshot = smbConfig
+            smbTargetIdSnapshot = SmbRecordingStorage.computeTargetId(smbConfig)
             val configuredSafTree = RecordingStorage.readSafTreeUri(this@RecordingService)
-            val canTrySmb = smbConfig.isConfigured &&
-                SmbRecordingStorage.isAllowedLanSmbHost(smbConfig.host) &&
+            val canTrySmb = smbHostAllowed &&
                 activeSmbPath.get().isNullOrBlank() &&
                 activeSafUri.get().isNullOrBlank()
             val canTrySaf = configuredSafTree != null &&
@@ -282,13 +378,23 @@ class RecordingService : Service() {
                         }.getOrNull()
                         if (smbHandle != null) {
                             activeSmbPath.set(smbHandle.relativePath)
-                            runCatching { runBlocking { dao.updateSmbRelativePath(id, smbHandle.relativePath) } }
+                            activeSmbTargetId.set(smbTargetIdSnapshot)
                             runCatching {
-                                SmbSharedDvrIndex.publishRecording(
-                                    smbConfig,
-                                    item.copy(status = Recording.ACTIVE, smbRelativePath = smbHandle.relativePath),
-                                )
+                                runBlocking {
+                                    dao.updateSmbRelativePath(id, smbHandle.relativePath, smbTargetIdSnapshot)
+                                }
                             }
+                            // Publish active recording to shared NAS manifest asynchronously off the capture open path
+                            val activeEntry = item.copy(
+                                status = Recording.ACTIVE,
+                                smbRelativePath = smbHandle.relativePath,
+                                smbTargetId = smbTargetIdSnapshot,
+                            )
+                            activeIndexPublishJob.set(
+                                scope.launch(Dispatchers.IO) {
+                                    runCatching { SmbSharedDvrIndex.publishRecording(smbConfig, activeEntry) }
+                                }
+                            )
                             opened = smbHandle.outputStream
                         }
                     }
@@ -317,6 +423,18 @@ class RecordingService : Service() {
                 }
             } else null
 
+            // If Run 1 captured to SMB and process restart forced Run 2 onto local storage, withdraw any
+            // stale ACTIVE shared NAS manifest entry immediately so peer TVs don't stay stuck chasing Run 1.
+            val priorSmbPath = activeSmbPath.get()
+            if (resumedAfterRestart && !priorSmbPath.isNullOrBlank() && externalOutputFactory == null &&
+                smbHostAllowed && smbTargetIdSnapshot != null && activeSmbTargetId.get() == smbTargetIdSnapshot
+            ) {
+                val priorSubdir = SmbRecordingStorage.sanitizeRelativeFilePath(priorSmbPath)?.substringBeforeLast('\\', "")
+                scope.launch(Dispatchers.IO) {
+                    runCatching { SmbSharedDvrIndex.removeRecording(smbConfig, id, subdirOverride = priorSubdir) }
+                }
+            }
+
             val capture = LiveCapture(
                 dir = directory,
                 request = req,
@@ -325,6 +443,37 @@ class RecordingService : Service() {
                 onStorageFallback = { reason ->
                     storageFallback = true
                     fallbackMessage = reason
+                    if (fellBackToInternal.compareAndSet(false, true)) {
+                        val extBytes = activeBytes[id] ?: 0L
+                        externalBytesAtFallback.set(extBytes)
+                        if (extBytes < RecordingStorage.MIN_VALID_TS_BYTES) {
+                            val staleSmb = activeSmbPath.getAndSet(null)
+                            activeSmbTargetId.set(null)
+                            val staleSaf = activeSafUri.getAndSet(null)
+                            if (!staleSmb.isNullOrBlank()) clearedSmbPathOnFallback.set(staleSmb)
+                            if (!staleSaf.isNullOrBlank()) clearedSafUriOnFallback.set(staleSaf)
+                            if (!staleSmb.isNullOrBlank() || !staleSaf.isNullOrBlank()) {
+                                fallbackCleanupJob.set(
+                                    scope.launch(Dispatchers.IO) {
+                                        if (!staleSmb.isNullOrBlank()) {
+                                            activeIndexPublishJob.getAndSet(null)?.let { job ->
+                                                job.cancel()
+                                                withTimeoutOrNull(5_000L) { runCatching { job.join() } }
+                                            }
+                                            runCatching { dao.updateSmbRelativePath(id, null, null) }
+                                            runCatching { SmbRecordingStorage.deleteRecording(smbConfigSnapshot, staleSmb) }
+                                            val staleSub = SmbRecordingStorage.sanitizeRelativeFilePath(staleSmb)?.substringBeforeLast('\\', "")
+                                            runCatching { SmbSharedDvrIndex.removeRecording(smbConfigSnapshot, id, subdirOverride = staleSub) }
+                                        }
+                                        if (!staleSaf.isNullOrBlank()) {
+                                            runCatching { dao.updateSafDocumentUri(id, null) }
+                                            runCatching { RecordingStorage.deleteSafDocument(this@RecordingService, staleSaf) }
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
                 },
                 onBytesWritten = { bytes ->
                     activeBytes[id] = bytes
@@ -335,12 +484,34 @@ class RecordingService : Service() {
                     failoverCountRef.set(count)
                     runCatching {
                         runBlocking {
-                            dao.updateCaptureMetadata(id, latestAdMarkersJson.get(), count)
+                            val markersToKeep = latestAdMarkersJson.get() ?: item.adMarkersJson
+                            dao.updateCaptureMetadata(id, markersToKeep, count)
                         }
                     }
                 },
                 onAdMarkersUpdated = { markers ->
-                    val encoded = CommercialSkipMarkers.encode(markers)
+                    val priorMarkers = if (preservePriorAdMarkers) {
+                        CommercialSkipMarkers.decode(item.adMarkersJson)
+                    } else {
+                        emptyList()
+                    }
+                    val merged = if (priorMarkers.isEmpty()) {
+                        markers
+                    } else {
+                        val priorOffsetMs = (actualStart - item.startMs).coerceAtLeast(0L)
+                        val shiftedNew = markers.map { m ->
+                            m.copy(startMs = m.startMs + priorOffsetMs, endMs = m.endMs + priorOffsetMs)
+                        }
+                        val combined = ArrayList<AdBreakMarker>(priorMarkers.size + shiftedNew.size)
+                        combined.addAll(priorMarkers)
+                        for (nm in shiftedNew) {
+                            if (combined.none { kotlin.math.abs(it.startMs - nm.startMs) < 5_000L }) {
+                                combined.add(nm)
+                            }
+                        }
+                        combined.sortedBy { it.startMs }
+                    }
+                    val encoded = CommercialSkipMarkers.encode(merged)
                     latestAdMarkersJson.set(encoded)
                     runCatching {
                         runBlocking {
@@ -370,31 +541,85 @@ class RecordingService : Service() {
             }
         } finally {
             if (claimed) {
-                if (task.capture != null) com.dialbird.app.player.ViewerTransport.captureClosed()
+                if (task.capture != null) com.dialbird.app.player.ViewerTransport.captureClosed(activeQuotaRef.get()?.account)
                 StreamCapacity.device.release(task)
             }
             task.deadline?.cancel()
             if (wake?.isHeld == true) wake.release()
             withContext(NonCancellable) {
                 try {
+                    activeIndexPublishJob.getAndSet(null)?.let { job ->
+                        job.cancel()
+                        withTimeoutOrNull(5_000L) { runCatching { job.join() } }
+                    }
+                    fallbackCleanupJob.getAndSet(null)?.let { job ->
+                        withTimeoutOrNull(5_000L) { runCatching { job.join() } }
+                    }
                     record?.let { item ->
-                        val finalSafUri = activeSafUri.get()
-                        val finalSmbPath = activeSmbPath.get()
+                        val didFallback = fellBackToInternal.get()
+                        val extBytesBeforeFallback = externalBytesAtFallback.get()
+                        var finalSafUri = activeSafUri.get()
+                        var finalSmbPath = activeSmbPath.get()
+                        var finalSmbTargetId = activeSmbTargetId.get()
+                        if (didFallback && extBytesBeforeFallback < RecordingStorage.MIN_VALID_TS_BYTES) {
+                            val smbToPurge = finalSmbPath ?: clearedSmbPathOnFallback.getAndSet(null)
+                            val safToPurge = finalSafUri ?: clearedSafUriOnFallback.getAndSet(null)
+                            if (!smbToPurge.isNullOrBlank() || !safToPurge.isNullOrBlank()) {
+                                withContext(Dispatchers.IO) {
+                                    if (!smbToPurge.isNullOrBlank()) {
+                                        val purgeSub = SmbRecordingStorage.sanitizeRelativeFilePath(smbToPurge)?.substringBeforeLast('\\', "")
+                                        runCatching { SmbRecordingStorage.deleteRecording(smbConfigSnapshot, smbToPurge) }
+                                        runCatching { SmbSharedDvrIndex.removeRecording(smbConfigSnapshot, id, subdirOverride = purgeSub) }
+                                        runCatching { dao.updateSmbRelativePath(id, null, null) }
+                                    }
+                                    if (!safToPurge.isNullOrBlank()) {
+                                        runCatching { RecordingStorage.deleteSafDocument(this@RecordingService, safToPurge) }
+                                        runCatching { dao.updateSafDocumentUri(id, null) }
+                                    }
+                                }
+                            }
+                            finalSmbPath = null
+                            finalSmbTargetId = null
+                            finalSafUri = null
+                        }
                         val effectiveItem = item.copy(
                             safDocumentUri = finalSafUri,
                             smbRelativePath = finalSmbPath,
+                            smbTargetId = if (finalSmbPath != null) (finalSmbTargetId ?: smbTargetIdSnapshot) else null,
                         )
+                        val writtenBytes = activeBytes[id] ?: 0L
+                        var smbUnreachableAtFinalize = false
+                        val hasInternalMedia = withContext(Dispatchers.IO) {
+                            effectiveItem.finalizeOpenHlsPlaylists(this@RecordingService)
+                            effectiveItem.mediaParts(this@RecordingService).any { it.isFile && it.length() > 0L }
+                        }
                         val playable = withContext(Dispatchers.IO) {
-                            val hasMedia = effectiveItem.hasSavedMedia(this@RecordingService)
+                            val smbCheck = if (!finalSmbPath.isNullOrBlank() && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
+                                SmbRecordingStorage.recordingSizeResult(smbConfigSnapshot, finalSmbPath)
+                            } else {
+                                null
+                            }
+                            smbUnreachableAtFinalize = smbCheck is SmbSizeResult.Unreachable
+                            val hasMedia = when (smbCheck) {
+                                is SmbSizeResult.Found -> smbCheck.bytes >= RecordingStorage.MIN_VALID_TS_BYTES ||
+                                    effectiveItem.copy(smbRelativePath = null, smbTargetId = null).hasSavedMedia(this@RecordingService)
+                                is SmbSizeResult.Unreachable -> {
+                                    val validExternalEstimate = if (didFallback) extBytesBeforeFallback else writtenBytes
+                                    validExternalEstimate >= RecordingStorage.MIN_VALID_TS_BYTES ||
+                                        effectiveItem.copy(smbRelativePath = null, smbTargetId = null).hasSavedMedia(this@RecordingService)
+                                }
+                                is SmbSizeResult.NotFound, null -> effectiveItem.hasSavedMedia(this@RecordingService)
+                            }
                             if (!hasMedia) {
                                 item.directory(this@RecordingService).deleteRecursively()
                                 if (!finalSafUri.isNullOrBlank()) {
                                     RecordingStorage.deleteSafDocument(this@RecordingService, finalSafUri)
                                     dao.updateSafDocumentUri(id, null)
                                 }
-                                if (!finalSmbPath.isNullOrBlank()) {
+                                // Never wipe smbRelativePath or delete NAS file if the NAS is merely unreachable right now.
+                                if (!finalSmbPath.isNullOrBlank() && !smbUnreachableAtFinalize && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
                                     runCatching { SmbRecordingStorage.deleteRecording(smbConfigSnapshot, finalSmbPath) }
-                                    dao.updateSmbRelativePath(id, null)
+                                    dao.updateSmbRelativePath(id, null, null)
                                 }
                             }
                             hasMedia
@@ -433,21 +658,28 @@ class RecordingService : Service() {
                         }
                         dao.updateCaptureMetadata(id, finalAdMarkers, finalFailovers)
                         dao.transitionWithCode(id, Recording.ACTIVE, status, finalDetail, finalCode)
-                        if (!finalSmbPath.isNullOrBlank()) {
+                        if (!finalSmbPath.isNullOrBlank() && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
                             withContext(Dispatchers.IO) {
-                                if (playable) {
-                                    runCatching {
-                                        SmbSharedDvrIndex.publishRecording(
-                                            smbConfigSnapshot,
-                                            effectiveItem.copy(
-                                                status = status,
-                                                adMarkersJson = finalAdMarkers,
-                                                failoverCount = finalFailovers,
-                                            ),
-                                        )
+                                // Never publish split SMB+internal recordings (fallback OR process-restart split) to peer TVs.
+                                val splitWithInternalFallback = hasInternalMedia
+                                val finalSubdir = SmbRecordingStorage.sanitizeRelativeFilePath(finalSmbPath)?.substringBeforeLast('\\', "")
+                                if (playable && !splitWithInternalFallback) {
+                                    val finalRecord = effectiveItem.copy(
+                                        status = status,
+                                        adMarkersJson = finalAdMarkers,
+                                        failoverCount = finalFailovers,
+                                    )
+                                    val published = runCatching {
+                                        SmbSharedDvrIndex.publishRecording(smbConfigSnapshot, finalRecord, subdirOverride = finalSubdir)
+                                    }.getOrDefault(false)
+                                    if (!published) {
+                                        delay(1_000L)
+                                        runCatching {
+                                            SmbSharedDvrIndex.publishRecording(smbConfigSnapshot, finalRecord, subdirOverride = finalSubdir)
+                                        }
                                     }
-                                } else {
-                                    runCatching { SmbSharedDvrIndex.removeRecording(smbConfigSnapshot, id) }
+                                } else if (!smbUnreachableAtFinalize) {
+                                    runCatching { SmbSharedDvrIndex.removeRecording(smbConfigSnapshot, id, subdirOverride = finalSubdir) }
                                 }
                             }
                         }
@@ -456,7 +688,7 @@ class RecordingService : Service() {
                     activeBytes.remove(id)
                     tasks.remove(id)
                     running.remove(id)
-                    if (tasks.isEmpty()) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+                    if (tasks.isEmpty()) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(lastStartId) }
                     else getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
                 }
             }
@@ -467,7 +699,7 @@ class RecordingService : Service() {
         val msg = locStr(R.string.recordings_detail_android_timeout)
         tasks.values.forEach { it.interruption = msg; it.stopNetwork() }
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopSelfResult(startId)
     }
 
     override fun onDestroy() {

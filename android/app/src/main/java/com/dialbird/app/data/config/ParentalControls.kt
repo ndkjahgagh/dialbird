@@ -1,12 +1,20 @@
 package com.dialbird.app.data.config
 
 import android.content.Context
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.KeyProperties
 import com.dialbird.app.R
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.i18n.AppLocaleContext
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
@@ -38,10 +46,15 @@ internal class ParentalControls(
     private val elapsed: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val wall: () -> Long = System::currentTimeMillis,
     private val bootCount: () -> Int = {
-        android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1)
+        android.provider.Settings.Global.getInt(
+            (context.applicationContext ?: context).contentResolver,
+            android.provider.Settings.Global.BOOT_COUNT,
+            -1,
+        )
     },
 ) {
     private val appContext = context.applicationContext ?: context
+    // Read SharedPreferences from the passed context so ContextWrapper test harnesses stay isolated.
     private val prefs = context.getSharedPreferences("dialbird_parental", Context.MODE_PRIVATE)
     private fun localized() = AppLocaleContext.wrap(appContext)
     fun rules(unlocked: Boolean = false) = ParentRules(prefs.contains("verifier"), unlocked,
@@ -52,7 +65,7 @@ internal class ParentalControls(
         if (prefs.contains("verifier")) {
             throw ParentalLockoutException(localized().getString(R.string.parental_already_enabled))
         }
-        if (!pin.matches(Regex("[0-9]{4,8}"))) {
+        if (!PIN_RE.matches(pin)) {
             throw ParentalPinFormatException(localized().getString(R.string.parental_pin_digit_requirement))
         }
         val salt = ByteArray(16).also(SecureRandom()::nextBytes)
@@ -89,7 +102,7 @@ internal class ParentalControls(
         }
         val salt = prefs.getString("salt", null) ?: return false
         val hash = prefs.getString("verifier", null) ?: return false
-        val matches = pin.matches(Regex("[0-9]{4,8}")) && MessageDigest.isEqual(
+        val matches = PIN_RE.matches(pin) && MessageDigest.isEqual(
             Base64.getDecoder().decode(hash), derive(pin, Base64.getDecoder().decode(salt)))
         if (matches) {
             // Reset attempts and escalating lockout level ONLY on valid PIN verification.
@@ -132,11 +145,11 @@ internal class ParentalControls(
         return false
     }
 
-    fun save(rules: ParentRules) {
+    @Synchronized fun save(rules: ParentRules) {
         prefs.edit().putStringSet("channels", rules.channels).putStringSet("groups", rules.groups)
             .putBoolean("replays", rules.lockReplays).apply()
     }
-    fun disable() { check(prefs.edit().clear().commit()) }
+    @Synchronized fun disable() { check(prefs.edit().clear().commit()) }
 
     private fun encode(data: ByteArray) = Base64.getEncoder().encodeToString(data)
     private fun derive(pin: String, salt: ByteArray): ByteArray {
@@ -146,7 +159,101 @@ internal class ParentalControls(
     }
 
     companion object {
+        private val PIN_RE = Regex("[0-9]{4,8}")
         private val LOCKOUT_DURATIONS_MS = longArrayOf(60_000L, 5 * 60_000L, 30 * 60_000L)
         private val MAX_LOCKOUT_MS = LOCKOUT_DURATIONS_MS.last()
+    }
+}
+
+/**
+ * P1-PAR-02: Binds Biometric Parental Unlock to an AndroidKeyStore AES-GCM key configured with
+ * `setInvalidatedByBiometricEnrollment(true)` so any newly enrolled fingerprint/face invalidates
+ * biometric unlock and forces PIN entry instead.
+ */
+internal interface BiometricKeyBackend {
+    fun ensureKeyCreated()
+    fun deleteKey()
+    fun initEncryptCipher(): Cipher
+}
+
+internal object AndroidKeyStoreBiometricBackend : BiometricKeyBackend {
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val KEY_ALIAS = "dialbird_parental_bio_v1"
+
+    override fun ensureKeyCreated() {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (ks.containsAlias(KEY_ALIAS)) return
+        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val builder = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUserAuthenticationRequired(true)
+            .setInvalidatedByBiometricEnrollment(true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setUserAuthenticationValidityDurationSeconds(-1)
+        }
+        kg.init(builder.build())
+        kg.generateKey()
+    }
+
+    override fun deleteKey() {
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
+        }
+    }
+
+    override fun initEncryptCipher(): Cipher {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val key = ks.getKey(KEY_ALIAS, null) as? SecretKey
+            ?: throw KeyPermanentlyInvalidatedException("Biometric parental key missing")
+        val cipher = Cipher.getInstance("${KeyProperties.KEY_ALGORITHM_AES}/${KeyProperties.BLOCK_MODE_GCM}/${KeyProperties.ENCRYPTION_PADDING_NONE}")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        return cipher
+    }
+}
+
+internal object ParentalBiometricKey {
+    private val CHALLENGE_BYTES = "DIALBIRD_PARENTAL_UNLOCK".toByteArray(Charsets.UTF_8)
+
+    fun enrollOrResetKey(backend: BiometricKeyBackend = AndroidKeyStoreBiometricBackend): Boolean = runCatching {
+        backend.deleteKey()
+        backend.ensureKeyCreated()
+        true
+    }.getOrDefault(false)
+
+    fun deleteKey(backend: BiometricKeyBackend = AndroidKeyStoreBiometricBackend) {
+        backend.deleteKey()
+    }
+
+    /** Returns an initialized encrypt [Cipher] or `null` if the key was permanently invalidated. */
+    fun preparePromptCipher(
+        backend: BiometricKeyBackend = AndroidKeyStoreBiometricBackend,
+        onInvalidated: () -> Unit = {},
+    ): Cipher? {
+        return try {
+            backend.ensureKeyCreated()
+            backend.initEncryptCipher()
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            backend.deleteKey()
+            onInvalidated()
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun verifyAuthenticatedCipher(cipher: Cipher?): Boolean {
+        if (cipher == null) return false
+        return runCatching { cipher.doFinal(CHALLENGE_BYTES).isNotEmpty() }.getOrDefault(false)
     }
 }

@@ -63,8 +63,8 @@ class AdaptiveUiTest {
             val model = viewModel<MainViewModel>()
             OnboardingScreen(state = MainUiState(isTvDevice = true), viewModel = model)
         }
-        compose.onNodeWithText("Get Started →").performClick()
-        compose.onNodeWithText("Continue →").performClick()
+        compose.onNodeWithText("Get Started").performClick()
+        compose.onNodeWithText("Continue").performClick()
         compose.onNodeWithText("Sports leagues").assertExists()
     }
 

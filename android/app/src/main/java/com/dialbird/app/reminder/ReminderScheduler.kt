@@ -16,6 +16,37 @@ import com.dialbird.app.i18n.AppLocaleContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+object ForegroundReminderCoordinator {
+    @Volatile var activeBannerReminderId: String? = null
+    @Volatile private var foregroundHandler: ((String) -> Boolean)? = null
+    @Volatile private var foregroundEntityHandler: ((ReminderEntity) -> Boolean)? = null
+
+    fun registerForegroundHandler(handler: ((String) -> Boolean)?) {
+        foregroundHandler = handler
+        if (handler == null) foregroundEntityHandler = null
+    }
+
+    fun registerForegroundEntityHandler(handler: ((ReminderEntity) -> Boolean)?) {
+        foregroundEntityHandler = handler
+    }
+
+    fun tryHandleInForeground(reminder: ReminderEntity): Boolean {
+        if (reminder.reminderId.isBlank()) return false
+        if (activeBannerReminderId == reminder.reminderId) return true
+        val entityHandler = foregroundEntityHandler
+        if (entityHandler != null) {
+            return runCatching { entityHandler.invoke(reminder) }.getOrDefault(false)
+        }
+        return tryHandleInForeground(reminder.reminderId)
+    }
+
+    fun tryHandleInForeground(reminderId: String): Boolean {
+        if (reminderId.isBlank()) return false
+        if (activeBannerReminderId == reminderId) return true
+        return runCatching { foregroundHandler?.invoke(reminderId) == true }.getOrDefault(false)
+    }
+}
+
 object ReminderScheduler {
     const val ACTION_FIRE_REMINDER = "com.dialbird.app.action.FIRE_REMINDER"
     const val ACTION_WATCH_REMINDER = "com.dialbird.app.action.WATCH_REMINDER"
@@ -37,33 +68,35 @@ object ReminderScheduler {
     }
 
     @SuppressLint("ScheduleExactAlarm")
-    fun scheduleReminder(context: Context, reminder: ReminderEntity) {
+    fun scheduleReminder(context: Context, reminder: ReminderEntity): Boolean {
         if (reminder.fired || reminder.reminderId.isBlank()) {
             cancelReminder(context, reminder.reminderId)
-            return
+            return true
         }
-        val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
+        val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return false
         val nowMs = System.currentTimeMillis()
         val triggerAtMs = reminder.triggerEpochSec * 1000L
         if (triggerAtMs < nowMs - MAX_LATE_WINDOW_SEC * 1000L) {
             cancelReminder(context, reminder.reminderId)
-            return
+            return true
         }
         val effectiveTriggerMs = maxOf(triggerAtMs, nowMs + 1_000L)
         val pendingIntent = buildAlarmPendingIntent(context, reminder)
-        try {
+        return try {
             if (canScheduleExactAlarms(context)) {
                 alarmManager.setExactAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
                     effectiveTriggerMs,
                     pendingIntent,
                 )
+                true
             } else {
                 alarmManager.setAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
                     effectiveTriggerMs,
                     pendingIntent,
                 )
+                false
             }
         } catch (_: SecurityException) {
             runCatching {
@@ -73,6 +106,7 @@ object ReminderScheduler {
                     pendingIntent,
                 )
             }
+            false
         }
     }
 

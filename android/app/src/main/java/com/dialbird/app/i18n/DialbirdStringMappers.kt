@@ -7,7 +7,6 @@ import androidx.compose.ui.res.stringResource
 import com.dialbird.app.R
 import com.dialbird.app.data.config.RemoteKeyAction
 import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.RecordingScheduler
@@ -21,22 +20,28 @@ import java.util.TimeZone
 
 object DialbirdStringMappers {
 
+    private val LIVE_PREFIX_RE = Regex("""^\s*LIVE\s*[·•-]?\s*""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Maps canonical bucket names to string resources directly so Frame 1 UI rendering
+     * never triggers [com.dialbird.app.data.mapping.SmartChannelMapper]'s heavy `<clinit>`.
+     */
     @StringRes
-    fun bucketLabelRes(canonicalBucket: String): Int? = when (SmartChannelMapper.bucketResKey(canonicalBucket)) {
-        "sports" -> R.string.bucket_sports
-        "local_news" -> R.string.bucket_local_news
-        "regional_tv" -> R.string.bucket_regional_tv
-        "live_events" -> R.string.bucket_live_events
-        "news" -> R.string.bucket_news
-        "movies" -> R.string.bucket_movies
-        "entertainment" -> R.string.bucket_entertainment
-        "kids" -> R.string.bucket_kids
+    fun bucketLabelRes(canonicalBucket: String): Int? = when (canonicalBucket.trim().lowercase(Locale.US)) {
+        "us sports", "sports" -> R.string.bucket_sports
+        "local tv", "us local tv", "local news" -> R.string.bucket_local_news
+        "regional tv" -> R.string.bucket_regional_tv
+        "live events" -> R.string.bucket_live_events
+        "us news", "news" -> R.string.bucket_news
+        "us movies", "movies" -> R.string.bucket_movies
+        "us entertainment", "entertainment" -> R.string.bucket_entertainment
+        "us kids", "kids" -> R.string.bucket_kids
         "music" -> R.string.bucket_music
-        "documentary" -> R.string.bucket_documentary
+        "us documentaries", "documentary", "documentaries" -> R.string.bucket_documentary
         "lifestyle" -> R.string.bucket_lifestyle
         "international" -> R.string.bucket_international
-        "other" -> R.string.bucket_other
-        "live_tv" -> R.string.bucket_live_tv
+        "other", "uncategorized" -> R.string.bucket_other
+        "live tv" -> R.string.bucket_live_tv
         else -> null
     }
 
@@ -97,6 +102,71 @@ object DialbirdStringMappers {
         val resId = leagueLabelRes(leagueKey) ?: return fallback
         return stringResource(resId)
     }
+
+    /** Translates raw sport/league category keys (e.g., "college-baseball" -> "College Baseball") for UI badges (UI-P2-07). */
+    @Composable
+    fun localizedSportKeyLabel(sportOrLeagueKey: String): String {
+        val key = sportOrLeagueKey.trim().lowercase(Locale.US)
+        val resId = leagueLabelRes(key) ?: when (key) {
+            "football" -> R.string.sports_sport_football
+            "basketball" -> R.string.sports_sport_basketball
+            "baseball" -> R.string.sports_sport_baseball
+            "hockey" -> R.string.sports_sport_hockey
+            "soccer" -> R.string.sports_sport_soccer
+            "mma", "combat" -> R.string.sports_league_ufc
+            "racing", "motorsport" -> R.string.sports_league_f1
+            else -> null
+        }
+        return if (resId != null) stringResource(resId) else sportOrLeagueKey.replace('-', ' ').replace('_', ' ').uppercase(Locale.ROOT)
+    }
+
+    /**
+     * Translates common ESPN English status fragments (`Halftime`, `End of`, `Final/OT`, `Q1`-`Q4`,
+     * `Top`/`Bot`, `Delayed`, `Postponed`, `OT`) into the active locale while keeping numeric scores/clocks crisp (UI-P1-20).
+     */
+    fun translateEspnStatusTokens(
+        raw: String,
+        halftimeLabel: String,
+        endOfLabel: String,
+        finalLabel: String,
+        otLabel: String,
+        delayedLabel: String,
+        topLabel: String,
+        botLabel: String,
+        midLabel: String,
+        quarterPrefix: String,
+    ): String {
+        if (raw.isBlank()) return ""
+        var s = raw.replace("•", "·").trim()
+        s = Regex("""\bHalftime\b""", RegexOption.IGNORE_CASE).replace(s, halftimeLabel)
+        s = Regex("""\bEnd of\b""", RegexOption.IGNORE_CASE).replace(s, endOfLabel)
+        s = Regex("""\bDelayed\b""", RegexOption.IGNORE_CASE).replace(s, delayedLabel)
+        s = Regex("""\bFinal/(\d*OT)\b""", RegexOption.IGNORE_CASE).replace(s) { m ->
+            val otNum = m.groupValues[1].uppercase(Locale.US).replace("OT", otLabel)
+            "$finalLabel/$otNum"
+        }
+        s = Regex("""\bFinal\b""", RegexOption.IGNORE_CASE).replace(s, finalLabel)
+        s = Regex("""\b(\d*)OT\b""").replace(s) { m -> "${m.groupValues[1]}$otLabel" }
+        s = Regex("""\bQ([1-4])\b""").replace(s) { m -> "$quarterPrefix${m.groupValues[1]}" }
+        s = Regex("""\bTop\b""").replace(s, topLabel)
+        s = Regex("""\bBot\b""").replace(s, botLabel)
+        s = Regex("""\bMid\b""").replace(s, midLabel)
+        return s
+    }
+
+    @Composable
+    fun localizedEspnStatusDetail(raw: String): String = translateEspnStatusTokens(
+        raw = raw,
+        halftimeLabel = stringResource(R.string.sports_espn_halftime),
+        endOfLabel = stringResource(R.string.sports_espn_end_of),
+        finalLabel = stringResource(R.string.sports_status_final),
+        otLabel = stringResource(R.string.sports_espn_ot),
+        delayedLabel = stringResource(R.string.sports_espn_delayed),
+        topLabel = stringResource(R.string.sports_espn_top),
+        botLabel = stringResource(R.string.sports_espn_bot),
+        midLabel = stringResource(R.string.sports_espn_mid),
+        quarterPrefix = stringResource(R.string.sports_espn_quarter_prefix),
+    )
 
     @StringRes
     fun primaryActionLabelRes(kind: PrimaryActionKind): Int = when (kind) {
@@ -161,10 +231,11 @@ object DialbirdStringMappers {
         GameStatusCategory.LIVE -> {
             val cleaned = game.statusDetail
                 .replace("•", "·")
-                .replace(Regex("""^\s*LIVE\s*[·•-]?\s*""", RegexOption.IGNORE_CASE), "")
+                .replace(LIVE_PREFIX_RE, "")
                 .trim()
-            if (cleaned.isNotEmpty()) {
-                stringResource(R.string.sports_status_live_detail, cleaned)
+            val translated = localizedEspnStatusDetail(cleaned)
+            if (translated.isNotEmpty()) {
+                stringResource(R.string.sports_status_live_detail, translated)
             } else {
                 stringResource(R.string.common_live)
             }
@@ -174,9 +245,7 @@ object DialbirdStringMappers {
             if (det.equals("Final", ignoreCase = true) || !det.startsWith("Final", ignoreCase = true)) {
                 stringResource(R.string.sports_status_final)
             } else {
-                val suffix = det.removePrefix("Final").removePrefix("FINAL").removePrefix("final").trim()
-                if (suffix.isEmpty()) stringResource(R.string.sports_status_final)
-                else "${stringResource(R.string.sports_status_final)} $suffix"
+                localizedEspnStatusDetail(det)
             }
         }
         GameStatusCategory.SCHEDULED -> {
@@ -187,7 +256,7 @@ object DialbirdStringMappers {
                 when {
                     det.isEmpty() -> stringResource(R.string.sports_status_scheduled)
                     det.equals("Provider listing", ignoreCase = true) -> stringResource(R.string.sports_status_provider_listing)
-                    else -> det
+                    else -> localizedEspnStatusDetail(det)
                 }
             }
         }
@@ -208,6 +277,8 @@ object DialbirdStringMappers {
         RemoteKeyAction.MINI_GUIDE -> R.string.remote_action_mini_guide
         RemoteKeyAction.RECENTS -> R.string.remote_action_recents
         RemoteKeyAction.AUDIO_CAPTIONS -> R.string.remote_action_audio_captions
+        RemoteKeyAction.AUDIO_TRACK -> R.string.remote_action_audio_track
+        RemoteKeyAction.SUBTITLE_TRACK -> R.string.remote_action_subtitle_track
         RemoteKeyAction.START_OVER -> R.string.remote_action_start_over
         RemoteKeyAction.RECORD -> R.string.remote_action_record
         RemoteKeyAction.MULTI_VIEW -> R.string.remote_action_multi_view

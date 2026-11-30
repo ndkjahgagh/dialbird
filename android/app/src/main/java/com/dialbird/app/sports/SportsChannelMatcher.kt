@@ -5,6 +5,7 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.player.VerifiedStreamStats
 import java.util.Locale
 
 class SportsChannelMatcher(
@@ -43,6 +44,7 @@ class SportsChannelMatcher(
         val ukCaEpgChannels: List<ChannelEntity>
         val candidatesByCanonKey: Map<String, List<ChannelEntity>>
         val candidatesBySecNetKey: Map<String, List<ChannelEntity>>
+        val candidatesByCopyKey: Map<String, List<ChannelEntity>>
 
         init {
             val csTmp = HashMap<String, MutableList<ChannelEntity>>()
@@ -51,6 +53,7 @@ class SportsChannelMatcher(
             val ukCaList = mutableListOf<ChannelEntity>()
             val canonTmp = HashMap<String, MutableList<ChannelEntity>>()
             val secNetTmp = HashMap<String, MutableList<ChannelEntity>>()
+            val copyTmp = HashMap<String, MutableList<ChannelEntity>>()
 
             for (ch in channels) {
                 if (ch.callSign.isNotEmpty()) {
@@ -61,9 +64,19 @@ class SportsChannelMatcher(
                     netTmp.getOrPut(cNet) { mutableListOf() }.add(ch)
                 }
                 if (ch.normBlob.isNotEmpty()) {
-                    for (w in ch.normBlob.split(' ')) {
-                        if (w.isNotEmpty()) {
-                            wordTmp.getOrPut(w) { mutableListOf() }.add(ch)
+                    val blob = ch.normBlob
+                    val len = blob.length
+                    var i = 0
+                    while (i < len) {
+                        while (i < len && blob[i] == ' ') i++
+                        val start = i
+                        while (i < len && blob[i] != ' ') i++
+                        if (i > start) {
+                            val w = blob.substring(start, i)
+                            val list = wordTmp.getOrPut(w) { ArrayList(4) }
+                            if (list.isEmpty() || list[list.lastIndex] !== ch) {
+                                list.add(ch)
+                            }
                         }
                     }
                 }
@@ -78,6 +91,10 @@ class SportsChannelMatcher(
                 if (ch.secondaryNetworkKey.isNotEmpty()) {
                     secNetTmp.getOrPut(ch.secondaryNetworkKey) { mutableListOf() }.add(ch)
                 }
+                val copyKey = SmartChannelMapper.normalizeCopyFallbackKey(ch.title)
+                if (copyKey.isNotEmpty()) {
+                    copyTmp.getOrPut(copyKey) { mutableListOf() }.add(ch)
+                }
             }
             byCallSign = csTmp
             visibleByNetwork = netTmp
@@ -85,6 +102,7 @@ class SportsChannelMatcher(
             ukCaEpgChannels = ukCaList
             candidatesByCanonKey = canonTmp
             candidatesBySecNetKey = secNetTmp
+            candidatesByCopyKey = copyTmp
         }
 
         fun getPrograms(ch: ChannelEntity): List<EpgProgramEntity> {
@@ -94,11 +112,20 @@ class SportsChannelMatcher(
                 ?: emptyList()
         }
 
-        fun getFailoverPeers(ch: ChannelEntity, triedIds: Set<String>): List<ChannelEntity> {
+        fun getFailoverPeers(
+            ch: ChannelEntity,
+            triedIds: Set<String>,
+            healthTiers: Map<String, Pair<Int, Int>> = emptyMap(),
+            verifiedStats: Map<String, VerifiedStreamStats> = emptyMap(),
+        ): List<ChannelEntity> {
             val pool = ArrayList<ChannelEntity>()
             candidatesByCanonKey[ch.canonicalKey]?.let { pool.addAll(it) }
             if (ch.secondaryNetworkKey.isNotEmpty()) {
                 candidatesBySecNetKey[ch.secondaryNetworkKey]?.let { pool.addAll(it) }
+            }
+            val copyKey = SmartChannelMapper.normalizeCopyFallbackKey(ch.title)
+            if (copyKey.isNotEmpty()) {
+                candidatesByCopyKey[copyKey]?.let { pool.addAll(it) }
             }
             return SmartChannelMapper.selectFailoverPeers(
                 target = ch,
@@ -106,8 +133,26 @@ class SportsChannelMatcher(
                 sourcesById = sourcesById,
                 triedChannelIds = triedIds,
                 limit = 4,
+                healthTiers = healthTiers,
+                verifiedStats = verifiedStats,
             )
         }
+    }
+
+    data class MatchedFeedAttachment(
+        val feeds: List<GameFeedOption>,
+        val primaryChannelId: String?,
+        val catchupChannelId: String?,
+        val catchupProgram: EpgProgramEntity?,
+        val matchedReplay: SportsReplayEntity?,
+    ) {
+        fun applyTo(game: GameEventItem): GameEventItem = game.copy(
+            feeds = feeds,
+            primaryChannelId = primaryChannelId,
+            catchupChannelId = catchupChannelId,
+            catchupProgram = catchupProgram,
+            matchedReplay = matchedReplay,
+        )
     }
 
     fun attachFeedsToGame(
@@ -115,7 +160,14 @@ class SportsChannelMatcher(
         index: CatalogIndex,
         nowMs: Long = System.currentTimeMillis(),
         loadPrograms: ((List<ChannelEntity>) -> Map<String, List<EpgProgramEntity>>)? = null,
-    ): GameEventItem {
+    ): GameEventItem = matchFeeds(game, index, nowMs, loadPrograms).applyTo(game)
+
+    fun matchFeeds(
+        game: GameEventItem,
+        index: CatalogIndex,
+        nowMs: Long = System.currentTimeMillis(),
+        loadPrograms: ((List<ChannelEntity>) -> Map<String, List<EpgProgramEntity>>)? = null,
+    ): MatchedFeedAttachment {
         val home = game.homeTeam
         val away = game.awayTeam
         val league = game.league
@@ -129,37 +181,47 @@ class SportsChannelMatcher(
             .map { SmartChannelMapper.normalizeSearchBlob(it) }
             .filter { it.length >= 3 }
             .distinct()
-        val paddedTeamTokens = normTeamTokens.map { " $it " }
 
-        fun teamNormToks(team: TeamCompetitor): List<String> =
-            listOf(team.nickname, team.location, team.shortName, team.name)
-                .filter { it.isNotBlank() }
-                .map { SmartChannelMapper.normalizeSearchBlob(it) }
-                .filter { it.length >= 3 }
-                .distinct()
-
+        val isCollegeLeague = league.trim().lowercase(Locale.US) in COLLEGE_LEAGUES
         fun teamSpecificPaddedToks(team: TeamCompetitor): List<String> {
-            val locCf = team.location.trim().lowercase(Locale.US)
+            val locNorm = SmartChannelMapper.normalizeSearchBlob(team.location)
             val shortVal = team.shortName.trim()
             val vals = mutableListOf(team.name, team.nickname)
-            if (shortVal.isNotEmpty() && shortVal.lowercase(Locale.US) != locCf) {
+            if (isCollegeLeague) {
+                // In NCAA sports, ESPN's location/shortName is the university name ("Alabama", "Tennessee"),
+                // which TV guides and replays use directly ("Alabama at Tennessee").
+                if (shortVal.isNotEmpty()) vals.add(shortVal)
+                if (team.location.isNotBlank()) vals.add(team.location)
+            } else if (shortVal.isNotEmpty() && SmartChannelMapper.normalizeSearchBlob(shortVal) != locNorm) {
                 vals.add(shortVal)
             }
-            return vals
+            val specific = vals
                 .filter { it.isNotBlank() }
                 .map { SmartChannelMapper.normalizeSearchBlob(it) }
                 .filter { norm ->
-                    norm.length >= 3 && (' ' in norm || norm !in AMBIGUOUS_SINGLE_WORD_NICKNAMES)
+                    norm.length >= 3 &&
+                        (isCollegeLeague || norm != locNorm) &&
+                        (' ' in norm || norm !in AMBIGUOUS_SINGLE_WORD_NICKNAMES)
                 }
                 .distinct()
                 .map { " $it " }
+            if (specific.isNotEmpty()) return specific
+            // Single-word team with no distinct nickname (e.g. "Arsenal"): fall back to full normalized name.
+            val fullNorm = SmartChannelMapper.normalizeSearchBlob(team.name)
+            return if (fullNorm.length >= 3 && (' ' in fullNorm || fullNorm !in AMBIGUOUS_SINGLE_WORD_NICKNAMES)) {
+                listOf(" $fullNorm ")
+            } else {
+                emptyList()
+            }
         }
 
-        val homePadded = teamNormToks(home).map { " $it " }
-        val awayPadded = teamNormToks(away).map { " $it " }
         val homeSpecific = teamSpecificPaddedToks(home)
         val awaySpecific = teamSpecificPaddedToks(away)
         val teamSpecificToks = (homeSpecific + awaySpecific).distinct()
+        // Strictly require team-specific tokens (not bare city names!) for matchup confirmation so
+        // Chicago Bulls vs Detroit Pistons never falsely verifies a Bears vs Lions broadcast (SP-H1).
+        val homeMatchToks = (homeSpecific - awaySpecific.toSet()).ifEmpty { homeSpecific }
+        val awayMatchToks = (awaySpecific - homeSpecific.toSet()).ifEmpty { awaySpecific }
 
         val singleEventNorm = if (away.name.isBlank()) SmartChannelMapper.normalizeSearchBlob(game.title) else ""
         val singleEventPadded = if (singleEventNorm.length >= 3) " $singleEventNorm " else ""
@@ -193,8 +255,7 @@ class SportsChannelMatcher(
             index.byCallSign[csUp]?.forEach { candById[it.channelId] = it }
         }
         for (net in bcasts) {
-            val canon = SmartChannelMapper.canonicalizeBroadcastNetwork(net)
-            index.visibleByNetwork[canon]?.forEach { candById[it.channelId] = it }
+            index.visibleByNetwork[net]?.forEach { candById[it.channelId] = it }
         }
         for (rk in rsnKeywords) {
             val rkWords = rk.split(' ').filter { it.isNotEmpty() }
@@ -221,16 +282,39 @@ class SportsChannelMatcher(
                 }
             }
         }
+        val epgMatchupPairs = Pair(homeMatchToks, awayMatchToks)
+        val eventTitle = singleEventPadded.takeIf { it.isNotEmpty() }
+
+        // Pre-filter UK/CA EPG channels so we don't blindly query Room for every UK/CA channel on every game (SP-M3).
+        val ukCaSportHint = when (league.trim().lowercase(Locale.US)) {
+            "nfl", "cfb", "ncaaf" -> "NFL"
+            "nba", "wnba", "ncaab", "ncaaw" -> "NBA"
+            "nhl" -> "NHL"
+            "mlb" -> "MLB"
+            "f1" -> "F1"
+            "ufc" -> "UFC"
+            else -> ""
+        }
         for (ch in index.ukCaEpgChannels) {
-            candById[ch.channelId] = ch
+            if (ch.channelId in candById) continue
+            if (!index.queryProgramsOnDemand) {
+                val cachedProgs = index.getPrograms(ch)
+                if (epgStatusForChannel(cachedProgs, game.startTs, eventTitle, epgMatchupPairs) == "confirmed") {
+                    candById[ch.channelId] = ch
+                }
+            } else {
+                val hintMatch = ukCaSportHint.isNotEmpty() && " $ukCaSportHint " in ch.paddedBlob
+                val titleMatch = teamSpecificToks.any { it in ch.paddedBlob }
+                if (hintMatch || titleMatch) {
+                    candById[ch.channelId] = ch
+                }
+            }
         }
 
         val programs = loadPrograms?.invoke(candById.values.toList())
         fun programsFor(ch: ChannelEntity): List<EpgProgramEntity> =
             if (programs == null) index.getPrograms(ch) else programs[ch.channelId].orEmpty()
 
-        val epgMatchupPairs = Pair(homePadded - awayPadded.toSet(), awayPadded - homePadded.toSet())
-        val eventTitle = singleEventPadded.takeIf { it.isNotEmpty() }
         val scoredCandidates = mutableListOf<ScoredFeed>()
 
         for (ch in candById.values) {
@@ -285,7 +369,9 @@ class SportsChannelMatcher(
             ) {
                 val canonNet = SmartChannelMapper.canonicalizeBroadcastNetwork(ch.network)
                 val mismatchedEspnVariant = canonNet == "ESPN" && OTHER_ESPN_FEED.containsMatchIn(ch.title)
-                if (!mismatchedEspnVariant && canonNet in bcasts && (canonNet in NATIONAL_NETWORKS || ch.bucket in LOCAL_RECOGNIZED_BUCKETS)) {
+                // Do not treat regional NBC Sports RSNs (e.g. NBC Sports Boston/Bay Area) as national NBC Sports (SP-M6).
+                val regionalNbcSportsRsn = canonNet == "NBC SPORTS" && SmartChannelMapper.hasRegionalQualifier(ch.title)
+                if (!mismatchedEspnVariant && !regionalNbcSportsRsn && canonNet in bcasts && (canonNet in NATIONAL_NETWORKS || ch.bucket in LOCAL_RECOGNIZED_BUCKETS)) {
                     if (epgState != "contradicted") {
                         confidence = "network_suggestion"
                         rankTier = 3
@@ -296,9 +382,9 @@ class SportsChannelMatcher(
 
             // 4. Dynamic Live Events
             if (confidence == null && ch.bucket == "Live Events") {
-                val bothTeams = homePadded.isNotEmpty() && awayPadded.isNotEmpty() &&
-                    homePadded.any { it in ch.paddedBlob } &&
-                    awayPadded.any { it in ch.paddedBlob }
+                val bothTeams = homeMatchToks.isNotEmpty() && awayMatchToks.isNotEmpty() &&
+                    homeMatchToks.any { it in ch.paddedBlob } &&
+                    awayMatchToks.any { it in ch.paddedBlob }
                 val singleEv = singleEventPadded.isNotEmpty() && (
                     singleEventPadded in ch.paddedBlob ||
                         singleEventNorm.split(' ').count { it.length >= 4 && " $it " in ch.paddedBlob } >= 2
@@ -327,12 +413,12 @@ class SportsChannelMatcher(
 
             // 6. UK / CA English Sports Backups
             if (confidence == null && (ch.bucket == "Hidden UK/CA Sports" || SmartChannelMapper.isUkCaChannel(ch))) {
-                val bothTeams = homePadded.isNotEmpty() && awayPadded.isNotEmpty() &&
-                    homePadded.any { it in ch.paddedBlob } &&
-                    awayPadded.any { it in ch.paddedBlob }
+                val bothTeams = homeMatchToks.isNotEmpty() && awayMatchToks.isNotEmpty() &&
+                    homeMatchToks.any { it in ch.paddedBlob } &&
+                    awayMatchToks.any { it in ch.paddedBlob }
                 if (epgState == "confirmed" || bothTeams || (
-                        awayPadded.isEmpty() && paddedTeamTokens.size >= 2 &&
-                            paddedTeamTokens.count { it in ch.paddedBlob } >= 2
+                        awayMatchToks.isEmpty() && teamSpecificToks.size >= 2 &&
+                            teamSpecificToks.count { it in ch.paddedBlob } >= 2
                         )
                 ) {
                     confidence = "unverified_regional"
@@ -387,17 +473,25 @@ class SportsChannelMatcher(
         }
 
         scoredCandidates.sortWith(
-            compareBy<ScoredFeed>(
-                { it.hTier },
-                { it.rankTier },
-                { it.teamPrio },
-                { it.srcPrio },
-                { it.isStandby },
-                { -it.channel.fpsTier },
-                { -it.channel.heightPx },
-                { it.failCnt },
-                { it.channel.title.uppercase(Locale.US) },
-            )
+            Comparator { a, b ->
+                var c = a.hTier.compareTo(b.hTier)
+                if (c != 0) return@Comparator c
+                c = a.rankTier.compareTo(b.rankTier)
+                if (c != 0) return@Comparator c
+                c = a.teamPrio.compareTo(b.teamPrio)
+                if (c != 0) return@Comparator c
+                c = a.srcPrio.compareTo(b.srcPrio)
+                if (c != 0) return@Comparator c
+                c = a.isStandby.compareTo(b.isStandby)
+                if (c != 0) return@Comparator c
+                c = b.channel.fpsTier.compareTo(a.channel.fpsTier)
+                if (c != 0) return@Comparator c
+                c = b.channel.heightPx.compareTo(a.channel.heightPx)
+                if (c != 0) return@Comparator c
+                c = a.failCnt.compareTo(b.failCnt)
+                if (c != 0) return@Comparator c
+                String.CASE_INSENSITIVE_ORDER.compare(a.channel.title, b.channel.title)
+            }
         )
 
         val feeds = mutableListOf<GameFeedOption>()
@@ -412,42 +506,59 @@ class SportsChannelMatcher(
 
         if (feeds.size < 18 && matchedChannels.isNotEmpty()) {
             val seenAltKeys = matchedChannels.map { (c, _) -> c.canonicalKey to c.sourceId }.toHashSet()
+            val candidatePeers = ArrayList<Pair<ChannelEntity, GameFeedOption>>()
+            val peerIdsSeen = HashSet(seenIds)
             for ((baseCh, baseFeed) in matchedChannels.take(4)) {
-                for (peer in index.getFailoverPeers(baseCh, seenIds)) {
-                    seenIds.add(peer.channelId)
-                    val pKey = peer.canonicalKey to peer.sourceId
-                    if (pKey in seenAltKeys) continue
-                    val peerEpg = epgStatusForChannel(if (loadPrograms != null && peer.channelId !in candById) loadPrograms(listOf(peer))[peer.channelId].orEmpty() else programsFor(peer), game.startTs, eventTitle, epgMatchupPairs)
-                    if (peerEpg == "contradicted") continue
-                    seenAltKeys.add(pKey)
-                    val (hTier, _) = feedHealthStore.healthTier(peer.channelId, nowMs)
-                    val (altConf, altLabel, altRank) = if (peerEpg == "confirmed") {
-                        Triple("confirmed_xmltv", "Verified EPG • Alt", 1)
-                    } else {
-                        val c = if (baseFeed.carriageConfidence == "confirmed_xmltv") "inferred_home_dma" else baseFeed.carriageConfidence
-                        val baseBadge = if (baseFeed.badge == "Verified EPG") "Alternate Feed" else baseFeed.badge
-                        Triple(c, "$baseBadge • Alt", maxOf(baseFeed.rankTier, 2))
+                for (peer in index.getFailoverPeers(baseCh, peerIdsSeen)) {
+                    if (peerIdsSeen.add(peer.channelId)) {
+                        candidatePeers.add(peer to baseFeed)
                     }
-                    feeds.add(
-                        GameFeedOption(
-                            channelId = peer.channelId,
-                            sourceId = peer.sourceId,
-                            title = peer.title,
-                            group = peer.rawGroup,
-                            bucket = peer.bucket,
-                            callSign = peer.callSign,
-                            network = peer.network,
-                            carriageConfidence = altConf,
-                            badge = altLabel,
-                            rankTier = altRank,
-                            healthTier = hTier,
-                            fpsTier = peer.fpsTier,
-                            heightPx = peer.heightPx,
-                            hasCatchup = peer.hasCatchup,
-                        )
-                    )
-                    if (feeds.size >= 18) break
                 }
+            }
+            val missingPeerPrograms = if (loadPrograms != null) {
+                val missing = candidatePeers.map { it.first }.filter { it.channelId !in candById }
+                if (missing.isNotEmpty()) loadPrograms(missing) else emptyMap()
+            } else {
+                emptyMap()
+            }
+            for ((peer, baseFeed) in candidatePeers) {
+                seenIds.add(peer.channelId)
+                val pKey = peer.canonicalKey to peer.sourceId
+                if (pKey in seenAltKeys) continue
+                val peerProgs = if (loadPrograms != null && peer.channelId !in candById) {
+                    missingPeerPrograms[peer.channelId].orEmpty()
+                } else {
+                    programsFor(peer)
+                }
+                val peerEpg = epgStatusForChannel(peerProgs, game.startTs, eventTitle, epgMatchupPairs)
+                if (peerEpg == "contradicted") continue
+                seenAltKeys.add(pKey)
+                val (hTier, _) = feedHealthStore.healthTier(peer.channelId, nowMs)
+                val (altConf, altLabel, altRank) = if (peerEpg == "confirmed") {
+                    Triple("confirmed_xmltv", "Verified EPG • Alt", 1)
+                } else {
+                    val c = if (baseFeed.carriageConfidence == "confirmed_xmltv") "inferred_home_dma" else baseFeed.carriageConfidence
+                    val baseBadge = if (baseFeed.badge == "Verified EPG") "Alternate Feed" else baseFeed.badge
+                    Triple(c, "$baseBadge • Alt", maxOf(baseFeed.rankTier, 2))
+                }
+                feeds.add(
+                    GameFeedOption(
+                        channelId = peer.channelId,
+                        sourceId = peer.sourceId,
+                        title = peer.title,
+                        group = peer.rawGroup,
+                        bucket = peer.bucket,
+                        callSign = peer.callSign,
+                        network = peer.network,
+                        carriageConfidence = altConf,
+                        badge = altLabel,
+                        rankTier = altRank,
+                        healthTier = hTier,
+                        fpsTier = peer.fpsTier,
+                        heightPx = peer.heightPx,
+                        hasCatchup = peer.hasCatchup,
+                    )
+                )
                 if (feeds.size >= 18) break
             }
         }
@@ -473,11 +584,11 @@ class SportsChannelMatcher(
                 }
             }
             if (index.replays.isNotEmpty()) {
-                matchedReplay = findMatchingSportsReplay(game, index.replays, homePadded, awayPadded, teamSpecificToks)
+                matchedReplay = findMatchingSportsReplay(game, index.replays, homeMatchToks, awayMatchToks, teamSpecificToks)
             }
         }
 
-        return game.copy(
+        return MatchedFeedAttachment(
             feeds = feeds,
             primaryChannelId = feeds.firstOrNull()?.channelId,
             catchupChannelId = catchupChanId,
@@ -493,17 +604,22 @@ class SportsChannelMatcher(
         awayPadded: List<String>,
         teamSpecificToks: List<String>,
     ): SportsReplayEntity? {
-        val dateRegexes = if (game.startTs > 0L) {
-            val cal = java.util.Calendar.getInstance(java.util.TimeZone.getDefault(), Locale.US).apply {
+        if (homePadded.isEmpty() && awayPadded.isEmpty() && teamSpecificToks.isEmpty()) return null
+        val cal = if (game.startTs > 0L) {
+            java.util.Calendar.getInstance(java.util.TimeZone.getDefault(), Locale.US).apply {
                 timeInMillis = game.startTs * 1000L
             }
+        } else {
+            null
+        }
+        val gameYear = cal?.get(java.util.Calendar.YEAR)
+        val dateRegexes = if (cal != null) {
             val yr = cal.get(java.util.Calendar.YEAR)
-            val mo = cal.get(java.util.Calendar.MONTH) + 1
+            val moIdx = cal.get(java.util.Calendar.MONTH)
+            val mo = moIdx + 1
             val dy = cal.get(java.util.Calendar.DAY_OF_MONTH)
             val iso = String.format(Locale.US, "%04d-%02d-%02d", yr, mo, dy)
-            val monthShort = java.text.SimpleDateFormat("MMM", Locale.US).apply {
-                timeZone = java.util.TimeZone.getDefault()
-            }.format(java.util.Date(game.startTs * 1000L)).lowercase(Locale.US)
+            val monthShort = MONTH_ABBREVS_LOWER[moIdx.coerceIn(0, 11)]
             listOf(
                 Regex("""(?<!\d)${Regex.escape(iso)}(?!\d)"""),
                 Regex("""(?<!\d)0?$mo[/\-.]0?$dy(?!\d)"""),
@@ -528,6 +644,12 @@ class SportsChannelMatcher(
                 false
             }
             if (!teamMatch) continue
+            if (gameYear != null) {
+                val titleYears = REPLAY_TITLE_YEAR_RE.findAll(rep.title)
+                    .mapNotNull { it.groupValues[1].toIntOrNull() }
+                    .toList()
+                if (titleYears.isNotEmpty() && gameYear !in titleYears) continue
+            }
 
             val titleLow = rep.title.lowercase(Locale.US)
             val dateHit = dateRegexes.any { it.containsMatchIn(titleLow) }
@@ -612,14 +734,25 @@ class SportsChannelMatcher(
 
     companion object {
         private val OTHER_ESPN_FEED = Regex("""(?i)\bESPN\s*(?:8|DEPORTES|COLLEGE EXTRA|NEWS|U\b|\+)|\bESPNU\b""")
+        private val COLLEGE_LEAGUES = setOf("cfb", "ncaaf", "ncaab", "ncaaw", "college-baseball", "college-softball", "sec")
         private val LOCAL_RECOGNIZED_BUCKETS = setOf("Local TV", "Regional TV", "US Local TV")
         private val TEAM_FEED_LEAGUE_RE = Regex("""\b(NFL|NBA|NHL|MLB)\b""", RegexOption.IGNORE_CASE)
         private val GENERIC_EPG_EXCLUSIONS = listOf("NFL FOOTBALL", "COLLEGE FOOTBALL", "SPORTSCENTER", "TO BE ANNOUNCED", "TBA")
+        // Uppercase to match SmartChannelMapper.normalizeSearchBlob() output (SP-L4).
         private val AMBIGUOUS_SINGLE_WORD_NICKNAMES = setOf(
-            "heat", "magic", "jazz", "nets", "reds", "rays", "blues", "stars", "wild",
-            "fire", "crew", "union", "united", "city", "real", "inter", "suns", "bills",
-            "jets", "rams", "wave", "pride", "spirit", "current", "racing", "rush", "storm",
+            "HEAT", "MAGIC", "JAZZ", "NETS", "REDS", "RAYS", "BLUES", "STARS", "WILD",
+            "FIRE", "CREW", "UNION", "UNITED", "CITY", "REAL", "INTER", "SUNS", "BILLS",
+            "JETS", "RAMS", "WAVE", "PRIDE", "SPIRIT", "CURRENT", "RACING", "RUSH", "STORM",
         )
+        private val CNBC_RE = Regex("""(?<![A-Z0-9])CNBC(?![A-Z0-9])""")
+        private val MSNBC_RE = Regex("""(?<![A-Z0-9])MSNBC(?![A-Z0-9])""")
+        private val NBCSN_RE = Regex("""(?<![A-Z0-9])NBCSN(?![A-Z0-9])""")
+        private val BROADCAST_TOKEN_REGEXES: List<Pair<String, Regex>> = listOf(
+            "ESPN+", "ESPN2", "ESPNU", "ESPNEWS", "ESPN", "FS1", "FS2",
+            "NFL NETWORK", "NFL REDZONE", "NBA TV", "MLB NETWORK", "NHL NETWORK",
+            "TNT SPORTS", "TNT", "TBS", "TRUTV", "USA NETWORK", "GOLF CHANNEL",
+            "ABC", "CBS", "FOX", "NBC", "CW",
+        ).map { tok -> tok to Regex("""(?<![A-Z0-9+])${Regex.escape(tok)}(?![A-Z0-9+])""") }
 
         val NATIONAL_NETWORKS = setOf(
             "ESPN", "ESPN2", "ESPNU", "ESPNEWS", "ESPN+", "SEC NETWORK", "SEC+", "ACC NETWORK",
@@ -641,11 +774,11 @@ class SportsChannelMatcher(
             "HARTFORD" to "HARTFORD", "NEW HAVEN" to "HARTFORD", "STORRS" to "HARTFORD", "CONNECTICUT" to "HARTFORD",
             "PROVIDENCE" to "PROVIDENCE",
             "ATLANTA" to "ATLANTA", "GEORGIA" to "ATLANTA", "ATHENS" to "ATLANTA",
-            "MIAMI" to "MIAMI", "FORT LAUDERDALE" to "MIAMI", "SOUTH FLORIDA" to "MIAMI", "FLORIDA" to "MIAMI",
+            "MIAMI" to "MIAMI", "FORT LAUDERDALE" to "MIAMI", "SOUTH FLORIDA" to "MIAMI",
             "TAMPA" to "TAMPA", "TAMPA BAY" to "TAMPA", "ST PETERSBURG" to "TAMPA",
             "ORLANDO" to "ORLANDO",
             "JACKSONVILLE" to "JACKSONVILLE",
-            "CHARLOTTE" to "CHARLOTTE", "CAROLINA" to "CHARLOTTE",
+            "CHARLOTTE" to "CHARLOTTE",
             "RALEIGH" to "RALEIGH", "DURHAM" to "RALEIGH", "CHAPEL HILL" to "RALEIGH",
             "NASHVILLE" to "NASHVILLE", "TENNESSEE" to "NASHVILLE",
             "MEMPHIS" to "MEMPHIS",
@@ -663,9 +796,9 @@ class SportsChannelMatcher(
             "KANSAS CITY" to "KANSAS_CITY",
             "ST LOUIS" to "ST_LOUIS", "SAINT LOUIS" to "ST_LOUIS",
             "MILWAUKEE" to "MILWAUKEE",
-            "GREEN BAY" to "GREEN_BAY", "WISCONSIN" to "GREEN_BAY",
+            "GREEN BAY" to "GREEN_BAY",
             "OMAHA" to "OMAHA", "LINCOLN" to "OMAHA", "NEBRASKA" to "OMAHA",
-            "DALLAS" to "DALLAS", "FORT WORTH" to "DALLAS", "DFW" to "DALLAS", "ARLINGTON" to "DALLAS", "TEXAS" to "DALLAS",
+            "DALLAS" to "DALLAS", "FORT WORTH" to "DALLAS", "DFW" to "DALLAS", "ARLINGTON" to "DALLAS",
             "HOUSTON" to "HOUSTON",
             "AUSTIN" to "AUSTIN",
             "SAN ANTONIO" to "SAN_ANTONIO",
@@ -682,6 +815,12 @@ class SportsChannelMatcher(
             "SALT LAKE CITY" to "SALT_LAKE_CITY", "UTAH" to "SALT_LAKE_CITY", "PROVO" to "SALT_LAKE_CITY",
         )
 
+        private val REPLAY_TITLE_YEAR_RE = Regex("""(?<!\d)((?:19|20)\d{2})(?!\d)""")
+        private val MONTH_ABBREVS_LOWER = arrayOf(
+            "jan", "feb", "mar", "apr", "may", "jun",
+            "jul", "aug", "sep", "oct", "nov", "dec",
+        )
+
         fun normalizeBroadcastToken(raw: String): String {
             val up = raw.uppercase(Locale.US).trim()
             if (up.isEmpty()) return ""
@@ -691,9 +830,9 @@ class SportsChannelMatcher(
                 up in setOf("ACCN", "ACC NETWORK") -> "ACC NETWORK"
                 up in setOf("BTN+", "BIG TEN+") -> SmartChannelMapper.canonicalizeBroadcastNetwork("BTN+")
                 up in setOf("BTN", "BIG TEN", "BIG TEN NETWORK") -> SmartChannelMapper.canonicalizeBroadcastNetwork("BTN")
-                Regex("""(?<![A-Z0-9])CNBC(?![A-Z0-9])""").containsMatchIn(up) -> "CNBC"
-                Regex("""(?<![A-Z0-9])MSNBC(?![A-Z0-9])""").containsMatchIn(up) -> "MSNBC"
-                "NBC SPORTS" in up || Regex("""(?<![A-Z0-9])NBCSN(?![A-Z0-9])""").containsMatchIn(up) -> "NBC SPORTS"
+                CNBC_RE.containsMatchIn(up) -> "CNBC"
+                MSNBC_RE.containsMatchIn(up) -> "MSNBC"
+                "NBC SPORTS" in up || NBCSN_RE.containsMatchIn(up) -> if (SmartChannelMapper.hasRegionalQualifier(up)) up else "NBC SPORTS"
                 "FOX DEPORTES" in up -> "FOX DEPORTES"
                 "ESPN DEPORTES" in up -> "ESPN DEPORTES"
                 "FOX SOCCER" in up -> up
@@ -706,13 +845,8 @@ class SportsChannelMatcher(
                 "PRIME" in up || "AMAZON" in up -> "PRIME VIDEO"
                 "CBS SPORTS" in up || up == "CBSSN" -> SmartChannelMapper.canonicalizeBroadcastNetwork("CBSSN")
                 else -> {
-                    for (tok in listOf(
-                        "ESPN+", "ESPN2", "ESPNU", "ESPNEWS", "ESPN", "FS1", "FS2",
-                        "NFL NETWORK", "NFL REDZONE", "NBA TV", "MLB NETWORK", "NHL NETWORK",
-                        "TNT", "TBS", "TRUTV", "USA NETWORK", "GOLF CHANNEL",
-                        "ABC", "CBS", "FOX", "NBC", "CW",
-                    )) {
-                        if (Regex("""(?<![A-Z0-9+])${Regex.escape(tok)}(?![A-Z0-9+])""").containsMatchIn(up)) {
+                    for ((tok, re) in BROADCAST_TOKEN_REGEXES) {
+                        if (re.containsMatchIn(up)) {
                             return tok
                         }
                     }

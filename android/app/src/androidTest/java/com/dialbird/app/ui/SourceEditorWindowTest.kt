@@ -3,6 +3,7 @@ package com.dialbird.app.ui
 import kotlin.math.roundToInt
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.performScrollToIndex
 import android.graphics.Rect
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -30,7 +31,10 @@ class SourceEditorWindowTest {
             model.finishOnboarding()
             model.selectSection(NavSection.SETTINGS)
         }
-        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex)).performScrollToIndex(0)
+        compose.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
+        ).performScrollToIndex(0)
         compose.onNodeWithText("Paste or import M3U").performScrollTo().performClick()
         val decor = activity.window.decorView
         // A keyboard from a previous activity can still be closing as this dialog opens.

@@ -1,0 +1,89 @@
+# Dialbird ART Baseline Profile (cold startup, catalog load, guide scroll, and live playback hot paths)
+# Merged into assets/dexopt/baseline.prof by AGP for ahead-of-time ART compilation on install/update.
+
+HSPLcom/dialbird/app/DialbirdApplication;->**(**)**
+Lcom/dialbird/app/DialbirdApplication;
+HSPLcom/dialbird/app/MainActivity;->**(**)**
+Lcom/dialbird/app/MainActivity;
+HSPLcom/dialbird/app/MainViewModel;->**(**)**
+Lcom/dialbird/app/MainViewModel;
+Lcom/dialbird/app/MainUiState;
+
+# Startup catalog, configuration, credentials, and URL safety
+HSPLcom/dialbird/app/data/config/StartupCatalogCache;->**(**)**
+Lcom/dialbird/app/data/config/StartupCatalogCache;
+HSPLcom/dialbird/app/data/config/CredentialStore;->**(**)**
+Lcom/dialbird/app/data/config/CredentialStore;
+HSPLcom/dialbird/app/data/config/StreamUrlResolver;->**(**)**
+Lcom/dialbird/app/data/config/StreamUrlResolver;
+HSPLcom/dialbird/app/data/config/ParentalGate;->**(**)**
+Lcom/dialbird/app/data/config/ParentalGate;
+
+# Catalog filtering, country filter, title optimizer, and sorting hot paths
+HSPLcom/dialbird/app/data/mapping/CatalogSortPolicy;->**(**)**
+Lcom/dialbird/app/data/mapping/CatalogSortPolicy;
+HSPLcom/dialbird/app/data/mapping/CountryChannelFilter;->**(**)**
+Lcom/dialbird/app/data/mapping/CountryChannelFilter;
+HSPLcom/dialbird/app/data/mapping/TitleOptimizer;->**(**)**
+Lcom/dialbird/app/data/mapping/TitleOptimizer;
+HSPLcom/dialbird/app/data/mapping/SmartChannelMapper;->**(**)**
+Lcom/dialbird/app/data/mapping/SmartChannelMapper;
+
+# Room database, entities, and sync gate
+HSPLcom/dialbird/app/data/db/DialbirdDatabase;->**(**)**
+Lcom/dialbird/app/data/db/DialbirdDatabase;
+Lcom/dialbird/app/data/db/ChannelEntity;
+Lcom/dialbird/app/data/db/EpgProgramEntity;
+Lcom/dialbird/app/data/db/PlaylistSourceEntity;
+HSPLcom/dialbird/app/data/ingest/IptvHttpClient;->**(**)**
+Lcom/dialbird/app/data/ingest/IptvHttpClient;
+HSPLcom/dialbird/app/data/sync/PlaybackActivityGate;->**(**)**
+Lcom/dialbird/app/data/sync/PlaybackActivityGate;
+
+# Guide summary and EPG selection hot paths
+HSPLcom/dialbird/app/sports/GuideSummaryCache;->**(**)**
+Lcom/dialbird/app/sports/GuideSummaryCache;
+HSPLcom/dialbird/app/sports/EpgSelectionPolicy;->**(**)**
+Lcom/dialbird/app/sports/EpgSelectionPolicy;
+HSPLcom/dialbird/app/sports/ChannelDirectoryPolicy;->**(**)**
+Lcom/dialbird/app/sports/ChannelDirectoryPolicy;
+
+# Playback pool, dynamic LoadControl, and device memory tiering
+HSPLcom/dialbird/app/player/DeviceProfile;->**(**)**
+Lcom/dialbird/app/player/DeviceProfile;
+HSPLcom/dialbird/app/player/DeviceMediaCapabilities;->**(**)**
+Lcom/dialbird/app/player/DeviceMediaCapabilities;
+HSPLcom/dialbird/app/player/DynamicAdaptiveLoadControl;->**(**)**
+Lcom/dialbird/app/player/DynamicAdaptiveLoadControl;
+HSPLcom/dialbird/app/player/IptvPlayerPool;->**(**)**
+Lcom/dialbird/app/player/IptvPlayerPool;
+HSPLcom/dialbird/app/player/SessionTimeshiftDataSource;->**(**)**
+Lcom/dialbird/app/player/SessionTimeshiftDataSource;
+HSPLcom/dialbird/app/player/VodReplayCache;->**(**)**
+Lcom/dialbird/app/player/VodReplayCache;
+
+# Optional On-Demand VOD & Jellyfin clients
+HSPLcom/dialbird/app/vod/IptvVodRepository;->**(**)**
+Lcom/dialbird/app/vod/IptvVodRepository;
+HSPLcom/dialbird/app/jellyfin/JellyfinClient;->**(**)**
+Lcom/dialbird/app/jellyfin/JellyfinClient;
+
+# Top-level Compose screens and guide/player hot paths
+HSPLcom/dialbird/app/ui/guide/TvGuideScreenKt;->**(**)**
+Lcom/dialbird/app/ui/guide/TvGuideScreenKt;
+HSPLcom/dialbird/app/ui/player/PlayerScreenKt;->**(**)**
+Lcom/dialbird/app/ui/player/PlayerScreenKt;
+HSPLcom/dialbird/app/ui/vod/OnDemandScreenKt;->**(**)**
+Lcom/dialbird/app/ui/vod/OnDemandScreenKt;
+HSPLcom/dialbird/app/ui/sports/SportsScreenKt;->**(**)**
+Lcom/dialbird/app/ui/sports/SportsScreenKt;
+HSPLcom/dialbird/app/ui/theme/PlexThemeKt;->**(**)**
+Lcom/dialbird/app/ui/theme/PlexThemeKt;
+HSPLcom/dialbird/app/player/VerifiedStreamStatsStore;->**(**)**
+Lcom/dialbird/app/player/VerifiedStreamStatsStore;
+HSPLcom/dialbird/app/sports/ScoreAlertMonitor;->**(**)**
+Lcom/dialbird/app/sports/ScoreAlertMonitor;
+HSPLcom/dialbird/app/data/config/LanPlaylistEditorHandler;->**(**)**
+Lcom/dialbird/app/data/config/LanPlaylistEditorHandler;
+HSPLcom/dialbird/app/tvhome/TvHomeLiveExpiryReceiver;->**(**)**
+Lcom/dialbird/app/tvhome/TvHomeLiveExpiryReceiver;

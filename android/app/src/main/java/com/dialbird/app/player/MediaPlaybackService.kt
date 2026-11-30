@@ -39,18 +39,22 @@ class MediaPlaybackService : Service() {
                 currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
                 currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE).orEmpty()
                 currentIsPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true)
-                ensureNotificationChannel()
                 try {
                     startForeground(
                         NOTIF_ID,
                         buildNotification(),
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
                     )
+                    if (!startRequested) {
+                        stopForegroundAndExit()
+                        return START_NOT_STICKY
+                    }
                     foregroundActive = true
                     isRunning = true
                 } catch (_: RuntimeException) {
                     foregroundActive = false
                     isRunning = false
+                    startRequested = false
                     stopSelfResult(startId)
                 }
             }
@@ -65,16 +69,10 @@ class MediaPlaybackService : Service() {
                 refreshNotification()
             }
             ACTION_TOGGLE_PAUSE -> {
-                if (foregroundActive) {
-                    currentIsPlaying = !currentIsPlaying
-                    refreshNotification()
-                }
-                onTogglePause?.invoke()
                 sendBroadcast(Intent(ACTION_TOGGLE_PAUSE).setPackage(packageName))
                 if (!foregroundActive) stopSelfResult(startId)
             }
             ACTION_STOP -> {
-                onStopRequested?.invoke()
                 sendBroadcast(Intent(ACTION_STOP).setPackage(packageName))
                 stopForegroundAndExit()
             }
@@ -86,7 +84,6 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        onStopRequested?.invoke()
         sendBroadcast(Intent(ACTION_STOP).setPackage(packageName))
         stopForegroundAndExit()
         super.onTaskRemoved(rootIntent)
@@ -95,12 +92,14 @@ class MediaPlaybackService : Service() {
     override fun onDestroy() {
         foregroundActive = false
         isRunning = false
+        startRequested = false
         super.onDestroy()
     }
 
     private fun stopForegroundAndExit() {
         foregroundActive = false
         isRunning = false
+        startRequested = false
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
@@ -120,7 +119,6 @@ class MediaPlaybackService : Service() {
     }
 
     private fun refreshNotification() {
-        ensureNotificationChannel()
         getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification())
     }
 
@@ -189,10 +187,7 @@ class MediaPlaybackService : Service() {
             private set
 
         @Volatile
-        var onTogglePause: (() -> Unit)? = null
-
-        @Volatile
-        var onStopRequested: (() -> Unit)? = null
+        private var startRequested: Boolean = false
 
         fun start(
             context: Context,
@@ -200,15 +195,18 @@ class MediaPlaybackService : Service() {
             subtitle: String = "",
             isPlaying: Boolean = true,
         ): Boolean {
+            startRequested = true
             val intent = Intent(context, MediaPlaybackService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_SUBTITLE, subtitle)
                 .putExtra(EXTRA_IS_PLAYING, isPlaying)
-            return runCatching {
+            val started = runCatching {
                 ContextCompat.startForegroundService(context, intent)
                 true
             }.getOrDefault(false)
+            if (!started) startRequested = false
+            return started
         }
 
         fun update(
@@ -227,8 +225,9 @@ class MediaPlaybackService : Service() {
         }
 
         fun stop(context: Context) {
-            if (!isRunning) return
+            if (!isRunning && !startRequested) return
             isRunning = false
+            startRequested = false
             runCatching {
                 context.stopService(Intent(context, MediaPlaybackService::class.java))
             }

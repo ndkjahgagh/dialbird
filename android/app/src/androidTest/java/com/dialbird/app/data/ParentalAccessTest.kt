@@ -33,8 +33,8 @@ class ParentalAccessTest {
     @Test fun pinDelayFollowsUptimeAfterTheClockChanges() {
         val name = "test-parent-clock-" + UUID.randomUUID()
         val wrapped = object : ContextWrapper(ctx) {
-            override fun getSharedPreferences(ignored: String?, mode: Int): SharedPreferences =
-                baseContext.getSharedPreferences(name, mode)
+            override fun getSharedPreferences(prefName: String?, mode: Int): SharedPreferences =
+                baseContext.getSharedPreferences(if (prefName == "dialbird_parental") name else prefName, mode)
         }
         var wall = 1_000_000L
         var uptime = 10_000L
@@ -53,8 +53,8 @@ class ParentalAccessTest {
     @Test fun deviceVerifierAndRetryDelayPersistAcrossInstances() {
         val name = "test-parent-" + UUID.randomUUID()
         val wrapped = object : ContextWrapper(ctx) {
-            override fun getSharedPreferences(ignored: String?, mode: Int): SharedPreferences =
-                baseContext.getSharedPreferences(name, mode)
+            override fun getSharedPreferences(prefName: String?, mode: Int): SharedPreferences =
+                baseContext.getSharedPreferences(if (prefName == "dialbird_parental") name else prefName, mode)
         }
         try {
             val controls = ParentalControls(wrapped)

@@ -3,6 +3,7 @@ package com.dialbird.app.data.db
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Fts4
+import androidx.room.FtsOptions
 import androidx.room.Ignore
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -64,6 +65,7 @@ data class PlaylistSourceEntity(
     @ColumnInfo(defaultValue = "-1") val lastSyncReadCount: Int = -1,
     val providerConnectionLimit: Int? = null,
     val includedGroupsJson: String? = null,
+    val manualExpiryEpochSec: Long? = null,
 )
 
 @Entity(
@@ -149,13 +151,34 @@ data class EpgProgramEntity(
     fun providerStartEpochSec(): Long = startEpochSec - displayOffsetSeconds
     fun providerEndEpochSec(): Long = endEpochSec - displayOffsetSeconds
 
-    fun withDisplayOffset(minutes: Int): EpgProgramEntity {
-        val offset = minutes * 60L
-        if (offset == displayOffsetSeconds) return this
-        return copy(startEpochSec = providerStartEpochSec() + offset, endEpochSec = providerEndEpochSec() + offset)
-            .also { it.displayOffsetSeconds = offset }
+    fun withDisplayOffset(minutes: Int): EpgProgramEntity =
+        withDisplayOffsetSeconds(minutes * 60L)
+
+    internal fun withDisplayOffsetSeconds(offsetSec: Long): EpgProgramEntity {
+        if (offsetSec == displayOffsetSeconds) return this
+        return copy(startEpochSec = providerStartEpochSec() + offsetSec, endEpochSec = providerEndEpochSec() + offsetSec)
+            .also { it.displayOffsetSeconds = offsetSec }
+    }
+
+    fun withAdditionalDisplayOffset(deltaMinutes: Int): EpgProgramEntity {
+        if (deltaMinutes == 0) return this
+        val totalOffset = displayOffsetSeconds + deltaMinutes * 60L
+        return copy(startEpochSec = providerStartEpochSec() + totalOffset, endEpochSec = providerEndEpochSec() + totalOffset)
+            .also { it.displayOffsetSeconds = totalOffset }
     }
 }
+
+@Fts4(
+    contentEntity = EpgProgramEntity::class,
+    tokenizer = FtsOptions.TOKENIZER_UNICODE61,
+)
+@Entity(tableName = "epg_programs_fts")
+data class EpgProgramFtsEntity(
+    val title: String,
+    val subtitle: String,
+    val description: String,
+    val category: String,
+)
 
 @Entity(
     tableName = "sports_replays",
@@ -208,7 +231,19 @@ data class ChannelPrefEntity(
     val customTitle: String? = null,
     val customGroup: String? = null,
     val backupChannelId: String? = null,
-)
+) {
+    fun isDefault(): Boolean =
+        !hidden &&
+            customEpgTvgId.isEmpty() &&
+            epgOffsetMinutes == 0 &&
+            preferredVideoDecoder == "AUTO" &&
+            preferredAudioMode == "AUTO" &&
+            audioOffsetMs == 0 &&
+            customSortOrder == 0 &&
+            customTitle == null &&
+            customGroup == null &&
+            backupChannelId == null
+}
 
 @Entity(
     tableName = "reminders",
@@ -254,6 +289,8 @@ data class PlaybackProgressEntity(
     val positionMs: Long,
     val durationMs: Long,
     val updatedAtEpochMs: Long,
+    @ColumnInfo(defaultValue = "0") val partIndex: Int = 0,
+    @ColumnInfo(defaultValue = "0") val partPositionMs: Long = 0L,
 ) {
     companion object {
         fun buildKey(itemType: String, itemId: String): String = "$itemType:$itemId"
@@ -302,4 +339,9 @@ data class BucketSummary(
 data class EpgChannelOption(
     @ColumnInfo(name = "tvgId") val tvgId: String,
     @ColumnInfo(name = "sampleTitle") val sampleTitle: String,
+)
+
+data class TvgSourcePair(
+    @ColumnInfo(name = "tvgIdLower") val tvgIdLower: String,
+    @ColumnInfo(name = "sourceId") val sourceId: String,
 )

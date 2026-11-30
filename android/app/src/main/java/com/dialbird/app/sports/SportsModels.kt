@@ -192,6 +192,8 @@ data class LeagueMeta(
 )
 
 object ChannelDirectoryPolicy {
+    private val WHITESPACE_RE = Regex("""\s+""")
+
     fun formatQualityBadge(heightPx: Int, fpsTier: Int): String = when {
         heightPx >= 2160 && fpsTier >= 2 -> "4K60"
         heightPx >= 2160 -> "4K"
@@ -209,7 +211,7 @@ object ChannelDirectoryPolicy {
         favoriteIds: Set<String> = emptySet(),
         favoritesOnly: Boolean = false,
     ): List<ChannelEntity> {
-        val tokens = query.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        val tokens = query.trim().split(WHITESPACE_RE).filter { it.isNotEmpty() }
         if (!favoritesOnly && tokens.isEmpty()) return channels
         return channels.filter { ch ->
             if (favoritesOnly && ch.channelId !in favoriteIds) return@filter false
@@ -281,22 +283,24 @@ object MyTeamsSchedulePolicy {
         val lg = game.league.trim().lowercase(Locale.US)
         val lbl = game.leagueLabel.trim()
         val lblLow = lbl.lowercase(Locale.US)
-        return when {
-            lg in setOf("cfb", "ncaaf", "nfl", "football") -> "Football"
-            lg in setOf("ncaab", "cbb", "ncaam", "mens-college-basketball") -> "Men's basketball"
-            lg in setOf("ncaaw", "wcbb", "womens-college-basketball") -> "Women's basketball"
-            lg in setOf("nba", "wnba", "basketball") -> "Basketball"
-            lg in setOf("college-baseball", "mlb", "baseball") -> "Baseball"
-            lg in setOf("nhl", "hockey") -> "Hockey"
-            "men's" in lblLow && "basketball" in lblLow -> "Men's basketball"
-            "women's" in lblLow && "basketball" in lblLow -> "Women's basketball"
-            "football" in lblLow -> "Football"
-            "basketball" in lblLow -> "Basketball"
-            "baseball" in lblLow -> "Baseball"
-            "hockey" in lblLow -> "Hockey"
-            lbl.isNotEmpty() -> lbl
-            lg.isNotEmpty() -> lg.uppercase(Locale.US)
-            else -> "Sports"
+        return when (lg) {
+            "cfb", "ncaaf", "nfl", "football" -> "Football"
+            "ncaab", "cbb", "ncaam", "mens-college-basketball" -> "Men's basketball"
+            "ncaaw", "wcbb", "womens-college-basketball" -> "Women's basketball"
+            "nba", "wnba", "basketball" -> "Basketball"
+            "college-baseball", "mlb", "baseball" -> "Baseball"
+            "nhl", "hockey" -> "Hockey"
+            else -> when {
+                "men's" in lblLow && "basketball" in lblLow -> "Men's basketball"
+                "women's" in lblLow && "basketball" in lblLow -> "Women's basketball"
+                "football" in lblLow -> "Football"
+                "basketball" in lblLow -> "Basketball"
+                "baseball" in lblLow -> "Baseball"
+                "hockey" in lblLow -> "Hockey"
+                lbl.isNotEmpty() -> lbl
+                lg.isNotEmpty() -> lg.uppercase(Locale.US)
+                else -> "Sports"
+            }
         }
     }
 
@@ -327,7 +331,8 @@ object MyTeamsSchedulePolicy {
                 } else if (g.isLive) {
                     true
                 } else {
-                    g.startTs <= 0L || g.startTs >= nowEpochSec - 300L
+                    // Keep delayed / recently tipped-off non-final games visible for up to 4 hours (SP-M4).
+                    g.startTs <= 0L || g.startTs >= nowEpochSec - 4L * 3600L
                 }
             }
             .sortedWith(compareBy<GameEventItem> { !it.isLive }.thenBy { it.isCompleted }.thenBy { it.startTs }.thenBy { it.gameId })
@@ -395,7 +400,8 @@ object MyTeamsSchedulePolicy {
             val isUpcomingToday = !isLiveNow &&
                 !game.isCompleted &&
                 !isCanceledOrPostponed &&
-                game.startTs in maxOf(todayStartSec, nowEpochSec - 300L) until tomorrowStartSec
+                game.startTs > 0L &&
+                game.startTs in (nowEpochSec - 4L * 3600L) until tomorrowStartSec
             if (isLiveNow || isUpcomingToday || isCompletedTodayWithReplay) {
                 rawToday += game to matchedTeams
             } else if (!isLiveNow && !game.isCompleted && !isCanceledOrPostponed && game.startTs in tomorrowStartSec until dayPlus8StartSec) {

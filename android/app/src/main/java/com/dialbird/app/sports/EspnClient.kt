@@ -94,10 +94,12 @@ class EspnClient(
                         async {
                             val key = "${sb.key}:$dayStr"
                             val cached = scoreboardCache[key]
+                            val hasActiveWindow = cached?.events?.let { hasImminentOrLiveEvent(it, nowMs) } == true
                             val ttlMs = when {
                                 forceRefresh -> 0L
-                                dayIdx == 0 && (todayHour < 4 || cached?.events?.any { it.isLive } == true) -> 60_000L
-                                dayIdx == 1 && cached?.events?.any { it.isLive } == true -> 60_000L
+                                dayIdx == 0 && (todayHour < 4 || hasActiveWindow) -> 60_000L
+                                dayIdx == 1 && hasActiveWindow -> 60_000L
+                                dayIdx == 2 && hasActiveWindow -> 60_000L
                                 else -> 900_000L
                             }
                             if (cached != null && (nowMs - cached.fetchedAtMs) < ttlMs) {
@@ -145,7 +147,7 @@ class EspnClient(
                         val cached = teamScheduleCache[key]
                         val ttlMs = when {
                             forceRefresh -> 0L
-                            cached?.events?.any { it.isLive } == true -> 60_000L
+                            cached?.events?.let { hasImminentOrLiveEvent(it, nowMs) } == true -> 60_000L
                             else -> 900_000L
                         }
                         val events = if (cached != null && (nowMs - cached.fetchedAtMs) < ttlMs) {
@@ -370,10 +372,12 @@ class EspnClient(
         val detailUp = shortDetail.uppercase(Locale.US)
         val isPostponedOrCanceled = "POSTPONED" in stateUp || "CANCEL" in stateUp ||
             "POSTPONED" in detailUp || "CANCEL" in detailUp
+        val isDelayedOrSuspended = "DELAY" in stateUp || "SUSPEND" in stateUp ||
+            "DELAY" in detailUp || "SUSPEND" in detailUp
         val isLive = !isPostponedOrCanceled && (
             stateName == "STATUS_IN_PROGRESS" ||
                 "IN_PROGRESS" in stateName ||
-                (!completed && period > 0 && stateName != "STATUS_SCHEDULED")
+                (!completed && !isDelayedOrSuspended && period > 0 && stateName != "STATUS_SCHEDULED")
             )
 
         return GameEventItem(
@@ -415,6 +419,19 @@ class EspnClient(
             if (parsed != null) return parsed / 1000L
         }
         return 0L
+    }
+
+    private fun hasImminentOrLiveEvent(events: List<GameEventItem>, nowMs: Long): Boolean {
+        val nowSec = nowMs / 1000L
+        val winStart = nowSec - 4L * 3600L
+        val winEnd = nowSec + 600L
+        return events.any { g ->
+            if (g.isLive) return@any true
+            if (g.isCompleted) return@any false
+            val statusUp = "${g.statusName} ${g.statusDetail}".uppercase(Locale.US)
+            if ("POSTPONED" in statusUp || "CANCEL" in statusUp) return@any false
+            g.startTs in winStart..winEnd
+        }
     }
 
     private fun JsonObject.str(key: String): String =

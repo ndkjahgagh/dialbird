@@ -6,7 +6,9 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import com.dialbird.app.R
 import com.dialbird.app.i18n.LocaleFormatters
 import java.time.ZoneOffset
@@ -45,6 +47,7 @@ data class DialbirdPalette(
     val accentText: Color,
     val liveGreen: Color,
     val error: Color,
+    val warning: Color = error,
     val borderSubtle: Color,
     val cardDivider: Color = borderSubtle,
     val fieldOutline: Color = borderSubtle,
@@ -73,6 +76,7 @@ val ClubhouseLightPalette = DialbirdPalette(
     accentText = Color(0xFF183C32),
     liveGreen = Color(0xFF276447),
     error = Color(0xFFA13723),
+    warning = Color(0xFFA14A08),
     borderSubtle = Color(0xFF888B7F),
     cardDivider = Color(0xFFB5B9AA),
     fieldOutline = Color(0xFF888B7F),
@@ -98,10 +102,11 @@ val BroadcastOledDarkPalette = DialbirdPalette(
     onAccent = Color(0xFFF6F2E8),
     textMuted = Color(0xFFA5B2AA),
     textSubtle = Color(0xFF83928A),
-    accent = Color(0xFF1F6B4E),
+    accent = Color(0xFF2E946B),
     accentText = Color(0xFF4FD1A5),
     liveGreen = Color(0xFF4ADE80),
     error = Color(0xFFF87171),
+    warning = Color(0xFFF59E0B),
     borderSubtle = Color(0xFF626E69),
     cardDivider = Color(0xFF27322D),
     fieldOutline = Color(0xFF626E69),
@@ -131,10 +136,26 @@ val LocalDialbirdColors = compositionLocalOf { ClubhouseLightPalette }
 /** True inside dark video playback overlays (Mini-Guide, Recents, Track Selection, Multi-View). */
 val LocalVideoOverlaySurface = compositionLocalOf { false }
 
+/** Cached TV form-factor flag provided once by MainActivity (avoids per-composable PackageManager IPCs). */
+val LocalIsTvDevice = staticCompositionLocalOf { false }
+
+/** Cached system animator motion flag provided once by MainActivity (avoids per-card Settings.Global IPCs). */
+val LocalMotionEnabled = staticCompositionLocalOf { true }
+
+/** Shared minute-resolution wall-clock ticker provided by MainActivity so expiry/schedule states never go stale (UI-P2-01). */
+val LocalMinuteClockEpoch = compositionLocalOf { System.currentTimeMillis() }
+
+/** Whether the current window allows explicit portrait/landscape orientation toggling (false on Android 16+ sw>=600dp or multi-window, UI-P1-13). */
+val LocalCanForceOrientation = staticCompositionLocalOf { true }
+
+/** Cached active Dialbird locale provided once at root DialbirdAppTheme to avoid per-cell binder IPCs (P2-PERF-11). */
+val LocalDialbirdLocale = staticCompositionLocalOf<Locale?> { null }
+
 fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isDark) {
+    val computedOnPrimary = if (palette.accent.luminance() > 0.177f) Color(0xFF0A110E) else palette.onAccent
     darkColorScheme(
         primary = palette.accent,
-        onPrimary = palette.onAccent,
+        onPrimary = computedOnPrimary,
         primaryContainer = palette.cardFocused,
         onPrimaryContainer = palette.textPrimary,
         secondary = palette.liveGreen,
@@ -148,7 +169,7 @@ fun dialbirdColorScheme(palette: DialbirdPalette): ColorScheme = if (palette.isD
         surfaceContainerLowest = palette.canvas,
         surfaceContainerLow = palette.drawer,
         surfaceContainer = palette.card,
-        surfaceContainerHigh = Color(0xFF131917),
+        surfaceContainerHigh = palette.pillIdle,
         surfaceContainerHighest = palette.cardFocused,
         surfaceTint = palette.accent,
         outline = palette.fieldOutline,

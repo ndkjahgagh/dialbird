@@ -14,11 +14,15 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.drawable.Icon
+import android.hardware.display.DisplayManager
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.util.Rational
 import android.view.Display
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,16 +30,20 @@ import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LongState
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -49,12 +57,15 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.MediaPlaybackService
+import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.recording.RecordingService
 import com.dialbird.app.recording.RecordingStorage
 import com.dialbird.app.reminder.ReminderAlarmReceiver
 import com.dialbird.app.tvhome.TvHomeChannelPublisher
 import com.dialbird.app.ui.DialbirdRootApp
 import com.dialbird.app.ui.theme.DialbirdAppTheme
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.LocalMotionEnabled
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlin.math.abs
@@ -69,6 +80,12 @@ val LocalIsVoiceSearchAvailable = staticCompositionLocalOf { false }
 /** Launches SAF ACTION_OPEN_DOCUMENT_TREE for external DVR storage, persisting URI permissions. */
 val LocalLaunchDvrFolderPicker = staticCompositionLocalOf<((onResult: (String?) -> Unit) -> Unit)?> { null }
 
+/** Opens the Google Cast route chooser/controller strictly on mobile & tablet handhelds (always null on TV). */
+val LocalShowCastPicker = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+/** Initiates casting a specific channel strictly on mobile & tablet handhelds (always null on TV). */
+val LocalCastChannel = staticCompositionLocalOf<((com.dialbird.app.data.db.ChannelEntity) -> Unit)?> { null }
+
 class MainActivity : AppCompatActivity() {
 
     private data class ActivityUiFlags(
@@ -76,6 +93,7 @@ class MainActivity : AppCompatActivity() {
         val keepScreenOn: Boolean = false,
         val isSingleOpen: Boolean = false,
         val isSinglePaused: Boolean = false,
+        val isCasting: Boolean = false,
     )
 
     private data class PipAspectSpec(
@@ -83,14 +101,21 @@ class MainActivity : AppCompatActivity() {
         val height: Int = 0,
         val displayAspectRatio: Float = 16f / 9f,
         val fpsFloat: Float = 0f,
+        val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
     )
 
     private val viewModel: MainViewModel by viewModels()
 
     private val isTvDevice: Boolean by lazy {
         val uiModeMgr = getSystemService(UiModeManager::class.java)
+        @Suppress("DEPRECATION")
+        val legacyTvFeature = packageManager.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+        val aospDpadTvBox = !packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) &&
+            resources.configuration.navigation == Configuration.NAVIGATION_DPAD
         uiModeMgr?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
-            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            legacyTvFeature ||
+            aospDpadTvBox
     }
 
     private val hasPipFeature: Boolean by lazy {
@@ -101,22 +126,22 @@ class MainActivity : AppCompatActivity() {
         !isTvDevice && hasPipFeature
     }
 
-    private val supportsTvPip: Boolean by lazy {
-        isTvDevice && hasPipFeature
-    }
+    private fun queryVoiceSearchAvailable(): Boolean = runCatching {
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).resolveActivity(packageManager) != null
+    }.getOrDefault(false)
 
-    private val isVoiceSearchAvailable: Boolean by lazy {
-        runCatching {
-            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).resolveActivity(packageManager) != null
-        }.getOrDefault(false)
-    }
+    private val isVoiceSearchAvailableState = mutableStateOf(false)
 
     private var pipReceiverRegistered = false
     private var bgAudioReceiverRegistered = false
     private var dismissedFromPip = false
     private var videoBounds: Rect? = null
-    private var lastAppliedDisplayModeId = -1
+    private var lastAppliedDisplayModeId = 0
     private var baselineDisplayModeId = -1
+    private var baselineDisplayId = -1
+    private var pendingAfrTargetModeId = 0
+    private var afrDisplayListener: DisplayManager.DisplayListener? = null
+    private val motionEnabledState = mutableStateOf(true)
 
     private var pendingVoiceSearchCallback: ((String) -> Unit)? = null
     private var pendingDvrFolderCallback: ((String?) -> Unit)? = null
@@ -197,11 +222,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = AudioManager.STREAM_MUSIC
         com.dialbird.app.ui.settings.FeedbackEvents.record(com.dialbird.app.ui.settings.FeedbackEvents.Event.APP_OPENED)
         if (!coilConfigured) {
-            Coil.setImageLoader(IptvHttpClient.createCoilImageLoader(applicationContext))
+            Coil.setImageLoader { IptvHttpClient.createCoilImageLoader(applicationContext) }
             coilConfigured = true
         }
+        motionEnabledState.value = readMotionEnabled()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (isTvDevice) {
             hideSystemBars()
@@ -213,7 +240,9 @@ class MainActivity : AppCompatActivity() {
             pipSupported = supportsHandheldPip,
             tvPipSupported = false,
         )
-        handleIncomingIntent(intent, isNewIntent = false)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent, isNewIntent = false)
+        }
 
         if (hasPipFeature) {
             ContextCompat.registerReceiver(
@@ -240,26 +269,39 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContent {
+            val initialState = remember(viewModel) { viewModel.uiState.value }
             val activityFlagsFlow = remember(viewModel) {
                 viewModel.uiState
                     .map { state ->
-                        val playingVideo = state.singlePlayer.isSinglePlayerOpen ||
+                        val isCasting = state.cast.isConnected
+                        val playingVideo = (!isCasting && state.singlePlayer.isSinglePlayerOpen) ||
                             (state.activeSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty())
-                        val keepOn = state.isVideoPlaying
+                        val keepOn = (state.isVideoPlaying && !isCasting) || state.lanSetup.isActive
                         ActivityUiFlags(
                             videoActive = playingVideo,
                             keepScreenOn = keepOn,
                             isSingleOpen = state.singlePlayer.isSinglePlayerOpen,
                             isSinglePaused = state.singlePlayer.isPaused,
+                            isCasting = state.cast.isConnectingOrConnected,
                         )
                     }
                     .distinctUntilChanged()
             }
-            val uiFlags by activityFlagsFlow.collectAsState(initial = ActivityUiFlags())
+            val uiFlags by activityFlagsFlow.collectAsState(
+                initial = ActivityUiFlags(
+                    videoActive = (!initialState.cast.isConnected && initialState.singlePlayer.isSinglePlayerOpen) ||
+                        (initialState.activeSection == NavSection.MULTI_VIEW && initialState.multiView.tileChannels.isNotEmpty()),
+                    keepScreenOn = (initialState.isVideoPlaying && !initialState.cast.isConnected) || initialState.lanSetup.isActive,
+                    isSingleOpen = initialState.singlePlayer.isSinglePlayerOpen,
+                    isSinglePaused = initialState.singlePlayer.isPaused,
+                    isCasting = initialState.cast.isConnectingOrConnected,
+                ),
+            )
             val videoActive = uiFlags.videoActive
             val keepScreenOn = uiFlags.keepScreenOn
             val isSingleOpen = uiFlags.isSingleOpen
             val isSinglePaused = uiFlags.isSinglePaused
+            val isCasting = uiFlags.isCasting
 
             val videoAspectFlow = remember(viewModel) {
                 viewModel.uiState
@@ -269,27 +311,53 @@ class MainActivity : AppCompatActivity() {
                             height = it.singlePlayer.decodedHeight,
                             displayAspectRatio = it.singlePlayer.displayAspectRatio,
                             fpsFloat = it.singlePlayer.decodedFpsFloat,
+                            aspectMode = it.singlePlayer.aspectMode,
                         )
                     }
                     .distinctUntilChanged()
             }
-            val videoAspect by videoAspectFlow.collectAsState(initial = PipAspectSpec())
+            val videoAspect by videoAspectFlow.collectAsState(
+                initial = PipAspectSpec(
+                    width = initialState.singlePlayer.decodedWidth,
+                    height = initialState.singlePlayer.decodedHeight,
+                    displayAspectRatio = initialState.singlePlayer.displayAspectRatio,
+                    fpsFloat = initialState.singlePlayer.decodedFpsFloat,
+                    aspectMode = initialState.singlePlayer.aspectMode,
+                ),
+            )
             val videoW = videoAspect.width
             val videoH = videoAspect.height
             val videoDar = videoAspect.displayAspectRatio
             val videoFpsFloat = videoAspect.fpsFloat
+            val videoAspectMode = videoAspect.aspectMode
             val afrMode by remember(viewModel) {
                 viewModel.uiState.map { it.afrMode }.distinctUntilChanged()
-            }.collectAsState(initial = AfrMode.SEAMLESS_ONLY)
+            }.collectAsState(initial = initialState.afrMode)
             val afrSwitchDelayMs by remember(viewModel) {
                 viewModel.uiState.map { it.afrSwitchDelayMs }.distinctUntilChanged()
-            }.collectAsState(initial = 0)
+            }.collectAsState(initial = initialState.afrSwitchDelayMs)
             val isInPip by remember(viewModel) {
                 viewModel.uiState.map { it.isInPictureInPictureMode }.distinctUntilChanged()
-            }.collectAsState(initial = false)
-            val tvPipEnabled by remember(viewModel) {
-                viewModel.uiState.map { it.tvPipEnabled }.distinctUntilChanged()
-            }.collectAsState(initial = false)
+            }.collectAsState(initial = initialState.isInPictureInPictureMode)
+            val pipRestrictionKey by remember(viewModel) {
+                viewModel.uiState
+                    .map { it.parent to it.singlePlayer.activeChannelId }
+                    .distinctUntilChanged()
+            }.collectAsState(initial = initialState.parent to initialState.singlePlayer.activeChannelId)
+            val parentalUnlocked by remember(viewModel) {
+                viewModel.uiState
+                    .map { it.parent.enabled && it.parent.unlocked }
+                    .distinctUntilChanged()
+            }.collectAsState(initial = initialState.parent.enabled && initialState.parent.unlocked)
+
+            LaunchedEffect(parentalUnlocked) {
+                if (parentalUnlocked) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    androidx.compose.runtime.withFrameNanos { }
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
 
             LaunchedEffect(keepScreenOn) {
                 if (keepScreenOn) {
@@ -299,7 +367,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            LaunchedEffect(videoActive, isSingleOpen, isInPip, afrMode, videoFpsFloat, afrSwitchDelayMs) {
+            LaunchedEffect(videoActive, isSingleOpen, isInPip, isCasting, afrMode, videoFpsFloat, afrSwitchDelayMs) {
                 if (isTvDevice) {
                     hideSystemBars()
                 } else {
@@ -308,19 +376,19 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         showSystemBars()
                     }
-                    if (!isSingleOpen && !isInPip && requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                    if ((!isSingleOpen || isCasting) && !isInPip && requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     }
                 }
                 applyTrueAfrMode(
                     afrMode = afrMode,
-                    videoFpsFloat = if (isSingleOpen) videoFpsFloat else 0f,
-                    videoActive = isSingleOpen && !isInPip,
+                    videoFpsFloat = if (isSingleOpen && !isCasting) videoFpsFloat else 0f,
+                    videoActive = isSingleOpen && !isInPip && !isCasting,
                     afrSwitchDelayMs = afrSwitchDelayMs,
                 )
             }
 
-            LaunchedEffect(isSingleOpen, isSinglePaused, keepScreenOn, videoW, videoH, videoDar, tvPipEnabled) {
+            LaunchedEffect(isSingleOpen, isSinglePaused, keepScreenOn, isCasting, videoW, videoH, videoDar, videoAspectMode, pipRestrictionKey) {
                 if (hasPipFeature) {
                     updatePipParams()
                 }
@@ -328,91 +396,170 @@ class MainActivity : AppCompatActivity() {
 
             val themeMode by remember(viewModel) {
                 viewModel.uiState.map { it.themeMode }.distinctUntilChanged()
-            }.collectAsState(initial = com.dialbird.app.ui.theme.AppThemeMode.DARK_OLED)
+            }.collectAsState(initial = initialState.themeMode)
             val themeLightStartMin by remember(viewModel) {
                 viewModel.uiState.map { it.themeLightStartMin }.distinctUntilChanged()
-            }.collectAsState(initial = 7 * 60)
+            }.collectAsState(initial = initialState.themeLightStartMin)
             val themeDarkStartMin by remember(viewModel) {
                 viewModel.uiState.map { it.themeDarkStartMin }.distinctUntilChanged()
-            }.collectAsState(initial = 20 * 60)
+            }.collectAsState(initial = initialState.themeDarkStartMin)
             val useDeviceTz by remember(viewModel) {
                 viewModel.uiState.map { it.useDeviceLocalTimezone }.distinctUntilChanged()
-            }.collectAsState(initial = true)
+            }.collectAsState(initial = initialState.useDeviceLocalTimezone)
             val manualTz by remember(viewModel) {
                 viewModel.uiState.map { it.manualTimezoneId }.distinctUntilChanged()
-            }.collectAsState(initial = "")
+            }.collectAsState(initial = initialState.manualTimezoneId)
+            val isSinglePlayerOpen by remember(viewModel) {
+                viewModel.uiState.map { it.singlePlayer.isSinglePlayerOpen }.distinctUntilChanged()
+            }.collectAsState(initial = initialState.singlePlayer.isSinglePlayerOpen)
+            val isMultiViewVideoActive by remember(viewModel) {
+                viewModel.uiState.map {
+                    it.activeSection == NavSection.MULTI_VIEW && it.multiView.tileChannels.isNotEmpty()
+                }.distinctUntilChanged()
+            }.collectAsState(
+                initial = initialState.activeSection == NavSection.MULTI_VIEW &&
+                    initialState.multiView.tileChannels.isNotEmpty(),
+            )
             val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
             val lifecycleOwner = LocalLifecycleOwner.current
-            var scheduleTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-            LaunchedEffect(themeMode, lifecycleOwner) {
-                if (themeMode == com.dialbird.app.ui.theme.AppThemeMode.SCHEDULED) {
-                    lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                        while (true) {
-                            scheduleTickMs = System.currentTimeMillis()
-                            val waitMs = 60_000L - (scheduleTickMs % 60_000L)
-                            kotlinx.coroutines.delay(waitMs.coerceAtLeast(1_000L))
-                        }
+            val minuteClockState = remember { mutableLongStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(lifecycleOwner) {
+                lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (true) {
+                        val now = System.currentTimeMillis()
+                        minuteClockState.longValue = now
+                        val waitMs = 60_000L - (now % 60_000L)
+                        kotlinx.coroutines.delay(waitMs.coerceAtLeast(1_000L))
                     }
                 }
             }
             val activeThemeTz = remember(useDeviceTz, manualTz) {
                 com.dialbird.app.ui.theme.resolveDisplayTimeZone(useDeviceTz, manualTz)
             }
-            val activePalette = com.dialbird.app.ui.theme.resolveDialbirdPalette(
-                mode = themeMode,
-                systemDark = systemDark,
-                nowMs = scheduleTickMs,
-                timeZone = activeThemeTz,
-                lightStartMin = themeLightStartMin,
-                darkStartMin = themeDarkStartMin,
-            )
-            SideEffect {
-                window.decorView.setBackgroundColor(activePalette.canvas.toArgb())
-                val ctrl = WindowCompat.getInsetsController(window, window.decorView)
-                ctrl.isAppearanceLightStatusBars = !activePalette.isDark
-                ctrl.isAppearanceLightNavigationBars = !activePalette.isDark
+            val activePalette by remember(themeMode, systemDark, activeThemeTz, themeLightStartMin, themeDarkStartMin) {
+                derivedStateOf {
+                    com.dialbird.app.ui.theme.resolveDialbirdPalette(
+                        mode = themeMode,
+                        systemDark = systemDark,
+                        nowMs = if (themeMode == com.dialbird.app.ui.theme.AppThemeMode.SCHEDULED) {
+                            minuteClockState.longValue
+                        } else {
+                            0L
+                        },
+                        timeZone = activeThemeTz,
+                        lightStartMin = themeLightStartMin,
+                        darkStartMin = themeDarkStartMin,
+                    )
+                }
             }
+            // Keep light system bar icons over fullscreen Player or TV Multi-View video; preserve canvas behind phone Multi-View gutters/top bar.
+            val isTvImmersiveMultiView = isTvDevice && isMultiViewVideoActive && !isSinglePlayerOpen
+            val useDarkSystemBars = activePalette.isDark || isSinglePlayerOpen || isTvImmersiveMultiView
+            LaunchedEffect(activePalette, useDarkSystemBars, isSinglePlayerOpen, isTvImmersiveMultiView) {
+                when {
+                    isSinglePlayerOpen || isTvImmersiveMultiView -> {
+                        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+                    }
+                    else -> {
+                        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(activePalette.canvas.toArgb()))
+                    }
+                }
+                val ctrl = WindowCompat.getInsetsController(window, window.decorView)
+                ctrl.isAppearanceLightStatusBars = !useDarkSystemBars
+                ctrl.isAppearanceLightNavigationBars = !useDarkSystemBars
+            }
+
+            val localConfig = androidx.compose.ui.platform.LocalConfiguration.current
+            val canForceOrientation = !isTvDevice &&
+                !isInMultiWindowMode &&
+                !(Build.VERSION.SDK_INT >= 36 && localConfig.smallestScreenWidthDp >= 600)
 
             val voiceSearchInvoker = remember { { prompt: String?, onResult: (String) -> Unit -> launchVoiceSearch(prompt, onResult) } }
             val dvrFolderInvoker = remember { { onResult: (String?) -> Unit -> launchDvrFolderPicker(onResult) } }
+            val onEnterPipCb = remember { { enterPip() } }
+            val onVideoBoundsChangeCb = remember {
+                { bounds: Rect? ->
+                    if (!isInPictureInPictureMode &&
+                        !viewModel.uiState.value.isInPictureInPictureMode &&
+                        videoBounds != bounds
+                    ) {
+                        videoBounds = bounds
+                        if (isPipEnabledForCurrentDevice()) {
+                            updatePipParams()
+                        }
+                    }
+                }
+            }
+            val onRotatePlaybackCb = remember {
+                {
+                    if (isInMultiWindowMode || (Build.VERSION.SDK_INT >= 36 && resources.configuration.smallestScreenWidthDp >= 600)) {
+                        viewModel.showToast(getString(R.string.player_rotate_multiwindow_toast))
+                    } else if (!isTvDevice) {
+                        requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT)
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    }
+                }
+            }
+
+            val showCastPickerCb: (() -> Unit)? = remember(isTvDevice, activePalette.isDark) {
+                if (isTvDevice) null
+                else ({ viewModel.showCastPicker(this@MainActivity, activePalette.isDark) })
+            }
+            val castChannelCb: ((com.dialbird.app.data.db.ChannelEntity) -> Unit)? = remember(isTvDevice, activePalette.isDark) {
+                if (isTvDevice) null
+                else ({ ch -> viewModel.requestCastChannel(ch, this@MainActivity, activePalette.isDark) })
+            }
 
             CompositionLocalProvider(
                 LocalLaunchVoiceSearch provides voiceSearchInvoker,
-                LocalIsVoiceSearchAvailable provides isVoiceSearchAvailable,
+                LocalIsVoiceSearchAvailable provides isVoiceSearchAvailableState.value,
                 LocalLaunchDvrFolderPicker provides dvrFolderInvoker,
+                LocalShowCastPicker provides showCastPickerCb,
+                LocalCastChannel provides castChannelCb,
+                LocalIsTvDevice provides isTvDevice,
+                LocalMotionEnabled provides motionEnabledState.value,
+                com.dialbird.app.ui.theme.LocalCanForceOrientation provides canForceOrientation,
             ) {
                 DialbirdAppTheme(palette = activePalette) {
                     Surface(
                         modifier = Modifier.fillMaxSize(),
-                        color = activePalette.canvas,
+                        color = if (isSinglePlayerOpen || isTvImmersiveMultiView) Color.Transparent else activePalette.canvas,
                     ) {
-                        DialbirdRootApp(
-                            viewModel = viewModel,
-                            onEnterPip = { enterPip() },
-                            onVideoBoundsChange = { bounds ->
-                                if (!isInPictureInPictureMode && videoBounds != bounds) {
-                                    videoBounds = bounds
-                                    if (isPipEnabledForCurrentDevice()) {
-                                        updatePipParams()
-                                    }
-                                }
-                            },
-                            onRotatePlayback = {
-                                if (isInMultiWindowMode || (Build.VERSION.SDK_INT >= 36 && resources.configuration.smallestScreenWidthDp >= 600)) {
-                                    viewModel.showToast(getString(R.string.player_rotate_multiwindow_toast))
-                                } else if (!isTvDevice) {
-                                    requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT)
-                                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                                }
-                            },
-                        )
+                        MinuteClockHost(minuteClockState = minuteClockState) {
+                            DialbirdRootApp(
+                                viewModel = viewModel,
+                                onEnterPip = onEnterPipCb,
+                                onVideoBoundsChange = onVideoBoundsChangeCb,
+                                onRotatePlayback = onRotatePlaybackCb,
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
+    @Composable
+    private fun MinuteClockHost(
+        minuteClockState: LongState,
+        content: @Composable () -> Unit,
+    ) {
+        CompositionLocalProvider(
+            com.dialbird.app.ui.theme.LocalMinuteClockEpoch provides minuteClockState.longValue,
+            content = content,
+        )
+    }
+
+    private fun unregisterAfrDisplayListener() {
+        afrDisplayListener?.let { listener ->
+            runCatching { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(listener) }
+            afrDisplayListener = null
+        }
+        pendingAfrTargetModeId = 0
+    }
+
     override fun onDestroy() {
+        unregisterAfrDisplayListener()
         if (pipReceiverRegistered) {
             runCatching { unregisterReceiver(pipActionReceiver) }
             pipReceiverRegistered = false
@@ -435,52 +582,71 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleIncomingIntent(intent: Intent?, isNewIntent: Boolean) {
         if (intent == null) return
-        when (intent.action) {
-            RecordingService.OPEN_LIBRARY -> {
-                if (isNewIntent) viewModel.closeSinglePlayer()
-                viewModel.selectSection(NavSection.RECORDINGS)
-                return
-            }
-            ReminderAlarmReceiver.ACTION_WATCH_REMINDER -> {
-                val reminderId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_ID).orEmpty()
-                val channelId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_CHANNEL_ID).orEmpty()
-                val gameId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_GAME_ID).orEmpty()
-                viewModel.handleReminderDeepLink(
-                    reminderId = reminderId,
-                    channelId = channelId,
-                    gameId = gameId,
-                )
-                return
-            }
-            MediaPlaybackService.ACTION_OPEN_PLAYER -> {
-                return
-            }
-        }
-        when (val target = TvHomeChannelPublisher.parseDeepLink(intent.data)) {
-            is TvHomeChannelPublisher.DeepLinkTarget.Channel -> {
-                viewModel.handleDeepLinkChannel(target.channelId)
-            }
-            is TvHomeChannelPublisher.DeepLinkTarget.Replay -> {
-                viewModel.handleDeepLinkReplay(target.replayId)
-            }
-            is TvHomeChannelPublisher.DeepLinkTarget.Recording -> {
-                if (isNewIntent) viewModel.closeSinglePlayer()
-                viewModel.handleDeepLinkRecording(target.recordingId)
-            }
-            TvHomeChannelPublisher.DeepLinkTarget.Home -> {
-                if (isNewIntent && !viewModel.uiState.value.singlePlayer.isSinglePlayerOpen) {
-                    viewModel.selectSection(NavSection.TV_GUIDE)
+        val shouldClear = intent.data != null || intent.action != Intent.ACTION_MAIN
+        try {
+            when (intent.action) {
+                RecordingService.OPEN_LIBRARY -> {
+                    val tok = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN)
+                    if (!ReminderAlarmReceiver.verifyInternalIntentToken(this, tok)) return
+                    if (isNewIntent) viewModel.closeSinglePlayer()
+                    viewModel.selectSection(NavSection.RECORDINGS)
+                    return
+                }
+                ReminderAlarmReceiver.ACTION_WATCH_REMINDER -> {
+                    val tok = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN)
+                    if (!ReminderAlarmReceiver.verifyInternalIntentToken(this, tok)) return
+                    val reminderId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_ID).orEmpty()
+                    val channelId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_CHANNEL_ID).orEmpty()
+                    val gameId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_GAME_ID).orEmpty()
+                    viewModel.handleReminderDeepLink(
+                        reminderId = reminderId,
+                        channelId = channelId,
+                        gameId = gameId,
+                    )
+                    return
+                }
+                MediaPlaybackService.ACTION_OPEN_PLAYER -> {
+                    return
                 }
             }
-            null -> Unit
+            if (isTvDevice) {
+                when (val target = TvHomeChannelPublisher.parseDeepLink(intent.data)) {
+                    is TvHomeChannelPublisher.DeepLinkTarget.Channel -> {
+                        viewModel.handleDeepLinkChannel(target.channelId)
+                    }
+                    is TvHomeChannelPublisher.DeepLinkTarget.Replay -> {
+                        viewModel.handleDeepLinkReplay(target.replayId)
+                    }
+                    is TvHomeChannelPublisher.DeepLinkTarget.Recording -> {
+                        viewModel.handleDeepLinkRecording(target.recordingId)
+                    }
+                    is TvHomeChannelPublisher.DeepLinkTarget.Catchup -> {
+                        viewModel.handleDeepLinkCatchup(target.channelId, target.startEpochSec)
+                    }
+                    TvHomeChannelPublisher.DeepLinkTarget.Home -> {
+                        if (isNewIntent && !viewModel.uiState.value.singlePlayer.isSinglePlayerOpen) {
+                            viewModel.selectSection(NavSection.TV_GUIDE)
+                        }
+                    }
+                    null -> Unit
+                }
+            } else if (
+                isNewIntent &&
+                intent.data == null &&
+                !intent.hasCategory(Intent.CATEGORY_LAUNCHER) &&
+                viewModel.uiState.value.cast.isConnected
+            ) {
+                viewModel.openCastRemotePlayer()
+            }
+        } finally {
+            // Clear consumed launch/new-intent data & action so recreation (e.g. locale switch) won't replay it (B-M3).
+            if (shouldClear) {
+                setIntent(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
+            }
         }
     }
 
     fun launchVoiceSearch(prompt: String? = null, onResult: (String) -> Unit) {
-        if (!isVoiceSearchAvailable) {
-            viewModel.showToast(getString(R.string.err_voice_search_unavailable))
-            return
-        }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             if (!prompt.isNullOrBlank()) {
@@ -531,7 +697,14 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         dismissedFromPip = false
+        motionEnabledState.value = readMotionEnabled()
+        isVoiceSearchAvailableState.value = queryVoiceSearchAvailable()
+        viewModel.setInPictureInPictureMode(isInPictureInPictureMode)
     }
+
+    private fun readMotionEnabled(): Boolean = runCatching {
+        Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+    }.getOrDefault(true)
 
     override fun onStop() {
         if (!isChangingConfigurations) {
@@ -559,12 +732,19 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!isTvDevice && viewModel.handleCastVolumeKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (viewModel.uiState.value.cast.isConnectingOrConnected) return
         val pipEnabled = isPipEnabledForCurrentDevice()
-        if (pipEnabled && viewModel.uiState.value.singlePlayer.isSinglePlayerOpen) {
-            viewModel.relockForPictureInPicture()
-        }
+        // P2-PAR-02: Do not relock parental controls on arbitrary in-app chooser/permission leaves;
+        // enterPip() and onPictureInPictureModeChanged(true) / onBackgroundStop handle relocking cleanly.
         if (!pipEnabled || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
         val sp = viewModel.uiState.value.singlePlayer
         if (sp.isSinglePlayerOpen && !sp.isPaused) {
@@ -593,14 +773,27 @@ class MainActivity : AppCompatActivity() {
     private fun buildPipParams(): PictureInPictureParams? {
         if (!isPipEnabledForCurrentDevice()) return null
         val sp = viewModel.uiState.value.singlePlayer
-        val ratio = when {
-            sp.displayAspectRatio in 0.45f..2.35f ->
-                Rational((sp.displayAspectRatio * 1000f).roundToInt().coerceAtLeast(1), 1000)
-            sp.decodedWidth > 0 && sp.decodedHeight > 0 -> {
-                val r = sp.decodedWidth.toFloat() / sp.decodedHeight.toFloat()
-                if (r in 0.45f..2.35f) Rational(sp.decodedWidth, sp.decodedHeight) else Rational(16, 9)
+        val ratio = when (sp.aspectMode) {
+            VideoAspectMode.RATIO_16_9 -> Rational(16, 9)
+            VideoAspectMode.RATIO_4_3 -> Rational(4, 3)
+            VideoAspectMode.FILL -> {
+                val b = videoBounds
+                val fillRatio = if (b != null && b.width() > 0 && b.height() > 0) {
+                    (b.width().toFloat() / b.height().toFloat()).coerceIn(0.45f, 2.35f)
+                } else {
+                    sp.displayAspectRatio.coerceIn(0.45f, 2.35f)
+                }
+                Rational((fillRatio * 1000f).roundToInt().coerceAtLeast(1), 1000)
             }
-            else -> Rational(16, 9)
+            VideoAspectMode.FIT -> when {
+                sp.displayAspectRatio in 0.45f..2.35f ->
+                    Rational((sp.displayAspectRatio * 1000f).roundToInt().coerceAtLeast(1), 1000)
+                sp.decodedWidth > 0 && sp.decodedHeight > 0 -> {
+                    val r = sp.decodedWidth.toFloat() / sp.decodedHeight.toFloat()
+                    if (r in 0.45f..2.35f) Rational(sp.decodedWidth, sp.decodedHeight) else Rational(16, 9)
+                }
+                else -> Rational(16, 9)
+            }
         }
         val toggleIntent = PendingIntent.getBroadcast(
             this,
@@ -647,8 +840,6 @@ class MainActivity : AppCompatActivity() {
         runCatching { buildPipParams()?.let { enterPictureInPictureMode(it) } }
     }
 
-    fun enterHandheldPip() = enterPip()
-
     private fun applyTrueAfrMode(
         afrMode: AfrMode,
         videoFpsFloat: Float,
@@ -656,8 +847,8 @@ class MainActivity : AppCompatActivity() {
         afrSwitchDelayMs: Int,
     ) {
         runCatching {
+            var activeModeId = -1
             val targetModeId = if (!videoActive || afrMode == AfrMode.OFF) {
-                baselineDisplayModeId = -1
                 0
             } else if (videoFpsFloat <= 1f) {
                 // Hold the current display refresh mode across initial channel-zap buffering
@@ -671,11 +862,14 @@ class MainActivity : AppCompatActivity() {
                     windowManager.defaultDisplay
                 }
                 val currentMode = activeDisplay?.mode
+                if (currentMode != null) activeModeId = currentMode.modeId
                 val modes = activeDisplay?.supportedModes
                 if (currentMode == null || modes.isNullOrEmpty()) {
                     0
                 } else {
-                    if (lastAppliedDisplayModeId <= 0 || baselineDisplayModeId <= 0) {
+                    val displayId = activeDisplay.displayId
+                    if (baselineDisplayId != displayId || (baselineDisplayModeId <= 0 && lastAppliedDisplayModeId <= 0)) {
+                        baselineDisplayId = displayId
                         baselineDisplayModeId = currentMode.modeId
                     }
                     val baselineMode = modes.firstOrNull { it.modeId == baselineDisplayModeId } ?: currentMode
@@ -717,10 +911,38 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (targetModeId != lastAppliedDisplayModeId) {
+                unregisterAfrDisplayListener()
                 lastAppliedDisplayModeId = targetModeId
                 window.attributes = window.attributes.apply { preferredDisplayModeId = targetModeId }
-                if (targetModeId != 0 && videoActive && afrSwitchDelayMs > 0) {
+                if (targetModeId != 0 && targetModeId != activeModeId && afrMode != AfrMode.SEAMLESS_ONLY && videoActive && afrSwitchDelayMs > 0) {
                     viewModel.applyAfrResyncPause(afrSwitchDelayMs)
+                    val dm = getSystemService(DisplayManager::class.java)
+                    if (dm != null) {
+                        pendingAfrTargetModeId = targetModeId
+                        val listener = object : DisplayManager.DisplayListener {
+                            override fun onDisplayAdded(displayId: Int) = Unit
+                            override fun onDisplayRemoved(displayId: Int) = Unit
+                            override fun onDisplayChanged(displayId: Int) {
+                                val targetId = pendingAfrTargetModeId
+                                if (targetId <= 0) {
+                                    unregisterAfrDisplayListener()
+                                    return
+                                }
+                                @Suppress("DEPRECATION")
+                                val curDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    display ?: windowManager.defaultDisplay
+                                } else {
+                                    windowManager.defaultDisplay
+                                }
+                                if (curDisplay != null && curDisplay.displayId == displayId && curDisplay.mode.modeId == targetId) {
+                                    unregisterAfrDisplayListener()
+                                    viewModel.completeAfrResyncPauseNow()
+                                }
+                            }
+                        }
+                        afrDisplayListener = listener
+                        dm.registerDisplayListener(listener, android.os.Handler(mainLooper))
+                    }
                 }
             }
         }

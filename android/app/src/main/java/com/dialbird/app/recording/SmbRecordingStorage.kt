@@ -17,6 +17,7 @@ import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
+import com.hierynomus.mssmb2.SMB2Dialect
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.smbj.SMBClient
@@ -27,8 +28,11 @@ import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.File as SmbFile
 import java.io.Closeable
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.ConnectException
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -36,6 +40,8 @@ import java.net.InetAddress
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.EnumSet
 import java.util.Locale
 import java.util.UUID
@@ -46,6 +52,29 @@ internal class StorageSinkException(
     message: String,
     cause: Throwable? = null,
 ) : IOException(message, cause)
+
+internal class SmbEncryptionRequiredException(
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
+sealed class SmbDeleteResult {
+    data object Deleted : SmbDeleteResult()
+    data object NotFound : SmbDeleteResult()
+    data class Failed(val reason: String) : SmbDeleteResult()
+}
+
+sealed class SmbSizeResult {
+    data class Found(val bytes: Long) : SmbSizeResult()
+    data object NotFound : SmbSizeResult()
+    data object Unreachable : SmbSizeResult()
+}
+
+sealed class SmbTextReadResult {
+    data class Found(val text: String) : SmbTextReadResult()
+    data object NotFound : SmbTextReadResult()
+    data object ReadError : SmbTextReadResult()
+}
 
 data class SmbTestResult(
     val ok: Boolean,
@@ -78,7 +107,7 @@ object SmbRecordingStorage {
     private const val SO_TIMEOUT_SEC = 15L
 
     private val HOSTNAME_RE = Regex("""^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$""")
-    private val FORBIDDEN_PATH_CHARS = Regex("""[:*?"<>|\u0000-\u001F]""")
+    private val FORBIDDEN_PATH_CHARS = Regex("""[*?"<>|:\u0000-\u001F]""")
     private val BLOCKED_HOSTNAMES = setOf(
         "localhost",
         "localhost.localdomain",
@@ -87,6 +116,39 @@ object SmbRecordingStorage {
         "169.254.169.254",
         "100.100.100.200",
     )
+    private val AWS_IPV6_METADATA_BYTES = byteArrayOf(
+        0xFD.toByte(), 0x00, 0x0E, 0xC2.toByte(),
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x02, 0x54,
+    )
+
+    /**
+     * Computes a deterministic identifier for an SMB server+share target regardless of whether
+     * [SmbDvrConfig.enabled] is currently true, so existing recording rows stay isolated to the
+     * NAS share they were written to.
+     */
+    fun computeTargetId(config: SmbDvrConfig): String? {
+        val parsed = parseHostAndPort(config.host) ?: return null
+        val cleanShare = sanitizeShareName(config.share) ?: return null
+        val canonicalHost = if (':' in parsed.host) {
+            runCatching { InetAddress.getByName(parsed.host).hostAddress?.lowercase(Locale.ROOT) }.getOrNull()
+                ?: parsed.host
+        } else {
+            parsed.host
+        }
+        val canonical = "$canonicalHost:${parsed.port}/${cleanShare.lowercase(Locale.ROOT)}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+        return buildString(32) {
+            for (i in 0 until 16) {
+                val v = digest[i].toInt() and 0xFF
+                append(HEX_CHARS[v ushr 4])
+                append(HEX_CHARS[v and 0x0F])
+            }
+        }
+    }
+
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
     internal data class ParsedHostPort(
         val host: String,
@@ -193,10 +255,8 @@ object SmbRecordingStorage {
             }
             val b0 = b[0].toInt() and 0xFF
             val b1 = b[1].toInt() and 0xFF
-            val b2 = b[2].toInt() and 0xFF
-            val b3 = b[3].toInt() and 0xFF
-            // Block AWS IPv6 metadata endpoint fd00:ec2::254
-            if (b0 == 0xFD && b1 == 0x00 && b2 == 0x0E && b3 == 0xC2) return false
+            // Block exact AWS IPv6 IMDS endpoint fd00:ec2::254 (/128) without blocking unrelated ULA subnets.
+            if (b.contentEquals(AWS_IPV6_METADATA_BYTES)) return false
             // fc00::/7 (Unique Local Address) or fe80::/10 (Link-Local)
             return (b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)
         }
@@ -311,25 +371,35 @@ object SmbRecordingStorage {
             return (addr.hostAddress ?: return null) to parsed.port
         }
         if (!HOSTNAME_RE.matches(normalized)) return null
-        val resolved = runCatching { InetAddress.getAllByName(normalized) }.getOrNull()
-            ?.takeIf { it.isNotEmpty() } ?: return null
+        val resolved = try {
+            InetAddress.getAllByName(normalized)
+        } catch (e: UnknownHostException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }?.takeIf { it.isNotEmpty() } ?: throw UnknownHostException(normalized)
         if (!resolved.all { isAllowedLanInetAddress(it) }) return null
         val chosen = resolved.firstOrNull { it is Inet4Address } ?: resolved.first()
         return (chosen.hostAddress ?: return null) to parsed.port
     }
 
-    private fun buildSmbClient(encryptData: Boolean): SMBClient {
-        val smbConfig = SmbConfig.builder()
+    internal fun buildSmbConfig(encryptData: Boolean): SmbConfig {
+        val builder = SmbConfig.builder()
             .withTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
             .withSoTimeout(SO_TIMEOUT_SEC, TimeUnit.SECONDS)
             .withEncryptData(encryptData)
             .withDfsEnabled(false)
-            .build()
-        return SMBClient(smbConfig)
+        if (encryptData) {
+            builder.withDialects(SMB2Dialect.SMB_3_1_1, SMB2Dialect.SMB_3_0_2, SMB2Dialect.SMB_3_0)
+        }
+        return builder.build()
     }
 
-    private fun isNonEncryptionFailure(error: Throwable): Boolean {
+    private fun buildSmbClient(encryptData: Boolean): SMBClient = SMBClient(buildSmbConfig(encryptData))
+
+    internal fun isNonEncryptionFailure(error: Throwable): Boolean {
         val chain = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
+        if (chain.any { it is SmbEncryptionRequiredException }) return false
         for (t in chain) {
             if (t is ConnectException || t is SocketTimeoutException ||
                 t is NoRouteToHostException || t is UnknownHostException
@@ -354,9 +424,9 @@ object SmbRecordingStorage {
     }
 
     /**
-     * Connects to the verified LAN SMB server preferring SMB3 transport encryption.
-     * If a LAN NAS rejects SMB3 encryption (e.g. SMB 2.0/2.1-only share), retries once
-     * without transport encryption strictly on the already-verified private LAN IP.
+     * Connects to the verified LAN SMB server requiring verified SMB3 transport encryption by default.
+     * When [SmbDvrConfig.allowUnencryptedSmb2Fallback] is explicitly enabled by the user for legacy
+     * SMB 2.x/guest LAN shares, retries once without encryption strictly on the verified private LAN IP.
      */
     private fun connectAndAuthenticate(config: SmbDvrConfig): SmbSessionHandle {
         val cleanShare = sanitizeShareName(config.share)
@@ -371,7 +441,21 @@ object SmbRecordingStorage {
             var session: Session? = null
             var share: DiskShare? = null
             try {
-                connection = client.connect(verifiedIp, port)
+                connection = try {
+                    client.connect(verifiedIp, port)
+                } catch (connErr: Exception) {
+                    if (encryptData && !isNonEncryptionFailure(connErr)) {
+                        throw SmbEncryptionRequiredException("SMB3 encrypted connect failed", connErr)
+                    }
+                    throw connErr
+                }
+                val dialect = connection.negotiatedProtocol.dialect
+                val connSupportsEnc = connection.connectionContext.supportsEncryption()
+                if (encryptData && (!dialect.isSmb3x || !connSupportsEnc)) {
+                    throw SmbEncryptionRequiredException(
+                        "SMB server negotiated $dialect without SMB3 encryption capability"
+                    )
+                }
                 val auth = if (config.username.isBlank()) {
                     AuthenticationContext.guest()
                 } else {
@@ -381,11 +465,24 @@ object SmbRecordingStorage {
                         config.domain.trim(),
                     )
                 }
-                session = connection.authenticate(auth)
+                session = try {
+                    connection.authenticate(auth)
+                } catch (authErr: Exception) {
+                    if (encryptData && !isNonEncryptionFailure(authErr)) {
+                        throw SmbEncryptionRequiredException("SMB3 session setup failed", authErr)
+                    }
+                    throw authErr
+                }
+                val actuallyEncrypted = dialect.isSmb3x && connSupportsEnc && session.shouldEncryptData()
+                if (encryptData && !actuallyEncrypted) {
+                    throw SmbEncryptionRequiredException(
+                        "SMB session did not negotiate transport encryption"
+                    )
+                }
                 val connected = session.connectShare(cleanShare)
                 share = connected as? DiskShare
                     ?: throw IOException("SMB target is not a disk share")
-                return SmbSessionHandle(client, connection, session, share, encryptData)
+                return SmbSessionHandle(client, connection, session, share, actuallyEncrypted)
             } catch (e: Exception) {
                 runCatching { share?.close() }
                 runCatching { session?.close() }
@@ -398,10 +495,10 @@ object SmbRecordingStorage {
         return try {
             openWithEncryption(encryptData = true)
         } catch (encryptedErr: Exception) {
-            if (isNonEncryptionFailure(encryptedErr)) {
+            if (isNonEncryptionFailure(encryptedErr) || !config.allowUnencryptedSmb2Fallback) {
                 throw encryptedErr
             }
-            // Fallback to unencrypted LAN SMB2 when NAS does not support SMB3 encryption.
+            // Opt-in fallback to unencrypted LAN SMB2 when user explicitly enabled legacy NAS compatibility.
             try {
                 openWithEncryption(encryptData = false)
             } catch (fallbackErr: Exception) {
@@ -425,14 +522,30 @@ object SmbRecordingStorage {
         }
     }
 
-    private fun sanitizeFileName(raw: String): String {
-        val safe = raw.trim()
-            .replace(Regex("""[\\/:*?"<>|\u0000-\u001F]+"""), "_")
+    private val NON_ASCII_COMBINING_RE = Regex("""\p{Mn}+""")
+    private val DISALLOWED_FILENAME_CHAR_RE = Regex("""[^A-Za-z0-9._\- ()]+""")
+    private val MULTI_UNDERSCORE_RE = Regex("""_+""")
+
+    internal fun sanitizeAsciiFileComponent(raw: String, maxLen: Int, fallback: String): String {
+        val decomposed = Normalizer.normalize(raw.trim(), Normalizer.Form.NFKD)
+            .replace(NON_ASCII_COMBINING_RE, "")
+        return decomposed
+            .replace(DISALLOWED_FILENAME_CHAR_RE, "_")
             .replace("..", "_")
+            .replace(MULTI_UNDERSCORE_RE, "_")
             .trim('_', ' ', '.')
-            .take(120)
-            .ifBlank { "recording_${System.currentTimeMillis()}" }
-        return if (safe.endsWith(".ts", ignoreCase = true)) safe else "$safe.ts"
+            .take(maxLen)
+            .ifBlank { fallback }
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val stripped = raw.trim().removeSuffix(".ts").removeSuffix(".TS")
+        val safe = sanitizeAsciiFileComponent(
+            raw = stripped,
+            maxLen = 120,
+            fallback = "recording_${System.currentTimeMillis()}",
+        )
+        return "$safe.ts"
     }
 
     fun testConnection(config: SmbDvrConfig): SmbTestResult {
@@ -487,7 +600,7 @@ object SmbRecordingStorage {
                 )
             }
         } catch (e: Exception) {
-            val code = classifyTestErrorCode(e)
+            val code = classifyTestErrorCode(e, allowFallback = config.allowUnencryptedSmb2Fallback)
             SmbTestResult(
                 ok = false,
                 detail = safeUserErrorMessage(code),
@@ -496,8 +609,9 @@ object SmbRecordingStorage {
         }
     }
 
-    private fun classifyTestErrorCode(error: Throwable): String {
+    internal fun classifyTestErrorCode(error: Throwable, allowFallback: Boolean = true): String {
         val chain = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
+        if (chain.any { it is SmbEncryptionRequiredException }) return "ENCRYPTION_REQUIRED"
         for (t in chain) {
             if (t is SMBApiException) {
                 return when {
@@ -521,8 +635,12 @@ object SmbRecordingStorage {
         "HOST_UNRESOLVED" -> "Could not resolve LAN host name."
         "TIMEOUT" -> "Connection to NAS timed out."
         "UNREACHABLE" -> "Could not reach NAS on the local network."
+        "ENCRYPTION_REQUIRED" -> "NAS rejected SMB3 encryption. Enable SMB3 encryption on your NAS or enable legacy SMB2 LAN compatibility."
         else -> "Could not connect to SMB/NAS share."
     }
+
+    private const val MAX_WRITE_RECONNECTS = 3
+    private const val SMB_STAGE_BUFFER_BYTES = 64 * 1024
 
     fun openRecordingOutputStream(config: SmbDvrConfig, fileName: String): SmbWriteHandle? {
         if (!config.isConfigured || !isAllowedLanSmbHost(config.host)) return null
@@ -530,141 +648,375 @@ object SmbRecordingStorage {
         val cleanSubdir = sanitizeSubdir(config.subdir) ?: return null
         val safeName = sanitizeFileName(fileName)
         val relativePath = if (cleanSubdir.isEmpty()) safeName else "$cleanSubdir\\$safeName"
+        val normalizedCfg = config.copy(share = cleanShare, subdir = cleanSubdir)
 
-        var sessionHandle: SmbSessionHandle? = null
-        var smbFile: SmbFile? = null
+        data class ActiveSmbSink(
+            val session: SmbSessionHandle,
+            val file: SmbFile,
+        ) {
+            fun closeQuietly() {
+                runCatching { file.close() }
+                runCatching { session.close() }
+            }
+        }
+
+        var committedOffset = 0L
+
+        fun openSink(reopen: Boolean): ActiveSmbSink {
+            var sessionHandle: SmbSessionHandle? = null
+            var smbFile: SmbFile? = null
+            try {
+                sessionHandle = connectAndAuthenticate(normalizedCfg)
+                ensureDirectoryPath(sessionHandle.share, cleanSubdir)
+                // Write strictly via positional offsets (no FILE_APPEND_DATA) so reconnect replay is idempotent.
+                val access = EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ, AccessMask.DELETE)
+                val disposition = if (reopen) {
+                    SMB2CreateDisposition.FILE_OPEN
+                } else {
+                    SMB2CreateDisposition.FILE_OVERWRITE_IF
+                }
+                smbFile = sessionHandle.share.openFile(
+                    relativePath,
+                    access,
+                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
+                    disposition,
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
+                )
+                if (reopen) {
+                    val existingExtent = smbFile.fileInformation.standardInformation.endOfFile
+                    if (existingExtent < committedOffset) {
+                        throw StorageSinkException(
+                            "SMB recording file truncated during reconnect (expected >= $committedOffset, got $existingExtent)",
+                        )
+                    }
+                }
+                return ActiveSmbSink(sessionHandle, smbFile)
+            } catch (e: Exception) {
+                runCatching { smbFile?.close() }
+                runCatching { sessionHandle?.close() }
+                throw e
+            }
+        }
+
+        val initialSink = runCatching { openSink(reopen = false) }.getOrNull() ?: return null
+        val ioLock = Any()
+        var currentSink: ActiveSmbSink? = initialSink
+        val stageBuf = ByteArray(SMB_STAGE_BUFFER_BYTES)
+        var stageLen = 0
+        var reconnectCount = 0
+        val closedFlag = AtomicBoolean(false)
+
+        val releaseAll = {
+            if (closedFlag.compareAndSet(false, true)) {
+                synchronized(ioLock) {
+                    currentSink?.closeQuietly()
+                    currentSink = null
+                }
+            }
+        }
+
+        fun writePositionalWithReconnectLocked(src: ByteArray, srcOffset: Int, length: Int) {
+            var curOff = srcOffset
+            var remaining = length
+            while (remaining > 0) {
+                if (closedFlag.get()) throw StorageSinkException("SMB recording handle is closed")
+                val sink = currentSink ?: throw StorageSinkException("SMB recording handle unavailable")
+                val chunkLen = minOf(remaining, SMB_STAGE_BUFFER_BYTES)
+                try {
+                    val nLong = sink.file.write(src, committedOffset, curOff, chunkLen)
+                    if (nLong <= 0L) throw IOException("SMB positional write returned $nLong bytes")
+                    val n = nLong.toInt()
+                    committedOffset += nLong
+                    curOff += n
+                    remaining -= n
+                } catch (firstErr: Exception) {
+                    if (closedFlag.get() || reconnectCount >= MAX_WRITE_RECONNECTS) {
+                        throw StorageSinkException("SMB recording write failed", firstErr)
+                    }
+                    // Bounded reconnect and idempotent positional replay at the exact uncommitted offset.
+                    sink.closeQuietly()
+                    currentSink = null
+                    reconnectCount++
+                    runCatching { Thread.sleep(400L * reconnectCount) }
+                    val reconnected = try {
+                        openSink(reopen = true).also { currentSink = it }
+                    } catch (reErr: Exception) {
+                        reErr.addSuppressed(firstErr)
+                        throw StorageSinkException("SMB reconnect failed", reErr)
+                    }
+                    try {
+                        val nLong = reconnected.file.write(src, committedOffset, curOff, chunkLen)
+                        if (nLong <= 0L) throw IOException("SMB positional write after reconnect returned $nLong bytes")
+                        val n = nLong.toInt()
+                        committedOffset += nLong
+                        curOff += n
+                        remaining -= n
+                    } catch (retryErr: Exception) {
+                        retryErr.addSuppressed(firstErr)
+                        throw StorageSinkException("SMB write failed after reconnect", retryErr)
+                    }
+                }
+            }
+        }
+
+        fun flushStageLocked() {
+            if (stageLen <= 0) return
+            val count = stageLen
+            writePositionalWithReconnectLocked(stageBuf, 0, count)
+            stageLen = 0
+        }
+
+        val guardedOut = object : OutputStream() {
+            override fun write(b: Int) {
+                synchronized(ioLock) {
+                    if (closedFlag.get()) throw StorageSinkException("SMB recording handle is closed")
+                    if (stageLen >= stageBuf.size) flushStageLocked()
+                    stageBuf[stageLen++] = b.toByte()
+                }
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (off < 0 || len < 0 || off + len > b.size) throw IndexOutOfBoundsException()
+                if (len == 0) return
+                synchronized(ioLock) {
+                    if (closedFlag.get()) throw StorageSinkException("SMB recording handle is closed")
+                    var curOff = off
+                    var remaining = len
+                    if (stageLen > 0) {
+                        val space = stageBuf.size - stageLen
+                        val take = minOf(remaining, space)
+                        System.arraycopy(b, curOff, stageBuf, stageLen, take)
+                        stageLen += take
+                        curOff += take
+                        remaining -= take
+                        if (stageLen >= stageBuf.size) {
+                            flushStageLocked()
+                        }
+                    }
+                    if (remaining >= stageBuf.size) {
+                        val directLen = remaining - (remaining % stageBuf.size)
+                        writePositionalWithReconnectLocked(b, curOff, directLen)
+                        curOff += directLen
+                        remaining -= directLen
+                    }
+                    if (remaining > 0) {
+                        System.arraycopy(b, curOff, stageBuf, stageLen, remaining)
+                        stageLen += remaining
+                    }
+                }
+            }
+
+            override fun flush() {
+                synchronized(ioLock) {
+                    if (closedFlag.get()) throw StorageSinkException("SMB recording handle is closed")
+                    flushStageLocked()
+                }
+            }
+
+            override fun close() {
+                if (!closedFlag.get()) {
+                    runCatching {
+                        synchronized(ioLock) {
+                            if (!closedFlag.get()) flushStageLocked()
+                        }
+                    }
+                }
+                releaseAll()
+            }
+        }
+        return SmbWriteHandle(
+            outputStream = guardedOut,
+            relativePath = relativePath,
+            closeAction = releaseAll,
+        )
+    }
+
+    fun deleteRecordingResult(config: SmbDvrConfig, relativePath: String): SmbDeleteResult {
+        if (config.host.isBlank() || config.share.isBlank() || !isAllowedLanSmbHost(config.host)) {
+            return SmbDeleteResult.Failed("INVALID_CONFIG")
+        }
+        val cleanPath = sanitizeRelativeFilePath(relativePath)
+            ?: return SmbDeleteResult.Failed("INVALID_PATH")
         return try {
-            sessionHandle = connectAndAuthenticate(config.copy(share = cleanShare, subdir = cleanSubdir))
-            ensureDirectoryPath(sessionHandle.share, cleanSubdir)
-            smbFile = sessionHandle.share.openFile(
-                relativePath,
-                EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.GENERIC_READ, AccessMask.DELETE),
-                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
-                SMB2CreateDisposition.FILE_OVERWRITE_IF,
+            connectAndAuthenticate(config).use { handle ->
+                if (!handle.share.fileExists(cleanPath)) {
+                    return@use SmbDeleteResult.NotFound
+                }
+                handle.share.rm(cleanPath)
+                SmbDeleteResult.Deleted
+            }
+        } catch (e: Exception) {
+            val notFound = generateSequence<Throwable>(e) { it.cause }.take(6).any {
+                it is SMBApiException &&
+                    (it.status == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND || it.status == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND)
+            }
+            if (notFound) SmbDeleteResult.NotFound
+            else SmbDeleteResult.Failed(classifyTestErrorCode(e, allowFallback = config.allowUnencryptedSmb2Fallback))
+        }
+    }
+
+    fun deleteRecording(config: SmbDvrConfig, relativePath: String): Boolean =
+        deleteRecordingResult(config, relativePath) is SmbDeleteResult.Deleted
+
+    fun recordingSizeResult(config: SmbDvrConfig, relativePath: String): SmbSizeResult {
+        if (config.host.isBlank() || config.share.isBlank() || !isAllowedLanSmbHost(config.host)) {
+            return SmbSizeResult.Unreachable
+        }
+        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return SmbSizeResult.NotFound
+        return try {
+            connectAndAuthenticate(config).use { handle ->
+                if (!handle.share.fileExists(cleanPath)) return@use SmbSizeResult.NotFound
+                val bytes = handle.share.getFileInformation(cleanPath).standardInformation.endOfFile
+                SmbSizeResult.Found(bytes)
+            }
+        } catch (e: Exception) {
+            val notFound = generateSequence<Throwable>(e) { it.cause }.take(6).any {
+                it is SMBApiException &&
+                    (it.status == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND || it.status == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND)
+            }
+            if (notFound) SmbSizeResult.NotFound else SmbSizeResult.Unreachable
+        }
+    }
+
+    fun recordingByteSize(config: SmbDvrConfig, relativePath: String): Long? =
+        (recordingSizeResult(config, relativePath) as? SmbSizeResult.Found)?.bytes
+
+    internal fun readTextFileResult(
+        share: DiskShare,
+        cleanPath: String,
+        maxBytes: Int = 2 * 1024 * 1024,
+    ): SmbTextReadResult {
+        return try {
+            if (!share.fileExists(cleanPath)) return SmbTextReadResult.NotFound
+            share.openFile(
+                cleanPath,
+                EnumSet.of(AccessMask.GENERIC_READ),
+                null,
+                SMB2ShareAccess.ALL,
+                SMB2CreateDisposition.FILE_OPEN,
                 EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
-            )
-            val rawOut = smbFile.outputStream
-            val capturedFile = smbFile
-            val capturedSession = sessionHandle
-            val closedFlag = AtomicBoolean(false)
-            val releaseAll = {
-                if (closedFlag.compareAndSet(false, true)) {
-                    runCatching { rawOut.close() }
-                    runCatching { capturedFile.close() }
-                    runCatching { capturedSession.close() }
+            ).use { file ->
+                val len = file.fileInformation.standardInformation.endOfFile
+                if (len <= 0L) return SmbTextReadResult.Found("")
+                if (len > maxBytes.toLong()) return SmbTextReadResult.ReadError
+                val out = java.io.ByteArrayOutputStream(len.toInt())
+                val buf = ByteArray(16 * 1024)
+                var offset = 0L
+                while (offset < len) {
+                    val toRead = minOf(buf.size.toLong(), len - offset).toInt()
+                    val n = file.read(buf, offset, 0, toRead)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    offset += n.toLong()
+                }
+                SmbTextReadResult.Found(String(out.toByteArray(), Charsets.UTF_8))
+            }
+        } catch (e: Exception) {
+            val notFound = generateSequence<Throwable>(e) { it.cause }.take(6).any {
+                it is SMBApiException &&
+                    (it.status == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND || it.status == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND)
+            }
+            if (notFound) SmbTextReadResult.NotFound else SmbTextReadResult.ReadError
+        }
+    }
+
+    fun readTextFileResult(
+        config: SmbDvrConfig,
+        relativePath: String,
+        maxBytes: Int = 2 * 1024 * 1024,
+    ): SmbTextReadResult {
+        if (config.host.isBlank() || config.share.isBlank() || !isAllowedLanSmbHost(config.host)) {
+            return SmbTextReadResult.ReadError
+        }
+        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return SmbTextReadResult.NotFound
+        return try {
+            connectAndAuthenticate(config).use { handle ->
+                readTextFileResult(handle.share, cleanPath, maxBytes)
+            }
+        } catch (e: Exception) {
+            val notFound = generateSequence<Throwable>(e) { it.cause }.take(6).any {
+                it is SMBApiException &&
+                    (it.status == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND || it.status == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND)
+            }
+            if (notFound) SmbTextReadResult.NotFound else SmbTextReadResult.ReadError
+        }
+    }
+
+    fun readTextFile(config: SmbDvrConfig, relativePath: String, maxBytes: Int = 2 * 1024 * 1024): String? =
+        (readTextFileResult(config, relativePath, maxBytes) as? SmbTextReadResult.Found)?.text?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Acquires a server-enforced exclusive SMB lock by holding an open handle on [lockRelativePath]
+     * with empty [SMB2ShareAccess] (`FILE_OPEN_IF`, never deleted) across the entire [block] on a
+     * single [DiskShare] session. If a peer crashes or drops TCP, the SMB server releases the lock
+     * handle immediately without relying on wall-clock timestamps.
+     */
+    internal fun <T> withExclusiveIndexLock(
+        config: SmbDvrConfig,
+        lockRelativePath: String,
+        maxAttempts: Int = 8,
+        block: (DiskShare) -> T,
+    ): T? {
+        if (!config.isConfigured || !isAllowedLanSmbHost(config.host)) return null
+        val cleanLock = sanitizeRelativeFilePath(lockRelativePath) ?: return null
+        val parentDir = cleanLock.substringBeforeLast('\\', "")
+        return try {
+            connectAndAuthenticate(config).use { handle ->
+                ensureDirectoryPath(handle.share, parentDir)
+                var lockFile: SmbFile? = null
+                try {
+                    for (attempt in 0 until maxAttempts) {
+                        try {
+                            lockFile = handle.share.openFile(
+                                cleanLock,
+                                EnumSet.of(AccessMask.GENERIC_READ, AccessMask.GENERIC_WRITE),
+                                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                                EnumSet.noneOf(SMB2ShareAccess::class.java),
+                                SMB2CreateDisposition.FILE_OPEN_IF,
+                                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
+                            )
+                            break
+                        } catch (e: SMBApiException) {
+                            if (e.status != NtStatus.STATUS_SHARING_VIOLATION &&
+                                e.status != NtStatus.STATUS_LOCK_NOT_GRANTED &&
+                                e.status != NtStatus.STATUS_DELETE_PENDING
+                            ) {
+                                throw e
+                            }
+                            if (attempt + 1 >= maxAttempts) return@use null
+                            runCatching { Thread.sleep(100L + (attempt * 120L)) }
+                        }
+                    }
+                    if (lockFile == null) return@use null
+                    block(handle.share)
+                } finally {
+                    runCatching { lockFile?.close() }
                 }
             }
-            val guardedOut = object : OutputStream() {
-                override fun write(b: Int) {
-                    try {
-                        rawOut.write(b)
-                    } catch (e: Exception) {
-                        throw StorageSinkException("SMB recording write failed", e)
-                    }
-                }
-
-                override fun write(b: ByteArray, off: Int, len: Int) {
-                    try {
-                        rawOut.write(b, off, len)
-                    } catch (e: Exception) {
-                        throw StorageSinkException("SMB recording write failed", e)
-                    }
-                }
-
-                override fun flush() {
-                    try {
-                        rawOut.flush()
-                    } catch (e: Exception) {
-                        throw StorageSinkException("SMB recording flush failed", e)
-                    }
-                }
-
-                override fun close() {
-                    releaseAll()
-                }
-            }
-            SmbWriteHandle(
-                outputStream = guardedOut,
-                relativePath = relativePath,
-                closeAction = releaseAll,
-            )
         } catch (_: Exception) {
-            runCatching { smbFile?.close() }
-            runCatching { sessionHandle?.close() }
             null
         }
     }
 
-    fun deleteRecording(config: SmbDvrConfig, relativePath: String): Boolean {
-        if (config.host.isBlank() || config.share.isBlank() || !isAllowedLanSmbHost(config.host)) return false
-        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return false
-        return runCatching {
-            connectAndAuthenticate(config).use { handle ->
-                if (handle.share.fileExists(cleanPath)) {
-                    handle.share.rm(cleanPath)
-                    true
-                } else {
-                    false
-                }
-            }
-        }.getOrDefault(false)
-    }
+    fun <T> withAdvisoryLock(
+        config: SmbDvrConfig,
+        lockRelativePath: String,
+        @Suppress("UNUSED_PARAMETER") staleMs: Long = 30_000L,
+        maxAttempts: Int = 8,
+        block: () -> T,
+    ): T? = withExclusiveIndexLock(config, lockRelativePath, maxAttempts = maxAttempts) { block() }
 
-    fun recordingByteSize(config: SmbDvrConfig, relativePath: String): Long? {
-        if (config.host.isBlank() || config.share.isBlank() || !isAllowedLanSmbHost(config.host)) return null
-        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return null
-        return runCatching {
-            connectAndAuthenticate(config).use { handle ->
-                if (!handle.share.fileExists(cleanPath)) return@use null
-                handle.share.getFileInformation(cleanPath).standardInformation.endOfFile
-            }
-        }.getOrNull()
-    }
-
-    fun readTextFile(config: SmbDvrConfig, relativePath: String, maxBytes: Int = 2 * 1024 * 1024): String? {
-        if (config.host.isBlank() || config.share.isBlank() || !isAllowedLanSmbHost(config.host)) return null
-        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return null
-        return runCatching {
-            connectAndAuthenticate(config).use { handle ->
-                if (!handle.share.fileExists(cleanPath)) return@use null
-                handle.share.openFile(
-                    cleanPath,
-                    EnumSet.of(AccessMask.GENERIC_READ),
-                    null,
-                    SMB2ShareAccess.ALL,
-                    SMB2CreateDisposition.FILE_OPEN,
-                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
-                ).use { file ->
-                    val len = file.fileInformation.standardInformation.endOfFile
-                    if (len <= 0L || len > maxBytes.toLong()) return@use null
-                    val out = java.io.ByteArrayOutputStream(len.toInt())
-                    val buf = ByteArray(16 * 1024)
-                    var offset = 0L
-                    while (offset < len) {
-                        val toRead = minOf(buf.size.toLong(), len - offset).toInt()
-                        val n = file.read(buf, offset, 0, toRead)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        offset += n.toLong()
-                    }
-                    String(out.toByteArray(), Charsets.UTF_8)
-                }
-            }
-        }.getOrNull()
-    }
-
-    fun writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String): Boolean {
-        if (!config.isConfigured || !isAllowedLanSmbHost(config.host)) return false
-        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return false
+    internal fun writeTextFileAtomic(share: DiskShare, cleanPath: String, content: String): Boolean {
         val parentDir = cleanPath.substringBeforeLast('\\', "")
-        val tmpPath = "$cleanPath.tmp"
+        val tmpPath = "$cleanPath.${UUID.randomUUID().toString().take(8)}.tmp"
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > 2 * 1024 * 1024) return false
-        return runCatching {
-            connectAndAuthenticate(config).use { handle ->
-                ensureDirectoryPath(handle.share, parentDir)
-                handle.share.openFile(
+        return try {
+            ensureDirectoryPath(share, parentDir)
+            var renamed = false
+            try {
+                share.openFile(
                     tmpPath,
                     EnumSet.of(AccessMask.GENERIC_WRITE, AccessMask.DELETE),
                     EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
@@ -672,13 +1024,33 @@ object SmbRecordingStorage {
                     SMB2CreateDisposition.FILE_OVERWRITE_IF,
                     EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE),
                 ).use { tmpFile ->
-                    tmpFile.outputStream.use { os ->
-                        os.write(bytes)
-                        os.flush()
+                    var off = 0
+                    while (off < bytes.size) {
+                        val chunk = minOf(SMB_STAGE_BUFFER_BYTES, bytes.size - off)
+                        val writtenLong = tmpFile.write(bytes, off.toLong(), off, chunk)
+                        if (writtenLong <= 0L) throw IOException("Short SMB write to temp file")
+                        off += writtenLong.toInt()
                     }
                     tmpFile.rename(cleanPath, true)
+                    renamed = true
                 }
                 true
+            } finally {
+                if (!renamed) {
+                    runCatching { if (share.fileExists(tmpPath)) share.rm(tmpPath) }
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String): Boolean {
+        if (!config.isConfigured || !isAllowedLanSmbHost(config.host)) return false
+        val cleanPath = sanitizeRelativeFilePath(relativePath) ?: return false
+        return runCatching {
+            connectAndAuthenticate(config).use { handle ->
+                writeTextFileAtomic(handle.share, cleanPath, content)
             }
         }.getOrDefault(false)
     }
@@ -768,6 +1140,8 @@ object SmbRecordingStorage {
 class SmbMedia3DataSource(
     private val configProvider: () -> SmbDvrConfig,
     private val relativePath: String? = null,
+    private val expectedTargetId: String? = null,
+    private val isGrowingProvider: () -> Boolean = { false },
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     constructor(config: SmbDvrConfig, relativePath: String) : this({ config }, relativePath)
@@ -777,14 +1151,25 @@ class SmbMedia3DataSource(
     private var currentOffset: Long = 0L
     private var bytesRemaining: Long = 0L
     private var opened: Boolean = false
+    private var openedGrowing: Boolean = false
+    private val waitLock = Object()
+    @Volatile private var closedFlag: Boolean = false
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
+        closedFlag = false
         currentUri = dataSpec.uri
         val targetPath = relativePath?.takeIf { it.isNotBlank() }
             ?: SmbRecordingStorage.parseSmbRelativePath(dataSpec.uri)
             ?: throw IOException("Missing SMB recording path")
-        val handle = SmbRecordingStorage.openReadSession(configProvider(), targetPath)
+        val cfg = configProvider()
+        if (!expectedTargetId.isNullOrBlank()) {
+            val actualTarget = SmbRecordingStorage.computeTargetId(cfg)
+            if (actualTarget != expectedTargetId) {
+                throw IOException("SMB target changed since recording was created")
+            }
+        }
+        val handle = SmbRecordingStorage.openReadSession(cfg, targetPath)
         val fileLen = handle.fileLength
         if (dataSpec.position < 0L || (fileLen >= 0L && dataSpec.position > fileLen)) {
             handle.close()
@@ -792,7 +1177,9 @@ class SmbMedia3DataSource(
         }
         readHandle = handle
         currentOffset = dataSpec.position
+        openedGrowing = isGrowingProvider() && dataSpec.length == C.LENGTH_UNSET.toLong()
         bytesRemaining = when {
+            openedGrowing -> C.LENGTH_UNSET.toLong()
             dataSpec.length != C.LENGTH_UNSET.toLong() && fileLen >= 0L ->
                 minOf(dataSpec.length, (fileLen - currentOffset).coerceAtLeast(0L))
             dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
@@ -806,38 +1193,61 @@ class SmbMedia3DataSource(
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        if (bytesRemaining == 0L || closedFlag) return C.RESULT_END_OF_INPUT
         val handle = readHandle ?: throw IOException("SMB data source is not open")
-        val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
-            length
-        } else {
-            minOf(length.toLong(), bytesRemaining).toInt()
-        }
-        val bytesRead = try {
-            handle.file.read(buffer, currentOffset, offset, toRead)
-        } catch (e: SMBApiException) {
-            if (e.status == NtStatus.STATUS_END_OF_FILE) {
+        var stallWaitedMs = 0L
+        while (!closedFlag) {
+            val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
+                length
+            } else {
+                minOf(length.toLong(), bytesRemaining).toInt()
+            }
+            val bytesRead = try {
+                handle.file.read(buffer, currentOffset, offset, toRead)
+            } catch (e: SMBApiException) {
+                if (e.status == NtStatus.STATUS_END_OF_FILE) {
+                    0
+                } else {
+                    throw IOException("SMB read error", e)
+                }
+            } catch (e: Exception) {
+                if (closedFlag) return C.RESULT_END_OF_INPUT
+                if (e is IOException) throw e
+                throw IOException("SMB read error", e)
+            }
+            if (bytesRead > 0) {
+                currentOffset += bytesRead.toLong()
+                if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                    bytesRemaining = (bytesRemaining - bytesRead.toLong()).coerceAtLeast(0L)
+                }
+                bytesTransferred(bytesRead)
+                return bytesRead
+            }
+            if (!openedGrowing || !isGrowingProvider() || closedFlag || stallWaitedMs >= MAX_GROWING_STALL_MS) {
                 return C.RESULT_END_OF_INPUT
             }
-            throw IOException("SMB read error", e)
-        } catch (e: Exception) {
-            if (e is IOException) throw e
-            throw IOException("SMB read error", e)
+            val stepStart = System.nanoTime()
+            synchronized(waitLock) {
+                if (!closedFlag && isGrowingProvider()) {
+                    try {
+                        waitLock.wait(GROWING_POLL_INTERVAL_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return C.RESULT_END_OF_INPUT
+                    }
+                }
+            }
+            val elapsedMs = ((System.nanoTime() - stepStart) / 1_000_000L).coerceAtLeast(GROWING_POLL_INTERVAL_MS)
+            stallWaitedMs += elapsedMs
         }
-        if (bytesRead <= 0) {
-            return C.RESULT_END_OF_INPUT
-        }
-        currentOffset += bytesRead.toLong()
-        if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-            bytesRemaining = (bytesRemaining - bytesRead.toLong()).coerceAtLeast(0L)
-        }
-        bytesTransferred(bytesRead)
-        return bytesRead
+        return C.RESULT_END_OF_INPUT
     }
 
     override fun getUri(): Uri? = currentUri
 
     override fun close() {
+        closedFlag = true
+        synchronized(waitLock) { waitLock.notifyAll() }
         currentUri = null
         val handle = readHandle
         readHandle = null
@@ -847,55 +1257,306 @@ class SmbMedia3DataSource(
             transferEnded()
         }
     }
+
+    companion object {
+        private const val GROWING_POLL_INTERVAL_MS = 250L
+        // Tolerate long upstream provider stalls while capture remains ACTIVE; close() cancels immediately.
+        private const val MAX_GROWING_STALL_MS = 10L * 60_000L
+    }
 }
 
 @UnstableApi
 class SmbDataSourceFactory(
     private val configProvider: () -> SmbDvrConfig,
     private val relativePath: String? = null,
+    private val expectedTargetId: String? = null,
+    private val isGrowingProvider: () -> Boolean = { false },
 ) : DataSource.Factory {
     constructor(config: SmbDvrConfig, relativePath: String? = null) : this({ config }, relativePath)
 
-    override fun createDataSource(): DataSource = SmbMedia3DataSource(configProvider, relativePath)
+    override fun createDataSource(): DataSource = SmbMedia3DataSource(
+        configProvider = configProvider,
+        relativePath = relativePath,
+        expectedTargetId = expectedTargetId,
+        isGrowingProvider = isGrowingProvider,
+    )
+}
+
+@UnstableApi
+internal class GrowingFileDataSource(
+    private val isGrowingProvider: () -> Boolean,
+) : BaseDataSource(/* isNetwork = */ false) {
+    private var currentUri: Uri? = null
+    private var raf: RandomAccessFile? = null
+    private var bytesRemaining: Long = 0L
+    private var opened: Boolean = false
+    private var openedGrowing: Boolean = false
+    private val waitLock = Object()
+    @Volatile private var closedFlag: Boolean = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        transferInitializing(dataSpec)
+        closedFlag = false
+        currentUri = dataSpec.uri
+        val path = dataSpec.uri.path ?: throw IOException("Missing local recording path")
+        val file = File(path)
+        val handle = RandomAccessFile(file, "r")
+        val len = handle.length()
+        if (dataSpec.position < 0L || dataSpec.position > len) {
+            handle.close()
+            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        }
+        handle.seek(dataSpec.position)
+        raf = handle
+        openedGrowing = isGrowingProvider() && dataSpec.length == C.LENGTH_UNSET.toLong()
+        bytesRemaining = when {
+            openedGrowing -> C.LENGTH_UNSET.toLong()
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> minOf(dataSpec.length, (len - dataSpec.position).coerceAtLeast(0L))
+            else -> (len - dataSpec.position).coerceAtLeast(0L)
+        }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L || closedFlag) return C.RESULT_END_OF_INPUT
+        val handle = raf ?: throw IOException("Growing file data source is not open")
+        var stallWaitedMs = 0L
+        while (!closedFlag) {
+            val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length
+            else minOf(length.toLong(), bytesRemaining).toInt()
+            val n = handle.read(buffer, offset, toRead)
+            if (n > 0) {
+                if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                    bytesRemaining = (bytesRemaining - n.toLong()).coerceAtLeast(0L)
+                }
+                bytesTransferred(n)
+                return n
+            }
+            if (!openedGrowing || !isGrowingProvider() || closedFlag || stallWaitedMs >= MAX_GROWING_STALL_MS) {
+                return C.RESULT_END_OF_INPUT
+            }
+            if (!SavedRecordingDataSourceFactory.isAppendableProgressiveTsFile(currentUri?.path)) {
+                // Capture rotated to a newer part (e.g. stream-1.ts); drain any final flushed bytes and return EOF immediately.
+                val finalRead = handle.read(buffer, offset, toRead)
+                if (finalRead > 0) {
+                    if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                        bytesRemaining = (bytesRemaining - finalRead.toLong()).coerceAtLeast(0L)
+                    }
+                    bytesTransferred(finalRead)
+                    return finalRead
+                }
+                return C.RESULT_END_OF_INPUT
+            }
+            val stepStart = System.nanoTime()
+            synchronized(waitLock) {
+                if (!closedFlag && isGrowingProvider()) {
+                    try {
+                        waitLock.wait(GROWING_POLL_INTERVAL_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return C.RESULT_END_OF_INPUT
+                    }
+                }
+            }
+            val elapsedMs = ((System.nanoTime() - stepStart) / 1_000_000L).coerceAtLeast(GROWING_POLL_INTERVAL_MS)
+            stallWaitedMs += elapsedMs
+        }
+        return C.RESULT_END_OF_INPUT
+    }
+
+    override fun getUri(): Uri? = currentUri
+
+    override fun close() {
+        closedFlag = true
+        synchronized(waitLock) { waitLock.notifyAll() }
+        currentUri = null
+        val handle = raf
+        raf = null
+        runCatching { handle?.close() }
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
+    }
+
+    companion object {
+        private const val GROWING_POLL_INTERVAL_MS = 250L
+        // Tolerate long upstream provider stalls while capture remains ACTIVE; close() cancels immediately.
+        private const val MAX_GROWING_STALL_MS = 10L * 60_000L
+    }
+}
+
+@UnstableApi
+internal class GrowingSafDataSource(
+    private val context: Context,
+    private val isGrowingProvider: () -> Boolean,
+) : BaseDataSource(/* isNetwork = */ false) {
+    private var currentUri: Uri? = null
+    private var pfd: android.os.ParcelFileDescriptor? = null
+    private var input: FileInputStream? = null
+    private var bytesRemaining: Long = 0L
+    private var opened: Boolean = false
+    private var openedGrowing: Boolean = false
+    private val waitLock = Object()
+    @Volatile private var closedFlag: Boolean = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        transferInitializing(dataSpec)
+        closedFlag = false
+        currentUri = dataSpec.uri
+        val descriptor = context.contentResolver.openFileDescriptor(dataSpec.uri, "r")
+            ?: throw IOException("Unable to open SAF recording descriptor")
+        val fis = FileInputStream(descriptor.fileDescriptor)
+        if (dataSpec.position > 0L) {
+            try {
+                fis.channel.position(dataSpec.position)
+            } catch (e: Exception) {
+                runCatching { fis.close() }
+                runCatching { descriptor.close() }
+                throw IOException("Unable to seek SAF recording descriptor", e)
+            }
+        }
+        pfd = descriptor
+        input = fis
+        openedGrowing = isGrowingProvider() && dataSpec.length == C.LENGTH_UNSET.toLong()
+        bytesRemaining = when {
+            openedGrowing -> C.LENGTH_UNSET.toLong()
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+            descriptor.statSize >= 0L -> (descriptor.statSize - dataSpec.position).coerceAtLeast(0L)
+            else -> C.LENGTH_UNSET.toLong()
+        }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (bytesRemaining == 0L || closedFlag) return C.RESULT_END_OF_INPUT
+        val stream = input ?: throw IOException("SAF data source is not open")
+        var stallWaitedMs = 0L
+        while (!closedFlag) {
+            val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length
+            else minOf(length.toLong(), bytesRemaining).toInt()
+            val n = stream.read(buffer, offset, toRead)
+            if (n > 0) {
+                if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                    bytesRemaining = (bytesRemaining - n.toLong()).coerceAtLeast(0L)
+                }
+                bytesTransferred(n)
+                return n
+            }
+            if (!openedGrowing || !isGrowingProvider() || closedFlag || stallWaitedMs >= MAX_GROWING_STALL_MS) {
+                return C.RESULT_END_OF_INPUT
+            }
+            val stepStart = System.nanoTime()
+            synchronized(waitLock) {
+                if (!closedFlag && isGrowingProvider()) {
+                    try {
+                        waitLock.wait(GROWING_POLL_INTERVAL_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return C.RESULT_END_OF_INPUT
+                    }
+                }
+            }
+            val elapsedMs = ((System.nanoTime() - stepStart) / 1_000_000L).coerceAtLeast(GROWING_POLL_INTERVAL_MS)
+            stallWaitedMs += elapsedMs
+        }
+        return C.RESULT_END_OF_INPUT
+    }
+
+    override fun getUri(): Uri? = currentUri
+
+    override fun close() {
+        closedFlag = true
+        synchronized(waitLock) { waitLock.notifyAll() }
+        currentUri = null
+        val s = input
+        val d = pfd
+        input = null
+        pfd = null
+        runCatching { s?.close() }
+        runCatching { d?.close() }
+        if (opened) {
+            opened = false
+            transferEnded()
+        }
+    }
+
+    companion object {
+        private const val GROWING_POLL_INTERVAL_MS = 250L
+        // Tolerate long upstream provider stalls while capture remains ACTIVE; close() cancels immediately.
+        private const val MAX_GROWING_STALL_MS = 10L * 60_000L
+    }
 }
 
 /**
- * Routes `smb://` URIs to [smbDataSourceFactory] and all other URIs (`file://`, `content://`,
- * `http(s)://`) to Media3's [DefaultDataSource] so [SavedPlayer] seamlessly plays local, SAF, and
- * NAS-stored recordings with full seeking and playback speed support.
+ * Routes `smb://` URIs to [smbDataSourceFactory], actively growing local/SAF `.ts` captures to
+ * growing-aware data sources, and all other URIs (including HLS `.m3u8` and completed files) to
+ * Media3's [DefaultDataSource].
  */
 @UnstableApi
 class SavedRecordingDataSourceFactory(
     private val context: Context,
-    private val smbDataSourceFactory: DataSource.Factory,
+    private val smbDataSourceFactory: DataSource.Factory? = null,
+    private val isGrowingProvider: () -> Boolean = { false },
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource = RoutingDataSource(
+        appContext = context.applicationContext,
         defaultSource = DefaultDataSource.Factory(context.applicationContext).createDataSource(),
         smbSourceFactory = smbDataSourceFactory,
+        isGrowingProvider = isGrowingProvider,
     )
 
     private class RoutingDataSource(
+        private val appContext: Context,
         private val defaultSource: DataSource,
-        private val smbSourceFactory: DataSource.Factory,
+        private val smbSourceFactory: DataSource.Factory?,
+        private val isGrowingProvider: () -> Boolean,
     ) : DataSource {
         private val transferListeners = mutableListOf<TransferListener>()
         private var smbSource: DataSource? = null
+        private var growingFileSource: DataSource? = null
+        private var growingSafSource: DataSource? = null
         private var activeSource: DataSource? = null
 
         override fun addTransferListener(transferListener: TransferListener) {
             transferListeners.add(transferListener)
             defaultSource.addTransferListener(transferListener)
             smbSource?.addTransferListener(transferListener)
+            growingFileSource?.addTransferListener(transferListener)
+            growingSafSource?.addTransferListener(transferListener)
         }
 
         override fun open(dataSpec: DataSpec): Long {
-            val target = if (dataSpec.uri.scheme.equals(SmbRecordingStorage.SMB_URI_SCHEME, ignoreCase = true)) {
-                smbSource ?: smbSourceFactory.createDataSource().also { created ->
-                    transferListeners.forEach(created::addTransferListener)
-                    smbSource = created
+            val scheme = dataSpec.uri.scheme
+            val target = when {
+                scheme.equals(SmbRecordingStorage.SMB_URI_SCHEME, ignoreCase = true) -> {
+                    val factory = smbSourceFactory ?: throw IOException("SMB playback source is unavailable")
+                    smbSource ?: factory.createDataSource().also { created ->
+                        transferListeners.forEach(created::addTransferListener)
+                        smbSource = created
+                    }
                 }
-            } else {
-                defaultSource
+                isGrowingProvider() &&
+                    scheme.equals("file", ignoreCase = true) &&
+                    isAppendableProgressiveTsFile(dataSpec.uri.path) -> {
+                    growingFileSource ?: GrowingFileDataSource(isGrowingProvider).also { created ->
+                        transferListeners.forEach(created::addTransferListener)
+                        growingFileSource = created
+                    }
+                }
+                isGrowingProvider() && scheme.equals("content", ignoreCase = true) -> {
+                    growingSafSource ?: GrowingSafDataSource(appContext, isGrowingProvider).also { created ->
+                        transferListeners.forEach(created::addTransferListener)
+                        growingSafSource = created
+                    }
+                }
+                else -> defaultSource
             }
             activeSource = target
             return target.open(dataSpec)
@@ -913,6 +1574,43 @@ class SavedRecordingDataSourceFactory(
             val cur = activeSource
             activeSource = null
             cur?.close()
+        }
+    }
+
+    companion object {
+        private val PROGRESSIVE_CAPTURE_TS_RE = Regex("""^stream(?:-\d+)?\.ts$""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Returns true ONLY for appendable progressive capture files (`stream.ts`, `stream-1.ts`, ...),
+         * excluding completed HLS segments (`seg-*.ts`, `index-*.ts`) and closed earlier rotation parts
+         * so HLS segment playback never stalls waiting for EOF appends.
+         */
+        internal fun isAppendableProgressiveTsFile(path: String?): Boolean {
+            if (path.isNullOrBlank()) return false
+            val file = File(path)
+            val name = file.name
+            if (!PROGRESSIVE_CAPTURE_TS_RE.matches(name)) return false
+            val parent = file.parentFile ?: return true
+            // Detect failover / TS<->HLS / restart rotation into a newer non-empty session-<k>/ directory.
+            val isSessionDir = parent.name.startsWith("session-") && parent.parentFile != null
+            val sessionRoot = if (isSessionDir) parent.parentFile!! else parent
+            val currentSessionIdx = if (isSessionDir) parent.name.removePrefix("session-").toIntOrNull() ?: 0 else 0
+            val hasNewerSession = sessionRoot.listFiles().orEmpty().any { dir ->
+                dir.isDirectory && dir.name.startsWith("session-") &&
+                    (dir.name.removePrefix("session-").toIntOrNull() ?: 0) > currentSessionIdx &&
+                    dir.listFiles()?.isNotEmpty() == true
+            }
+            if (hasNewerSession) return false
+            val siblings = parent.listFiles { f -> f.isFile && PROGRESSIVE_CAPTURE_TS_RE.matches(f.name) }.orEmpty()
+            if (siblings.size <= 1) return true
+            val latest = siblings.maxByOrNull { partIndexFromName(it.name) } ?: return true
+            return latest.name.equals(name, ignoreCase = true)
+        }
+
+        private fun partIndexFromName(name: String): Int {
+            val base = name.substringBeforeLast('.', name)
+            val dash = base.lastIndexOf('-')
+            return if (dash >= 0) base.substring(dash + 1).toIntOrNull() ?: 0 else 0
         }
     }
 }

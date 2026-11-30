@@ -1,30 +1,52 @@
 package com.dialbird.app.ui.settings
 
 import android.os.Build
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.dialbird.app.BuildConfig
 import com.dialbird.app.R
-import com.dialbird.app.ui.AdaptiveDialog
+import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.PlexCheckGlyph
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.ClubhouseTextField
-import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import com.dialbird.app.ui.theme.PlexActionPill
+import com.dialbird.app.ui.theme.PlexCardDivider
+import com.dialbird.app.ui.theme.PlexCardSurfaceFocused
+import com.dialbird.app.ui.theme.PlexDrawerBlack
+import com.dialbird.app.ui.theme.PlexGold
+import com.dialbird.app.ui.theme.PlexInk
+import com.dialbird.app.ui.theme.PlexLiveGreen
+import com.dialbird.app.ui.theme.PlexObsidian
+import com.dialbird.app.ui.theme.PlexRose
+import com.dialbird.app.ui.theme.PlexTextMuted
+import com.dialbird.app.ui.theme.PlexTextSubtle
+import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.TabularTextStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,108 +72,288 @@ object FeedbackEvents {
 
 private val feedbackClient = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS)
     .followRedirects(false).retryOnConnectionFailure(false).build()
+private val sensitiveHeaderLines = Regex(
+    """(?:"(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))"\s*:\s*"(?:\\.|[^"\\\r\n])*")|""" +
+        """(?:'(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))'\s*:\s*'(?:\\.|[^'\\\r\n])*')|""" +
+        """(?:(?:^|\b)(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))\s*(?::|=)\s*[^\r\n]+)""",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE),
+)
+// Avoid `[:` / `:]` inside character classes — Android ICU parses them as POSIX/UnicodeSet property syntax.
 private val privateDetails = Regex(
     """[a-z][a-z0-9+.-]*://\S+|""" +
-        """(?:user(?:name)?|pass(?:word)?|token|authorization|cookie|mac)\s*[:=]\s*\S+|""" +
-        """\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b|""" +
+        """\\\\[^\s\\]+\\[^\s]+|""" +
+        """\b(?:bearer|basic)\s+\S+|""" +
+        """["']?(?:user(?:name)?|pass(?:word|phrase)?|pwd|token|auth(?:orization)?|api[_-]?key|secret|cookie|mac|exportheadervalue)["']?\s*(?::|=)\s*(?:"[^"\r\n]+"|'[^'\r\n]+'|\S+)|""" +
+        """\b(?:[0-9a-f]{2}(?::|-)){5}[0-9a-f]{2}\b|""" +
+        """\[[0-9:a-f]+\](?::\d{1,5})?(?:/\S*)?|""" +
+        """\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b|""" +
         """\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/\S*)?\b|""" +
         """\blocalhost(?::\d{1,5})?(?:/\S*)?\b|""" +
         """\bwww\.[^\s]+|""" +
         """(?:[^\s/@]+@)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)+(?::\d{1,5})?(?:/\S*)?|""" +
         """\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5}|/\S+)|""" +
         """\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}[a-z]{2,12}\b|""" +
-        """\b[a-z0-9][a-z0-9-]{1,61}\.(?:com|net|org|tv|io|me|cc|xyz|co|us|uk|ca|de|fr|es|br|in|cn|ru|info|biz|pro|app|site|live|stream|club|vip|top|online|host|gg|to|eu|nl|it|ch|au)\b""",
+        """\b[a-z0-9][a-z0-9-]{1,61}\.(?:com|net|org|tv|io|me|cc|xyz|co|us|uk|ca|de|fr|es|br|in|cn|ru|info|biz|pro|app|site|live|stream|club|vip|top|online|host|gg|to|eu|nl|it|ch|au|local|lan|internal|home\.arpa|home|localdomain|corp|intranet)\b""",
     RegexOption.IGNORE_CASE,
 )
 
-internal fun redactFeedbackText(raw: String): String =
-    privateDetails.replace(raw.trim(), "[redacted]")
+private val FeedbackBoxShape = RoundedCornerShape(8.dp)
+private val FeedbackCardShape = RoundedCornerShape(10.dp)
 
+internal class CompiledSecretMatcher(val literal: String, val boundaryRegex: Regex?)
+
+internal fun compileActiveSecretMatchers(): List<CompiledSecretMatcher> {
+    val secrets = com.dialbird.app.data.config.StreamUrlResolver.activeConfiguredSecrets()
+    if (secrets.isEmpty()) return emptyList()
+    val out = ArrayList<CompiledSecretMatcher>(secrets.size * 2)
+    fun addVariant(variant: String) {
+        if (variant.length < 3) return
+        val regex = if (variant.length < 5) {
+            Regex("""(?<![A-Za-z0-9])${Regex.escape(variant)}(?![A-Za-z0-9])""")
+        } else {
+            null
+        }
+        out.add(CompiledSecretMatcher(variant, regex))
+    }
+    for (rawSecret in secrets) {
+        val secret = rawSecret.trim()
+        if (secret.length < 3) continue
+        addVariant(secret)
+        val formEnc = runCatching { java.net.URLEncoder.encode(secret, "UTF-8") }.getOrDefault("")
+        if (formEnc.length >= 3 && formEnc != secret) {
+            addVariant(formEnc)
+            val pctEnc = formEnc.replace("+", "%20")
+            if (pctEnc != formEnc) {
+                addVariant(pctEnc)
+            }
+        }
+    }
+    return out
+}
+
+internal fun redactFeedbackText(raw: String, matchers: List<CompiledSecretMatcher>): String {
+    var out = sensitiveHeaderLines.replace(raw.trim(), "[redacted]")
+    out = privateDetails.replace(out, "[redacted]")
+    for (matcher in matchers) {
+        out = matcher.boundaryRegex?.replace(out, "[redacted]")
+            ?: out.replace(matcher.literal, "[redacted]")
+    }
+    return out
+}
+
+internal fun redactFeedbackText(raw: String): String =
+    redactFeedbackText(raw, compileActiveSecretMatchers())
+
+internal fun hasMeaningfulRedactedFeedback(clean: String): Boolean {
+    val unredacted = clean.replace("[redacted]", "").filter { it.isLetterOrDigit() }
+    return unredacted.length >= 5
+}
+
+/**
+ * UI-P1-18: Reject messages that are empty or collapse solely to "[redacted]" tokens after PII stripping.
+ */
+internal fun hasMeaningfulFeedback(raw: String): Boolean =
+    hasMeaningfulRedactedFeedback(redactFeedbackText(raw))
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FeedbackDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
     val feedbackEndpointUrl = remember(context) { context.getString(R.string.feedback_endpoint_url) }
     var message by rememberSaveable { mutableStateOf("") }
     var include by rememberSaveable { mutableStateOf(false) }
-    val diagnostics = remember { redactFeedbackText(FeedbackEvents.preview()) }
-    val clean = remember(message) { redactFeedbackText(message) }
+    val secretMatchers = remember { compileActiveSecretMatchers() }
+    val diagnostics = remember(secretMatchers) { redactFeedbackText(FeedbackEvents.preview(), secretMatchers) }
+    val clean = remember(message, secretMatchers) { redactFeedbackText(message, secretMatchers) }
+    val meaningful = remember(clean) { hasMeaningfulRedactedFeedback(clean) }
     var sending by remember { mutableStateOf(false) }
     var caseId by rememberSaveable { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val deliveryFailedMsg = stringResource(R.string.feedback_delivery_failed)
-    AdaptiveDialog(onDismissRequest = { if (!sending) onDismiss() }, maxWidth = 520.dp) {
-        CompositionLocalProvider(LocalVideoOverlaySurface provides false) {
-            Surface(shape = MaterialTheme.shapes.large) {
-                Column(Modifier.fillMaxWidth().padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(stringResource(if (caseId.isEmpty()) R.string.common_send_feedback else R.string.feedback_received_title), style = MaterialTheme.typography.headlineSmall)
-                    Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (caseId.isNotEmpty()) {
-                            Text(stringResource(R.string.feedback_case_reference, caseId))
-                        } else {
-                            ClubhouseTextField(
-                                value = message,
-                                onValueChange = { message = it.take(2000) },
-                                label = { Text(stringResource(R.string.feedback_what_happened)) },
-                                supportingText = { Text(stringResource(R.string.feedback_privacy_hint)) },
-                                singleLine = false,
-                                enabled = !sending,
-                                modifier = Modifier.fillMaxWidth(),
-                                minLines = 2,
-                                maxLines = 6,
-                            )
-                            if (clean != message.trim()) Text(stringResource(R.string.feedback_message_preview, clean))
-                            var diagFocused by remember { mutableStateOf(false) }
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .border(2.dp, if (diagFocused) ClubhouseFocus else Color.Transparent, RoundedCornerShape(8.dp))
-                                    .onFocusChanged { diagFocused = it.isFocused }
-                                    .toggleable(value = include, enabled = !sending, role = Role.Checkbox, onValueChange = { include = it })
-                                    .padding(horizontal = 4.dp),
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                            ) {
-                                Checkbox(include, null, enabled = !sending)
-                                Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.feedback_include_diagnostics))
+    val messageFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
+
+    // UI-P1-18: AdaptiveDialogScaffold (border, heading, initial TV focus, single scroll container).
+    AdaptiveDialogScaffold(
+        title = stringResource(if (caseId.isEmpty()) R.string.common_send_feedback else R.string.feedback_received_title),
+        onDismissRequest = { if (!sending) onDismiss() },
+        maxWidth = 540.dp,
+        dismissEnabled = !sending,
+        closeFocusRequester = closeFocus,
+        initialFocusRequester = if (caseId.isEmpty()) messageFocus else closeFocus,
+        footer = if (caseId.isEmpty()) {
+            {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    PlexActionPill(stringResource(R.string.common_cancel), enabled = !sending, onClick = onDismiss)
+                    PlexActionPill(
+                        label = stringResource(if (sending) R.string.feedback_sending else R.string.feedback_send),
+                        selected = true,
+                        accentTint = PlexGold,
+                        enabled = !sending && meaningful,
+                    ) {
+                        val rawSnapshot = message
+                        val submitClean = redactFeedbackText(rawSnapshot, secretMatchers)
+                        val submitDiagnostics = redactFeedbackText(FeedbackEvents.preview(), secretMatchers)
+                        if (!sending && hasMeaningfulRedactedFeedback(submitClean)) {
+                            sending = true
+                            error = ""
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) { runCatching {
+                                    val data = JSONObject().put("message", submitClean)
+                                    if (include) data.put("diagnostics", submitDiagnostics)
+                                    val request = Request.Builder()
+                                        .url(feedbackEndpointUrl)
+                                        .post(data.toString().toRequestBody("application/json".toMediaType())).build()
+                                    feedbackClient.newCall(request).execute().use { response ->
+                                        check(response.code == 201)
+                                        JSONObject(response.body!!.string()).getString("reference")
+                                    }
+                                } }
+                                result.onSuccess { caseId = it }.onFailure { error = deliveryFailedMsg }
+                                sending = false
                             }
-                            if (include) {
-                                Column(Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
-                                    Text(diagnostics, style = MaterialTheme.typography.bodySmall)
-                                }
-                            }
-                            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        if (caseId.isEmpty()) {
-                            PlexActionPill(stringResource(if (sending) R.string.feedback_sending else R.string.feedback_send), selected = true, enabled = !sending && clean.isNotBlank()) {
-                                if (!sending) {
-                                    sending = true
-                                    error = ""
-                                    scope.launch {
-                                        val result = withContext(Dispatchers.IO) { runCatching {
-                                            val data = JSONObject().put("message", clean)
-                                            if (include) data.put("diagnostics", diagnostics)
-                                            val request = Request.Builder()
-                                                .url(feedbackEndpointUrl)
-                                                .post(data.toString().toRequestBody("application/json".toMediaType())).build()
-                                            feedbackClient.newCall(request).execute().use { response ->
-                                                check(response.code == 201)
-                                                JSONObject(response.body!!.string()).getString("reference")
-                                            }
-                                        } }
-                                        result.onSuccess { caseId = it }.onFailure { error = deliveryFailedMsg }
-                                        sending = false
-                                    }
-                                }
-                            }
+                }
+            }
+        } else null,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (caseId.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(FeedbackCardShape)
+                        .background(PlexLiveGreen.copy(alpha = 0.12f))
+                        .border(1.dp, PlexLiveGreen.copy(alpha = 0.55f), FeedbackCardShape)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PlexCheckGlyph(tint = PlexLiveGreen, size = 18.dp)
+                    Text(
+                        text = stringResource(R.string.feedback_case_reference, caseId),
+                        color = PlexWhite,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        style = TabularTextStyle,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else {
+                ClubhouseTextField(
+                    value = message,
+                    onValueChange = { message = it.take(2000) },
+                    label = { Text(stringResource(R.string.feedback_what_happened)) },
+                    supportingText = {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(if (meaningful) R.string.feedback_privacy_hint else R.string.feedback_min_length_hint),
+                                color = PlexTextSubtle,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "${message.length} / 2000",
+                                color = if (message.length >= 1900) PlexRose else PlexTextSubtle,
+                                fontSize = 11.sp,
+                                style = TabularTextStyle,
+                            )
                         }
-                        PlexActionPill(stringResource(R.string.common_close), enabled = !sending, onClick = onDismiss)
+                    },
+                    singleLine = false,
+                    enabled = !sending,
+                    modifier = Modifier.fillMaxWidth().focusRequester(messageFocus),
+                    minLines = 3,
+                    maxLines = 6,
+                )
+                if (clean != message.trim()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(FeedbackBoxShape)
+                            .background(PlexObsidian)
+                            .border(1.dp, PlexCardDivider, FeedbackBoxShape)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.feedback_message_preview, clean),
+                            color = PlexTextMuted,
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+                var diagFocused by remember { mutableStateOf(false) }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .clip(FeedbackBoxShape)
+                        .background(if (diagFocused) PlexCardSurfaceFocused else PlexDrawerBlack)
+                        .border(
+                            width = if (diagFocused) 2.dp else 1.dp,
+                            color = if (diagFocused) ClubhouseFocus else PlexCardDivider,
+                            shape = FeedbackBoxShape,
+                        )
+                        .onFocusChanged { diagFocused = it.isFocused }
+                        .toggleable(value = include, enabled = !sending, role = Role.Checkbox, onValueChange = { include = it })
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = include,
+                        onCheckedChange = null,
+                        enabled = !sending,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = PlexGold,
+                            checkmarkColor = PlexInk,
+                            uncheckedColor = PlexTextMuted,
+                        ),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(stringResource(R.string.feedback_include_diagnostics), color = PlexWhite, fontSize = 14.sp)
+                }
+                if (include) {
+                    // Single outer scroll container (no nested verticalScroll!).
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(FeedbackBoxShape)
+                            .background(PlexObsidian)
+                            .border(1.dp, PlexCardDivider, FeedbackBoxShape)
+                            .padding(10.dp),
+                    ) {
+                        Text(
+                            text = diagnostics,
+                            color = PlexTextMuted,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+                if (error.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(FeedbackBoxShape)
+                            .background(PlexRose.copy(alpha = 0.12f))
+                            .border(1.dp, PlexRose.copy(alpha = 0.55f), FeedbackBoxShape)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                    ) {
+                        Text(error, color = PlexRose, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }

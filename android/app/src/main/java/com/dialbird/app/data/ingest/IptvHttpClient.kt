@@ -2,7 +2,16 @@ package com.dialbird.app.data.ingest
 
 import android.content.Context
 import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.player.DeviceProfile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.HttpUrl
@@ -10,6 +19,11 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.buffer
+import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -17,6 +31,7 @@ import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class CredentialTransportException(downgraded: Boolean) : IOException(
     if (downgraded) "Provider redirected to HTTP with credentials. Ask for an HTTPS stream URL."
@@ -51,17 +66,26 @@ class IptvHttpClient(
         url: String,
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         headers: Map<String, String> = emptyMap(),
+        longCatalogImport: Boolean = false,
+        allowPrivateLan: Boolean = true,
     ): Response {
-        val req = buildRequest(url, userAgent, headers, etag = "", lastModified = "")
+        val req = buildRequest(url, userAgent, headers, etag = "", lastModified = "", allowPrivateLan = allowPrivateLan)
         val call = client.newCall(req)
+        if (longCatalogImport) call.timeout().timeout(20, TimeUnit.MINUTES)
         SyncRequests.register(call)
-        val resp = call.execute()
+        val resp = try {
+            call.execute()
+        } catch (t: Throwable) {
+            SyncRequests.unregister(call)
+            throw t
+        }
         if (!resp.isSuccessful) {
             val code = resp.code
             resp.close()
+            SyncRequests.unregister(call)
             throw IOException("HTTP $code")
         }
-        return resp
+        return wrapUnregisterOnClose(resp, call)
     }
 
     fun openStreamConditional(
@@ -71,16 +95,23 @@ class IptvHttpClient(
         etag: String = "",
         lastModified: String = "",
         longGuideImport: Boolean = false,
+        allowPrivateLan: Boolean = true,
     ): ConditionalHttpResult {
-        val req = buildRequest(url, userAgent, headers, etag = etag, lastModified = lastModified)
+        val req = buildRequest(url, userAgent, headers, etag = etag, lastModified = lastModified, allowPrivateLan = allowPrivateLan)
         val call = client.newCall(req)
         // The call remains open while SAX parses and Room stages batches. A large guide
         // can make continuous progress beyond the interactive request deadline on a TV.
         if (longGuideImport) call.timeout().timeout(20, TimeUnit.MINUTES)
         SyncRequests.register(call)
-        val resp = call.execute()
+        val resp = try {
+            call.execute()
+        } catch (t: Throwable) {
+            SyncRequests.unregister(call)
+            throw t
+        }
         if (resp.code == 304) {
             resp.close()
+            SyncRequests.unregister(call)
             if (resp.request.header("If-None-Match").isNullOrBlank() && resp.request.header("If-Modified-Since").isNullOrBlank()) {
                 throw IOException("Unexpected 304 for an unconditional request")
             }
@@ -89,15 +120,52 @@ class IptvHttpClient(
         if (!resp.isSuccessful) {
             val code = resp.code
             resp.close()
+            SyncRequests.unregister(call)
             throw IOException("HTTP $code")
         }
         val newEtag = resp.header("ETag").orEmpty().trim()
         val newLastMod = resp.header("Last-Modified").orEmpty().trim()
         return ConditionalHttpResult.Modified(
-            response = resp,
+            response = wrapUnregisterOnClose(resp, call),
             etag = newEtag,
             lastModified = newLastMod,
         )
+    }
+
+    private fun wrapUnregisterOnClose(resp: Response, call: Call): Response {
+        val body = resp.body ?: run {
+            SyncRequests.unregister(call)
+            return resp
+        }
+        val done = AtomicBoolean(false)
+        val unregister = {
+            if (done.compareAndSet(false, true)) {
+                SyncRequests.unregister(call)
+            }
+        }
+        val wrappedSource = object : ForwardingSource(body.source()) {
+            override fun close() {
+                try {
+                    super.close()
+                } finally {
+                    unregister()
+                }
+            }
+        }.buffer()
+        val wrappedBody = object : ResponseBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun source(): BufferedSource = wrappedSource
+            override fun close() {
+                try {
+                    super.close()
+                } finally {
+                    runCatching { body.close() }
+                    unregister()
+                }
+            }
+        }
+        return resp.newBuilder().body(wrappedBody).build()
     }
 
     fun fetchText(
@@ -105,8 +173,9 @@ class IptvHttpClient(
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         headers: Map<String, String> = emptyMap(),
         maxBytes: Int = 16 * 1024 * 1024,
+        allowPrivateLan: Boolean = true,
     ): String {
-        openStream(url, userAgent, headers).use { resp ->
+        openStream(url, userAgent, headers, allowPrivateLan = allowPrivateLan).use { resp ->
             val body = resp.body ?: throw IOException("Empty response body")
             val source = body.source()
             val out = java.io.ByteArrayOutputStream()
@@ -131,12 +200,16 @@ class IptvHttpClient(
         headers: Map<String, String>,
         etag: String,
         lastModified: String,
+        allowPrivateLan: Boolean = true,
     ): Request {
         val safeUa = StreamUrlResolver.sanitizeHeaderValue(userAgent).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", safeUa)
             .header("Accept", "*/*")
+        if (!allowPrivateLan) {
+            reqBuilder.tag(OriginZonePolicy::class.java, OriginZonePolicy(allowPrivateLan = false))
+        }
         if (etag.isNotBlank()) {
             reqBuilder.header("If-None-Match", StreamUrlResolver.sanitizeHeaderValue(etag))
         }
@@ -154,58 +227,170 @@ class IptvHttpClient(
         return reqBuilder.build()
     }
 
-    private class CachedIpv4FirstDns : Dns {
+    internal data class OriginZonePolicy(
+        val allowPrivateLan: Boolean = true,
+        val lanOnly: Boolean = false,
+        val rootOriginHost: String? = null,
+    )
+
+    internal class CachedIpv4FirstDns(
+        private val upstreamDns: Dns = Dns.SYSTEM,
+        private val negativeTtlMs: Long = 10 * 60_000L,
+        private val maxNegativeEntries: Int = 256,
+    ) : Dns {
         private data class Entry(val addresses: List<InetAddress>, val expiresAtMs: Long)
         private val cache = ConcurrentHashMap<String, Entry>()
+        private val negativeCache = ConcurrentHashMap<String, Long>()
 
         override fun lookup(hostname: String): List<InetAddress> {
             val cleanHost = hostname.trim()
             if (!StreamUrlResolver.isSafeHostString(cleanHost)) {
                 throw UnknownHostException("Blocked unsafe host: $cleanHost")
             }
+            val cacheKey = cleanHost.lowercase(Locale.ROOT)
             val now = System.currentTimeMillis()
-            val hit = cache[cleanHost]
+            val hit = cache[cacheKey]
             if (hit != null && hit.expiresAtMs > now && hit.addresses.isNotEmpty()) {
                 return hit.addresses
             }
-            val raw = Dns.SYSTEM.lookup(cleanHost)
+            val negUntil = negativeCache[cacheKey]
+            if (negUntil != null) {
+                if (negUntil > now) {
+                    throw UnknownHostException("Cached NXDOMAIN for host: $cleanHost")
+                } else {
+                    negativeCache.remove(cacheKey, negUntil)
+                }
+            }
+            val raw = try {
+                upstreamDns.lookup(cleanHost)
+            } catch (e: UnknownHostException) {
+                // Bounded TTL-expiring negative cache for dead provider logo/CDN hostnames;
+                // never negative-cache IP literals and clear on connectivity change.
+                if (negativeTtlMs > 0L && !isLikelyIpLiteral(cleanHost)) {
+                    if (negativeCache.size >= maxNegativeEntries) {
+                        negativeCache.entries.removeIf { it.value <= now }
+                        if (negativeCache.size >= maxNegativeEntries) {
+                            val oldest = negativeCache.entries.minByOrNull { it.value }?.key
+                            if (oldest != null) negativeCache.remove(oldest)
+                        }
+                    }
+                    negativeCache[cacheKey] = now + negativeTtlMs
+                }
+                throw e
+            }
+            negativeCache.remove(cacheKey)
             val safe = raw.filter { !StreamUrlResolver.isBlockedSpecialAddress(it) }
             if (safe.isEmpty()) {
                 throw UnknownHostException("Host resolved exclusively to blocked special addresses: $cleanHost")
             }
             val ordered = safe.sortedBy { if (it is Inet4Address) 0 else 1 }
             if (cache.size >= 512) {
-                cache.clear()
+                cache.entries.removeIf { it.value.expiresAtMs <= now }
+                if (cache.size >= 512) {
+                    val oldestKey = cache.entries.minByOrNull { it.value.expiresAtMs }?.key
+                    if (oldestKey != null) cache.remove(oldestKey)
+                }
             }
-            cache[cleanHost] = Entry(ordered, now + 90_000L)
+            cache[cacheKey] = Entry(ordered, now + 90_000L)
             return ordered
+        }
+
+        private fun isLikelyIpLiteral(host: String): Boolean {
+            if (':' in host) return true
+            return host.all { it in '0'..'9' || it == '.' }
+        }
+
+        fun clearNegativeCache() {
+            negativeCache.clear()
         }
     }
 
-    private class SafeRedirectAndSsrfInterceptor(
+    internal class SocketZoneGuardInterceptor(
+        private val defaultAllowPrivateLan: Boolean = true,
+    ) : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val req = chain.request()
+            val policy = req.tag(OriginZonePolicy::class.java)
+            val allowPrivateLan = policy?.allowPrivateLan ?: defaultAllowPrivateLan
+            val lanOnly = policy?.lanOnly ?: false
+            val peerAddr = chain.connection()?.socket()?.inetAddress
+            if (peerAddr != null) {
+                if (StreamUrlResolver.isBlockedSpecialAddress(peerAddr)) {
+                    runCatching { chain.connection()?.socket()?.close() }
+                    throw IOException("Blocked socket connection to special address")
+                }
+                if (lanOnly && !com.dialbird.app.recording.SmbRecordingStorage.isAllowedLanInetAddress(peerAddr)) {
+                    runCatching { chain.connection()?.socket()?.close() }
+                    throw IOException("Blocked LAN-only request connected to non-LAN peer")
+                }
+                if (!allowPrivateLan && StreamUrlResolver.isPrivateLanAddress(peerAddr)) {
+                    runCatching { chain.connection()?.socket()?.close() }
+                    throw IOException("Blocked public-origin socket connection to private LAN IP")
+                }
+            }
+            return chain.proceed(req)
+        }
+    }
+
+    internal class SafeRedirectAndSsrfInterceptor(
         private val dns: CachedIpv4FirstDns,
         private val activeSecretsProvider: () -> Collection<String> = StreamUrlResolver::activeConfiguredSecrets,
+        private val httpsOnlySecretsProvider: () -> Collection<String> = StreamUrlResolver::httpsOnlyConfiguredSecrets,
+        private val defaultAllowPrivateLan: Boolean = true,
+        private val blockHttpsToHttpDowngradeProvider: () -> Boolean = StreamUrlResolver::isStrictHttpsCredentialsEnabled,
     ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val initialRequest = chain.request()
             val initialUrl = initialRequest.url
             val activeSecrets = activeSecretsProvider()
-            checkTransport(initialRequest, activeSecrets)
+            val httpsOnlySecrets = httpsOnlySecretsProvider()
+            val blockHttpsToHttpDowngrade = blockHttpsToHttpDowngradeProvider()
+            val zonePolicy = initialRequest.tag(OriginZonePolicy::class.java)
+            var allowPrivateLan = zonePolicy?.allowPrivateLan ?: defaultAllowPrivateLan
+            val lanOnly = zonePolicy?.lanOnly ?: false
+            val rootOriginHost = zonePolicy?.rootOriginHost?.trim()?.takeIf { it.isNotEmpty() }
+            if (allowPrivateLan && rootOriginHost != null && !rootOriginHost.equals(initialUrl.host, ignoreCase = true)) {
+                val rootResolved = runCatching { dns.lookup(rootOriginHost) }.getOrNull()
+                // Public-origin HLS/DASH manifests must never pivot sub-requests onto private LAN hosts.
+                if (rootResolved.isNullOrEmpty() || rootResolved.any { !StreamUrlResolver.isPrivateLanAddress(it) }) {
+                    allowPrivateLan = false
+                }
+            }
+            checkTransport(initialRequest, activeSecrets, httpsOnlySecrets, blockHttpsToHttpDowngrade = blockHttpsToHttpDowngrade)
             if (!StreamUrlResolver.isSafeHttpUrl(initialUrl.toString())) {
                 throw IOException("Blocked unsafe URL scheme or host")
             }
-            val initialHasPrivateHeaders = initialRequest.headers.names().any { it.lowercase(Locale.ROOT) !in PUBLIC_HTTP_HEADERS }
-            val initialHttpProbe = initialUrl.newBuilder().scheme("http").build().toString()
-            var chainCarriedCredentials = initialHasPrivateHeaders ||
-                !StreamUrlResolver.isCredentialSafeTransport(initialHttpProbe, credentialed = false, knownSecrets = activeSecrets)
+            var chainCarriedCredentials: Boolean? = null
+            fun computeInitialCarriedCredentials(): Boolean {
+                if (StreamUrlResolver.headersContainSensitiveMaterial(initialRequest.headers, activeSecrets)) return true
+                val initialHttpProbe = initialUrl.newBuilder().scheme("http").build().toString()
+                return !StreamUrlResolver.isCredentialSafeTransport(initialHttpProbe, credentialed = false, knownSecrets = activeSecrets)
+            }
             val httpsOrigins = ArrayList<HttpUrl>(2)
             if (initialUrl.isHttps) {
                 httpsOrigins.add(initialUrl)
             }
-            val initialResolved = runCatching { dns.lookup(initialUrl.host) }.getOrDefault(emptyList())
-            val initialStartedPublic = initialResolved.isNotEmpty() && initialResolved.none { StreamUrlResolver.isPrivateLanAddress(it) }
+            val initialResolved = dns.lookup(initialUrl.host)
+            if (initialResolved.isEmpty()) {
+                throw UnknownHostException("Blocked request to unresolved/unsafe host: ${initialUrl.host}")
+            }
+            if (lanOnly) {
+                if (initialResolved.isEmpty() || !initialResolved.all { com.dialbird.app.recording.SmbRecordingStorage.isAllowedLanInetAddress(it) }) {
+                    throw IOException("Blocked LAN-only request resolving outside private LAN")
+                }
+            }
+            if (!allowPrivateLan && initialResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
+                throw IOException("Blocked public-origin request resolving to private LAN IP")
+            }
+            // Treat any mixed public+private RRset as public-origin so dual-stack spoofing cannot bypass cross-zone checks.
+            val initialStartedPublic = !allowPrivateLan ||
+                initialResolved.any { !StreamUrlResolver.isPrivateLanAddress(it) }
+            val effectivePolicy = OriginZonePolicy(
+                allowPrivateLan = allowPrivateLan && !initialStartedPublic,
+                lanOnly = lanOnly,
+            )
 
-            var currentRequest = initialRequest
+            var currentRequest = initialRequest.newBuilder().tag(OriginZonePolicy::class.java, effectivePolicy).build()
             var response = chain.proceed(currentRequest)
             var hops = 0
             while (response.code in REDIRECT_CODES && hops < MAX_REDIRECTS) {
@@ -221,6 +406,10 @@ class IptvHttpClient(
                     response.close()
                     throw IOException("Blocked HTTP redirect to unresolved/unsafe host")
                 }
+                if (lanOnly && !targetResolved.all { com.dialbird.app.recording.SmbRecordingStorage.isAllowedLanInetAddress(it) }) {
+                    response.close()
+                    throw IOException("Blocked LAN-only redirect outside private LAN")
+                }
                 if (initialStartedPublic && targetResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
                     response.close()
                     throw IOException("Blocked cross-zone redirect from public host to LAN IP")
@@ -229,13 +418,21 @@ class IptvHttpClient(
                 response.close()
                 val sameOrigin = sameOrigin(currentRequest.url, nextUrl)
                 val downgradeToHttp = (currentRequest.url.isHttps || httpsOrigins.isNotEmpty()) && !nextUrl.isHttps
-                if (downgradeToHttp && (
-                        chainCarriedCredentials ||
-                            StreamUrlResolver.containsKnownSecret(nextUrl, activeSecrets) ||
-                            reusesNonTrivialHttpsSegments(httpsOrigins, nextUrl)
-                        )
-                ) {
-                    throw CredentialTransportException(downgraded = true)
+                if (blockHttpsToHttpDowngrade) {
+                    if (chainCarriedCredentials == null) {
+                        chainCarriedCredentials = computeInitialCarriedCredentials()
+                    }
+                    if (downgradeToHttp && (
+                            chainCarriedCredentials == true ||
+                                StreamUrlResolver.containsKnownSecret(nextUrl, activeSecrets) ||
+                                reusesNonTrivialHttpsSegments(httpsOrigins, nextUrl)
+                            )
+                    ) {
+                        throw CredentialTransportException(downgraded = true)
+                    }
+                    if (!sameOrigin && !nextUrl.isHttps && StreamUrlResolver.containsKnownSecret(nextUrl, httpsOnlySecrets)) {
+                        throw CredentialTransportException(downgraded = true)
+                    }
                 }
                 val preserveMethod = response.code == 307 || response.code == 308
                 if (!sameOrigin && preserveMethod && currentRequest.body != null) {
@@ -257,11 +454,13 @@ class IptvHttpClient(
                 if (nextUrl.isHttps) {
                     httpsOrigins.add(nextUrl)
                 }
-                val hopHttpProbe = nextUrl.newBuilder().scheme("http").build().toString()
-                if (!StreamUrlResolver.isCredentialSafeTransport(hopHttpProbe, credentialed = false, knownSecrets = activeSecrets)) {
-                    chainCarriedCredentials = true
+                if (chainCarriedCredentials != true) {
+                    val hopHttpProbe = nextUrl.newBuilder().scheme("http").build().toString()
+                    if (!StreamUrlResolver.isCredentialSafeTransport(hopHttpProbe, credentialed = false, knownSecrets = activeSecrets)) {
+                        chainCarriedCredentials = true
+                    }
                 }
-                checkTransport(currentRequest, activeSecrets, downgradeToHttp)
+                checkTransport(currentRequest, activeSecrets, httpsOnlySecrets, downgradeToHttp, blockHttpsToHttpDowngrade)
                 response = chain.proceed(currentRequest)
                 hops++
             }
@@ -272,16 +471,52 @@ class IptvHttpClient(
             return response
         }
 
-        private fun checkTransport(request: Request, activeSecrets: Collection<String>, downgraded: Boolean = false) {
+        private fun hasCredentialFormBody(
+            body: okhttp3.RequestBody?,
+            activeSecrets: Collection<String>,
+        ): Boolean {
+            val form = body as? okhttp3.FormBody ?: return false
+            val credKeys = setOf("password", "pass", "pwd", "login", "username", "user", "token", "auth", "apikey", "api_key", "key", "secret")
+            for (i in 0 until form.size) {
+                val name = form.name(i).trim().lowercase(Locale.ROOT)
+                val value = form.value(i).trim()
+                if (value.isEmpty()) continue
+                if (name in credKeys) return true
+                if (activeSecrets.any { s -> s.length >= 3 && value.contains(s, ignoreCase = false) }) return true
+            }
+            return false
+        }
+
+        private fun checkTransport(
+            request: Request,
+            activeSecrets: Collection<String>,
+            httpsOnlySecrets: Collection<String>,
+            downgraded: Boolean = false,
+            blockHttpsToHttpDowngrade: Boolean = false,
+        ) {
             if (request.url.isHttps) return
-            val hasPrivateHeaders = request.headers.names().any { it.lowercase(Locale.ROOT) !in PUBLIC_HTTP_HEADERS }
-            if (downgraded) {
-                if (!StreamUrlResolver.isCredentialSafeTransport(request.url.toString(), hasPrivateHeaders, activeSecrets)) {
-                    throw CredentialTransportException(downgraded = true)
+            val hasPrivateHeaders = StreamUrlResolver.headersContainSensitiveMaterial(request.headers, activeSecrets)
+            val hasCredBody = hasCredentialFormBody(request.body, activeSecrets)
+            if (blockHttpsToHttpDowngrade) {
+                if (hasPrivateHeaders || hasCredBody ||
+                    !StreamUrlResolver.isCredentialSafeTransport(request.url.toString(), hasPrivateHeaders, activeSecrets) ||
+                    !StreamUrlResolver.isSafePlaybackOrProviderTransport(
+                        raw = request.url.toString(),
+                        httpsOnlySecrets = httpsOnlySecrets,
+                        enforceHttpsOnlySecrets = true,
+                        hasPrivateHeaders = hasPrivateHeaders,
+                    )
+                ) {
+                    throw CredentialTransportException(downgraded = downgraded)
                 }
                 return
             }
-            if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(request.url.toString())) {
+            if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(
+                    raw = request.url.toString(),
+                    httpsOnlySecrets = httpsOnlySecrets,
+                    enforceHttpsOnlySecrets = false,
+                )
+            ) {
                 throw CredentialTransportException(downgraded = false)
             }
         }
@@ -322,14 +557,10 @@ class IptvHttpClient(
             if (GENERIC_MEDIA_PREFIXES.any { low.startsWith(it) }) return false
             return true
         }
-
-        private fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
-            a.scheme.equals(b.scheme, ignoreCase = true) &&
-                a.host.equals(b.host, ignoreCase = true) &&
-                a.port == b.port
     }
 
     companion object {
+        internal const val COIL_ACCEPT_HEADER = "image/webp,image/jpeg,image/png,image/*;q=0.8"
         private const val MAX_REDIRECTS = 5
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private val SAFE_CROSS_ORIGIN_REDIRECT_HEADERS = setOf(
@@ -339,7 +570,6 @@ class IptvHttpClient(
             "accept-language",
             "range",
         )
-        private val PUBLIC_HTTP_HEADERS = StreamUrlResolver.PUBLIC_HTTP_HEADERS
         private val GENERIC_MEDIA_SEGMENTS = setOf(
             "hls",
             "live",
@@ -406,27 +636,383 @@ class IptvHttpClient(
             "manifest.",
             "mono.",
         )
-        private val sharedDns = CachedIpv4FirstDns()
+        private val sharedDns = CachedIpv4FirstDns(negativeTtlMs = 15_000L)
+        private val imageNegativeDns = CachedIpv4FirstDns(negativeTtlMs = 10 * 60_000L)
 
         val sharedBaseClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
                 .dns(sharedDns)
                 .addInterceptor(SafeRedirectAndSsrfInterceptor(sharedDns))
+                .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = true))
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(true)
                 .build()
         }
 
-        fun createCoilImageLoader(context: Context): ImageLoader {
-            val imageHttp = sharedBaseClient.newBuilder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
-                .callTimeout(20, TimeUnit.SECONDS)
+        internal fun createGuardedClient(
+            upstreamDns: Dns = Dns.SYSTEM,
+            activeSecretsProvider: () -> Collection<String> = StreamUrlResolver::activeConfiguredSecrets,
+            httpsOnlySecretsProvider: () -> Collection<String> = StreamUrlResolver::httpsOnlyConfiguredSecrets,
+            defaultAllowPrivateLan: Boolean = true,
+            blockHttpsToHttpDowngrade: Boolean = false,
+        ): OkHttpClient {
+            val guardedDns = CachedIpv4FirstDns(upstreamDns)
+            return OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+                .dns(guardedDns)
+                .addInterceptor(
+                    SafeRedirectAndSsrfInterceptor(
+                        dns = guardedDns,
+                        activeSecretsProvider = activeSecretsProvider,
+                        httpsOnlySecretsProvider = httpsOnlySecretsProvider,
+                        defaultAllowPrivateLan = defaultAllowPrivateLan,
+                        blockHttpsToHttpDowngradeProvider = { blockHttpsToHttpDowngrade },
+                    )
+                )
+                .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = defaultAllowPrivateLan))
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(true)
                 .build()
-            return ImageLoader.Builder(context.applicationContext)
-                .okHttpClient(imageHttp)
+        }
+
+        @Volatile
+        var isCoilImageLoaderInitialized: Boolean = false
+            private set
+
+        private data class JellyfinArtworkAuthBinding(
+            val origin: HttpUrl,
+            val authHeader: String,
+        )
+
+        private val jellyfinLoaderLock = Any()
+        private val diskCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        @Volatile
+        private var jellyfinImageLoaderRef: ImageLoader? = null
+
+        @Volatile
+        private var jellyfinPinnedOriginRef: HttpUrl? = null
+
+        @Volatile
+        private var jellyfinArtworkAuthRef: JellyfinArtworkAuthBinding? = null
+
+        internal fun hasJellyfinImageLoader(): Boolean = jellyfinImageLoaderRef != null
+
+        fun setJellyfinArtworkAuth(origin: HttpUrl?, authHeader: String?) {
+            val cleanHeader = authHeader?.let(StreamUrlResolver::sanitizeHeaderValue).orEmpty()
+            synchronized(jellyfinLoaderLock) {
+                if (origin == null || cleanHeader.isEmpty() || !StreamUrlResolver.isSafeHttpUrl(origin.toString())) {
+                    jellyfinArtworkAuthRef = null
+                    return
+                }
+                jellyfinArtworkAuthRef = JellyfinArtworkAuthBinding(origin = origin, authHeader = cleanHeader)
+            }
+        }
+
+        fun clearJellyfinArtworkAuth() {
+            synchronized(jellyfinLoaderLock) {
+                jellyfinArtworkAuthRef = null
+            }
+        }
+
+        internal fun resolveJellyfinArtworkAuthHeader(allowedOrigin: HttpUrl): String? {
+            val binding = jellyfinArtworkAuthRef ?: return null
+            if (!sameOrigin(binding.origin, allowedOrigin)) return null
+            return binding.authHeader.takeIf { it.isNotBlank() }
+        }
+
+        fun clearNegativeDnsCache() {
+            sharedDns.clearNegativeCache()
+            imageNegativeDns.clearNegativeCache()
+        }
+
+        fun trimJellyfinImageMemoryCache(level: Int) {
+            jellyfinImageLoaderRef?.let { loader ->
+                runCatching { loader.memoryCache?.trimMemory(level) }
+            }
+        }
+
+        fun clearJellyfinImageMemoryCache() {
+            jellyfinImageLoaderRef?.let { loader ->
+                runCatching { loader.memoryCache?.clear() }
+            }
+        }
+
+        private fun rotateJellyfinDiskCacheToTrashLocked(appCtx: Context): File? {
+            val cacheDir = File(appCtx.cacheDir, "jellyfin_image_cache")
+            if (!cacheDir.exists()) return null
+            val trash = File(appCtx.cacheDir, "jellyfin_image_cache_trash_${System.nanoTime()}")
+            if (cacheDir.renameTo(trash)) return trash
+            // Rename failed: remove synchronously under jellyfinLoaderLock and return null so async cleanup never wipes the live DiskCache.
+            runCatching { cacheDir.deleteRecursively() }
+            return null
+        }
+
+        private fun deleteJellyfinTrashAsync(appCtx: Context, primaryTrash: File?) {
+            diskCleanupScope.launch {
+                if (primaryTrash != null) {
+                    runCatching { primaryTrash.deleteRecursively() }
+                }
+                appCtx.cacheDir
+                    .listFiles { f -> f.isDirectory && f.name.startsWith("jellyfin_image_cache_trash_") }
+                    ?.forEach { leftover -> runCatching { leftover.deleteRecursively() } }
+            }
+        }
+
+        fun shutdownJellyfinImageLoader(context: Context? = null) {
+            val appCtx = context?.applicationContext
+            val trashDir = synchronized(jellyfinLoaderLock) {
+                jellyfinArtworkAuthRef = null
+                val prev = jellyfinImageLoaderRef
+                jellyfinImageLoaderRef = null
+                jellyfinPinnedOriginRef = null
+                if (prev != null) {
+                    runCatching { prev.memoryCache?.clear() }
+                    runCatching { prev.shutdown() }
+                }
+                if (appCtx != null) rotateJellyfinDiskCacheToTrashLocked(appCtx) else null
+            }
+            if (appCtx != null) {
+                deleteJellyfinTrashAsync(appCtx, trashDir)
+            }
+        }
+
+        internal fun isRetryableStaleStreamIo(e: IOException): Boolean =
+            generateSequence<Throwable>(e) { it.cause }.take(6).any { t ->
+                t is java.io.EOFException ||
+                    t is java.net.SocketException ||
+                    t is java.net.ProtocolException ||
+                    t.message?.contains("unexpected end of stream", ignoreCase = true) == true
+            }
+
+        internal fun createJellyfinArtworkHttpClient(
+            allowedOrigin: HttpUrl,
+            upstreamDns: Dns? = null,
+            authHeaderProvider: () -> String? = { resolveJellyfinArtworkAuthHeader(allowedOrigin) },
+            strictHttpsProvider: () -> Boolean = StreamUrlResolver::isStrictHttpsCredentialsEnabled,
+        ): OkHttpClient {
+            val allowLan = StreamUrlResolver.isPrivateLanHostString(allowedOrigin.host)
+            val effectiveDns = if (upstreamDns != null) CachedIpv4FirstDns(upstreamDns) else sharedDns
+            return sharedBaseClient.newBuilder()
+                .apply {
+                    interceptors().clear()
+                    networkInterceptors().clear()
+                }
+                .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+                .dns(effectiveDns)
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    if (!sameOrigin(req.url, allowedOrigin)) {
+                        throw IOException("Blocked cross-origin Jellyfin artwork request")
+                    }
+                    val builder = req.newBuilder()
+                        .header("Accept", COIL_ACCEPT_HEADER)
+                        .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+                        .tag(
+                            OriginZonePolicy::class.java,
+                            OriginZonePolicy(
+                                allowPrivateLan = allowLan,
+                                rootOriginHost = allowedOrigin.host,
+                            ),
+                        )
+                    val authHeader = authHeaderProvider()?.let(StreamUrlResolver::sanitizeHeaderValue).orEmpty()
+                    if (authHeader.isNotEmpty() && (req.url.isHttps || !strictHttpsProvider())) {
+                        builder.header("Authorization", authHeader)
+                    }
+                    val prepared = builder.build()
+                    try {
+                        chain.proceed(prepared)
+                    } catch (e: IOException) {
+                        if (!prepared.method.equals("GET", ignoreCase = true) ||
+                            chain.call().isCanceled() ||
+                            !isRetryableStaleStreamIo(e)
+                        ) {
+                            throw e
+                        }
+                        chain.proceed(prepared.newBuilder().header("Connection", "close").build())
+                    }
+                }
+                .addInterceptor(
+                    SafeRedirectAndSsrfInterceptor(
+                        dns = effectiveDns,
+                        defaultAllowPrivateLan = false,
+                        blockHttpsToHttpDowngradeProvider = { false },
+                    ),
+                )
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    if (!isAllowedJellyfinArtworkUrl(req.url, allowedOrigin)) {
+                        throw IOException("Blocked redirected cross-origin Jellyfin artwork request")
+                    }
+                    val builder = req.newBuilder()
+                    if (req.header("Authorization").isNullOrBlank()) {
+                        val authHeader = authHeaderProvider()?.let(StreamUrlResolver::sanitizeHeaderValue).orEmpty()
+                        if (authHeader.isNotEmpty() && (req.url.isHttps || !strictHttpsProvider())) {
+                            builder.header("Authorization", authHeader)
+                        }
+                    }
+                    chain.proceed(builder.build())
+                }
+                .addNetworkInterceptor { chain ->
+                    val req = chain.request()
+                    if (!isAllowedJellyfinArtworkUrl(req.url, allowedOrigin)) {
+                        throw IOException("Blocked redirected cross-origin Jellyfin artwork request")
+                    }
+                    chain.proceed(req)
+                }
+                .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .callTimeout(25, TimeUnit.SECONDS)
+                .build()
+        }
+
+        /**
+         * Returns a lazy Coil [ImageLoader] strictly pinned to [allowedOrigin] (`scheme`, `host`, `port`).
+         * Stays unallocated (`null`) until Jellyfin is enabled and rendered, and permits private LAN
+         * sockets ONLY for the exact configured Jellyfin origin while keeping IPTV logo SSRF blocks intact.
+         */
+        @OptIn(ExperimentalCoroutinesApi::class)
+        fun jellyfinImageLoader(context: Context, allowedOrigin: HttpUrl?): ImageLoader? {
+            if (allowedOrigin == null) return null
+            if (!StreamUrlResolver.isSafeHttpUrl(allowedOrigin.toString())) return null
+            val existing = jellyfinImageLoaderRef
+            val existingOrigin = jellyfinPinnedOriginRef
+            if (existing != null && existingOrigin != null && sameOrigin(existingOrigin, allowedOrigin)) {
+                return existing
+            }
+            val appCtx = context.applicationContext
+            val trashDir: File?
+            val created: ImageLoader
+            synchronized(jellyfinLoaderLock) {
+                val cur = jellyfinImageLoaderRef
+                val curOrigin = jellyfinPinnedOriginRef
+                if (cur != null && curOrigin != null && sameOrigin(curOrigin, allowedOrigin)) {
+                    return cur
+                }
+                if (cur != null) {
+                    runCatching { cur.memoryCache?.clear() }
+                    runCatching { cur.shutdown() }
+                }
+                trashDir = if (cur != null) rotateJellyfinDiskCacheToTrashLocked(appCtx) else null
+                val diskCapBytes = DeviceProfile.budgetedDiskCacheBytes(
+                    cacheDir = appCtx.cacheDir,
+                    maxCapBytes = 40L * 1024L * 1024L,
+                    minFreeBytes = 200L * 1024L * 1024L,
+                )
+                created = ImageLoader.Builder(appCtx)
+                    .okHttpClient { createJellyfinArtworkHttpClient(allowedOrigin) }
+                    .allowHardware(false)
+                    .allowRgb565(false)
+                    .fetcherDispatcher(Dispatchers.IO.limitedParallelism(3))
+                    .decoderDispatcher(Dispatchers.Default.limitedParallelism(2))
+                    .memoryCache {
+                        MemoryCache.Builder(appCtx)
+                            .maxSizeBytes((DeviceProfile.coilMemoryCacheBytes(appCtx) / 2).coerceAtLeast(4 * 1024 * 1024))
+                            .build()
+                    }
+                    .apply {
+                        if (diskCapBytes > 0L) {
+                            diskCache {
+                                DiskCache.Builder()
+                                    .directory(File(appCtx.cacheDir, "jellyfin_image_cache"))
+                                    .maxSizeBytes(diskCapBytes)
+                                    .build()
+                            }
+                        } else {
+                            diskCache(null)
+                            diskCachePolicy(coil.request.CachePolicy.DISABLED)
+                        }
+                    }
+                    .respectCacheHeaders(false)
+                    .crossfade(false)
+                    .build()
+                jellyfinImageLoaderRef = created
+                jellyfinPinnedOriginRef = allowedOrigin
+            }
+            if (trashDir != null) {
+                deleteJellyfinTrashAsync(appCtx, trashDir)
+            }
+            return created
+        }
+
+        internal fun isAllowedJellyfinArtworkUrl(candidate: HttpUrl, allowedOrigin: HttpUrl): Boolean {
+            if (sameOrigin(candidate, allowedOrigin)) return true
+            val isStandardJfUpgrade = allowedOrigin.port == 8096 && candidate.port == 8920
+            return !allowedOrigin.isHttps &&
+                candidate.isHttps &&
+                candidate.host.equals(allowedOrigin.host, ignoreCase = true) &&
+                (candidate.port == 443 || candidate.port == allowedOrigin.port || isStandardJfUpgrade)
+        }
+
+        private fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+            a.scheme.equals(b.scheme, ignoreCase = true) &&
+                a.host.equals(b.host, ignoreCase = true) &&
+                a.port == b.port
+
+        @OptIn(ExperimentalCoroutinesApi::class)
+        fun createCoilImageLoader(context: Context): ImageLoader {
+            isCoilImageLoaderInitialized = true
+            // Channel logos should never probe private LAN/router endpoints from public playlists.
+            // Defer OkHttpClient construction off the Main thread until the first image load.
+            val appCtx = context.applicationContext
+            val diskCapBytes = DeviceProfile.budgetedDiskCacheBytes(
+                cacheDir = appCtx.cacheDir,
+                maxCapBytes = 100L * 1024L * 1024L,
+                minFreeBytes = 200L * 1024L * 1024L,
+            )
+            return ImageLoader.Builder(appCtx)
+                .okHttpClient {
+                    OkHttpClient.Builder()
+                        .connectionPool(ConnectionPool(6, 1, TimeUnit.MINUTES))
+                        .dns(imageNegativeDns)
+                        .addInterceptor { chain ->
+                            val req = chain.request().newBuilder()
+                                .header("Accept", COIL_ACCEPT_HEADER)
+                                .build()
+                            chain.proceed(req)
+                        }
+                        .addInterceptor(
+                            SafeRedirectAndSsrfInterceptor(
+                                dns = imageNegativeDns,
+                                defaultAllowPrivateLan = false,
+                                blockHttpsToHttpDowngradeProvider = { false },
+                            )
+                        )
+                        .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
+                        .followRedirects(false)
+                        .followSslRedirects(false)
+                        .connectTimeout(8, TimeUnit.SECONDS)
+                        .readTimeout(15, TimeUnit.SECONDS)
+                        .callTimeout(20, TimeUnit.SECONDS)
+                        .build()
+                }
+                .fetcherDispatcher(Dispatchers.IO.limitedParallelism(4))
+                .decoderDispatcher(Dispatchers.Default.limitedParallelism(2))
+                .memoryCache {
+                    MemoryCache.Builder(appCtx)
+                        .maxSizeBytes(DeviceProfile.coilMemoryCacheBytes(appCtx))
+                        .build()
+                }
+                .apply {
+                    if (diskCapBytes > 0L) {
+                        diskCache {
+                            DiskCache.Builder()
+                                .directory(File(appCtx.cacheDir, "image_cache"))
+                                .maxSizeBytes(diskCapBytes)
+                                .build()
+                        }
+                    } else {
+                        diskCache(null)
+                        diskCachePolicy(coil.request.CachePolicy.DISABLED)
+                    }
+                }
+                .allowRgb565(true)
+                .allowHardware(true)
+                .respectCacheHeaders(false)
                 .crossfade(false)
                 .build()
         }

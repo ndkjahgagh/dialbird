@@ -1,6 +1,9 @@
 package com.dialbird.app.ui.guide
 
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.foundation.ScrollState
+import com.dialbird.app.player.VerifiedStreamStatsStore
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
@@ -10,6 +13,10 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.runtime.key
+import kotlin.math.roundToInt
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.focus.focusRestorer
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -43,13 +50,21 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,15 +75,24 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -93,7 +117,10 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.sports.ChannelDirectoryPolicy
 import com.dialbird.app.sports.EpgSelectionPolicy
+import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.PlexFavoriteStarGlyph
+import com.dialbird.app.ui.PlexReplayGlyph
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.player.HardwareVideoSurface
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.ChannelContextMenuDialog
@@ -119,7 +146,7 @@ import com.dialbird.app.ui.theme.PlexWhite
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.isConfirmKey
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
-import com.dialbird.app.ui.theme.rememberEpgNowBucketSec
+import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -130,8 +157,10 @@ import java.util.Locale
 import java.util.TimeZone
 
 private val GUIDE_TALL_SCRIPT_LANGS = setOf("hi", "ar", "fa", "ur", "th")
+private const val MIN_GUIDE_STEP_OFFSET = -144
+private const val MAX_GUIDE_STEP_OFFSET = 96
 
-@OptIn(ExperimentalComposeUiApi::class)
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun TvGuideScreen(
     state: MainUiState,
@@ -139,8 +168,21 @@ fun TvGuideScreen(
     activeTimeZone: TimeZone = TimeZone.getDefault(),
     isPhoneCompact: Boolean = false,
 ) {
+    val haptic = LocalHapticFeedback.current
     val previewVisible = !isPhoneCompact && state.previewInGuide && state.tvGuideGridMode
     LaunchedEffect(previewVisible) { if (!previewVisible) viewModel.stopGuidePreview() }
+    if (!state.hasLoadedCatalog && state.visibleChannels.isEmpty()) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            com.dialbird.app.ui.theme.DialbirdShimmerBox(modifier = Modifier.fillMaxWidth().height(48.dp), cornerRadius = 10.dp)
+            repeat(6) {
+                com.dialbird.app.ui.theme.DialbirdShimmerBox(modifier = Modifier.fillMaxWidth().height(64.dp), cornerRadius = 10.dp)
+            }
+        }
+        return
+    }
     if (state.sources.isEmpty() && state.visibleChannels.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Box(modifier = Modifier.widthIn(max = 640.dp)) {
@@ -185,23 +227,62 @@ fun TvGuideScreen(
     }
 
     val listState = rememberLazyListState()
-    val nowSec = rememberEpgNowBucketSec(state.epgSummaryEpochSec)
+    val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
     val targetChannelId = remember(state.lastReturnedChannelId, displayedChannels) {
         state.lastReturnedChannelId?.takeIf { id -> displayedChannels.any { it.channelId == id } }
             ?: displayedChannels.firstOrNull()?.channelId
     }
     val targetFocusRequester = remember { FocusRequester() }
     val favFilterFocusRequester = remember { FocusRequester() }
+    val searchBtnFocusRequester = remember { FocusRequester() }
 
     var contextChannel by remember { mutableStateOf<ChannelEntity?>(null) }
     var detailTarget by remember { mutableStateOf<Pair<ChannelEntity, EpgProgramEntity>?>(null) }
+    var recordingTarget by remember { mutableStateOf<Pair<ChannelEntity, EpgProgramEntity>?>(null) }
     var showGuideSearch by remember { mutableStateOf(false) }
 
+    // UI-P0-13: Restore TV focus after closing Guide Search, Program Detail, Record, or Channel Context modals.
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = showGuideSearch,
+        restoreTarget = searchBtnFocusRequester,
+        enabled = state.isTvDevice && detailTarget == null,
+    )
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = contextChannel != null || detailTarget != null || recordingTarget != null,
+        restoreTarget = if (targetChannelId != null) targetFocusRequester else favFilterFocusRequester,
+        enabled = state.isTvDevice,
+    )
+
+    LaunchedEffect(state.parent.restricted, state.visibleChannels) {
+        if (state.parent.restricted && showGuideSearch) showGuideSearch = false
+        val cId = contextChannel?.channelId
+        val dId = detailTarget?.first?.channelId
+        val rId = recordingTarget?.first?.channelId
+        if (cId != null || dId != null || rId != null) {
+            var foundC = cId == null
+            var foundD = dId == null
+            var foundR = rId == null
+            for (ch in state.visibleChannels) {
+                val id = ch.channelId
+                if (id == cId) foundC = true
+                if (id == dId) foundD = true
+                if (id == rId) foundR = true
+                if (foundC && foundD && foundR) break
+            }
+            if (!foundC) contextChannel = null
+            if (!foundD) detailTarget = null
+            if (!foundR) recordingTarget = null
+        }
+    }
+
+    val listItemIndex = remember(targetChannelId, displayedChannels) {
+        if (targetChannelId != null) displayedChannels.indexOfFirst { it.channelId == targetChannelId } else -1
+    }
     RestoreChannelFocusEffect(
         pendingRestore = state.pendingDirectoryFocusRestore,
         focusSeq = state.returnToDirectoryFocusSeq,
         targetChannelId = targetChannelId,
-        listItemIndex = if (targetChannelId != null) displayedChannels.indexOfFirst { it.channelId == targetChannelId } else -1,
+        listItemIndex = listItemIndex,
         scrollToItem = { listState.scrollToItem(it) },
         targetFocusRequester = targetFocusRequester,
         fallbackFocusRequester = favFilterFocusRequester,
@@ -209,67 +290,84 @@ fun TvGuideScreen(
     )
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // UI-P1-19 & UI-P2-06: selectableGroup() + stable item keys on filter bar.
         LazyRow(
             modifier = Modifier
                 .focusGroup()
-                .clip(RoundedCornerShape(10.dp))
-                .background(PlexObsidian)
-                .border(1.dp, PlexCardDivider, RoundedCornerShape(10.dp))
+                .selectableGroup()
+                .clip(GuideBarShape)
+                .border(1.dp, PlexCardDivider, GuideBarShape)
                 .padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            item {
+            item(key = "act_view_mode") {
                 PlexActionPill(
                     label = stringResource(if (state.tvGuideGridMode) R.string.guide_list_view else R.string.guide_timeline_view),
                     accentTint = PlexGold,
+                    maxLines = 1,
                     onClick = { viewModel.setTvGuideGridMode(!state.tvGuideGridMode) },
                 )
             }
-            item {
+            item(key = "act_search") {
                 PlexActionPill(
                     label = stringResource(R.string.common_search),
                     selected = showGuideSearch,
                     accentTint = PlexGold,
+                    focusRequester = searchBtnFocusRequester,
+                    maxLines = 1,
                     onClick = { showGuideSearch = true },
                 )
             }
-            item {
+            item(key = "div_guide_actions") {
+                Spacer(Modifier.width(1.dp).height(22.dp).background(PlexCardDivider))
+            }
+            item(key = "flt_all") {
                 PlexActionPill(
                     label = stringResource(R.string.guide_all_count, allChannels.size),
                     selected = !showFavoritesOnly && state.selectedBucket == null,
+                    selectable = true,
+                    maxLines = 1,
                     onClick = {
                         viewModel.setTvGuideFavoritesOnly(false)
                         viewModel.selectBucket(null)
                     },
                 )
             }
-            item {
+            item(key = "flt_fav") {
                 PlexActionPill(
                     label = stringResource(R.string.guide_favorites_count, favoriteChannels.size),
                     selected = showFavoritesOnly,
+                    selectable = true,
+                    role = Role.Checkbox,
                     accentTint = PlexGold,
                     focusRequester = favFilterFocusRequester,
+                    maxLines = 1,
                     onClick = { viewModel.setTvGuideFavoritesOnly(!showFavoritesOnly) },
                 )
             }
             if (offlineCount > 0 || state.showUnhealthyFeeds) {
-                item {
+                item(key = "flt_offline") {
                     PlexActionPill(
                         label = stringResource(
                             if (state.showUnhealthyFeeds) R.string.guide_offline_shown else R.string.guide_offline_hidden,
                             offlineCount,
                         ),
                         selected = state.showUnhealthyFeeds,
+                        selectable = true,
+                        role = Role.Checkbox,
                         accentTint = PlexRose,
+                        maxLines = 1,
                         onClick = { viewModel.setShowUnhealthyFeeds(!state.showUnhealthyFeeds) },
                     )
                 }
             }
-            items(state.buckets) { bucket ->
+            items(state.buckets, key = { "bkt_$it" }) { bucket ->
                 PlexActionPill(
                     label = DialbirdStringMappers.localizedBucketLabel(bucket),
                     selected = !showFavoritesOnly && state.selectedBucket == bucket,
+                    selectable = true,
+                    maxLines = 1,
                     onClick = {
                         viewModel.setTvGuideFavoritesOnly(false)
                         viewModel.selectBucket(bucket)
@@ -327,14 +425,14 @@ fun TvGuideScreen(
                 state = state,
                 viewModel = viewModel,
                 channels = displayedChannels,
-                nowSec = nowSec,
+                nowSecState = nowSecState,
                 activeTimeZone = activeTimeZone,
                 isPhoneCompact = isPhoneCompact,
                 listState = listState,
                 targetChannelId = targetChannelId,
                 targetFocusRequester = targetFocusRequester,
                 onOpenLive = { ch ->
-                    if (!isPhoneCompact && state.previewInGuide && state.guidePreviewChannelId != ch.channelId) {
+                    if (!isPhoneCompact && state.previewInGuide && !state.cast.isConnectingOrConnected && state.guidePreviewChannelId != ch.channelId) {
                         viewModel.previewChannelInGuide(ch)
                     } else {
                         viewModel.openChannelInSinglePlayer(ch)
@@ -342,38 +440,66 @@ fun TvGuideScreen(
                 },
                 onOpenProgramDetail = { ch, prog -> detailTarget = ch to prog },
                 onChannelLongClick = { ch -> contextChannel = ch },
-                onToggleFavorite = { ch -> viewModel.toggleFavorite(ch.channelId, ch.title) },
+                onToggleFavorite = { ch ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.toggleFavorite(ch.channelId, ch.title)
+                },
             )
         } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.focusRestorer(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-            ) {
-                items(displayedChannels, key = { it.channelId }) { ch ->
-                    val progs = state.epgByChannelId[ch.channelId].orEmpty()
-                    ChannelGuideRow(
-                        channel = ch,
-                        showOptions = true,
-                        programs = progs,
-                        nowSec = nowSec,
-                        activeTimeZone = activeTimeZone,
-                        use24Hour = state.use24HourTime,
-                        isPhoneCompact = isPhoneCompact,
-                        isFavorite = ch.channelId in state.favoriteChannelIds,
-                        isUnhealthy = ch.channelId in state.unhealthyChannelIds,
-                        cardFocusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
-                        onToggleFavorite = { viewModel.toggleFavorite(ch.channelId, ch.title) },
-                        onLongClick = { contextChannel = ch },
-                        onClick = { viewModel.openChannelInSinglePlayer(ch) },
-                    )
+            val listContent: @Composable () -> Unit = {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize().focusRestorer(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp),
+                ) {
+                    items(displayedChannels, key = { it.channelId }, contentType = { "channel_guide_row" }) { ch ->
+                        val progs = state.epgByChannelId[ch.channelId].orEmpty()
+                        val verifiedBadge = state.verifiedStreamStats[ch.channelId]
+                            ?.let(VerifiedStreamStatsStore::formatBadge)
+                        ChannelGuideRow(
+                            channel = ch,
+                            // UI-P1-16: Consistent TV options pattern (Hold OK / MENU) across Grid and List.
+                            showOptions = !state.isTvDevice,
+                            programs = progs,
+                            nowSecState = nowSecState,
+                            activeTimeZone = activeTimeZone,
+                            use24Hour = state.use24HourTime,
+                            isPhoneCompact = isPhoneCompact,
+                            isFavorite = ch.channelId in state.favoriteChannelIds,
+                            isUnhealthy = ch.channelId in state.unhealthyChannelIds,
+                            verifiedBadge = verifiedBadge,
+                            cardFocusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
+                            onToggleFavorite = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                viewModel.toggleFavorite(ch.channelId, ch.title)
+                            },
+                            onLongClick = { contextChannel = ch },
+                            onClick = { viewModel.openChannelInSinglePlayer(ch) },
+                        )
+                    }
                 }
+            }
+            if (!state.isTvDevice && state.sources.any { it.enabled }) {
+                PullToRefreshBox(
+                    isRefreshing = state.isSyncing,
+                    onRefresh = { viewModel.syncAllSources() },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) { listContent() }
+            } else {
+                Box(Modifier.weight(1f).fillMaxWidth()) { listContent() }
+            }
+            if (state.isTvDevice) {
+                Text(
+                    text = stringResource(R.string.guide_tv_options_hint),
+                    color = PlexTextSubtle,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
         }
     }
 
-    var recordingTarget by remember { mutableStateOf<Pair<ChannelEntity,EpgProgramEntity>?>(null) }
     recordingTarget?.let { (ch, prog) ->
         com.dialbird.app.ui.recording.RecordDialog(ch, prog.title, prog.startEpochSec, prog.endEpochSec,
             activeTimeZone, viewModel) { recordingTarget = null }
@@ -382,7 +508,7 @@ fun TvGuideScreen(
         ProgramDetailDialog(
             channel = ch,
             program = prog,
-            nowSec = nowSec,
+            nowSec = nowSecState.value,
             activeTimeZone = activeTimeZone,
             use24Hour = state.use24HourTime,
             reminders = state.reminders,
@@ -417,16 +543,17 @@ fun TvGuideScreen(
     }
 
     if (showGuideSearch) {
+        val searchNowSec = nowSecState.value
         GuideProgramSearchDialog(
-            nowSec = nowSec,
+            nowSec = searchNowSec,
             activeTimeZone = activeTimeZone,
             use24Hour = state.use24HourTime,
             onSearch = { q -> viewModel.searchGuidePrograms(q) },
             onSelectHit = { hit ->
                 showGuideSearch = false
                 val prog = hit.program
-                val isLive = nowSec in prog.startEpochSec until prog.endEpochSec
-                val isPastCatchup = prog.endEpochSec <= nowSec && StreamUrlResolver.isCatchupAvailable(hit.channel, prog, nowSec)
+                val isLive = searchNowSec in prog.startEpochSec until prog.endEpochSec
+                val isPastCatchup = prog.endEpochSec <= searchNowSec && StreamUrlResolver.isCatchupAvailable(hit.channel, prog, searchNowSec)
                 when {
                     isLive -> viewModel.openChannelInSinglePlayer(hit.channel)
                     isPastCatchup -> viewModel.openCatchupProgram(hit.channel, prog)
@@ -439,6 +566,8 @@ fun TvGuideScreen(
 
     contextChannel?.let { ch ->
         val chPref = state.channelPrefs[ch.channelId]
+        val castChannel = com.dialbird.app.LocalCastChannel.current
+        val restricted = state.parent.restricted
         ChannelContextMenuDialog(
             channel = ch,
             isFavorite = ch.channelId in state.favoriteChannelIds,
@@ -446,24 +575,25 @@ fun TvGuideScreen(
             hasAcknowledgedExternalWarning = viewModel.hasAcknowledgedExternalPlayerWarning(),
             onAcknowledgeExternalWarning = { viewModel.acknowledgeExternalPlayerWarning() },
             onToggleFavorite = { viewModel.toggleFavorite(ch.channelId, ch.title) },
-            onToggleHidden = {
+            onToggleHidden = if (restricted) null else ({
                 val curHidden = chPref?.hidden == true
                 viewModel.setChannelHidden(ch.channelId, !curHidden, ch.title)
-            },
+            }),
             onSetDecoderOverride = { mode -> viewModel.setChannelDecoderOverride(ch.channelId, mode) },
             onSetEpgOffset = { offset -> viewModel.setChannelEpgOffset(ch.channelId, offset) },
             onSetAudioModeOverride = { mode -> viewModel.setChannelAudioModeOverride(ch.channelId, mode) },
             onSetAudioOffsetMs = { offsetMs -> viewModel.setChannelAudioOffsetMs(ch.channelId, offsetMs) },
-            onSetCustomEpgTvgId = { tvgId -> viewModel.setChannelCustomEpgTvgId(ch.channelId, tvgId) },
+            onSetCustomEpgTvgId = if (restricted) null else ({ tvgId -> viewModel.setChannelCustomEpgTvgId(ch.channelId, tvgId) }),
             currentCustomTitle = chPref?.customTitle,
-            onRenameChannel = { customTitle -> viewModel.renameChannel(ch.channelId, customTitle) },
+            onRenameChannel = if (restricted) null else ({ customTitle -> viewModel.renameChannel(ch.channelId, customTitle) }),
             currentCustomGroup = chPref?.customGroup,
             availableCustomGroups = state.availableCustomGroups,
-            onAssignCustomGroup = { customGroup -> viewModel.assignChannelCustomGroup(ch.channelId, customGroup) },
-            onSearchEpgChannels = { query -> viewModel.searchEpgChannels(query) },
-            backupCandidates = state.allEnabledChannels,
-            onSetBackupChannelId = { backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) },
-            onOpenExternal = { viewModel.openChannelInExternalPlayer(ctx, ch) },
+            onAssignCustomGroup = if (restricted) null else ({ customGroup -> viewModel.assignChannelCustomGroup(ch.channelId, customGroup) }),
+            onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
+            backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
+            onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) }),
+            onCastChannel = if (!state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
+            onOpenExternal = if (restricted) null else ({ viewModel.openChannelInExternalPlayer(ctx, ch) }),
             onDismiss = { contextChannel = null },
         )
     }
@@ -510,119 +640,110 @@ private fun GuideProgramSearchDialog(
         searching = false
     }
 
-    AdaptiveDialog(onDismissRequest = onDismiss, maxWidth = 620.dp) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(PlexCardSurface)
-                .border(1.dp, PlexCardDivider, RoundedCornerShape(14.dp))
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    AdaptiveDialogScaffold(
+        title = stringResource(R.string.guide_search_dialog_title),
+        onDismissRequest = onDismiss,
+        maxWidth = 620.dp,
+        initialFocusRequester = searchFocus,
+    ) {
+        val voiceSearchGuideDesc = stringResource(R.string.a11y_voice_search_guide)
+        val voiceSearchGuidePrompt = stringResource(R.string.guide_search_voice_prompt)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.guide_search_dialog_title), color = PlexWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                PlexActionPill(stringResource(R.string.common_close), onClick = onDismiss)
-            }
-            val voiceSearchGuideDesc = stringResource(R.string.a11y_voice_search_guide)
-            val voiceSearchGuidePrompt = stringResource(R.string.guide_search_voice_prompt)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ClubhouseTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = { Text(stringResource(R.string.guide_search_input_label), color = PlexTextMuted, fontSize = 12.sp) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f).focusRequester(searchFocus),
+            ClubhouseTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text(stringResource(R.string.guide_search_input_label), color = PlexTextMuted, fontSize = 12.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f).focusRequester(searchFocus),
+            )
+            if (isVoiceAvailable && launchVoice != null) {
+                PlexActionPill(
+                    label = stringResource(R.string.common_voice),
+                    accentTint = PlexGold,
+                    contentDescription = voiceSearchGuideDesc,
+                    onClick = { launchVoice(voiceSearchGuidePrompt) { spoken -> query = spoken } },
                 )
-                if (isVoiceAvailable && launchVoice != null) {
-                    PlexActionPill(
-                        label = stringResource(R.string.common_voice),
-                        accentTint = PlexGold,
-                        modifier = Modifier.semantics { contentDescription = voiceSearchGuideDesc },
-                        onClick = { launchVoice(voiceSearchGuidePrompt) { spoken -> query = spoken } },
-                    )
-                }
-                if (query.isNotBlank()) {
-                    PlexActionPill(stringResource(R.string.common_clear)) { query = "" }
-                }
             }
-            when {
-                query.isBlank() -> {
-                    Text(
-                        stringResource(R.string.guide_search_hint),
-                        color = PlexTextMuted,
-                        fontSize = 12.sp,
-                    )
-                }
-                searching && results.isEmpty() -> {
-                    Text(stringResource(R.string.guide_searching_schedule), color = PlexTextMuted, fontSize = 13.sp)
-                }
-                results.isEmpty() -> {
-                    Text(stringResource(R.string.guide_search_no_results), color = PlexTextMuted, fontSize = 13.sp)
-                }
-                else -> {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(results, key = { "gs_${it.channel.channelId}_${it.program.startEpochSec}" }) { hit ->
-                            val prog = hit.program
-                            val isLive = nowSec in prog.startEpochSec until prog.endEpochSec
-                            val isPastCatchup = prog.endEpochSec <= nowSec && StreamUrlResolver.isCatchupAvailable(hit.channel, prog, nowSec)
-                            val dayStr = LocaleFormatters.formatDayDate(
-                                epochMillis = prog.startEpochSec * 1000L,
-                                zoneId = activeTimeZone.toZoneId(),
-                                locale = activeLocale,
-                            )
-                            val timeStr = "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24Hour, activeLocale)}"
-                            PlexDoubleRingCard(onClick = { onSelectHit(hit) }) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    ChannelBadgeOrLogo(hit.channel, size = 34.dp)
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = prog.title.ifBlank { hit.channel.title },
-                                                color = PlexWhite,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false),
-                                            )
-                                            when {
-                                                isLive -> PlexMetadataTag(stringResource(R.string.common_live), PlexLiveGreen)
-                                                isPastCatchup -> PlexMetadataTag(stringResource(R.string.common_catchup), com.dialbird.app.ui.theme.PlexAccentText)
-                                                else -> PlexMetadataTag(stringResource(R.string.common_upcoming), PlexTextMuted)
-                                            }
-                                        }
+            if (query.isNotBlank()) {
+                PlexActionPill(stringResource(R.string.common_clear)) { query = "" }
+            }
+        }
+        when {
+            query.isBlank() -> {
+                Text(
+                    stringResource(R.string.guide_search_hint),
+                    color = PlexTextMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            searching && results.isEmpty() -> {
+                Text(stringResource(R.string.guide_searching_schedule), color = PlexTextMuted, fontSize = 13.sp)
+            }
+            results.isEmpty() -> {
+                Text(stringResource(R.string.guide_search_no_results), color = PlexTextMuted, fontSize = 13.sp)
+            }
+            else -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(results, key = { "gs_${it.channel.channelId}_${it.program.startEpochSec}" }) { hit ->
+                        val prog = hit.program
+                        val isLive = nowSec in prog.startEpochSec until prog.endEpochSec
+                        val isPastCatchup = prog.endEpochSec <= nowSec && StreamUrlResolver.isCatchupAvailable(hit.channel, prog, nowSec)
+                        val dayStr = LocaleFormatters.formatDayDate(
+                            epochMillis = prog.startEpochSec * 1000L,
+                            zoneId = activeTimeZone.toZoneId(),
+                            locale = activeLocale,
+                        )
+                        val timeRange = LocaleFormatters.bidiWrap(
+                            "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
+                            isRtl,
+                        )
+                        PlexDoubleRingCard(onClick = { onSelectHit(hit) }) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ChannelBadgeOrLogo(hit.channel, size = 34.dp)
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Text(
-                                            text = "${hit.channel.title} · $dayStr · $timeStr",
-                                            color = PlexTextMuted,
+                                            text = prog.title.ifBlank { hit.channel.title },
+                                            color = PlexWhite,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        when {
+                                            isLive -> PlexMetadataTag(stringResource(R.string.common_live), PlexLiveGreen)
+                                            isPastCatchup -> PlexMetadataTag(stringResource(R.string.common_catchup), com.dialbird.app.ui.theme.PlexAccentText)
+                                            else -> PlexMetadataTag(stringResource(R.string.common_upcoming), PlexTextMuted)
+                                        }
+                                    }
+                                    Text(
+                                        text = "${hit.channel.title} · $dayStr · $timeRange",
+                                        color = PlexTextMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (prog.description.isNotBlank()) {
+                                        Text(
+                                            text = prog.description,
+                                            color = PlexTextSubtle,
                                             fontSize = 11.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        if (prog.description.isNotBlank()) {
-                                            Text(
-                                                text = prog.description,
-                                                color = PlexTextSubtle,
-                                                fontSize = 11.sp,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
                                     }
                                 }
                             }
@@ -634,12 +755,254 @@ private fun GuideProgramSearchDialog(
     }
 }
 
+@Stable
+private class GuideSpotlightFocusState(
+    initialChannelId: String? = null,
+    initialProgramStart: Long? = null,
+    initialAnchorEpoch: Long = 0L,
+) {
+    var focusedChannelId by mutableStateOf(initialChannelId)
+    var focusedProgramStart by mutableStateOf(initialProgramStart)
+    // Navigation bookkeeping fields read only in key handlers / vertical jumps (no lazy row recomposition).
+    var focusedRowIndex: Int by mutableIntStateOf(0)
+    var anchorTimeEpoch: Long = initialAnchorEpoch
+    var isVerticalJumping: Boolean = false
+}
+
+private val GuideBarShape = RoundedCornerShape(10.dp)
+private val GuideTimeHeaderShape = RoundedCornerShape(8.dp)
+private val GuideSpotlightShape = RoundedCornerShape(10.dp)
+private val GuidePreviewShape = RoundedCornerShape(8.dp)
+private val GuideCellShape = RoundedCornerShape(6.dp)
+
+@Composable
+private fun GuideSpotlightBanner(
+    spotlightState: GuideSpotlightFocusState,
+    channels: List<ChannelEntity>,
+    activePreview: ChannelEntity?,
+    previewPlayer: androidx.media3.exoplayer.ExoPlayer?,
+    guidePreviewChannelId: String?,
+    lazyWindowPrograms: Map<String, List<EpgProgramEntity>>,
+    epgByChannelId: Map<String, List<EpgProgramEntity>>,
+    favoriteChannelIds: Set<String>,
+    nowSecState: State<Long>,
+    activeTimeZone: TimeZone,
+    use24HourTime: Boolean,
+    isPhoneCompact: Boolean,
+    viewModel: MainViewModel,
+    onToggleFavorite: (ChannelEntity) -> Unit,
+) {
+    val isTv = com.dialbird.app.ui.theme.LocalIsTvDevice.current
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    val activeLocale = rememberActiveDialbirdLocale()
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val focusedId = spotlightState.focusedChannelId
+    val focusedStart = spotlightState.focusedProgramStart
+    val focusedRowIdx = spotlightState.focusedRowIndex
+    val focusedChannel = remember(channels, focusedId, focusedRowIdx) {
+        channels.getOrNull(focusedRowIdx)?.takeIf { it.channelId == focusedId }
+            ?: channels.firstOrNull { it.channelId == focusedId }
+            ?: channels.firstOrNull()
+    }
+    val fCh = activePreview ?: focusedChannel
+    val bannerId = fCh?.channelId
+    val fProg by remember(bannerId, focusedId, focusedStart, lazyWindowPrograms[bannerId], epgByChannelId[bannerId], nowSecState) {
+        derivedStateOf {
+            val id = bannerId ?: return@derivedStateOf null
+            val currentPrograms = epgByChannelId[id].orEmpty()
+            val explicitStart = focusedStart?.takeIf { id == focusedId }
+            val selected = explicitStart?.let { start ->
+                (lazyWindowPrograms[id] ?: currentPrograms).firstOrNull { it.startEpochSec == start }
+            }
+            selected ?: EpgSelectionPolicy.selectCurrentAndNext(currentPrograms, nowSecState.value).first
+        }
+    }
+    val titleFontFamily = if (DialbirdLocales.needsSystemFont(activeLocale)) FontFamily.Default else FontFamily.Serif
+    val nowSec = nowSecState.value
+    val isLiveProg = fProg != null && nowSec in fProg!!.startEpochSec until fProg!!.endEpochSec
+    val isPastCatchup = fProg != null && fCh != null && fProg!!.endEpochSec <= nowSec &&
+        StreamUrlResolver.isCatchupAvailable(fCh, fProg!!, nowSec)
+    val timeRangeText = remember(fProg?.startEpochSec, fProg?.endEpochSec, activeTimeZone, use24HourTime, activeLocale, isRtl) {
+        val prog = fProg ?: return@remember ""
+        LocaleFormatters.bidiWrap(
+            "${formatEpochClock(prog.startEpochSec, activeTimeZone, use24HourTime, activeLocale)} – ${formatEpochClock(prog.endEpochSec, activeTimeZone, use24HourTime, activeLocale)}",
+            isRtl,
+        )
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusGroup()
+            .clip(GuideSpotlightShape)
+            .drawWithCache {
+                val sw = 1.dp.toPx()
+                val half = sw / 2f
+                val r = 10.dp.toPx()
+                val cr = CornerRadius(r, r)
+                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                val stroke = Stroke(width = sw)
+                val railW = 2.5.dp.toPx()
+                val railX = if (isRtl) size.width - railW else 0f
+                val fill = palette.card
+                val border = palette.cardDivider
+                val rail = palette.accentText.copy(alpha = 0.85f)
+                onDrawBehind {
+                    drawRoundRect(fill, cornerRadius = cr)
+                    drawRect(rail, topLeft = Offset(railX, 0f), size = Size(railW, size.height))
+                    drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
+                }
+            }
+            .padding(start = 16.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (previewPlayer != null && !isPhoneCompact) {
+            val previewW = if (isTv) 160.dp else 132.dp
+            val previewH = if (isTv) 90.dp else 74.dp
+            Box(
+                modifier = Modifier
+                    .width(previewW)
+                    .height(previewH)
+                    .clip(GuidePreviewShape)
+                    .border(1.5.dp, com.dialbird.app.ui.theme.PlexAccentText, GuidePreviewShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                HardwareVideoSurface(
+                    player = previewPlayer,
+                    aspectMode = VideoAspectMode.FILL,
+                    videoWidth = 16,
+                    videoHeight = 9,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (viewModel.playerPool.getSlot(0)?.renderedChannel?.value != guidePreviewChannelId) {
+                    Box(
+                        modifier = Modifier.matchParentSize().background(PlexDrawerBlack),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (fCh != null) ChannelBadgeOrLogo(channel = fCh, size = 40.dp)
+                    }
+                }
+            }
+        } else if (fCh != null && !isPhoneCompact) {
+            ChannelBadgeOrLogo(channel = fCh, size = 48.dp)
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (fCh != null) {
+                    fCh.channelNumber?.let { num ->
+                        Text(
+                            text = num.toString(),
+                            color = PlexTextMuted,
+                            style = com.dialbird.app.ui.theme.TabularTextStyle,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        text = fCh.title,
+                        modifier = Modifier.weight(1f, fill = false),
+                        color = com.dialbird.app.ui.theme.PlexAccentText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (fProg != null) {
+                    if (isLiveProg) PlexMetadataTag(stringResource(R.string.common_live), PlexLiveGreen)
+                    if (isPastCatchup) PlexMetadataTag(stringResource(R.string.common_catchup), com.dialbird.app.ui.theme.PlexAccentText)
+                    if (fProg!!.isNew) PlexMetadataTag(stringResource(R.string.common_new), com.dialbird.app.ui.theme.PlexAccentText)
+                }
+            }
+            Text(
+                fontFamily = titleFontFamily,
+                text = fProg?.title?.ifBlank { stringResource(R.string.guide_live_broadcast) } ?: stringResource(R.string.guide_schedule_unavailable),
+                color = PlexWhite,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val prog = fProg
+            if (prog != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = timeRangeText,
+                        color = PlexTextMuted,
+                        style = com.dialbird.app.ui.theme.TabularTextStyle,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                    if (isLiveProg && prog.endEpochSec > prog.startEpochSec) {
+                        val trackCol = palette.cardDivider
+                        val fillCol = palette.accentText
+                        Spacer(
+                            modifier = Modifier
+                                .width(72.dp)
+                                .height(3.dp)
+                                .drawBehind {
+                                    val dur = (prog.endEpochSec - prog.startEpochSec).coerceAtLeast(1L).toFloat()
+                                    val frac = ((nowSecState.value - prog.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
+                                    val r = CornerRadius(size.height / 2f)
+                                    drawRoundRect(trackCol, cornerRadius = r)
+                                    val fw = size.width * frac
+                                    if (fw > 0f) {
+                                        val left = if (isRtl) size.width - fw else 0f
+                                        drawRoundRect(fillCol, topLeft = Offset(left, 0f), size = Size(fw, size.height), cornerRadius = r)
+                                    }
+                                },
+                        )
+                    }
+                }
+                if (prog.description.isNotBlank()) {
+                    Text(
+                        text = prog.description,
+                        color = PlexTextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else {
+                val bucketText = fCh?.bucket?.let { DialbirdStringMappers.localizedBucketLabel(it) }.orEmpty()
+                if (bucketText.isNotBlank()) {
+                    Text(
+                        text = bucketText,
+                        color = PlexTextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (fCh != null) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                PlexActionPill(stringResource(R.string.guide_watch_live), accentTint = PlexLiveGreen, maxLines = 1) {
+                    viewModel.openChannelInSinglePlayer(fCh)
+                }
+                PlexFavoritePill(
+                    isFavorite = fCh.channelId in favoriteChannelIds,
+                    onClick = { onToggleFavorite(fCh) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun VirtualizedTimelineEpgView(
     state: MainUiState,
     viewModel: MainViewModel,
     channels: List<ChannelEntity>,
-    nowSec: Long,
+    nowSecState: State<Long>,
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
     listState: LazyListState,
@@ -652,7 +1015,9 @@ private fun VirtualizedTimelineEpgView(
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     // Keep time labels readable as the navigation rail and window width change.
     var windowStepOffset by rememberSaveable { mutableIntStateOf(0) }
-    val slotFloorSec = (nowSec / 1800L) * 1800L
+    val slotFloorSec by remember(nowSecState) {
+        derivedStateOf { (nowSecState.value / 1800L) * 1800L }
+    }
     val windowStartSec = slotFloorSec + (windowStepOffset * 1800L)
     val channelColWidth = if (isPhoneCompact) (maxWidth * 0.4f).coerceIn(144.dp, 160.dp)
         else (maxWidth * 0.26f).coerceIn(148.dp, 208.dp)
@@ -661,62 +1026,95 @@ private fun VirtualizedTimelineEpgView(
     val gridWidth = 104.dp * slotCount
     val windowEndSec = windowStartSec + (slotCount * 1800L)
 
-    var focusedChannelId by rememberSaveable { mutableStateOf<String?>(null) }
-    var focusedProgramStart by rememberSaveable { mutableStateOf<Long?>(null) }
-    val focusedChannel = remember(channels, focusedChannelId) {
-        channels.firstOrNull { it.channelId == focusedChannelId } ?: channels.firstOrNull()
+    // Isolate spotlight focus state so D-pad navigation recomposes ONLY GuideSpotlightBanner, not the grid rows.
+    val spotlightState = remember { GuideSpotlightFocusState(initialAnchorEpoch = slotFloorSec) }
+    LaunchedEffect(windowStepOffset) {
+        if (spotlightState.anchorTimeEpoch < windowStartSec || spotlightState.anchorTimeEpoch >= windowEndSec) {
+            spotlightState.anchorTimeEpoch = windowStartSec + 900L
+        }
     }
     val guideSources = remember(state.sources) {
         state.sources.filter { it.enabled }.map { Triple(it.id, it.priority, it.epgOffsetMinutes) }
     }
-    var lazyWindowPrograms by remember(windowStartSec, windowEndSec, state.epgRevision, guideSources, channels, state.channelPrefs) {
-        mutableStateOf<Map<String, List<EpgProgramEntity>>>(emptyMap())
+    val lazyWindowPrograms = remember(state.epgRevision, guideSources, state.channelPrefs) {
+        mutableStateMapOf<String, List<EpgProgramEntity>>()
+    }
+    val loadedRangeByChannel = remember(state.epgRevision, guideSources, state.channelPrefs) {
+        HashMap<String, LongRange>()
+    }
+    val lruWindowCache = remember(state.epgRevision, guideSources, state.channelPrefs, lazyWindowPrograms, loadedRangeByChannel) {
+        object : LinkedHashMap<String, List<EpgProgramEntity>>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<EpgProgramEntity>>?): Boolean {
+                val evict = size > 180
+                if (evict && eldest != null) {
+                    lazyWindowPrograms.remove(eldest.key)
+                    loadedRangeByChannel.remove(eldest.key)
+                }
+                return evict
+            }
+        }
     }
 
-    // Fetch past (< -2h) or future (> +18h) programs from Room lazily for visible viewport rows
-    LaunchedEffect(windowStartSec, windowEndSec, channels, focusedChannel?.channelId, state.epgRevision, guideSources, state.channelPrefs) {
+    // Fetch past (< -2h) or future (> +18h) programs lazily into bounded 180-channel LRU cache
+    // without clearing existing entries at :00/:30 ticks or time paging (P1-GUIDE-01).
+    LaunchedEffect(windowStartSec, windowEndSec, channels, state.epgRevision, guideSources, state.channelPrefs) {
         snapshotFlow {
             val visible = listState.layoutInfo.visibleItemsInfo
             val first = (visible.firstOrNull()?.index ?: listState.firstVisibleItemIndex) - 5
             val last = (visible.lastOrNull()?.index ?: (listState.firstVisibleItemIndex + 12)) + 5
-            first.coerceAtLeast(0) to last.coerceAtMost(channels.lastIndex)
+            Triple(
+                first.coerceAtLeast(0),
+                last.coerceAtMost(channels.lastIndex),
+                spotlightState.focusedChannelId,
+            )
         }
             .distinctUntilChanged()
-            .collectLatest { (firstIdx, lastIdx) ->
+            .collectLatest { (firstIdx, lastIdx, focusedId) ->
                 val slice = if (channels.isNotEmpty() && firstIdx <= lastIdx) {
                     channels.subList(firstIdx, lastIdx + 1)
                 } else {
                     emptyList()
                 }
-                val fChTarget = focusedChannel
-                val targetChannels = if (fChTarget != null && slice.none { it.channelId == fChTarget.channelId }) {
+                val fChTarget = if (focusedId != null && slice.none { it.channelId == focusedId }) {
+                    channels.getOrNull(spotlightState.focusedRowIndex)?.takeIf { it.channelId == focusedId }
+                        ?: channels.firstOrNull { it.channelId == focusedId }
+                } else {
+                    null
+                }
+                val targetChannels = if (fChTarget != null) {
                     slice + fChTarget
                 } else {
                     slice
                 }
-                val missing = targetChannels.filter { it.channelId !in lazyWindowPrograms }
-                val loaded = if (missing.isEmpty()) emptyMap() else viewModel.loadProgramsForWindow(missing, windowStartSec, windowEndSec)
-                lazyWindowPrograms = targetChannels.associate { ch ->
-                    ch.channelId to (loaded[ch.channelId] ?: lazyWindowPrograms[ch.channelId].orEmpty())
+                val missing = ArrayList<ChannelEntity>()
+                for (ch in targetChannels) {
+                    val covered = loadedRangeByChannel[ch.channelId]
+                    val cached = lruWindowCache[ch.channelId]
+                    if (cached == null || covered == null || windowStartSec < covered.first || windowEndSec > covered.last) {
+                        missing.add(ch)
+                    }
+                }
+                if (missing.isNotEmpty()) {
+                    val fetchFrom = windowStartSec - 1800L
+                    val fetchTo = windowEndSec + 1800L
+                    val loaded = viewModel.loadProgramsForWindow(missing, fetchFrom, fetchTo)
+                    for (ch in missing) {
+                        val progs = loaded[ch.channelId].orEmpty()
+                        loadedRangeByChannel[ch.channelId] = fetchFrom..fetchTo
+                        lruWindowCache[ch.channelId] = progs
+                        lazyWindowPrograms[ch.channelId] = progs
+                    }
                 }
             }
     }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // Spotlight Banner + Preview-in-Guide
-        val activePreview = state.guidePreviewChannelId?.let { id -> channels.firstOrNull { it.channelId == id } }
+        val activePreview = remember(state.guidePreviewChannelId, channels) {
+            state.guidePreviewChannelId?.let { id -> channels.firstOrNull { it.channelId == id } }
+        }
         LaunchedEffect(state.guidePreviewChannelId, activePreview?.channelId) {
             if (state.guidePreviewChannelId != null && activePreview == null) viewModel.stopGuidePreview()
-        }
-        val fCh = activePreview ?: focusedChannel
-        val fProg = fCh?.let { bannerChannel ->
-            val id = bannerChannel.channelId
-            val currentPrograms = state.epgByChannelId[id].orEmpty()
-            val explicitStart = focusedProgramStart?.takeIf { id == focusedChannelId }
-            val selected = explicitStart?.let { start ->
-                (lazyWindowPrograms[id] ?: currentPrograms).firstOrNull { it.startEpochSec == start }
-            }
-            selected ?: EpgSelectionPolicy.selectCurrentAndNext(currentPrograms, nowSec).first
         }
         val previewPlayer = remember(state.playerPoolRevision, state.guidePreviewChannelId) {
             if (!isPhoneCompact && state.previewInGuide && state.guidePreviewChannelId != null) {
@@ -725,158 +1123,114 @@ private fun VirtualizedTimelineEpgView(
                 null
             }
         }
-        var spotlightCollapsed by remember { mutableStateOf(false) }
-        val firstVisibleRow by remember { androidx.compose.runtime.derivedStateOf { listState.firstVisibleItemIndex } }
-        LaunchedEffect(firstVisibleRow, previewPlayer) {
-            spotlightCollapsed = when {
-                previewPlayer != null -> false
-                firstVisibleRow == 0 -> false
-                firstVisibleRow >= 2 -> true
-                else -> spotlightCollapsed
-            }
-        }
-        if (!isPhoneCompact && (!spotlightCollapsed || previewPlayer != null)) {
-            val activeLocale = rememberActiveDialbirdLocale()
-            val titleFontFamily = if (DialbirdLocales.needsSystemFont(activeLocale)) FontFamily.Default else FontFamily.Serif
-            Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .focusGroup()
-                .clip(RoundedCornerShape(10.dp))
-                .background(PlexCardSurface)
-                .border(1.dp, PlexCardDivider, RoundedCornerShape(10.dp))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (previewPlayer != null && !isPhoneCompact) {
-                Box(
-                    modifier = Modifier
-                        .width(132.dp)
-                        .height(74.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .border(1.5.dp, com.dialbird.app.ui.theme.PlexAccentText, RoundedCornerShape(8.dp)),
-                ) {
-                    HardwareVideoSurface(
-                        player = previewPlayer,
-                        aspectMode = VideoAspectMode.FILL,
-                        videoWidth = 16,
-                        videoHeight = 9,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                    if (viewModel.playerPool.getSlot(0)?.renderedChannel?.value != state.guidePreviewChannelId)
-                        Box(Modifier.matchParentSize().background(Color.Black))
-                }
-            }
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (fCh != null) {
-                        Text(
-                            text = buildString {
-                                fCh.channelNumber?.let { append("$it  ·  ") }
-                                append(fCh.title)
-                            },
-                            modifier = Modifier.weight(1f, fill = false),
-                            color = com.dialbird.app.ui.theme.PlexAccentText,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (fProg != null) {
-                        val isPastCatchup = fProg.endEpochSec <= nowSec && StreamUrlResolver.isCatchupAvailable(fCh, fProg, nowSec)
-                        val isLiveProg = nowSec in fProg.startEpochSec until fProg.endEpochSec
-                        if (isLiveProg) PlexMetadataTag(stringResource(R.string.common_live), PlexLiveGreen)
-                        if (isPastCatchup) PlexMetadataTag(stringResource(R.string.common_catchup), com.dialbird.app.ui.theme.PlexAccentText)
-                        if (fProg.isNew) PlexMetadataTag(stringResource(R.string.common_new), com.dialbird.app.ui.theme.PlexAccentText)
-                    }
-                }
-                Text(
-                    fontFamily = titleFontFamily,
-                    text = fProg?.title?.ifBlank { stringResource(R.string.guide_live_broadcast) } ?: stringResource(R.string.guide_schedule_unavailable),
-                    color = PlexWhite,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val timeInfo = if (fProg != null) {
-                    "${formatEpochClock(fProg.startEpochSec, activeTimeZone, state.use24HourTime, activeLocale)} – ${formatEpochClock(fProg.endEpochSec, activeTimeZone, state.use24HourTime, activeLocale)}" +
-                        if (fProg.description.isNotBlank()) " · ${fProg.description}" else ""
-                } else {
-                    fCh?.bucket?.let { DialbirdStringMappers.localizedBucketLabel(it) }.orEmpty()
-                }
-                if (timeInfo.isNotBlank()) {
-                    Text(
-                        text = timeInfo,
-                        color = PlexTextMuted,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            if (fCh != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    PlexActionPill(stringResource(R.string.guide_watch_live), accentTint = PlexLiveGreen) {
-                        viewModel.openChannelInSinglePlayer(fCh)
-                    }
-                    PlexFavoritePill(
-                        isFavorite = fCh.channelId in state.favoriteChannelIds,
-                        onClick = { onToggleFavorite(fCh) },
-                    )
-                }
-            }
-        }
+        // UI-P1-16: Never auto-collapse a sibling above LazyColumn mid-scroll (causes 90dp jump!).
+        // Keep the banner pinned ONLY when live video preview is active; otherwise scroll it smoothly inside LazyColumn.
+        val activeLocale = rememberActiveDialbirdLocale()
+        val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        val showPinnedSpotlight = !isPhoneCompact && previewPlayer != null
+        val showScrollableSpotlight = !isPhoneCompact && previewPlayer == null
+
+        if (showPinnedSpotlight) {
+            GuideSpotlightBanner(
+                spotlightState = spotlightState,
+                channels = channels,
+                activePreview = activePreview,
+                previewPlayer = previewPlayer,
+                guidePreviewChannelId = state.guidePreviewChannelId,
+                lazyWindowPrograms = lazyWindowPrograms,
+                epgByChannelId = state.epgByChannelId,
+                favoriteChannelIds = state.favoriteChannelIds,
+                nowSecState = nowSecState,
+                activeTimeZone = activeTimeZone,
+                use24HourTime = state.use24HourTime,
+                isPhoneCompact = isPhoneCompact,
+                viewModel = viewModel,
+                onToggleFavorite = onToggleFavorite,
+            )
         }
 
         // Date Jump & 3-hour Time Window Paging Strip
-        val activeLocale = rememberActiveDialbirdLocale()
-        val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-        val dayJumps = listOf(
-            -96 to stringResource(R.string.guide_day_jump_minus_2d),
-            -48 to stringResource(R.string.common_yesterday),
-            0 to stringResource(R.string.common_now),
-            48 to stringResource(R.string.common_tomorrow),
-        )
+        val jumpMinus2dLabel = stringResource(R.string.guide_day_jump_minus_2d)
+        val yesterdayLabel = stringResource(R.string.common_yesterday)
+        val nowLabel = stringResource(R.string.common_now)
+        val tomorrowLabel = stringResource(R.string.common_tomorrow)
+        val dayJumps = remember(jumpMinus2dLabel, yesterdayLabel, nowLabel, tomorrowLabel) {
+            listOf(
+                -96 to jumpMinus2dLabel,
+                -48 to yesterdayLabel,
+                0 to nowLabel,
+                48 to tomorrowLabel,
+            )
+        }
         val earlier2hDesc = stringResource(R.string.a11y_earlier_2h)
         val later2hDesc = stringResource(R.string.a11y_later_2h)
         val currentSlotDesc = stringResource(R.string.a11y_current_time_slot)
+        val isTallScript = activeLocale.language.lowercase(Locale.ROOT) in GUIDE_TALL_SCRIPT_LANGS
+        val noScheduleLabel = stringResource(R.string.guide_no_schedule_info)
+        val schedulePendingLabel = stringResource(R.string.guide_schedule_pending)
+        val channelOptionsActionLabel = stringResource(R.string.guide_channel_options)
+        val gridLongPressScope = rememberCoroutineScope()
+        val activeDayDateLabel = remember(windowStepOffset, windowStartSec, activeTimeZone, activeLocale) {
+            if (windowStepOffset == 0) ""
+            else LocaleFormatters.formatDayDate(windowStartSec * 1000L, activeTimeZone.toZoneId(), activeLocale)
+        }
         LazyRow(
-            modifier = Modifier.fillMaxWidth().focusGroup(),
+            modifier = Modifier.fillMaxWidth().focusGroup().selectableGroup(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            items(dayJumps) { (step, label) ->
+            items(dayJumps, key = { "day_${it.first}" }) { (step, label) ->
                 PlexActionPill(
                     label = label,
                     selected = if (step == 0) windowStepOffset == 0 else (windowStepOffset in (step - 12)..(step + 12)),
+                    selectable = true,
                     accentTint = PlexGold,
+                    maxLines = 1,
                     onClick = { windowStepOffset = step },
                 )
             }
-            item {
+            item(key = "div_time_step") {
+                Spacer(Modifier.width(1.dp).height(22.dp).background(PlexCardDivider))
+            }
+            item(key = "time_minus_2h") {
                 PlexActionPill(
                     label = stringResource(R.string.guide_time_jump_minus_2h),
-                    modifier = Modifier.semantics { contentDescription = earlier2hDesc },
-                ) { windowStepOffset = (windowStepOffset - 4).coerceAtLeast(-144) }
+                    contentDescription = earlier2hDesc,
+                    maxLines = 1,
+                ) { windowStepOffset = (windowStepOffset - 4).coerceAtLeast(MIN_GUIDE_STEP_OFFSET) }
             }
-            item {
+            item(key = "time_plus_2h") {
                 PlexActionPill(
                     label = stringResource(R.string.guide_time_jump_plus_2h),
-                    modifier = Modifier.semantics { contentDescription = later2hDesc },
-                ) { windowStepOffset = (windowStepOffset + 4).coerceAtMost(96) }
+                    contentDescription = later2hDesc,
+                    maxLines = 1,
+                ) { windowStepOffset = (windowStepOffset + 4).coerceAtMost(MAX_GUIDE_STEP_OFFSET) }
+            }
+            if (activeDayDateLabel.isNotEmpty()) {
+                item(key = "active_day_label") {
+                    Text(
+                        text = activeDayDateLabel,
+                        color = com.dialbird.app.ui.theme.PlexAccentText,
+                        style = com.dialbird.app.ui.theme.TabularTextStyle,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                    )
+                }
             }
         }
 
         // Virtualized Time Header Row
+        val headerDividerColor = PlexCardDivider
+        val headerNowAccent = PlexGold
+        val headerPlayheadColor = PlexRose
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
+                .clip(GuideTimeHeaderShape)
                 .background(PlexDrawerBlack)
-                .border(1.dp, PlexCardDivider, RoundedCornerShape(8.dp)),
+                .border(1.dp, headerDividerColor, GuideTimeHeaderShape),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -884,14 +1238,40 @@ private fun VirtualizedTimelineEpgView(
             ) {
                 Text(stringResource(R.string.guide_column_channel), color = PlexTextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
-            Row(modifier = Modifier.weight(1f).then(if (isPhoneCompact) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier)) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .then(if (isPhoneCompact) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier)
+                    .drawBehind {
+                        if (slotFloorSec in windowStartSec until windowEndSec) {
+                            val curNow = nowSecState.value
+                            val frac = ((curNow - windowStartSec).toFloat() / (windowEndSec - windowStartSec).toFloat()).coerceIn(0f, 1f)
+                            val tickX = if (isRtl) size.width * (1f - frac) else size.width * frac
+                            val tickH = 5.dp.toPx()
+                            drawLine(
+                                color = headerPlayheadColor,
+                                start = Offset(tickX, size.height - tickH),
+                                end = Offset(tickX, size.height),
+                                strokeWidth = 2.dp.toPx(),
+                            )
+                        }
+                    },
+            ) {
                 for (i in 0 until slotCount) {
                     val slotSec = windowStartSec + i * 1800L
-                    val isNowSlot = nowSec in slotSec until (slotSec + 1800L)
+                    val isNowSlot = slotSec == slotFloorSec
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .border(0.5.dp, PlexCardDivider)
+                            .drawBehind {
+                                val sw = 1.dp.toPx()
+                                val edgeX = if (isRtl) size.width - sw / 2f else sw / 2f
+                                drawLine(headerDividerColor, Offset(edgeX, 0f), Offset(edgeX, size.height), strokeWidth = sw)
+                                if (isNowSlot) {
+                                    val barH = 2.5.dp.toPx()
+                                    drawRect(headerNowAccent, Offset(0f, size.height - barH), Size(size.width, barH))
+                                }
+                            }
                             .padding(horizontal = 8.dp, vertical = 8.dp),
                     ) {
                         Text(
@@ -910,36 +1290,177 @@ private fun VirtualizedTimelineEpgView(
         }
 
         // Virtualized Channel + Program Grid with isolated Now Line overlay
+        val headerItemOffset = if (showScrollableSpotlight) 1 else 0
+        var pendingEdgeRestore by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+        var pendingRowFocusIdx by remember { mutableStateOf<Int?>(null) }
+        val edgeRestoreRequester = remember { FocusRequester() }
+        val rowJumpFocusRequester = remember { FocusRequester() }
+        LaunchedEffect(pendingEdgeRestore, windowStepOffset) {
+            val pending = pendingEdgeRestore ?: return@LaunchedEffect
+            kotlinx.coroutines.withTimeoutOrNull(600L) {
+                snapshotFlow {
+                    val covered = loadedRangeByChannel[pending.first]
+                    pending.first in lazyWindowPrograms &&
+                        covered != null &&
+                        windowStartSec >= covered.first &&
+                        windowEndSec <= covered.last
+                }.first { it }
+            }
+            delay(16L)
+            runCatching { edgeRestoreRequester.requestFocus() }
+            pendingEdgeRestore = null
+        }
+        // UI-P0-04: Transfer TV focus reliably on CH±/PG± and anchored Up/Down row hops.
+        LaunchedEffect(pendingRowFocusIdx, channels.size) {
+            val targetIdx = pendingRowFocusIdx ?: return@LaunchedEffect
+            if (targetIdx !in channels.indices) {
+                pendingRowFocusIdx = null
+                return@LaunchedEffect
+            }
+            val listTarget = targetIdx + headerItemOffset
+            val targetChannelId = channels[targetIdx].channelId
+            val needsScroll = listState.layoutInfo.visibleItemsInfo.none { it.key == targetChannelId }
+            if (needsScroll) {
+                listState.scrollToItem(listTarget)
+                delay(32L)
+            }
+            spotlightState.isVerticalJumping = true
+            runCatching { rowJumpFocusRequester.requestFocus() }
+            if (needsScroll) delay(16L)
+            spotlightState.isVerticalJumping = false
+            pendingRowFocusIdx = null
+        }
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
                 state = listState,
+                modifier = Modifier
+                    .focusRestorer()
+                    .onPreviewKeyEvent { ev ->
+                        val native = ev.nativeKeyEvent
+                        if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                        when (native.keyCode) {
+                            KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
+                                val target = (spotlightState.focusedRowIndex - 6).coerceAtLeast(0)
+                                spotlightState.focusedRowIndex = target
+                                channels.getOrNull(target)?.let { spotlightState.focusedChannelId = it.channelId }
+                                pendingRowFocusIdx = target
+                                true
+                            }
+                            KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
+                                val target = (spotlightState.focusedRowIndex + 6).coerceAtMost(channels.lastIndex.coerceAtLeast(0))
+                                spotlightState.focusedRowIndex = target
+                                channels.getOrNull(target)?.let { spotlightState.focusedChannelId = it.channelId }
+                                pendingRowFocusIdx = target
+                                true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                                windowStepOffset = (windowStepOffset + 2).coerceAtMost(MAX_GUIDE_STEP_OFFSET)
+                                spotlightState.focusedChannelId?.let { pendingEdgeRestore = it to true }
+                                true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                                windowStepOffset = (windowStepOffset - 2).coerceAtLeast(MIN_GUIDE_STEP_OFFSET)
+                                spotlightState.focusedChannelId?.let { pendingEdgeRestore = it to false }
+                                true
+                            }
+                            else -> false
+                        }
+                    },
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 contentPadding = PaddingValues(bottom = 24.dp),
             ) {
-                items(channels, key = { it.channelId }) { ch ->
+                if (showScrollableSpotlight) {
+                    item(key = "guide_spotlight_header", contentType = "guide_spotlight_header") {
+                        GuideSpotlightBanner(
+                            spotlightState = spotlightState,
+                            channels = channels,
+                            activePreview = activePreview,
+                            previewPlayer = previewPlayer,
+                            guidePreviewChannelId = state.guidePreviewChannelId,
+                            lazyWindowPrograms = lazyWindowPrograms,
+                            epgByChannelId = state.epgByChannelId,
+                            favoriteChannelIds = state.favoriteChannelIds,
+                            nowSecState = nowSecState,
+                            activeTimeZone = activeTimeZone,
+                            use24HourTime = state.use24HourTime,
+                            isPhoneCompact = isPhoneCompact,
+                            viewModel = viewModel,
+                            onToggleFavorite = onToggleFavorite,
+                        )
+                    }
+                }
+                items(channels.size, key = { channels[it].channelId }, contentType = { "guide_channel_row" }) { rowIdx ->
+                    val ch = channels[rowIdx]
                     val rawProgs = lazyWindowPrograms[ch.channelId] ?: state.epgByChannelId[ch.channelId].orEmpty()
                     val progs = remember(rawProgs, windowStartSec, windowEndSec) {
                         rawProgs.filter { it.endEpochSec > windowStartSec && it.startEpochSec < windowEndSec }
                             .sortedBy { it.startEpochSec }
                     }
+                    val edgeRestoreForRow = pendingEdgeRestore?.takeIf { it.first == ch.channelId }?.second
+                    val isRowJumpTarget = pendingRowFocusIdx == rowIdx
+                    val isTargetRow = ch.channelId == targetChannelId
                     TimelineChannelRowVirtualized(
                         channel = ch,
+                        rowIndex = rowIdx,
+                        totalRows = channels.size,
                         programs = progs,
                         windowStartSec = windowStartSec,
                         windowEndSec = windowEndSec,
-                        nowSec = nowSec,
+                        nowSecState = nowSecState,
+                        anchorTimeEpoch = if (isRowJumpTarget) spotlightState.anchorTimeEpoch else windowStartSec,
                         channelColWidth = channelColWidth,
                         pan = if (isPhoneCompact) pan else null,
                         gridWidth = gridWidth,
-                        showOptions = !state.isTvDevice,
+                        // UI-P1-06: On narrow phones (<160dp channel col), omit inline "⋮" so titles don't crush (use long-press + a11y action).
+                        showOptions = !state.isTvDevice && (!isPhoneCompact || channelColWidth >= 160.dp),
                         isFavorite = ch.channelId in state.favoriteChannelIds,
                         isOffline = ch.channelId in state.unhealthyChannelIds,
                         isPreviewing = state.guidePreviewChannelId == ch.channelId,
-                        focusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
-                        restoreStart = focusedProgramStart.takeIf { ch.channelId == focusedChannelId && progs.any { it.startEpochSec == focusedProgramStart } },
-                        onFocusItem = { prog ->
-                            focusedChannelId = ch.channelId
-                            focusedProgramStart = prog?.startEpochSec
+                        verifiedBadge = state.verifiedStreamStats[ch.channelId]
+                            ?.let(VerifiedStreamStatsStore::formatBadge),
+                        focusRequester = if (isTargetRow) targetFocusRequester else null,
+                        rowJumpFocusRequester = if (isRowJumpTarget) rowJumpFocusRequester else null,
+                        restoreStart = if (isTargetRow && state.pendingDirectoryFocusRestore && ch.channelId == spotlightState.focusedChannelId) {
+                            spotlightState.focusedProgramStart?.takeIf { st -> progs.any { it.startEpochSec == st } }
+                        } else {
+                            null
+                        },
+                        isTallScript = isTallScript,
+                        noScheduleLabel = noScheduleLabel,
+                        schedulePendingLabel = schedulePendingLabel,
+                        channelOptionsActionLabel = channelOptionsActionLabel,
+                        longPressScope = gridLongPressScope,
+                        edgeRestoreFocusRequester = if (edgeRestoreForRow != null) edgeRestoreRequester else null,
+                        edgeRestoreAtEnd = edgeRestoreForRow == true,
+                        // UI-P0-04: Allow Left catch-up paging all the way down to MIN_GUIDE_STEP_OFFSET (-144).
+                        canPageEarlier = windowStepOffset > MIN_GUIDE_STEP_OFFSET,
+                        canPageLater = windowStepOffset < MAX_GUIDE_STEP_OFFSET,
+                        onPageTimeWindow = { delta ->
+                            val next = (windowStepOffset + delta).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET)
+                            if (next != windowStepOffset) {
+                                windowStepOffset = next
+                                pendingEdgeRestore = ch.channelId to (delta > 0)
+                            }
+                        },
+                        onVerticalStepRow = { deltaRow ->
+                            val target = rowIdx + deltaRow
+                            if (target in channels.indices) {
+                                spotlightState.focusedRowIndex = target
+                                spotlightState.focusedChannelId = channels[target].channelId
+                                pendingRowFocusIdx = target
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        onFocusItem = { prog, cellMidSec ->
+                            val sameRow = spotlightState.focusedChannelId == ch.channelId
+                            spotlightState.focusedRowIndex = rowIdx
+                            spotlightState.focusedChannelId = ch.channelId
+                            spotlightState.focusedProgramStart = prog?.startEpochSec
+                            if (!spotlightState.isVerticalJumping && cellMidSec != null && (sameRow || prog != null)) {
+                                spotlightState.anchorTimeEpoch = cellMidSec
+                            }
                         },
                         onOpenLive = { onOpenLive(ch) },
                         onOpenProgramDetail = { prog -> onOpenProgramDetail(ch, prog) },
@@ -949,11 +1470,14 @@ private fun VirtualizedTimelineEpgView(
             }
 
             // Isolated Current-Time Red Line Canvas (no grid recompose on time tick!)
-            if (nowSec in windowStartSec until windowEndSec) {
-                val frac = (nowSec - windowStartSec).toFloat() / (windowEndSec - windowStartSec).toFloat()
+            if (slotFloorSec in windowStartSec until windowEndSec) {
                 val colOffset = channelColWidth
-                val nowLineColor = PlexRose.copy(alpha = 0.78f)
+                val nowLineColor = PlexRose.copy(alpha = 0.85f)
+                val nowDotColor = PlexRose
+                val canvasBg = PlexObsidian
                 Canvas(modifier = Modifier.fillMaxSize()) {
+                    val currentNowSec = nowSecState.value
+                    val frac = (currentNowSec - windowStartSec).toFloat() / (windowEndSec - windowStartSec).toFloat()
                     val colPx = colOffset.toPx()
                     val timelinePx = if (isPhoneCompact) gridWidth.toPx() else (size.width - colPx).coerceAtLeast(1f)
                     val panPx = if (isPhoneCompact) pan.value else 0
@@ -968,15 +1492,157 @@ private fun VirtualizedTimelineEpgView(
                         x >= colPx && x <= size.width
                     }
                     if (!visibleInTimeline) return@Canvas
+                    val visibleItems = listState.layoutInfo.visibleItemsInfo
+                    val firstChannelRow = visibleItems.firstOrNull { it.key != "guide_spotlight_header" } ?: return@Canvas
+                    val startY = firstChannelRow.offset.toFloat().coerceIn(0f, size.height)
+                    val endY = (visibleItems.lastOrNull()?.let { it.offset + it.size } ?: 0)
+                        .toFloat()
+                        .coerceIn(startY, size.height)
+                    if (endY <= startY) return@Canvas
                     drawLine(
                         color = nowLineColor,
-                        start = Offset(x, 0f),
-                        end = Offset(x, (listState.layoutInfo.visibleItemsInfo.lastOrNull()?.let { it.offset + it.size }
-                            ?: 0).toFloat().coerceIn(0f, size.height)),
-                        strokeWidth = 2.dp.toPx(),
+                        start = Offset(x, startY),
+                        end = Offset(x, endY),
+                        strokeWidth = 1.75.dp.toPx(),
                     )
+                    val capCenter = Offset(x, (startY + 2.5.dp.toPx()).coerceAtMost(endY))
+                    drawCircle(color = canvasBg, radius = 4.5.dp.toPx(), center = capCenter)
+                    drawCircle(color = nowDotColor, radius = 3.dp.toPx(), center = capCenter)
                 }
             }
+        }
+        if (state.isTvDevice) {
+            Text(
+                text = stringResource(R.string.guide_tv_options_hint),
+                color = PlexTextSubtle,
+                fontSize = 11.sp,
+            )
+        }
+    }
+}
+
+internal data class TimelineCellSpec(
+    val key: String,
+    val startSec: Long,
+    val endSec: Long,
+    val title: String,
+    val isLive: Boolean,
+    val isPastCatchup: Boolean,
+    val isPastUnplayable: Boolean = false,
+    val program: EpgProgramEntity?,
+)
+
+/**
+ * P1-GUIDE-01: Window-independent cell builder so focused program and filler keys survive
+ * `:00/:30` boundary ticks and window shifts without dropping TV D-pad focus.
+ */
+internal fun buildTimelineCells(
+    channel: ChannelEntity,
+    programs: List<EpgProgramEntity>,
+    windowStartSec: Long,
+    windowEndSec: Long,
+    nowSec: Long,
+    liveBroadcastFallback: String,
+    noScheduleLabel: String,
+    schedulePendingLabel: String,
+): List<TimelineCellSpec> = buildList {
+    if (programs.isEmpty()) {
+        val isLive = nowSec in windowStartSec until windowEndSec
+        add(
+            TimelineCellSpec(
+                key = "empty_${channel.channelId}",
+                startSec = windowStartSec,
+                endSec = windowEndSec,
+                title = liveBroadcastFallback,
+                isLive = isLive,
+                isPastCatchup = false,
+                isPastUnplayable = !isLive && windowEndSec <= nowSec,
+                program = null,
+            ),
+        )
+    } else {
+        var cursorSec = windowStartSec
+        var firstAdded = true
+        for (prog in programs) {
+            val segStart = maxOf(prog.startEpochSec, cursorSec)
+            val segEnd = minOf(prog.endEpochSec, windowEndSec)
+            if (segEnd <= segStart) continue
+            // Drop < 60s sub-minute program edge slivers without erasing preceding schedule gaps.
+            if (segEnd - segStart < 60L) {
+                if (segStart - cursorSec >= 60L) {
+                    val gapLive = nowSec in cursorSec until segEnd
+                    add(
+                        TimelineCellSpec(
+                            key = if (firstAdded && cursorSec == windowStartSec) "lead_$segStart" else "gap_before_$segStart",
+                            startSec = cursorSec,
+                            endSec = segEnd,
+                            title = noScheduleLabel,
+                            isLive = gapLive,
+                            isPastCatchup = false,
+                            isPastUnplayable = !gapLive && segEnd <= nowSec,
+                            program = null,
+                        ),
+                    )
+                    firstAdded = false
+                    cursorSec = segEnd
+                } else if (isNotEmpty()) {
+                    val last = removeAt(lastIndex)
+                    add(last.copy(endSec = segEnd, isPastUnplayable = !last.isLive && !last.isPastCatchup && segEnd <= nowSec))
+                    cursorSec = segEnd
+                }
+                continue
+            }
+            if (segStart - cursorSec >= 60L) {
+                val gapLive = nowSec in cursorSec until segStart
+                add(
+                    TimelineCellSpec(
+                        key = if (firstAdded && cursorSec == windowStartSec) "lead_$segStart" else "gap_before_$segStart",
+                        startSec = cursorSec,
+                        endSec = segStart,
+                        title = noScheduleLabel,
+                        isLive = gapLive,
+                        isPastCatchup = false,
+                        isPastUnplayable = !gapLive && segStart <= nowSec,
+                        program = null,
+                    ),
+                )
+            }
+            firstAdded = false
+            val actualStart = if (segStart - cursorSec in 1L..59L) cursorSec else segStart
+            val isLive = nowSec in prog.startEpochSec until prog.endEpochSec
+            val isPast = prog.endEpochSec <= nowSec
+            val canCatchup = isPast && StreamUrlResolver.isCatchupAvailable(channel, prog, nowSec)
+            add(
+                TimelineCellSpec(
+                    key = "p_${prog.startEpochSec}_${prog.endEpochSec}",
+                    startSec = actualStart,
+                    endSec = segEnd,
+                    title = prog.title,
+                    isLive = isLive,
+                    isPastCatchup = canCatchup,
+                    isPastUnplayable = !isLive && !canCatchup && segEnd <= nowSec,
+                    program = prog,
+                ),
+            )
+            cursorSec = segEnd
+        }
+        if (windowEndSec - cursorSec >= 60L) {
+            val tailLive = nowSec in cursorSec until windowEndSec
+            add(
+                TimelineCellSpec(
+                    key = if (isEmpty()) "empty_${channel.channelId}" else "tail_$cursorSec",
+                    startSec = cursorSec,
+                    endSec = windowEndSec,
+                    title = if (isEmpty()) liveBroadcastFallback else schedulePendingLabel,
+                    isLive = tailLive,
+                    isPastCatchup = false,
+                    isPastUnplayable = !tailLive && windowEndSec <= nowSec,
+                    program = null,
+                ),
+            )
+        } else if (isNotEmpty() && cursorSec < windowEndSec) {
+            val last = removeAt(lastIndex)
+            add(last.copy(endSec = windowEndSec, isPastUnplayable = !last.isLive && !last.isPastCatchup && windowEndSec <= nowSec))
         }
     }
 }
@@ -984,10 +1650,13 @@ private fun VirtualizedTimelineEpgView(
 @Composable
 private fun TimelineChannelRowVirtualized(
     channel: ChannelEntity,
+    rowIndex: Int,
+    totalRows: Int,
     programs: List<EpgProgramEntity>,
     windowStartSec: Long,
     windowEndSec: Long,
-    nowSec: Long,
+    nowSecState: State<Long>,
+    anchorTimeEpoch: Long,
     channelColWidth: Dp,
     pan: ScrollState?,
     gridWidth: Dp,
@@ -995,203 +1664,333 @@ private fun TimelineChannelRowVirtualized(
     isFavorite: Boolean,
     isOffline: Boolean,
     isPreviewing: Boolean,
+    verifiedBadge: String? = null,
     focusRequester: FocusRequester?,
+    rowJumpFocusRequester: FocusRequester? = null,
     restoreStart: Long?,
-    onFocusItem: (EpgProgramEntity?) -> Unit,
+    isTallScript: Boolean = false,
+    noScheduleLabel: String = "",
+    schedulePendingLabel: String = "",
+    channelOptionsActionLabel: String = "",
+    longPressScope: kotlinx.coroutines.CoroutineScope? = null,
+    edgeRestoreFocusRequester: FocusRequester? = null,
+    edgeRestoreAtEnd: Boolean = false,
+    canPageEarlier: Boolean = false,
+    canPageLater: Boolean = true,
+    onPageTimeWindow: (Int) -> Unit = {},
+    onVerticalStepRow: (Int) -> Boolean = { false },
+    onFocusItem: (EpgProgramEntity?, Long?) -> Unit,
     onOpenLive: () -> Unit,
     onOpenProgramDetail: (EpgProgramEntity) -> Unit,
     onLongClickChannel: () -> Unit,
 ) {
-    val activeLocale = rememberActiveDialbirdLocale()
-    val isTallScript = activeLocale.language.lowercase(Locale.ROOT) in GUIDE_TALL_SCRIPT_LANGS
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val titleLineHeight = if (isTallScript) 18.sp else 16.sp
+    // UI-P1-07: Scale EPG row height proportionally with fontScale so 1.5x-2.0x text never clips.
+    val fontScale = LocalDensity.current.fontScale.coerceIn(1f, 1.55f)
     val rowHeight = if (pan != null) with(LocalDensity.current) {
-        (titleLineHeight.toDp() * 2 + 14.sp.toDp() + 20.dp).coerceAtLeast(if (isTallScript) 72.dp else 66.dp)
+        (titleLineHeight.toDp() * 2 + 14.sp.toDp() + 22.dp).coerceAtLeast(((if (isTallScript) 72 else 66) * fontScale).dp)
     } else {
-        if (isTallScript) 64.dp else 58.dp
+        ((if (isTallScript) 64 else 58) * fontScale).dp
     }
+    val liveBroadcastFallback = stringResource(R.string.guide_live_broadcast_channel, channel.title)
+    val resolvedNoScheduleLabel = noScheduleLabel.ifEmpty { stringResource(R.string.guide_no_schedule_info) }
+    val resolvedSchedulePendingLabel = schedulePendingLabel.ifEmpty { stringResource(R.string.guide_schedule_pending) }
+    val resolvedOptionsLabel = channelOptionsActionLabel.ifEmpty { stringResource(R.string.guide_channel_options) }
+
+    val bucketToken by remember(programs, windowStartSec, windowEndSec, nowSecState, channel.hasCatchup, channel.catchupDays) {
+        derivedStateOf {
+            val cur = nowSecState.value
+            var acc = when {
+                cur < windowStartSec -> 0L
+                cur < windowEndSec -> 1L
+                else -> 2L
+            }
+            for (prog in programs) {
+                val isLive = cur in prog.startEpochSec until prog.endEpochSec
+                val isPast = prog.endEpochSec <= cur
+                val canCatchup = isPast && StreamUrlResolver.isCatchupAvailable(channel, prog, cur)
+                val bits = (if (isLive) 1L else 0L) or (if (isPast) 2L else 0L) or (if (canCatchup) 4L else 0L)
+                acc = acc * 31L + bits + 1L
+            }
+            acc
+        }
+    }
+
+    val cells = remember(programs, windowStartSec, windowEndSec, bucketToken, channel.channelId, channel.hasCatchup, liveBroadcastFallback, resolvedNoScheduleLabel, resolvedSchedulePendingLabel) {
+        buildTimelineCells(
+            channel = channel,
+            programs = programs,
+            windowStartSec = windowStartSec,
+            windowEndSec = windowEndSec,
+            nowSec = nowSecState.value,
+            liveBroadcastFallback = liveBroadcastFallback,
+            noScheduleLabel = resolvedNoScheduleLabel,
+            schedulePendingLabel = resolvedSchedulePendingLabel,
+        )
+    }
+
+    val anchorCellIndex = remember(cells, anchorTimeEpoch) {
+        val exact = cells.indexOfFirst { anchorTimeEpoch in it.startSec until it.endSec }
+        if (exact >= 0) exact else cells.indices.minByOrNull { idx ->
+            kotlin.math.abs((cells[idx].startSec + cells[idx].endSec) / 2L - anchorTimeEpoch)
+        } ?: 0
+    }
+
+    val previewRailColor = PlexLiveGreen
     Row(
         modifier = Modifier.fillMaxWidth().height(rowHeight),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        PlexDoubleRingCard(
-            modifier = Modifier
-                .width(channelColWidth)
-                .fillMaxHeight()
-                .then(if (focusRequester != null && restoreStart == null) Modifier.focusRequester(focusRequester) else Modifier),
-            onFocused = { onFocusItem(null) },
-            onLongClick = onLongClickChannel,
-            onClick = onOpenLive,
+        // UI-P1-06: Keep "⋮" as a SIBLING to the clickable channel card (never nested inside mergeDescendants=true!).
+        Row(
+            modifier = Modifier.width(channelColWidth).fillMaxHeight(),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            PlexDoubleRingCard(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .semantics(mergeDescendants = true) {}
+                    .then(if (focusRequester != null && restoreStart == null) Modifier.focusRequester(focusRequester) else Modifier),
+                onFocused = { onFocusItem(null, null) },
+                onLongClick = onLongClickChannel,
+                onClick = onOpenLive,
             ) {
-                if (pan == null) ChannelBadgeOrLogo(channel = channel, size = 34.dp)
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = buildString {
-                                channel.channelNumber?.let { append("$it ") }
-                                append(channel.title)
-                            },
-                            color = when {
-                                isOffline -> PlexRose
-                                isPreviewing -> com.dialbird.app.ui.theme.PlexAccentText
-                                else -> PlexWhite
-                            },
-                            fontSize = 12.sp,
-                            lineHeight = titleLineHeight,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = if (pan != null) 2 else 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
-                        )
-                        if (isFavorite) {
-                            PlexFavoriteStarGlyph(filled = true, tint = com.dialbird.app.ui.theme.PlexAccentText, size = 11.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .drawBehind {
+                            if (isPreviewing) {
+                                val rw = 3.dp.toPx()
+                                val rx = if (isRtl) size.width - rw else 0f
+                                drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
+                            }
                         }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (channel.heightPx > 0) Text(
-                            text = ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier),
-                            color = com.dialbird.app.ui.theme.PlexAccentText,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        if (channel.hasCatchup) {
-                            Text(stringResource(R.string.guide_catchup_badge), color = PlexLiveGreen, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (pan == null) ChannelBadgeOrLogo(channel = channel, size = 34.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            channel.channelNumber?.let { num ->
+                                Text(
+                                    text = num.toString(),
+                                    color = if (isPreviewing) com.dialbird.app.ui.theme.PlexAccentText else PlexTextSubtle,
+                                    style = com.dialbird.app.ui.theme.TabularTextStyle,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                            Text(
+                                text = channel.title,
+                                color = when {
+                                    isOffline -> PlexRose
+                                    isPreviewing -> com.dialbird.app.ui.theme.PlexAccentText
+                                    else -> PlexWhite
+                                },
+                                fontSize = 12.sp,
+                                lineHeight = titleLineHeight,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = if (pan != null) 2 else 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (isFavorite) {
+                                PlexFavoriteStarGlyph(filled = true, tint = com.dialbird.app.ui.theme.PlexAccentText, size = 11.dp)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            // UI-P1-08: Explicit OFFLINE tag in Grid mode (never rely on red title color alone!).
+                            if (isOffline) {
+                                PlexMetadataTag(stringResource(R.string.common_offline), PlexRose)
+                            }
+                            if (isPreviewing) {
+                                Box(Modifier.width(6.dp).height(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(PlexLiveGreen))
+                            }
+                            if (verifiedBadge != null) Text(
+                                text = verifiedBadge,
+                                color = PlexLiveGreen,
+                                style = com.dialbird.app.ui.theme.TabularTextStyle,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ) else if (channel.heightPx > 0) Text(
+                                text = ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier),
+                                color = com.dialbird.app.ui.theme.PlexAccentText,
+                                style = com.dialbird.app.ui.theme.TabularTextStyle,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (channel.hasCatchup) {
+                                Text(stringResource(R.string.guide_catchup_badge), color = PlexLiveGreen, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
-                if (showOptions) {
-                    val optionsDesc = stringResource(R.string.a11y_channel_options_for, channel.title)
-                    PlexActionPill("⋮", modifier = Modifier.width(48.dp).semantics { contentDescription = optionsDesc }, onClick = onLongClickChannel)
-                }
+            }
+            if (showOptions) {
+                val optionsDesc = stringResource(R.string.a11y_channel_options_for, channel.title)
+                PlexActionPill(
+                    label = "⋮",
+                    maxLines = 1,
+                    contentDescription = optionsDesc,
+                    modifier = Modifier.width(48.dp),
+                    onClick = onLongClickChannel,
+                )
             }
         }
 
-        // Virtualized fixed-width weighted cells over [windowStartSec..windowEndSec]
-        val spanSec = (windowEndSec - windowStartSec).coerceAtLeast(1L).toFloat()
-        Row(
-            modifier = Modifier.weight(1f).fillMaxHeight().then(if (pan != null) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (programs.isEmpty()) {
-                TimelineProgramCellWeighted(
-                    title = stringResource(R.string.guide_live_broadcast_channel, channel.title),
-                    isLive = nowSec in windowStartSec until windowEndSec,
-                    isPastCatchup = false,
-                    weight = 1f,
-                    onFocused = { onFocusItem(null) },
-                    onLongClick = onLongClickChannel,
-                    onClick = onOpenLive,
-                )
-            } else {
-                var cursorSec = windowStartSec
-                for (prog in programs) {
-                    val segStart = maxOf(prog.startEpochSec, cursorSec)
-                    val segEnd = minOf(prog.endEpochSec, windowEndSec)
-                    if (segEnd <= segStart) continue
-                    if (segStart > cursorSec) {
-                        val gapWeight = ((segStart - cursorSec) / spanSec).coerceAtLeast(0.03f)
-                        TimelineProgramCellWeighted(
-                            title = stringResource(R.string.guide_no_schedule_info),
-                            isLive = nowSec in cursorSec until segStart,
-                            isPastCatchup = false,
-                            weight = gapWeight,
-                            onFocused = { onFocusItem(null) },
+        // Exact absolute-positioned timeline Layout aligned strictly to header columns & now-line (U-G1)
+        val spanSec = (windowEndSec - windowStartSec).coerceAtLeast(1L).toDouble()
+        val cellScope = longPressScope ?: rememberCoroutineScope()
+        Layout(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .then(if (pan != null) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier),
+            content = {
+                cells.forEachIndexed { idx, cell ->
+                    key(cell.key) {
+                        val isFirst = idx == 0
+                        val isLast = idx == cells.lastIndex
+                        val requester = when {
+                            rowJumpFocusRequester != null && idx == anchorCellIndex -> rowJumpFocusRequester
+                            edgeRestoreFocusRequester != null && ((edgeRestoreAtEnd && isLast) || (!edgeRestoreAtEnd && isFirst)) -> edgeRestoreFocusRequester
+                            cell.program != null && restoreStart == cell.program.startEpochSec -> focusRequester
+                            else -> null
+                        }
+                        val cellMidSec = (cell.startSec + cell.endSec) / 2L
+                        val isContinuedFromEarlier = cell.program != null && cell.program.startEpochSec < windowStartSec
+                        TimelineProgramCell(
+                            title = if (isContinuedFromEarlier) {
+                                (if (isRtl) "▸ " else "◂ ") + cell.title
+                            } else {
+                                cell.title
+                            },
+                            cellRequester = requester,
+                            isLive = cell.isLive,
+                            isPastCatchup = cell.isPastCatchup,
+                            isPastUnplayable = cell.isPastUnplayable,
+                            programStartSec = cell.program?.startEpochSec ?: 0L,
+                            programEndSec = cell.program?.endEpochSec ?: 0L,
+                            nowSecState = nowSecState,
+                            isTallScript = isTallScript,
+                            channelOptionsActionLabel = resolvedOptionsLabel,
+                            longPressScope = cellScope,
+                            isFirstInRow = isFirst,
+                            isLastInRow = isLast,
+                            canStepUp = rowIndex > 0,
+                            canStepDown = rowIndex < totalRows - 1,
+                            isRtl = isRtl,
+                            canPageEarlier = canPageEarlier,
+                            canPageLater = canPageLater,
+                            onPageTimeWindow = onPageTimeWindow,
+                            onVerticalStepRow = onVerticalStepRow,
+                            onFocused = { onFocusItem(cell.program, cellMidSec) },
                             onLongClick = onLongClickChannel,
-                            onClick = onOpenLive,
+                            onClick = {
+                                val p = cell.program
+                                if (p != null) onOpenProgramDetail(p) else onOpenLive()
+                            },
                         )
                     }
-                    val segWeight = ((segEnd - segStart) / spanSec).coerceAtLeast(0.04f)
-                    val isLive = nowSec in prog.startEpochSec until prog.endEpochSec
-                    val isPast = prog.endEpochSec <= nowSec
-                    val canCatchup = isPast && StreamUrlResolver.isCatchupAvailable(channel, prog, nowSec)
-                    TimelineProgramCellWeighted(
-                        cellRequester = focusRequester.takeIf { restoreStart == prog.startEpochSec },
-                        title = prog.title,
-                        isLive = isLive,
-                        isPastCatchup = canCatchup,
-                        weight = segWeight,
-                        onFocused = { onFocusItem(prog) },
-                        onLongClick = onLongClickChannel,
-                        onClick = { onOpenProgramDetail(prog) },
-                    )
-                    cursorSec = segEnd
                 }
-                if (cursorSec < windowEndSec) {
-                    val remWeight = ((windowEndSec - cursorSec) / spanSec).coerceAtLeast(0.03f)
-                    TimelineProgramCellWeighted(
-                        title = stringResource(R.string.guide_schedule_pending),
-                        isLive = nowSec in cursorSec until windowEndSec,
-                        isPastCatchup = false,
-                        weight = remWeight,
-                        onFocused = { onFocusItem(null) },
-                        onLongClick = onLongClickChannel,
-                        onClick = onOpenLive,
-                    )
+            },
+        ) { measurables, constraints ->
+            val totalW = constraints.maxWidth.coerceAtLeast(1)
+            val totalH = constraints.maxHeight.coerceAtLeast(1)
+            val placements = ArrayList<Pair<androidx.compose.ui.layout.Placeable, Int>>(measurables.size)
+            for (i in measurables.indices) {
+                val cell = cells.getOrNull(i) ?: continue
+                val startFrac = ((cell.startSec - windowStartSec).toDouble() / spanSec).coerceIn(0.0, 1.0)
+                val endFrac = ((cell.endSec - windowStartSec).toDouble() / spanSec).coerceIn(startFrac, 1.0)
+                val xStart = (startFrac * totalW).roundToInt().coerceIn(0, totalW)
+                val xEnd = (endFrac * totalW).roundToInt().coerceIn(xStart, totalW)
+                val cellW = (xEnd - xStart).coerceAtLeast(1)
+                val placeable = measurables[i].measure(Constraints.fixed(cellW, totalH))
+                placements.add(placeable to xStart)
+            }
+            layout(totalW, totalH) {
+                for ((placeable, xStart) in placements) {
+                    placeable.placeRelative(xStart, 0)
                 }
             }
         }
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun androidx.compose.foundation.layout.RowScope.TimelineProgramCellWeighted(
-    title: String,
-    cellRequester: FocusRequester? = null,
-    isLive: Boolean,
-    isPastCatchup: Boolean,
-    weight: Float,
-    onFocused: () -> Unit,
-    onLongClick: () -> Unit,
-    onClick: () -> Unit,
-) {
-    val activeLocale = rememberActiveDialbirdLocale()
-    val isTallScript = activeLocale.language.lowercase(Locale.ROOT) in GUIDE_TALL_SCRIPT_LANGS
-    var focused by remember { mutableStateOf(false) }
-    var okDownArmed by remember { mutableStateOf(false) }
-    var longConsumed by remember { mutableStateOf(false) }
-    var menuKeyArmed by remember { mutableStateOf(false) }
-    var longPressJob by remember { mutableStateOf<Job?>(null) }
-    val scope = rememberCoroutineScope()
-    val currentOnClick by rememberUpdatedState(onClick)
-    val currentOnLongClick by rememberUpdatedState(onLongClick)
+private class TimelineCellKeyHoldState {
+    var okDownArmed: Boolean = false
+    var longConsumed: Boolean = false
+    var menuKeyArmed: Boolean = false
+    var longPressJob: Job? = null
 
-    fun cancelPendingKeys() {
+    fun reset() {
         longPressJob?.cancel()
         longPressJob = null
         okDownArmed = false
         longConsumed = false
         menuKeyArmed = false
     }
+}
 
-    DisposableEffect(Unit) {
-        onDispose { cancelPendingKeys() }
-    }
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TimelineProgramCell(
+    title: String,
+    cellRequester: FocusRequester? = null,
+    isLive: Boolean,
+    isPastCatchup: Boolean,
+    isPastUnplayable: Boolean = false,
+    programStartSec: Long = 0L,
+    programEndSec: Long = 0L,
+    nowSecState: State<Long>? = null,
+    isTallScript: Boolean = false,
+    channelOptionsActionLabel: String,
+    longPressScope: kotlinx.coroutines.CoroutineScope,
+    isFirstInRow: Boolean = false,
+    isLastInRow: Boolean = false,
+    canStepUp: Boolean = false,
+    canStepDown: Boolean = false,
+    isRtl: Boolean = false,
+    canPageEarlier: Boolean = false,
+    canPageLater: Boolean = false,
+    onPageTimeWindow: (Int) -> Unit = {},
+    onVerticalStepRow: (Int) -> Boolean = { false },
+    onFocused: () -> Unit,
+    onLongClick: () -> Unit,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val keyHold = remember { TimelineCellKeyHoldState() }
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnLongClick by rememberUpdatedState(onLongClick)
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
 
     val bg = when {
-        focused -> PlexCardSurfaceFocused
-        isLive -> PlexCardSurfaceFocused
-        isPastCatchup -> PlexCardSurfaceFocused.copy(alpha = 0.72f)
-        else -> PlexCardSurface
+        focused -> palette.cardFocused
+        isLive -> palette.cardFocused
+        isPastCatchup -> palette.card
+        isPastUnplayable -> palette.card.copy(alpha = 0.62f)
+        else -> palette.card
     }
+    val catchupWash = if (!focused && isPastCatchup) palette.liveGreen.copy(alpha = 0.09f) else Color.Transparent
     val borderColor = when {
-        focused -> PlexWhite
-        isLive -> PlexGold.copy(alpha = 0.55f)
-        isPastCatchup -> PlexLiveGreen.copy(alpha = 0.35f)
-        else -> PlexCardDivider
+        focused -> palette.focusRing
+        isLive -> palette.accent.copy(alpha = 0.55f)
+        isPastCatchup -> palette.liveGreen.copy(alpha = 0.40f)
+        else -> palette.cardDivider
     }
-    val channelOptionsActionLabel = stringResource(R.string.guide_channel_options)
+    val liveRailColor = palette.accent
+    val liveTrackColor = palette.cardDivider.copy(alpha = 0.7f)
+    val liveNowState = if (isLive && programEndSec > programStartSec) nowSecState else null
     Box(
         modifier = Modifier
-            .weight(weight)
             .then(if (cellRequester != null) Modifier.focusRequester(cellRequester) else Modifier)
-            .fillMaxHeight()
-            .semantics {
+            .fillMaxSize()
+            .semantics(mergeDescendants = true) {
                 customActions = listOf(
                     CustomAccessibilityAction(channelOptionsActionLabel) {
                         currentOnLongClick()
@@ -1199,27 +1998,76 @@ private fun androidx.compose.foundation.layout.RowScope.TimelineProgramCellWeigh
                     },
                 )
             }
-            .padding(horizontal = 2.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(bg)
-            .border(if (focused) 2.dp else 1.dp, borderColor, RoundedCornerShape(6.dp))
+            .padding(horizontal = 2.dp, vertical = 2.5.dp)
+            .drawWithCache {
+                val sw = if (focused) 2.5.dp.toPx() else 1.dp.toPx()
+                val half = sw / 2f
+                val r = 6.dp.toPx()
+                val cr = CornerRadius(r, r)
+                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                val stroke = Stroke(width = sw)
+                val railW = 3.dp.toPx()
+                val railCr = CornerRadius(railW / 2f)
+                val railX = if (isRtl) size.width - railW else 0f
+                val barH = 2.dp.toPx()
+                val barStart = sw + 4.dp.toPx()
+                val barY = size.height - barH - sw
+                val barW = (size.width - barStart * 2f).coerceAtLeast(0f)
+                onDrawBehind {
+                    drawRoundRect(bg, cornerRadius = cr)
+                    if (catchupWash != Color.Transparent) {
+                        drawRoundRect(catchupWash, cornerRadius = cr)
+                    }
+                    if (isLive && !focused) {
+                        drawRoundRect(liveRailColor, Offset(railX, 0f), Size(railW, size.height), railCr)
+                    }
+                    if (liveNowState != null && barW > 8f) {
+                        val dur = (programEndSec - programStartSec).coerceAtLeast(1L).toFloat()
+                        val frac = ((liveNowState.value - programStartSec).toFloat() / dur).coerceIn(0f, 1f)
+                        drawRect(liveTrackColor, Offset(barStart, barY), Size(barW, barH))
+                        val fw = barW * frac
+                        val fillX = if (isRtl) barStart + (barW - fw) else barStart
+                        drawRect(liveRailColor, Offset(fillX, barY), Size(fw, barH))
+                    }
+                    drawRoundRect(borderColor, Offset(half, half), insetSize, insetCr, style = stroke)
+                }
+            }
             .onFocusChanged {
                 focused = it.hasFocus
-                if (!it.hasFocus) cancelPendingKeys()
+                if (!it.hasFocus) keyHold.reset()
                 if (it.hasFocus) onFocused()
             }
             .onPreviewKeyEvent { ev ->
                 val native = ev.nativeKeyEvent
                 val kc = native.keyCode
+                if (native.action == KeyEvent.ACTION_DOWN) {
+                    val forwardKey = if (isRtl) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                    val backwardKey = if (isRtl) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                    if (kc == KeyEvent.KEYCODE_DPAD_UP && canStepUp) {
+                        if (onVerticalStepRow(-1)) return@onPreviewKeyEvent true
+                    }
+                    if (kc == KeyEvent.KEYCODE_DPAD_DOWN && canStepDown) {
+                        if (onVerticalStepRow(1)) return@onPreviewKeyEvent true
+                    }
+                    if (kc == forwardKey && isLastInRow && canPageLater) {
+                        onPageTimeWindow(1)
+                        return@onPreviewKeyEvent true
+                    }
+                    if (kc == backwardKey && isFirstInRow && canPageEarlier) {
+                        onPageTimeWindow(-1)
+                        return@onPreviewKeyEvent true
+                    }
+                }
                 if (kc == KeyEvent.KEYCODE_MENU || kc == KeyEvent.KEYCODE_INFO) {
                     return@onPreviewKeyEvent when (native.action) {
                         KeyEvent.ACTION_DOWN -> {
-                            if (native.repeatCount == 0) menuKeyArmed = true
+                            if (native.repeatCount == 0) keyHold.menuKeyArmed = true
                             true
                         }
                         KeyEvent.ACTION_UP -> {
-                            val fire = menuKeyArmed && !native.isCanceled
-                            menuKeyArmed = false
+                            val fire = keyHold.menuKeyArmed && !native.isCanceled
+                            keyHold.menuKeyArmed = false
                             if (fire) currentOnLongClick()
                             true
                         }
@@ -1230,34 +2078,34 @@ private fun androidx.compose.foundation.layout.RowScope.TimelineProgramCellWeigh
                 when (native.action) {
                     KeyEvent.ACTION_DOWN -> {
                         if (native.repeatCount == 0) {
-                            okDownArmed = true
-                            longConsumed = false
-                            longPressJob?.cancel()
-                            longPressJob = scope.launch {
+                            keyHold.okDownArmed = true
+                            keyHold.longConsumed = false
+                            keyHold.longPressJob?.cancel()
+                            keyHold.longPressJob = longPressScope.launch {
                                 delay(560L)
-                                if (okDownArmed && !longConsumed) {
-                                    longConsumed = true
-                                    okDownArmed = false
+                                if (keyHold.okDownArmed && !keyHold.longConsumed) {
+                                    keyHold.longConsumed = true
+                                    keyHold.okDownArmed = false
                                     currentOnLongClick()
                                 }
                             }
-                        } else if (okDownArmed && !longConsumed &&
+                        } else if (keyHold.okDownArmed && !keyHold.longConsumed &&
                             (native.isLongPress || native.repeatCount >= 4)
                         ) {
-                            longPressJob?.cancel()
-                            longPressJob = null
-                            longConsumed = true
-                            okDownArmed = false
+                            keyHold.longPressJob?.cancel()
+                            keyHold.longPressJob = null
+                            keyHold.longConsumed = true
+                            keyHold.okDownArmed = false
                             currentOnLongClick()
                         }
                         true
                     }
                     KeyEvent.ACTION_UP -> {
-                        longPressJob?.cancel()
-                        longPressJob = null
-                        val shouldClick = okDownArmed && !longConsumed && !native.isCanceled
-                        okDownArmed = false
-                        longConsumed = false
+                        keyHold.longPressJob?.cancel()
+                        keyHold.longPressJob = null
+                        val shouldClick = keyHold.okDownArmed && !keyHold.longConsumed && !native.isCanceled
+                        keyHold.okDownArmed = false
+                        keyHold.longConsumed = false
                         if (shouldClick) currentOnClick()
                         true
                     }
@@ -1265,24 +2113,40 @@ private fun androidx.compose.foundation.layout.RowScope.TimelineProgramCellWeigh
                 }
             }
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(start = if (isLive) 9.dp else 7.dp, end = 7.dp, top = 5.dp, bottom = if (liveNowState != null) 7.dp else 5.dp),
         contentAlignment = Alignment.CenterStart,
     ) {
-        Text(
-            text = if (isPastCatchup) "↺ $title" else title,
-            color = if (focused || isLive) PlexWhite else PlexTextMuted,
-            fontSize = 12.sp,
-            lineHeight = if (isTallScript) 17.sp else 15.sp,
-            fontWeight = if (isLive || focused) FontWeight.Bold else FontWeight.Medium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+        // UI-P2-07: Crisp Compose replay vector instead of raw Unicode "↺" prefix.
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isPastCatchup) {
+                PlexReplayGlyph(
+                    tint = if (focused) PlexWhite else PlexLiveGreen,
+                    size = 13.dp,
+                )
+            }
+            Text(
+                text = title,
+                color = when {
+                    focused || isLive -> PlexWhite
+                    isPastUnplayable -> PlexTextSubtle
+                    else -> PlexTextMuted
+                },
+                fontSize = 12.sp,
+                lineHeight = if (isTallScript) 17.sp else 15.sp,
+                fontWeight = if (isLive || focused) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ProgramDetailDialog(
+internal fun ProgramDetailDialog(
     channel: ChannelEntity,
     program: EpgProgramEntity,
     nowSec: Long,
@@ -1297,50 +2161,61 @@ private fun ProgramDetailDialog(
     onDismiss: () -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val isTallScript = activeLocale.language.lowercase(Locale.ROOT) in GUIDE_TALL_SCRIPT_LANGS
     val isLive = nowSec in program.startEpochSec until program.endEpochSec
-    val watchFocus = remember { FocusRequester() }
+    val primaryFocus = remember { FocusRequester() }
     val isPast = program.endEpochSec <= nowSec
     val isFuture = program.startEpochSec > nowSec
     val canArchive = StreamUrlResolver.isCatchupAvailable(channel, program, nowSec)
     val existingReminder = reminders.firstOrNull {
         it.channelId == channel.channelId && it.triggerEpochSec == program.startEpochSec
     }
+    // UI-P0-13: Guarantee initial TV focus across ALL program states (Live, Catch-Up, Future, Past).
+    val focusOnWatchLive = isLive
+    val focusOnCatchup = !isLive && canArchive
+    val focusOnReminder = !isLive && !canArchive && isFuture
+    val focusOnTuneFallback = !focusOnWatchLive && !focusOnCatchup && !focusOnReminder
 
-    AdaptiveDialog(
+    val timeRange = LocaleFormatters.bidiWrap(
+        "${formatEpochClock(program.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(program.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
+        isRtl,
+    )
+
+    AdaptiveDialogScaffold(
+        title = program.title.ifBlank { channel.title },
         onDismissRequest = onDismiss,
         maxWidth = 520.dp,
+        initialFocusRequester = primaryFocus,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .clip(RoundedCornerShape(14.dp))
-                .background(PlexCardSurface)
-                .border(1.dp, PlexCardDivider, RoundedCornerShape(14.dp))
-                .padding(20.dp),
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    ChannelBadgeOrLogo(channel, size = 36.dp)
-                    Column(Modifier.weight(1f)) {
-                        Text(channel.title, color = com.dialbird.app.ui.theme.PlexAccentText, fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            text = "${formatEpochClock(program.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(program.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
-                            color = PlexTextMuted,
-                            fontSize = 11.sp,
-                        )
-                    }
+                ChannelBadgeOrLogo(channel, size = 36.dp)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        channel.title,
+                        color = com.dialbird.app.ui.theme.PlexAccentText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = timeRange,
+                        color = PlexTextMuted,
+                        fontSize = 11.sp,
+                    )
                 }
-                PlexActionPill(stringResource(R.string.common_close), onClick = onDismiss)
             }
-            Text(program.title, color = PlexWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             if (isPast && channel.hasCatchup && !canArchive) {
                 Text(stringResource(R.string.guide_outside_catchup_window), color = PlexTextMuted)
             }
@@ -1352,14 +2227,26 @@ private fun ProgramDetailDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (isLive) {
-                    LaunchedEffect(program.startEpochSec) { watchFocus.requestFocus() }
-                    PlexActionPill(stringResource(R.string.guide_watch_live_title), focusRequester = watchFocus, selected = true, accentTint = PlexLiveGreen, onClick = onWatchLive)
+                    PlexActionPill(
+                        stringResource(R.string.guide_watch_live_title),
+                        focusRequester = if (focusOnWatchLive) primaryFocus else null,
+                        selected = true,
+                        accentTint = PlexLiveGreen,
+                        onClick = onWatchLive,
+                    )
                 } else {
-                    PlexActionPill(stringResource(R.string.guide_tune_channel), selected = !isPast, accentTint = PlexLiveGreen, onClick = onWatchLive)
+                    PlexActionPill(
+                        stringResource(R.string.guide_tune_channel),
+                        focusRequester = if (focusOnTuneFallback) primaryFocus else null,
+                        selected = !isPast && !canArchive && !isFuture,
+                        accentTint = PlexLiveGreen,
+                        onClick = onWatchLive,
+                    )
                 }
                 if (canArchive) {
                     PlexActionPill(
                         label = stringResource(if (isLive) R.string.guide_start_over_catchup else R.string.guide_play_catchup_replay),
+                        focusRequester = if (focusOnCatchup) primaryFocus else null,
                         selected = true,
                         accentTint = PlexGold,
                         onClick = onPlayCatchup,
@@ -1368,7 +2255,8 @@ private fun ProgramDetailDialog(
                 if (isFuture) {
                     PlexActionPill(
                         label = stringResource(if (existingReminder != null) R.string.guide_cancel_reminder else R.string.guide_set_reminder),
-                        selected = existingReminder != null,
+                        focusRequester = if (focusOnReminder) primaryFocus else null,
+                        selected = existingReminder != null || focusOnReminder,
                         accentTint = PlexGold,
                         onClick = { onToggleReminder(existingReminder) },
                     )
@@ -1387,23 +2275,35 @@ fun ChannelGuideRow(
     showOptions: Boolean = false,
     programs: List<EpgProgramEntity>,
     nowSec: Long = System.currentTimeMillis() / 1000L,
+    nowSecState: State<Long>? = null,
     activeTimeZone: TimeZone = TimeZone.getDefault(),
     use24Hour: Boolean = false,
     isPhoneCompact: Boolean = false,
     isFavorite: Boolean = false,
     isUnhealthy: Boolean = false,
+    verifiedBadge: String? = null,
     cardFocusRequester: FocusRequester? = null,
     onToggleFavorite: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
-    val (nowProg, nextProg) = remember(programs, nowSec) {
-        EpgSelectionPolicy.selectCurrentAndNext(programs, nowSec)
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    val programPair by remember(programs, nowSecState, nowSec) {
+        derivedStateOf {
+            EpgSelectionPolicy.selectCurrentAndNext(programs, nowSecState?.value ?: nowSec)
+        }
     }
-    val progressFraction = if (nowProg != null && nowProg.endEpochSec > nowProg.startEpochSec) {
-        ((nowSec - nowProg.startEpochSec).toFloat() / (nowProg.endEpochSec - nowProg.startEpochSec).toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    val (nowProg, nextProg) = programPair
+    val timeRangeLabel = remember(nowProg?.startEpochSec, nowProg?.endEpochSec, activeTimeZone, use24Hour, activeLocale, isRtl) {
+        if (nowProg != null && nowProg.endEpochSec > nowProg.startEpochSec) {
+            LocaleFormatters.bidiWrap(
+                "${formatEpochClock(nowProg.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(nowProg.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
+                isRtl,
+            )
+        } else ""
+    }
 
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -1427,11 +2327,18 @@ fun ChannelGuideRow(
                         ChannelBadgeOrLogo(channel = channel, size = 36.dp)
                         Column(modifier = Modifier.weight(1f)) {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                channel.channelNumber?.let { num ->
+                                    Text(
+                                        text = num.toString(),
+                                        color = PlexTextMuted,
+                                        style = com.dialbird.app.ui.theme.TabularTextStyle,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
                                 Text(
-                                    text = buildString {
-                                        channel.channelNumber?.let { append("#$it ") }
-                                        append(channel.title)
-                                    },
+                                    text = channel.title,
                                     color = PlexWhite,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
@@ -1445,7 +2352,8 @@ fun ChannelGuideRow(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), modifier = Modifier.weight(1f, fill = false), color = PlexTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (channel.heightPx > 0) PlexMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), com.dialbird.app.ui.theme.PlexAccentText)
+                                if (verifiedBadge != null) PlexMetadataTag(verifiedBadge, PlexLiveGreen)
+                                else if (channel.heightPx > 0) PlexMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), com.dialbird.app.ui.theme.PlexAccentText)
                                 if (channel.hasCatchup) PlexMetadataTag(stringResource(R.string.common_catchup), PlexLiveGreen)
                                 if (isUnhealthy) PlexMetadataTag(stringResource(R.string.common_offline), PlexRose)
                             }
@@ -1460,11 +2368,38 @@ fun ChannelGuideRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (nowProg != null && nowProg.endEpochSec > nowProg.startEpochSec) {
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                            Box(
-                                modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp)).background(PlexCardDivider)
-                            ) {
-                                Box(modifier = Modifier.fillMaxWidth(progressFraction).fillMaxHeight().background(com.dialbird.app.ui.theme.PlexAccentText))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val trackColor = palette.cardDivider
+                            val fillColor = palette.accentText
+                            Spacer(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(3.dp)
+                                    .drawBehind {
+                                        val cur = nowSecState?.value ?: nowSec
+                                        val dur = (nowProg.endEpochSec - nowProg.startEpochSec).coerceAtLeast(1L).toFloat()
+                                        val frac = ((cur - nowProg.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
+                                        val r = CornerRadius(size.height / 2f)
+                                        drawRoundRect(trackColor, cornerRadius = r)
+                                        val fw = size.width * frac
+                                        if (fw > 0f) {
+                                            val left = if (isRtl) size.width - fw else 0f
+                                            drawRoundRect(fillColor, Offset(left, 0f), Size(fw, size.height), r)
+                                        }
+                                    },
+                            )
+                            if (timeRangeLabel.isNotEmpty()) {
+                                Text(
+                                    text = timeRangeLabel,
+                                    color = PlexTextSubtle,
+                                    style = com.dialbird.app.ui.theme.TabularTextStyle,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                )
                             }
                         }
                     }
@@ -1487,11 +2422,18 @@ fun ChannelGuideRow(
                     Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(0.36f).widthIn(min = 160.dp, max = 270.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            channel.channelNumber?.let { num ->
+                                Text(
+                                    text = num.toString(),
+                                    color = PlexTextMuted,
+                                    style = com.dialbird.app.ui.theme.TabularTextStyle,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
                             Text(
-                                text = buildString {
-                                    channel.channelNumber?.let { append("#$it ") }
-                                    append(channel.title)
-                                },
+                                text = channel.title,
                                 color = PlexWhite,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -1505,12 +2447,15 @@ fun ChannelGuideRow(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), modifier = Modifier.weight(1f, fill = false), color = PlexTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (channel.heightPx > 0) PlexMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), com.dialbird.app.ui.theme.PlexAccentText)
+                            if (verifiedBadge != null) PlexMetadataTag(verifiedBadge, PlexLiveGreen)
+                            else if (channel.heightPx > 0) PlexMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), com.dialbird.app.ui.theme.PlexAccentText)
                             if (channel.hasCatchup) PlexMetadataTag(stringResource(R.string.common_catchup), PlexLiveGreen)
                             if (isUnhealthy) PlexMetadataTag(stringResource(R.string.common_offline), PlexRose)
                         }
                     }
-                    Spacer(modifier = Modifier.width(16.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Spacer(modifier = Modifier.width(1.dp).height(36.dp).background(PlexCardDivider.copy(alpha = 0.65f)))
+                    Spacer(modifier = Modifier.width(14.dp))
                     Column(modifier = Modifier.weight(0.64f)) {
                         Text(
                             text = nowProg?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.guide_live_broadcast_title),
@@ -1522,11 +2467,38 @@ fun ChannelGuideRow(
                         )
                         if (nowProg != null && nowProg.endEpochSec > nowProg.startEpochSec) {
                             Spacer(modifier = Modifier.height(5.dp))
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                Box(
-                                    modifier = Modifier.fillMaxWidth(0.75f).height(3.dp).clip(RoundedCornerShape(2.dp)).background(PlexCardDivider)
-                                ) {
-                                    Box(modifier = Modifier.fillMaxWidth(progressFraction).fillMaxHeight().background(com.dialbird.app.ui.theme.PlexAccentText))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(0.88f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                val trackColor = palette.cardDivider
+                                val fillColor = palette.accentText
+                                Spacer(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(3.dp)
+                                        .drawBehind {
+                                            val cur = nowSecState?.value ?: nowSec
+                                            val dur = (nowProg.endEpochSec - nowProg.startEpochSec).coerceAtLeast(1L).toFloat()
+                                            val frac = ((cur - nowProg.startEpochSec).toFloat() / dur).coerceIn(0f, 1f)
+                                            val r = CornerRadius(size.height / 2f)
+                                            drawRoundRect(trackColor, cornerRadius = r)
+                                            val fw = size.width * frac
+                                            if (fw > 0f) {
+                                                val left = if (isRtl) size.width - fw else 0f
+                                                drawRoundRect(fillColor, Offset(left, 0f), Size(fw, size.height), r)
+                                            }
+                                        },
+                                )
+                                if (timeRangeLabel.isNotEmpty()) {
+                                    Text(
+                                        text = timeRangeLabel,
+                                        color = PlexTextSubtle,
+                                        style = com.dialbird.app.ui.theme.TabularTextStyle,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                    )
                                 }
                             }
                             Spacer(modifier = Modifier.height(4.dp))
@@ -1548,11 +2520,11 @@ fun ChannelGuideRow(
         if (isPhoneCompact && onLongClick != null) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (onToggleFavorite != null) PlexFavoritePill(isFavorite = isFavorite, onClick = onToggleFavorite)
-                PlexActionPill("⋮", modifier = Modifier.semantics { contentDescription = channelOptionsDesc }, onClick = onLongClick)
+                PlexActionPill("⋮", maxLines = 1, contentDescription = channelOptionsDesc, onClick = onLongClick)
             }
         } else {
             if (showOptions && onLongClick != null) {
-                PlexActionPill("⋮", modifier = Modifier.semantics { contentDescription = channelOptionsDesc }, onClick = onLongClick)
+                PlexActionPill("⋮", maxLines = 1, contentDescription = channelOptionsDesc, onClick = onLongClick)
             }
             if (onToggleFavorite != null) PlexFavoritePill(isFavorite = isFavorite, onClick = onToggleFavorite)
         }

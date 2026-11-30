@@ -6,13 +6,17 @@ import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.mapping.SportsReplayFilter
+import com.dialbird.app.vod.M3uVodCatalog
+import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodCategory
+import com.dialbird.app.vod.VodEpisodeItem
+import com.dialbird.app.vod.VodKind
 import java.io.BufferedInputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.Reader
-import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 
@@ -70,25 +74,28 @@ data class M3uStreamStats(
 object M3uStreamParser {
     const val DEFAULT_MAX_ENTRIES = 150_000
     const val MAX_REPLAYS = 15_000
+    const val DEFAULT_MAX_M3U_VOD_ITEMS = 10_000
     private const val MAX_DECOMPRESSED_BYTES = 128L * 1024L * 1024L
     private const val MAX_LINE_CHARS = 65_536
-    private const val MAX_LINES = 500_000
+    // Live entries are bounded by maxEntries (150k) and total bytes by MAX_DECOMPRESSED_BYTES (128 MiB);
+    // allow large mixed m3u_plus playlists with hundreds of thousands of VOD/series lines to complete (D-M3).
+    private const val MAX_LINES = 5_000_000
 
     private val KNOWN_ATTR_AFTER_COMMA_RE = Regex(
         """^\s*(?:tvg-[a-z0-9-]+|group-title|channel-number|channel-id|tvc-[a-z0-9-]+|radio|aspect-ratio|audio-track|url-tvg|x-tvg-url|catchup[a-z0-9-]*)\s*=\s*(?:["']|[^,\s])""",
         RegexOption.IGNORE_CASE,
     )
     private val STRIP_EXTINF_DUR_RE = Regex("""^#EXTINF:\s*-?\d+(?:\.\d+)?""")
-    private val CR_LF_RE = Regex("""[\r\n]+""")
-    private val LOGO_BASIC_AUTH_RE = Regex("""https?://[^/@\s]+@""", RegexOption.IGNORE_CASE)
     private val VOD_PATH_RE = Regex("""/(?:movie|movies|series|vod)/""", RegexOption.IGNORE_CASE)
     private val VOD_EXT_RE = Regex("""\.(?:mp4|mkv|avi|mov|wmv|flv|m4v)$""", RegexOption.IGNORE_CASE)
+    private val SERIES_EPISODE_RE = Regex("""(?:^|[\s\-_.|])S(\d{1,2})\s*E(\d{1,3})\b|(?:^|[\s\-_.|])Season\s*(\d{1,2})\s*(?:Episode|Ep\.?)\s*(\d{1,3})\b""", RegexOption.IGNORE_CASE)
 
     fun parse(
         rawStream: InputStream,
         redactionCtx: UrlRedactionContext,
         maxEntries: Int = DEFAULT_MAX_ENTRIES,
         includeSportsReplayVod: Boolean = false,
+        allowPrivateLan: Boolean = true,
     ): M3uParseResult {
         val candidates = ArrayList<MappedChannelCandidate>(512)
         val stats = parseStreaming(
@@ -96,6 +103,7 @@ object M3uStreamParser {
             redactionCtx = redactionCtx,
             maxEntries = maxEntries,
             includeSportsReplayVod = includeSportsReplayVod,
+            allowPrivateLan = allowPrivateLan,
         ) { cand ->
             candidates.add(cand)
         }
@@ -112,8 +120,12 @@ object M3uStreamParser {
         redactionCtx: UrlRedactionContext,
         maxEntries: Int = DEFAULT_MAX_ENTRIES,
         includeSportsReplayVod: Boolean = false,
+        allowPrivateLan: Boolean = true,
         onCandidate: (MappedChannelCandidate) -> Unit,
     ): M3uStreamStats {
+        fun isAllowedUrl(candidateUrl: String): Boolean =
+            if (allowPrivateLan) StreamUrlResolver.isSafeHttpUrl(candidateUrl)
+            else StreamUrlResolver.isPublicNonLanHttpUrl(candidateUrl)
         val buffered = BufferedInputStream(rawStream, 32_768)
         buffered.mark(4)
         val b0 = buffered.read()
@@ -161,7 +173,7 @@ object M3uStreamParser {
                         ?: ""
                     for (part in rawHeader.split(',')) {
                         val clean = part.trim()
-                        if (clean.isNotEmpty() && StreamUrlResolver.isSafeHttpUrl(clean) && clean !in discoveredEpgUrls) {
+                        if (clean.isNotEmpty() && isAllowedUrl(clean) && clean !in discoveredEpgUrls) {
                             discoveredEpgUrls.add(clean)
                         }
                     }
@@ -188,7 +200,7 @@ object M3uStreamParser {
                         pendingUserAgent = ""
                         pendingReferer = ""
                     }
-                    val duration = trimmed.substringAfter(':').takeWhile { it.isDigit() || it == '.' || it == '-' }
+                    val duration = trimmed.substringAfter(':').trimStart().takeWhile { it.isDigit() || it == '.' || it == '-' }
                     finiteDuration = (duration.toDoubleOrNull() ?: 0.0) > 0
                     val (attrs, disp) = parseExtinfLine(trimmed)
                     pendingAttrs = attrs
@@ -207,34 +219,17 @@ object M3uStreamParser {
 
                 val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(trimmed)
                 val rawUrl = parsedPipe.cleanUrl
-                val isHttp = StreamUrlResolver.isSafeHttpUrl(rawUrl)
-
                 val rawGrp = attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pendingExtGrp
                 val tvgId = attrs["tvg-id"].orEmpty().trim()
                 val tvgName = attrs["tvg-name"].orEmpty().trim()
-                val logoUrl = sanitizeLogoUrl(attrs["tvg-logo"])
-                val chNum = (attrs["tvg-chno"] ?: attrs["channel-number"])
-                    ?.trim()
-                    ?.takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
-                    ?.toIntOrNull()
-                    ?.takeIf { it >= 1 }
-
-                val catchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase(Locale.US)
-                val catchupDays = (attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"] ?: "")
-                    .trim()
-                    .toIntOrNull()
-                    ?.coerceIn(0, 30)
-                    ?: 0
-                val rawCatchupSource = attrs["catchup-source"].orEmpty().trim()
-                val hasCatchup = catchupType.isNotEmpty() || catchupDays > 0 || rawCatchupSource.isNotEmpty()
-
                 val title = pendingTitle.ifBlank { tvgName }.ifBlank { "Untitled" }
-                val streamUa = StreamUrlResolver.sanitizeHeaderValue(
-                    parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pendingUserAgent },
-                )
-                val streamRefUrl = StreamUrlResolver.sanitizeHeaderValue(
-                    parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pendingReferer },
-                )
+                val rawCatchupSource = attrs["catchup-source"].orEmpty().trim()
+                val rawLogo = attrs["tvg-logo"]
+                val rawChNo = attrs["tvg-chno"] ?: attrs["channel-number"]
+                val catchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase(Locale.US)
+                val rawCatchupDays = attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"]
+                val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pendingUserAgent }
+                val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pendingReferer }
 
                 pendingAttrs = null
                 pendingTitle = ""
@@ -242,23 +237,27 @@ object M3uStreamParser {
                 pendingUserAgent = ""
                 pendingReferer = ""
 
-                if (!isHttp) continue
+                if (!isAllowedUrl(rawUrl) || StreamUrlResolver.containsCredentialPlaceholder(rawUrl)) continue
 
-                // Enforce Live TV vs Sports Replay scope: exclude general Movie/Series VOD URLs on mixed M3U playlists
+                // Enforce Live TV vs Sports Replay scope BEFORE logo/header sanitization on discarded entries
                 val pathBeforeQuery = rawUrl.substringBefore('?')
                 val isVodMedia = finiteDuration || SportsReplayFilter.isExplicitReplayCategory(rawGrp) ||
                     VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery)
                 if (isVodMedia) {
-                    if (includeSportsReplayVod && !pathBeforeQuery.contains("/series/", true) && SportsReplayFilter.isReplayItem(rawGrp, title)) {
-                        if (discoveredReplays.size >= MAX_REPLAYS) { truncated = true; break }
+                    if (includeSportsReplayVod &&
+                        discoveredReplays.size < MAX_REPLAYS &&
+                        !pathBeforeQuery.contains("/series/", true) &&
+                        SportsReplayFilter.isReplayItem(rawGrp, title)
+                    ) {
                         val tokenizedVod = StreamUrlResolver.tokenizeUrlForStorage(rawUrl, redactionCtx)
-                        val replayId = makeM3uReplayId(redactionCtx.sourceId, tokenizedVod)
+                        val replayId = "rep_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, tokenizedVod)}"
                         if (seenReplayIds.add(replayId)) {
-                            val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeProviderText(title))
+                            val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(title))
                             val ext = pathBeforeQuery.substringAfterLast('.', "mp4")
                                 .lowercase(Locale.US)
                                 .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
                                 ?: "mp4"
+                            val logoUrl = StreamUrlResolver.sanitizePublicLogoUrl(rawLogo)
                             discoveredReplays.add(
                                 SportsReplayEntity(
                                     replayId = replayId,
@@ -282,12 +281,28 @@ object M3uStreamParser {
                     break
                 }
 
+                val logoUrl = StreamUrlResolver.sanitizePublicLogoUrl(rawLogo)
+                val chNum = rawChNo
+                    ?.trim()
+                    ?.takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
+                    ?.toIntOrNull()
+                    ?.takeIf { it >= 1 }
+                val catchupDays = (rawCatchupDays ?: "")
+                    .trim()
+                    .toIntOrNull()
+                    ?.coerceIn(0, 30)
+                    ?: 0
+                val hasCatchup = catchupType.isNotEmpty() || catchupDays > 0 || rawCatchupSource.isNotEmpty()
+                val streamUa = StreamUrlResolver.sanitizeHeaderValue(rawUa)
+                val streamRefUrl = StreamUrlResolver.sanitizeHeaderValue(rawRef)
+
                 if (rawUrl.startsWith("http://", true) && !StreamUrlResolver.isCredentialSafeTransport(rawUrl, streamRefUrl.isNotBlank())) {
                     insecureLiveEntries++
                 }
                 val tokenizedRef = StreamUrlResolver.tokenizeUrlForStorage(rawUrl, redactionCtx)
                 val tokenizedCatchup = if (rawCatchupSource.isNotEmpty() &&
-                    (!rawCatchupSource.startsWith("http", ignoreCase = true) || StreamUrlResolver.isSafeHttpUrl(rawCatchupSource))
+                    !StreamUrlResolver.containsCredentialPlaceholder(rawCatchupSource) &&
+                    (!rawCatchupSource.startsWith("http", ignoreCase = true) || isAllowedUrl(rawCatchupSource))
                 ) {
                     StreamUrlResolver.tokenizeUrlForStorage(rawCatchupSource, redactionCtx)
                 } else {
@@ -385,14 +400,14 @@ object M3uStreamParser {
                     val valEnd = attrSection.indexOf(q, valStart)
                     val key = attrSection.substring(keyStart, keyEnd).lowercase(Locale.US)
                     if (valEnd >= 0) {
-                        val value = CR_LF_RE.replace(attrSection.substring(valStart, valEnd), " ").trim()
+                        val value = IngestRegexes.CR_LF_RE.replace(attrSection.substring(valStart, valEnd), " ").trim()
                         if (key.isNotEmpty()) attrs[key] = value
                         i = valEnd + 1
                         continue
                     } else {
                         // Unclosed quote: capture rest safely up to comma/end without re-parsing inside value
                         val commaFallback = attrSection.indexOf(',', valStart).let { if (it >= 0) it else len }
-                        val value = CR_LF_RE.replace(attrSection.substring(valStart, commaFallback), " ").trim()
+                        val value = IngestRegexes.CR_LF_RE.replace(attrSection.substring(valStart, commaFallback), " ").trim()
                         if (key.isNotEmpty() && value.isNotEmpty()) attrs[key] = value
                         i = commaFallback + 1
                         continue
@@ -453,18 +468,218 @@ object M3uStreamParser {
     private fun isAttrKeyChar(ch: Char): Boolean =
         ch in 'A'..'Z' || ch in 'a'..'z' || ch in '0'..'9' || ch == '_' || ch == '-'
 
-    private fun sanitizeLogoUrl(raw: String?): String {
-        val t = raw?.trim().orEmpty()
-        if (t.isEmpty() || !StreamUrlResolver.isSafeHttpUrl(t)) return ""
-        if (StreamUrlResolver.extractTokenFromUrl(t).isNotEmpty() || LOGO_BASIC_AUTH_RE.containsMatchIn(t)) return ""
-        return t.take(1024)
-    }
+    /**
+     * Strictly on-demand M3U VOD scanner — NEVER invoked during Live TV sync.
+     * Captures Movie and Series VOD lines up to [maxItems] in memory without touching Room.
+     */
+    fun parseVodOnDemand(
+        rawStream: InputStream,
+        redactionCtx: UrlRedactionContext,
+        allowPrivateLan: Boolean = true,
+        maxItems: Int = DEFAULT_MAX_M3U_VOD_ITEMS,
+    ): M3uVodCatalog {
+        fun isAllowedUrl(candidateUrl: String): Boolean =
+            if (allowPrivateLan) StreamUrlResolver.isSafeHttpUrl(candidateUrl)
+            else StreamUrlResolver.isPublicNonLanHttpUrl(candidateUrl)
 
-    private fun makeM3uReplayId(sourceId: String, streamRef: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest("$sourceId|$streamRef".toByteArray(Charsets.UTF_8))
-            .take(8)
-            .joinToString("") { "%02x".format(it) }
-        return "rep_$digest"
+        val buffered = BufferedInputStream(rawStream, 32_768)
+        buffered.mark(4)
+        val b0 = buffered.read()
+        val b1 = buffered.read()
+        buffered.reset()
+        val isGzip = (b0 == 0x1F && b1 == 0x8B)
+        val rawEffective: InputStream = if (isGzip) GZIPInputStream(buffered, 32_768) else buffered
+        val effectiveStream = BoundedInputStream(rawEffective, MAX_DECOMPRESSED_BYTES)
+
+        val moviesByCat = LinkedHashMap<String, MutableList<VodCatalogItem>>()
+        val seriesByCat = LinkedHashMap<String, LinkedHashMap<String, VodCatalogItem>>()
+        val seriesEpisodes = LinkedHashMap<String, MutableMap<Int, MutableList<VodEpisodeItem>>>()
+        val seenMovieIds = HashSet<String>()
+        val seenEpisodeIds = HashSet<String>()
+
+        var pendingAttrs: Map<String, String>? = null
+        var pendingTitle = ""
+        var finiteDuration = false
+        var pendingExtGrp = ""
+        var pendingUserAgent = ""
+        var pendingReferer = ""
+        var totalCaptured = 0
+        var truncated = false
+        var lineCount = 0
+
+        InputStreamReader(effectiveStream, Charsets.UTF_8).buffered(32_768).use { reader ->
+            var firstLine = true
+            while (lineCount < MAX_LINES) {
+                var line = readBoundedLine(reader) ?: break
+                lineCount++
+                if (firstLine) {
+                    firstLine = false
+                    if (line.startsWith("\uFEFF")) line = line.substring(1)
+                }
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                if (trimmed.startsWith("#EXTGRP:", ignoreCase = true)) {
+                    pendingExtGrp = trimmed.substringAfter(':').trim()
+                    continue
+                }
+                if (trimmed.startsWith("#EXTVLCOPT:", ignoreCase = true)) {
+                    val opt = trimmed.substringAfter(':').trim()
+                    when {
+                        opt.startsWith("http-user-agent=", ignoreCase = true) ->
+                            pendingUserAgent = opt.substringAfter('=').trim()
+                        opt.startsWith("http-referrer=", ignoreCase = true) ->
+                            pendingReferer = opt.substringAfter('=').trim()
+                    }
+                    continue
+                }
+                if (trimmed.startsWith("#EXTINF", ignoreCase = true)) {
+                    if (pendingAttrs != null) {
+                        pendingExtGrp = ""
+                        pendingUserAgent = ""
+                        pendingReferer = ""
+                    }
+                    val duration = trimmed.substringAfter(':').trimStart().takeWhile { it.isDigit() || it == '.' || it == '-' }
+                    finiteDuration = (duration.toDoubleOrNull() ?: 0.0) > 0
+                    val (attrs, disp) = parseExtinfLine(trimmed)
+                    pendingAttrs = attrs
+                    pendingTitle = disp
+                    continue
+                }
+                if (trimmed.startsWith("#")) continue
+
+                val attrs = pendingAttrs
+                if (attrs == null) {
+                    pendingExtGrp = ""
+                    pendingUserAgent = ""
+                    pendingReferer = ""
+                    continue
+                }
+
+                val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(trimmed)
+                val rawUrl = parsedPipe.cleanUrl
+                val rawGrp = (attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pendingExtGrp).trim()
+                val rawTitle = pendingTitle.ifBlank { attrs["tvg-name"].orEmpty().trim() }.ifBlank { "Untitled" }
+                val rawLogo = attrs["tvg-logo"]
+                val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pendingUserAgent }
+                val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pendingReferer }
+
+                pendingAttrs = null
+                pendingTitle = ""
+                pendingExtGrp = ""
+                pendingUserAgent = ""
+                pendingReferer = ""
+
+                if (!isAllowedUrl(rawUrl) || StreamUrlResolver.containsCredentialPlaceholder(rawUrl)) continue
+                val pathBeforeQuery = rawUrl.substringBefore('?')
+                val isVodMedia = finiteDuration || VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery)
+                if (!isVodMedia) continue
+
+                if (totalCaptured >= maxItems) {
+                    truncated = true
+                    break
+                }
+
+                val logoUrl = StreamUrlResolver.sanitizePublicLogoUrl(rawLogo)
+                val streamUa = StreamUrlResolver.sanitizeHeaderValue(rawUa)
+                val streamRefUrl = StreamUrlResolver.sanitizeHeaderValue(rawRef)
+
+                val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(rawTitle))
+                val tokenizedRef = StreamUrlResolver.tokenizeUrlForStorage(rawUrl, redactionCtx)
+                val ext = pathBeforeQuery.substringAfterLast('.', "mp4")
+                    .lowercase(Locale.US)
+                    .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
+                    ?: "mp4"
+
+                val epMatch = SERIES_EPISODE_RE.find(cleanTitle)
+                val isSeriesPath = pathBeforeQuery.contains("/series/", ignoreCase = true)
+                if (epMatch != null || isSeriesPath) {
+                    val seasonNum = (epMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        ?: epMatch?.groupValues?.getOrNull(3)?.toIntOrNull()
+                        ?: 1).coerceAtLeast(1)
+                    val epNum = (epMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+                        ?: epMatch?.groupValues?.getOrNull(4)?.toIntOrNull()
+                        ?: 1).coerceAtLeast(1)
+                    val seriesName = if (epMatch != null) {
+                        cleanTitle.substring(0, epMatch.range.first)
+                            .trimEnd(' ', '-', '_', '|', ':')
+                            .ifBlank { cleanTitle }
+                    } else {
+                        cleanTitle
+                    }
+                    val catName = rawGrp.ifBlank { "Series" }
+                    val seriesKey = "${catName.lowercase(Locale.US)}|${seriesName.lowercase(Locale.US)}"
+                    val seriesId = "m3u_ser_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, seriesKey)}"
+                    val epId = "m3u_ep_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, tokenizedRef)}"
+                    if (!seenEpisodeIds.add(epId)) continue
+                    val catSeries = seriesByCat.getOrPut(catName) { LinkedHashMap() }
+                    if (seriesId !in catSeries) {
+                        catSeries[seriesId] = VodCatalogItem(
+                            id = seriesId,
+                            sourceId = redactionCtx.sourceId,
+                            kind = VodKind.SERIES,
+                            title = seriesName,
+                            categoryId = catName,
+                            categoryName = catName,
+                            posterUrl = logoUrl,
+                            year = IngestRegexes.YEAR_HINT_RE.find(seriesName)?.groupValues?.getOrNull(1).orEmpty(),
+                            containerExt = ext,
+                        )
+                    }
+                    val epMap = seriesEpisodes.getOrPut(seriesId) { sortedMapOf() }
+                    epMap.getOrPut(seasonNum) { ArrayList() }.add(
+                        VodEpisodeItem(
+                            id = epId,
+                            seasonNumber = seasonNum,
+                            episodeNumber = epNum,
+                            title = cleanTitle,
+                            posterUrl = logoUrl,
+                            streamRef = tokenizedRef,
+                            containerExt = ext,
+                            streamUserAgent = streamUa,
+                            streamReferer = streamRefUrl,
+                        ),
+                    )
+                    totalCaptured++
+                } else {
+                    val movieId = "m3u_vod_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, tokenizedRef)}"
+                    if (!seenMovieIds.add(movieId)) continue
+                    val catName = rawGrp.ifBlank { "Movies" }
+                    moviesByCat.getOrPut(catName) { ArrayList() }.add(
+                        VodCatalogItem(
+                            id = movieId,
+                            sourceId = redactionCtx.sourceId,
+                            kind = VodKind.MOVIE,
+                            title = cleanTitle,
+                            categoryId = catName,
+                            categoryName = catName,
+                            posterUrl = logoUrl,
+                            year = IngestRegexes.YEAR_HINT_RE.find(cleanTitle)?.groupValues?.getOrNull(1).orEmpty(),
+                            streamRef = tokenizedRef,
+                            containerExt = ext,
+                            streamUserAgent = streamUa,
+                            streamReferer = streamRefUrl,
+                        ),
+                    )
+                    totalCaptured++
+                }
+            }
+        }
+        if (lineCount >= MAX_LINES) truncated = true
+
+        val movieCategories = moviesByCat.keys.map { VodCategory(id = it, name = it, kind = VodKind.MOVIE) }
+        val seriesCategories = seriesByCat.keys.map { VodCategory(id = it, name = it, kind = VodKind.SERIES) }
+        val sortedSeriesByCat = seriesByCat.mapValues { (_, map) -> map.values.toList() }
+        val sortedEpisodes = seriesEpisodes.mapValues { (_, seasons) ->
+            seasons.mapValues { (_, eps) -> eps.sortedWith(compareBy<VodEpisodeItem> { it.episodeNumber }.thenBy { it.title }) }
+        }
+        return M3uVodCatalog(
+            movieCategories = movieCategories,
+            seriesCategories = seriesCategories,
+            moviesByCategory = moviesByCat,
+            seriesByCategory = sortedSeriesByCat,
+            seriesEpisodesById = sortedEpisodes,
+            totalItemCount = totalCaptured,
+            truncated = truncated,
+        )
     }
 }

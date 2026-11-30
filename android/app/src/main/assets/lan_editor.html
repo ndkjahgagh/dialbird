@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Dialbird LAN Playlist &amp; EPG Editor</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#000;color:#ECE9E0;font-family:system-ui,-apple-system,sans-serif;font-size:14px}
+.wrap{max-width:1040px;margin:0 auto}
+.top{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px}
+h1{margin:0;font-size:20px;color:#4ADE80}
+.bar,.tabs,.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.card{background:#0D1110;border:1px solid #2A3531;border-radius:10px;padding:12px;margin-bottom:12px}
+input,select{background:#070908;color:#ECE9E0;border:1px solid #4A5752;border-radius:7px;padding:7px 9px;font-size:13px}
+input:focus-visible,select:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid #E07A47;outline-offset:2px}
+button,.btn{background:#2E946B;color:#08100C;border:none;border-radius:7px;padding:8px 12px;font-weight:700;font-size:13px;cursor:pointer;text-decoration:none;display:inline-block}
+button.sec,.btn.sec{background:#16201C;color:#ECE9E0;border:1px solid #4A5752}
+button.tab.on{background:#4ADE80;color:#05100A}
+button.warn{background:#401B1B;color:#FCA5A5;border:1px solid #F87171}
+button:disabled{opacity:.5;cursor:wait}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:7px 6px;border-bottom:1px solid #1E2723;text-align:left;vertical-align:middle}
+th{color:#A5B2AA;font-size:11px;text-transform:uppercase}
+td input,td select{width:100%;min-width:95px}
+.tag{display:inline-block;padding:2px 6px;border-radius:5px;background:#16201C;color:#4ADE80;font-size:11px;font-weight:700}
+.tag.dim{color:#A5B2AA}
+.tag.err{color:#FCA5A5;background:#351515}
+.msg{padding:9px 11px;border-radius:8px;margin-bottom:12px;display:none;font-weight:600}
+.msg.ok{display:block;background:rgba(74,222,128,.14);border:1px solid #4ADE80;color:#4ADE80}
+.msg.err{display:block;background:rgba(248,113,113,.14);border:1px solid #F87171;color:#FCA5A5}
+.muted{color:#A5B2AA;font-size:12px}
+.pane{display:none}.pane.on{display:block}
+.ov{overflow-x:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>Dialbird LAN Editor</h1>
+      <div class="muted">Edit channels, groups, XMLTV EPG sources, and probe duplicates over HTTPS.</div>
+    </div>
+    <div class="bar">
+      <input id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="6-digit PIN" aria-label="Setup PIN" style="width:120px" />
+      <button id="loadBtn" onclick="loadCatalog()">Load Catalog</button>
+      <a class="btn sec" href="/">Source &amp; NAS Setup</a>
+    </div>
+  </div>
+  <div id="statusMsg" class="msg" role="status" aria-live="polite"></div>
+  <div class="tabs" style="margin-bottom:12px">
+    <button class="tab on" data-tab="ch" onclick="setTab('ch')">Channels</button>
+    <button class="tab" data-tab="grp" onclick="setTab('grp')">Groups</button>
+    <button class="tab" data-tab="epg" onclick="setTab('epg')">EPG Sources</button>
+    <button class="tab" data-tab="dup" onclick="setTab('dup')">Duplicates &amp; Probe</button>
+    <button class="tab" data-tab="undo" onclick="setTab('undo')">Undo (<span id="undoCnt">0</span>)</button>
+  </div>
+
+  <div id="pane-ch" class="pane on card">
+    <div class="row" style="margin-bottom:10px">
+      <input id="chSearch" placeholder="Search title, group, TVG ID..." oninput="renderChannels()" style="flex:1 1 200px" />
+      <select id="chSrc" onchange="renderChannels()"><option value="">All Sources</option></select>
+      <select id="chGrp" onchange="renderChannels()"><option value="">All Groups</option></select>
+      <label class="muted"><input id="chOnlyHidden" type="checkbox" onchange="renderChannels()" /> Hidden only</label>
+      <button class="sec" onclick="bulkHide(true)">Hide Shown</button>
+      <button class="sec" onclick="bulkHide(false)">Show Shown</button>
+    </div>
+    <div class="muted" id="chCount" style="margin-bottom:6px">Enter PIN and click Load Catalog.</div>
+    <div class="ov"><table>
+      <thead><tr><th>Channel</th><th>Custom Title</th><th>Custom Group</th><th>Custom TVG ID</th><th>Backup</th><th>Fav</th><th>Show</th><th>Save</th></tr></thead>
+      <tbody id="chBody"></tbody>
+    </table></div>
+    <div class="row" style="margin-top:10px;justify-content:space-between">
+      <button class="sec" id="prevPg" onclick="chPage--;renderChannels()">Prev</button>
+      <span class="muted" id="pgInfo"></span>
+      <button class="sec" id="nextPg" onclick="chPage++;renderChannels()">Next</button>
+    </div>
+  </div>
+
+  <div id="pane-grp" class="pane card">
+    <div class="muted" style="margin-bottom:8px">Toggle visibility, adjust group order, or rename channel custom group across a group.</div>
+    <div class="ov"><table>
+      <thead><tr><th>Group Key</th><th>Channels</th><th>Rename Channels To</th><th>Visible</th><th>Order</th><th>Save</th></tr></thead>
+      <tbody id="grpBody"></tbody>
+    </table></div>
+  </div>
+
+  <div id="pane-epg" class="pane card">
+    <div class="row" style="margin-bottom:10px">
+      <input id="epgName" placeholder="EPG Name (optional)" style="flex:1 1 160px" />
+      <input id="epgUrl" type="url" dir="ltr" placeholder="https://example.com/guide.xml.gz" style="flex:2 1 260px" />
+      <button onclick="epgAdd()">Add XMLTV</button>
+      <button class="sec" onclick="epgAction('sync','')">Sync EPG Now</button>
+    </div>
+    <div class="ov"><table>
+      <thead><tr><th>Name</th><th>Host</th><th>Programs</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody id="epgBody"></tbody>
+    </table></div>
+  </div>
+
+  <div id="pane-dup" class="pane card">
+    <div class="row" style="margin-bottom:10px">
+      <button id="probeBtn" onclick="probeSelected()">Probe Selected (max 25)</button>
+      <button class="warn" onclick="cancelProbe()">Cancel Probe</button>
+      <button class="sec" onclick="selectDupCluster(true)">Select Unchecked</button>
+      <span class="muted" id="probeSummary">Select duplicate streams to check HTTP reachability &amp; latency.</span>
+    </div>
+    <div class="ov"><table>
+      <thead><tr><th>Pick</th><th>Group / Cluster</th><th>Channel</th><th>Source</th><th>Quality</th><th>Probe Result</th><th>Action</th></tr></thead>
+      <tbody id="dupBody"></tbody>
+    </table></div>
+  </div>
+
+  <div id="pane-undo" class="pane card">
+    <div class="row" style="margin-bottom:10px">
+      <button onclick="undoLast()">Undo Last Change</button>
+      <span class="muted">Replays prior channel/group state to dialbird on this LAN session.</span>
+    </div>
+    <ul id="undoList" class="muted"></ul>
+  </div>
+</div>
+
+<script>
+var CAT={channels:[],groups:[],extraEpgs:[]},PROBE={},UNDO=[],chPage=0,PG_SIZE=40;
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function pinVal(){return document.getElementById('pin').value.trim();}
+function showStatus(ok,txt){var el=document.getElementById('statusMsg');el.className='msg '+(ok?'ok':'err');el.textContent=txt;}
+function setTab(id){
+  document.querySelectorAll('.tab').forEach(function(b){b.classList.toggle('on',b.dataset.tab===id);});
+  document.querySelectorAll('.pane').forEach(function(p){p.classList.toggle('on',p.id==='pane-'+id);});
+}
+async function api(path,method,body){
+  var hdrs={'X-Setup-Pin':pinVal()};
+  if(body!==undefined)hdrs['Content-Type']='application/json';
+  var r=await fetch(path,{method:method||'GET',headers:hdrs,body:body!==undefined?JSON.stringify(body):undefined});
+  var t=await r.text(),d={};
+  if(t){try{d=JSON.parse(t);}catch(_){if(!r.ok)throw new Error('HTTP '+r.status);throw new Error('Invalid server response');}}
+  if(!r.ok||d.ok===false)throw new Error(d.error||('HTTP '+r.status));
+  return d;
+}
+async function postChunks(path,patches){
+  for(var i=0;i<patches.length;i+=250){
+    await api(path,'POST',{patches:patches.slice(i,i+250)});
+  }
+}
+async function loadCatalog(){
+  var btn=document.getElementById('loadBtn');btn.disabled=true;
+  try{
+    var d=await api('/api/editor/catalog');
+    CAT={channels:d.channels||[],groups:d.groups||[],extraEpgs:d.extraEpgs||[]};
+    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    showStatus(true,'Loaded '+CAT.channels.length+' channels, '+CAT.groups.length+' groups.');
+  }catch(e){showStatus(false,e.message||e);}
+  finally{btn.disabled=false;}
+}
+function fillFilters(){
+  var sEl=document.getElementById('chSrc'),gEl=document.getElementById('chGrp');
+  var srcs={},grps={};
+  CAT.channels.forEach(function(c){srcs[c.sourceId]=c.sourceName||c.sourceId;grps[c.customGroup||c.bucket||c.rawGroup]=1;});
+  sEl.innerHTML='<option value="">All Sources</option>'+Object.keys(srcs).map(function(k){return'<option value="'+esc(k)+'">'+esc(srcs[k])+'</option>';}).join('');
+  gEl.innerHTML='<option value="">All Groups</option>'+Object.keys(grps).sort().map(function(g){return'<option value="'+esc(g)+'">'+esc(g||'(Ungrouped)')+'</option>';}).join('');
+}
+function filteredChannels(){
+  var q=document.getElementById('chSearch').value.trim().toLowerCase();
+  var src=document.getElementById('chSrc').value,grp=document.getElementById('chGrp').value;
+  var hidOnly=document.getElementById('chOnlyHidden').checked;
+  return CAT.channels.filter(function(c){
+    if(src&&c.sourceId!==src)return false;
+    var cg=c.customGroup||c.bucket||c.rawGroup;
+    if(grp&&cg!==grp)return false;
+    if(hidOnly&&!c.hidden)return false;
+    if(q&&((c.title+' '+c.customTitle+' '+cg+' '+c.tvgId+' '+c.customTvgId).toLowerCase().indexOf(q)<0))return false;
+    return true;
+  });
+}
+function backupOptions(curId){
+  var opts='<option value="">(Auto)</option>',seen=false;
+  CAT.channels.slice(0,250).forEach(function(c){
+    if(c.channelId===curId)seen=true;
+    opts+='<option value="'+esc(c.channelId)+'"'+(c.channelId===curId?' selected':'')+'>'+esc((c.customTitle||c.title).slice(0,28))+'</option>';
+  });
+  if(curId&&!seen){
+    var curCh=CAT.channels.find(function(x){return x.channelId===curId;});
+    var lbl=curCh?(curCh.customTitle||curCh.title).slice(0,28):curId.slice(0,28);
+    opts+='<option value="'+esc(curId)+'" selected>'+esc(lbl)+'</option>';
+  }
+  return opts;
+}
+function renderChannels(){
+  var list=filteredChannels(),maxPg=Math.max(0,Math.ceil(list.length/PG_SIZE)-1);
+  if(chPage>maxPg)chPage=maxPg;if(chPage<0)chPage=0;
+  var slice=list.slice(chPage*PG_SIZE,(chPage+1)*PG_SIZE);
+  document.getElementById('chCount').textContent=list.length+' matching channels (showing '+slice.length+')';
+  document.getElementById('pgInfo').textContent='Page '+(chPage+1)+' / '+(maxPg+1);
+  document.getElementById('prevPg').disabled=chPage<=0;
+  document.getElementById('nextPg').disabled=chPage>=maxPg;
+  document.getElementById('chBody').innerHTML=slice.map(function(c){
+    var id=esc(c.channelId);
+    var b=c.verifiedBadge||(c.heightPx?c.heightPx+'p':'');
+    return'<tr data-id="'+id+'"><td><b>'+esc(c.title)+'</b><br><span class="muted">'+esc(c.sourceName)+(b?' <span class="tag">'+esc(b)+'</span>':'')+'</span></td>'+
+      '<td><input class="ct" value="'+esc(c.customTitle)+'" placeholder="'+esc(c.title)+'"/></td>'+
+      '<td><input class="cg" value="'+esc(c.customGroup)+'" placeholder="'+esc(c.bucket||c.rawGroup)+'"/></td>'+
+      '<td><input class="tvg" value="'+esc(c.customTvgId)+'" placeholder="'+esc(c.tvgId)+'"/></td>'+
+      '<td><select class="bk">'+backupOptions(c.backupChannelId)+'</select></td>'+
+      '<td><input class="fav" type="checkbox"'+(c.favorite?' checked':'')+' style="width:auto"/></td>'+
+      '<td><input class="vis" type="checkbox"'+(!c.hidden?' checked':'')+' style="width:auto"/></td>'+
+      '<td><button class="sec" onclick="saveChannelRow(this)">Save</button></td></tr>';
+  }).join('');
+}
+function pushUndo(lbl,chPatches,grpPatches){
+  UNDO.unshift({label:lbl,channelPatches:chPatches||[],groupPatches:grpPatches||[]});
+  if(UNDO.length>25)UNDO.pop();
+  document.getElementById('undoCnt').textContent=String(UNDO.length);
+  document.getElementById('undoList').innerHTML=UNDO.map(function(u,i){return'<li>#'+(i+1)+' '+esc(u.label)+'</li>';}).join('');
+}
+async function saveChannelRow(btn){
+  var tr=btn.closest('tr'),id=tr.dataset.id,orig=CAT.channels.find(function(x){return x.channelId===id;});
+  if(!orig)return;
+  var patch={channelId:id,customTitle:tr.querySelector('.ct').value.trim(),customGroup:tr.querySelector('.cg').value.trim(),customTvgId:tr.querySelector('.tvg').value.trim(),backupChannelId:tr.querySelector('.bk').value,favorite:tr.querySelector('.fav').checked,hidden:!tr.querySelector('.vis').checked};
+  var prev={channelId:id,customTitle:orig.customTitle,customGroup:orig.customGroup,customTvgId:orig.customTvgId,backupChannelId:orig.backupChannelId,favorite:orig.favorite,hidden:orig.hidden};
+  try{
+    await api('/api/editor/channels','POST',{patches:[patch]});
+    pushUndo('Edit '+orig.title,[prev],[]);
+    Object.assign(orig,patch);
+    showStatus(true,'Saved '+orig.title);
+  }catch(e){showStatus(false,e.message||e);}
+}
+async function bulkHide(hideVal){
+  var slice=filteredChannels().slice(0,100);
+  if(!slice.length)return;
+  var prev=[],patches=[];
+  slice.forEach(function(c){
+    if(c.hidden!==hideVal){
+      prev.push({channelId:c.channelId,hidden:c.hidden});
+      patches.push({channelId:c.channelId,hidden:hideVal});
+    }
+  });
+  if(!patches.length)return;
+  try{
+    await api('/api/editor/channels','POST',{patches:patches});
+    pushUndo((hideVal?'Hide ':'Show ')+patches.length+' channels',prev,[]);
+    patches.forEach(function(p){var x=CAT.channels.find(function(c){return c.channelId===p.channelId;});if(x)x.hidden=p.hidden;});
+    renderChannels();showStatus(true,'Updated '+patches.length+' channels.');
+  }catch(e){showStatus(false,e.message||e);}
+}
+function renderGroups(){
+  document.getElementById('grpBody').innerHTML=CAT.groups.map(function(g,idx){
+    return'<tr data-gk="'+esc(g.groupKey)+'"><td><b>'+esc(g.groupKey)+'</b></td><td>'+g.channelCount+'</td>'+
+      '<td><input class="rn" placeholder="Optional new custom group"/></td>'+
+      '<td><input class="gvis" type="checkbox"'+(!g.hidden?' checked':'')+' style="width:auto"/></td>'+
+      '<td><button class="sec" onclick="moveGrp('+idx+',-1)">↑</button> <button class="sec" onclick="moveGrp('+idx+',1)">↓</button></td>'+
+      '<td><button class="sec" onclick="saveGroupRow(this,'+idx+')">Save</button></td></tr>';
+  }).join('');
+}
+async function moveGrp(idx,delta){
+  var ni=idx+delta;if(ni<0||ni>=CAT.groups.length)return;
+  var prev=CAT.groups.map(function(g){return{groupKey:g.groupKey,sortOrder:g.sortOrder};});
+  var item=CAT.groups.splice(idx,1)[0];CAT.groups.splice(ni,0,item);
+  var patches=CAT.groups.map(function(g,i){g.sortOrder=i;return{groupKey:g.groupKey,sortOrder:i};});
+  try{await postChunks('/api/editor/groups',patches);pushUndo('Reorder groups',[],prev);renderGroups();}
+  catch(e){showStatus(false,e.message||e);}
+}
+async function saveGroupRow(btn,idx){
+  var tr=btn.closest('tr'),gk=tr.dataset.gk,g=CAT.groups[idx];if(!g)return;
+  var prevHid=g.hidden,hid=!tr.querySelector('.gvis').checked,rn=tr.querySelector('.rn').value.trim();
+  try{
+    await api('/api/editor/groups','POST',{patches:[{groupKey:gk,hidden:hid}]});
+    g.hidden=hid;
+    var chPrev=[],chP=[];
+    if(rn){
+      CAT.channels.forEach(function(c){
+        if((c.customGroup||c.bucket||c.rawGroup)===gk){
+          chPrev.push({channelId:c.channelId,customGroup:c.customGroup});
+          chP.push({channelId:c.channelId,customGroup:rn});
+        }
+      });
+      if(chP.length)await postChunks('/api/editor/channels',chP);
+    }
+    pushUndo('Group '+gk,chPrev,[{groupKey:gk,hidden:prevHid}]);
+    if(rn)await loadCatalog();else showStatus(true,'Saved group '+gk);
+  }catch(e){showStatus(false,e.message||e);}
+}
+function renderEpg(){
+  document.getElementById('epgBody').innerHTML=CAT.extraEpgs.map(function(e){
+    return'<tr data-eid="'+esc(e.id)+'"><td>'+esc(e.name)+'</td><td>'+esc(e.displayHost)+'</td><td>'+e.programCount+'</td><td>'+(e.enabled?'Enabled':'Paused')+(e.lastError?'<br><span class="tag err">'+esc(e.lastError)+'</span>':'')+'</td>'+
+      '<td><button class="sec" onclick="epgRowAct(this,\'toggle\')">'+(e.enabled?'Pause':'Enable')+'</button> <button class="warn" onclick="epgRowAct(this,\'remove\')">Remove</button></td></tr>';
+  }).join('');
+}
+function epgRowAct(btn,act){
+  var id=btn.closest('tr').dataset.eid;
+  if(id)epgAction(act,id);
+}
+async function epgAdd(){
+  var name=document.getElementById('epgName').value.trim(),url=document.getElementById('epgUrl').value.trim();
+  try{var d=await api('/api/editor/epg','POST',{action:'add',name:name,url:url});document.getElementById('epgUrl').value='';await loadCatalog();showStatus(true,d.message||'Added EPG');}
+  catch(e){showStatus(false,e.message||e);}
+}
+async function epgAction(act,id){
+  try{var d=await api('/api/editor/epg','POST',{action:act,id:id});await loadCatalog();showStatus(true,d.message||'Done');}
+  catch(e){showStatus(false,e.message||e);}
+}
+function dupClusters(){
+  var map={};
+  CAT.channels.forEach(function(c){
+    var k=c.canonicalKey||(c.title||'').toLowerCase().replace(/[^a-z0-9]+/g,'');
+    if(!k)return;(map[k]=map[k]||[]).push(c);
+  });
+  var out=[];
+  Object.keys(map).forEach(function(k){if(map[k].length>1)map[k].forEach(function(c){out.push({k:k,c:c});});});
+  return out;
+}
+function renderDups(){
+  var rows=dupClusters();
+  document.getElementById('dupBody').innerHTML=rows.slice(0,200).map(function(x){
+    var c=x.c,p=PROBE[c.channelId];
+    var pHtml=p?(p.ok?'<span class="tag">OK '+p.statusCode+' ('+p.latencyMs+'ms)</span>':'<span class="tag err">FAIL '+esc(p.statusCode||p.error)+'</span>'):'<span class="tag dim">Not probed</span>';
+    return'<tr><td><input type="checkbox" class="dpk" value="'+esc(c.channelId)+'" style="width:auto"/></td>'+
+      '<td>'+esc(x.k)+'</td><td>'+esc(c.title)+'</td><td>'+esc(c.sourceName)+'</td><td>'+esc(c.verifiedBadge||c.heightPx||'-')+'</td>'+
+      '<td>'+pHtml+'</td><td><button class="sec" data-cid="'+esc(c.channelId)+'" onclick="quickHide(this.dataset.cid,'+!c.hidden+')">'+(c.hidden?'Unhide':'Hide')+'</button></td></tr>';
+  }).join('')||'<tr><td colspan="7" class="muted">No duplicate channel clusters detected.</td></tr>';
+}
+function selectDupCluster(unprobed){
+  var cnt=0;
+  document.querySelectorAll('.dpk').forEach(function(cb){
+    var ok=(!unprobed||!PROBE[cb.value])&&cnt<25;cb.checked=ok;if(ok)cnt++;
+  });
+}
+async function quickHide(id,hid){
+  try{await api('/api/editor/channels','POST',{patches:[{channelId:id,hidden:hid}]});var c=CAT.channels.find(function(x){return x.channelId===id;});if(c)c.hidden=hid;renderDups();showStatus(true,(hid?'Hid ':'Restored ')+id);}
+  catch(e){showStatus(false,e.message||e);}
+}
+async function probeSelected(){
+  var ids=[];document.querySelectorAll('.dpk:checked').forEach(function(cb){if(ids.length<25)ids.push(cb.value);});
+  if(!ids.length){showStatus(false,'Select up to 25 channels first.');return;}
+  var btn=document.getElementById('probeBtn');btn.disabled=true;
+  document.getElementById('probeSummary').textContent='Probing '+ids.length+' streams (max 5s timeout)...';
+  try{
+    var d=await api('/api/editor/probe','POST',{channelIds:ids});
+    (d.results||[]).forEach(function(r){PROBE[r.channelId]=r;});
+    renderDups();
+    var up=(d.results||[]).filter(function(r){return r.ok;}).length;
+    document.getElementById('probeSummary').textContent='Done: '+up+' / '+(d.results||[]).length+' reachable.';
+  }catch(e){showStatus(false,e.message||e);}
+  finally{btn.disabled=false;}
+}
+async function cancelProbe(){
+  try{await api('/api/editor/probe/cancel','POST',{});document.getElementById('probeSummary').textContent='Probe cancelled.';}
+  catch(e){showStatus(false,e.message||e);}
+}
+async function undoLast(){
+  var u=UNDO.shift();if(!u){showStatus(false,'Nothing to undo.');return;}
+  document.getElementById('undoCnt').textContent=String(UNDO.length);
+  document.getElementById('undoList').innerHTML=UNDO.map(function(x,i){return'<li>#'+(i+1)+' '+esc(x.label)+'</li>';}).join('');
+  try{
+    if(u.channelPatches.length)await postChunks('/api/editor/channels',u.channelPatches);
+    if(u.groupPatches.length)await postChunks('/api/editor/groups',u.groupPatches);
+    await loadCatalog();showStatus(true,'Undid: '+u.label);
+  }catch(e){showStatus(false,e.message||e);}
+}
+</script>
+</body>
+</html>

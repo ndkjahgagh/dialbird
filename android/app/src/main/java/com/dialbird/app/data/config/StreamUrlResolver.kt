@@ -1,5 +1,6 @@
 package com.dialbird.app.data.config
 
+import android.content.Context
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -25,6 +26,7 @@ data class ResolvedPlaybackRequest(
     val headers: Map<String, String> = emptyMap(),
     val resolvePortalLink: (() -> ResolvedPlaybackRequest)? = null,
     val quota: com.dialbird.app.recording.ProviderQuota? = null,
+    val allowPrivateLan: Boolean = true,
 ) {
     /** Call on an IO dispatcher for providers that issue a fresh URL for each tune. */
     fun materialize(): ResolvedPlaybackRequest = resolvePortalLink?.invoke() ?: this
@@ -66,10 +68,13 @@ object StreamUrlResolver {
     )
 
     private val CREDENTIAL_QUERY_PARAMS: Set<String> = setOf(
+        "username",
+        "user",
         "password",
         "pass",
         "pwd",
         "token",
+        "tok",
         "access_token",
         "auth_token",
         "auth",
@@ -81,11 +86,15 @@ object StreamUrlResolver {
         "session",
         "session_id",
         "sessionid",
+        "sid",
         "jwt",
         "signature",
+        "sig",
     )
+    private val RESOLUTION_P_PARAM_RE = Regex("""^\d{3,4}p?$""", RegexOption.IGNORE_CASE)
+    private val OPAQUE_PATH_TOKEN_RE = Regex("""^[A-Fa-f0-9]{16,}$|^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_\-]{16,}$""")
 
-    private val GENERIC_NON_XTREAM_FIRST_SEGMENTS: Set<String> = setOf(
+    internal val GENERIC_NON_XTREAM_FIRST_SEGMENTS: Set<String> = setOf(
         "hls",
         "stream",
         "streams",
@@ -108,9 +117,35 @@ object StreamUrlResolver {
         "vod",
     )
 
+    const val PREF_STRICT_HTTPS_CREDENTIALS = "strict_https_credentials"
     private val MAC_ADDR_RE = Regex("""^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$""", RegexOption.IGNORE_CASE)
+    fun isValidMacAddress(mac: String): Boolean = MAC_ADDR_RE.matches(mac)
     private val activeConfiguredSecretsRef = AtomicReference<Set<String>>(emptySet())
     private val httpsOnlyConfiguredSecretsRef = AtomicReference<Set<String>>(emptySet())
+    private val configuredSecretsInitialized = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val strictHttpsCredentialsRef = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val AWS_IPV6_METADATA_BYTES = byteArrayOf(
+        0xFD.toByte(), 0x00, 0x0E, 0xC2.toByte(),
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x02, 0x54,
+    )
+
+    fun isStrictHttpsCredentialsEnabled(): Boolean = strictHttpsCredentialsRef.get()
+
+    fun setStrictHttpsCredentialsEnabled(enabled: Boolean) {
+        strictHttpsCredentialsRef.set(enabled)
+    }
+
+    fun hydrateStrictHttpsPref(context: Context): Boolean {
+        val enabled = runCatching {
+            context.applicationContext
+                .getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+                .getBoolean(PREF_STRICT_HTTPS_CREDENTIALS, false)
+        }.getOrDefault(false)
+        strictHttpsCredentialsRef.set(enabled)
+        return enabled
+    }
 
     private val QUERY_SECRET_RE = Regex(
         """(?i)([?&](?:token|apikey|api_key|pass|password|auth|key)=)([^&#]+)""",
@@ -121,10 +156,44 @@ object StreamUrlResolver {
     private val PIPE_HEADER_SPLIT_RE = Regex("""(?i)&(?=(?:user-agent|http-user-agent|referer|referrer|http-referrer|cookie|origin)=)""")
     private val BASIC_AUTH_PREFIX_RE = Regex("""^(https?://)([^/\s]+)@(.+)$""", RegexOption.IGNORE_CASE)
     private val BASIC_AUTH_IN_TEXT_RE = Regex("""(https?://)([^/@\s]+@)""", RegexOption.IGNORE_CASE)
-    private val XTREAM_PATH_RE = Regex(
-        """^(https?://[^/]+)/(?:(live|movie|series|timeshift)/)?([^/]+)/([^/]+)/([A-Za-z0-9_.:/-]+(?:\?[^#\s]*)?)$""",
+    private val XTREAM_PREFIXED_PATH_RE = Regex(
+        """^(https?://[^/]+(?:/[^/]+)*)/(live|movie|series|timeshift)/([^/]+)/([^/]+)/([A-Za-z0-9_.:/-]+(?:\?[^#\s]*)?)$""",
         RegexOption.IGNORE_CASE,
     )
+    private val XTREAM_ROOT_3SEG_PATH_RE = Regex(
+        """^(https?://[^/]+)/([^/]+)/([^/]+)/([^/?#]+(?:\?[^#\s]*)?)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private data class XtreamPathParts(
+        val base: String,
+        val kind: String,
+        val user: String,
+        val pass: String,
+        val tail: String,
+    )
+
+    private fun parseXtreamPath(raw: String): XtreamPathParts? {
+        XTREAM_PREFIXED_PATH_RE.matchEntire(raw)?.let { m ->
+            return XtreamPathParts(
+                base = m.groupValues[1],
+                kind = m.groupValues[2],
+                user = m.groupValues[3],
+                pass = m.groupValues[4],
+                tail = m.groupValues[5],
+            )
+        }
+        XTREAM_ROOT_3SEG_PATH_RE.matchEntire(raw)?.let { m ->
+            return XtreamPathParts(
+                base = m.groupValues[1],
+                kind = "",
+                user = m.groupValues[2],
+                pass = m.groupValues[3],
+                tail = m.groupValues[4],
+            )
+        }
+        return null
+    }
     private val NUMERIC_TZ_RE = Regex("""^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?$""", RegexOption.IGNORE_CASE)
     private val RFC7230_HEADER_NAME_RE = Regex("""^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$""")
     private val FORBIDDEN_CUSTOM_HEADERS = setOf(
@@ -276,13 +345,13 @@ object StreamUrlResolver {
 
         // 2. Match Xtream path segments BEFORE query-token replacement so username+password match together
         var xtreamPathMatched = false
-        val mXtream = XTREAM_PATH_RE.matchEntire(masked)
+        val mXtream = parseXtreamPath(masked)
         if (mXtream != null && ctx.xtreamUsername.isNotEmpty() && ctx.xtreamPassword.isNotEmpty()) {
-            val base = mXtream.groupValues[1]
-            val kind = mXtream.groupValues[2].takeIf { it.isNotEmpty() }?.let { "$it/" }.orEmpty()
-            val userSeg = mXtream.groupValues[3]
-            val passSeg = mXtream.groupValues[4]
-            val fileSeg = mXtream.groupValues[5]
+            val base = mXtream.base
+            val kind = mXtream.kind.takeIf { it.isNotEmpty() }?.let { "$it/" }.orEmpty()
+            val userSeg = mXtream.user
+            val passSeg = mXtream.pass
+            val fileSeg = mXtream.tail
             val decUser = decodePercentPreservingPlus(userSeg)
             val decPass = decodePercentPreservingPlus(passSeg)
             if ((userSeg == ctx.xtreamUsername || decUser == ctx.xtreamUsername) &&
@@ -393,8 +462,167 @@ object StreamUrlResolver {
         val trimmed = url.trim()
         val low = trimmed.lowercase(Locale.US)
         if (!low.startsWith("http://") && !low.startsWith("https://")) return false
+        val authorityAndPath = trimmed.substringBefore('?').substringBefore('#')
+        if ('\\' in authorityAndPath) return false
         val parsed = trimmed.toHttpUrlOrNull() ?: return false
         return isSafeHostString(parsed.host)
+    }
+
+    private val LOCAL_LAN_HOST_SUFFIXES: Set<String> = setOf(
+        ".local",
+        ".lan",
+        ".internal",
+        ".home.arpa",
+        ".home",
+        ".localdomain",
+        ".corp",
+        ".intranet",
+    )
+
+    /**
+     * Returns true if [rawHost] refers to a private LAN, CGNAT, ULA, link-local/loopback,
+     * single-label local hostname, or mDNS/local-domain suffix.
+     */
+    fun isPrivateLanHostString(rawHost: String): Boolean {
+        var host = rawHost.trim().lowercase(Locale.US)
+        while (host.endsWith('.')) host = host.dropLast(1)
+        if (host.startsWith("[") && host.endsWith("]") && host.length > 2) {
+            host = host.substring(1, host.length - 1)
+        }
+        val zoneIdx = host.indexOf('%')
+        if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
+        if (host.isEmpty()) return true
+        if (!isSafeHostString(host)) return true
+
+        parseFlexibleIpv4Literal(host)?.let { ipv4Bytes ->
+            val addr = runCatching { InetAddress.getByAddress(ipv4Bytes) }.getOrNull() ?: return true
+            return isBlockedSpecialAddress(addr) || isPrivateLanAddress(addr)
+        }
+        if (':' in host) {
+            val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return true
+            return isBlockedSpecialAddress(addr) || isPrivateLanAddress(addr)
+        }
+        if ('.' !in host) return true
+        if (LOCAL_LAN_HOST_SUFFIXES.any { host.endsWith(it) }) return true
+        return false
+    }
+
+    /**
+     * Strict public-Internet HTTP(S) check rejecting loopback/metadata AND private LAN, CGNAT,
+     * ULA, single-label, and `.local`/`.lan`/`.internal`/`.home.arpa` hosts.
+     */
+    fun isPublicNonLanHttpUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (!isSafeHttpUrl(trimmed)) return false
+        val parsed = trimmed.toHttpUrlOrNull() ?: return false
+        return !isPrivateLanHostString(parsed.host)
+    }
+
+    /**
+     * Returns true if the user explicitly configured this source's primary endpoint on a private LAN host
+     * (including local HDHomeRun OTA network tuners).
+     */
+    fun isSourceConfiguredOnPrivateLan(secrets: SourceSecrets): Boolean {
+        if (secrets.hdhomerunHost.trim().isNotEmpty()) return true
+        if (secrets.playlistUrl.trim().startsWith("content://", ignoreCase = true)) return true
+        val primaryUrls = listOf(
+            secrets.xtreamBaseUrl,
+            secrets.playlistUrl,
+            secrets.portalUrl,
+        ).map { it.trim() }.filter { it.isNotEmpty() }
+        return primaryUrls.any { raw ->
+            val parsed = raw.toHttpUrlOrNull()
+            parsed != null && isSafeHostString(parsed.host) && isPrivateLanHostString(parsed.host)
+        }
+    }
+
+    /**
+     * Source-type-aware LAN capability check: derives private-LAN trust strictly from the active
+     * source type's primary endpoint so leftover cross-type fields cannot elevate a public source.
+     */
+    fun isSourceConfiguredOnPrivateLan(sourceType: SourceType, secrets: SourceSecrets): Boolean =
+        when (sourceType) {
+            SourceType.HDHOMERUN -> secrets.hdhomerunHost.trim().isNotEmpty()
+            SourceType.M3U_PLAYLIST -> {
+                val raw = secrets.playlistUrl.trim()
+                if (raw.startsWith("content://", ignoreCase = true)) {
+                    true
+                } else {
+                    val parsed = raw.toHttpUrlOrNull()
+                    parsed != null && isSafeHostString(parsed.host) && isPrivateLanHostString(parsed.host)
+                }
+            }
+            SourceType.XTREAM -> {
+                val parsed = secrets.xtreamBaseUrl.trim().toHttpUrlOrNull()
+                parsed != null && isSafeHostString(parsed.host) && isPrivateLanHostString(parsed.host)
+            }
+            SourceType.STALKER -> {
+                val parsed = secrets.portalUrl.trim().toHttpUrlOrNull()
+                parsed != null && isSafeHostString(parsed.host) && isPrivateLanHostString(parsed.host)
+            }
+        }
+
+    /** Strips irrelevant cross-type credential fields so imported/saved sources carry only their type's endpoints. */
+    fun sanitizeSecretsForSourceType(sourceType: SourceType, secrets: SourceSecrets): SourceSecrets =
+        when (sourceType) {
+            SourceType.M3U_PLAYLIST -> secrets.copy(
+                xtreamBaseUrl = "",
+                xtreamBackupBaseUrl = "",
+                xtreamUsername = "",
+                xtreamPassword = "",
+                portalUrl = "",
+                portalMac = "",
+                portalUser = "",
+                portalPassword = "",
+                hdhomerunHost = "",
+            )
+            SourceType.XTREAM -> secrets.copy(
+                playlistUrl = "",
+                portalUrl = "",
+                portalMac = "",
+                portalUser = "",
+                portalPassword = "",
+                hdhomerunHost = "",
+            )
+            SourceType.STALKER -> secrets.copy(
+                playlistUrl = "",
+                xtreamBaseUrl = "",
+                xtreamBackupBaseUrl = "",
+                xtreamUsername = "",
+                xtreamPassword = "",
+                hdhomerunHost = "",
+            )
+            SourceType.HDHOMERUN -> secrets.copy(
+                playlistUrl = "",
+                xtreamBaseUrl = "",
+                xtreamBackupBaseUrl = "",
+                xtreamUsername = "",
+                xtreamPassword = "",
+                portalUrl = "",
+                portalMac = "",
+                portalUser = "",
+                portalPassword = "",
+            )
+        }
+
+    /**
+     * Sanitizes a channel/program logo URL so only safe, public non-LAN, credential-free HTTP(S) URLs
+     * are stored in plaintext catalog tables, startup cache snapshots, or sent as Cast artwork.
+     */
+    fun sanitizePublicLogoUrl(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.length > 1024) return ""
+        val low = trimmed.lowercase(Locale.US)
+        if (!low.startsWith("http://") && !low.startsWith("https://")) return ""
+        val authorityAndPath = trimmed.substringBefore('?').substringBefore('#')
+        if ('\\' in authorityAndPath) return ""
+        if (extractTokenFromUrl(trimmed).isNotEmpty() || BASIC_AUTH_IN_TEXT_RE.containsMatchIn(trimmed)) return ""
+        val parsed = trimmed.toHttpUrlOrNull() ?: return ""
+        if (!isSafeHostString(parsed.host) || isPrivateLanHostString(parsed.host)) return ""
+        val httpEquivalent = if (parsed.isHttps) parsed.newBuilder().scheme("http").build().toString() else trimmed
+        if (looksLikePlaintextXtreamPath(httpEquivalent)) return ""
+        if (ConfigBackupCodec.urlMayContainCredentialsParsed(parsed, trimmed, activeConfiguredSecrets())) return ""
+        return trimmed
     }
 
     fun isSafeHostString(rawHost: String): Boolean {
@@ -427,26 +655,95 @@ object StreamUrlResolver {
         return true
     }
 
+    private fun isWellKnownNat64Prefix(bytes: ByteArray): Boolean =
+        bytes.size == 16 &&
+            (bytes[0].toInt() and 0xFF) == 0x00 &&
+            (bytes[1].toInt() and 0xFF) == 0x64 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF &&
+            (bytes[3].toInt() and 0xFF) == 0x9B &&
+            !isLocalUseNat64Prefix(bytes)
+
+    private fun isLocalUseNat64Prefix(bytes: ByteArray): Boolean =
+        bytes.size == 16 &&
+            (bytes[0].toInt() and 0xFF) == 0x00 &&
+            (bytes[1].toInt() and 0xFF) == 0x64 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF &&
+            (bytes[3].toInt() and 0xFF) == 0x9B &&
+            (bytes[4].toInt() and 0xFF) == 0x00 &&
+            (bytes[5].toInt() and 0xFF) == 0x01
+
+    private fun extractEmbeddedIpv4(bytes: ByteArray): ByteArray? {
+        if (bytes.size != 16) return null
+        fun b(i: Int): Int = bytes[i].toInt() and 0xFF
+        // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96)
+        if ((0..9).all { bytes[it] == 0.toByte() } &&
+            ((b(10) == 0xFF && b(11) == 0xFF) || (b(10) == 0x00 && b(11) == 0x00))
+        ) {
+            return byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // RFC 2765 IPv4-translated (::ffff:0:0:0/96)
+        if ((0..7).all { bytes[it] == 0.toByte() } &&
+            b(8) == 0xFF && b(9) == 0xFF && b(10) == 0x00 && b(11) == 0x00
+        ) {
+            return byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // RFC 6052 Well-Known NAT64 (64:ff9b::/96)
+        if (isWellKnownNat64Prefix(bytes) && (4..11).all { bytes[it] == 0.toByte() }) {
+            return byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // RFC 8215 Local-Use NAT64 /96 with arbitrary 16-bit subnet (64:ff9b:1:xxxx::/96)
+        if (isLocalUseNat64Prefix(bytes) && (8..11).all { bytes[it] == 0.toByte() }) {
+            return byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // RFC 5214 ISATAP (interface identifier ::0000:5efe:w.x.y.z / ::0200:5efe:w.x.y.z)
+        if ((b(8) and 0xFC) == 0x00 && b(9) == 0x00 && b(10) == 0x5E && b(11) == 0xFE) {
+            return byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+        }
+        // RFC 3056 6to4 (2002::/16 -> IPv4 in bytes 2..5)
+        if (b(0) == 0x20 && b(1) == 0x02) {
+            return byteArrayOf(bytes[2], bytes[3], bytes[4], bytes[5])
+        }
+        // RFC 4380 Teredo (2001:0000::/32 -> bitwise-inverted IPv4 in bytes 12..15)
+        if (b(0) == 0x20 && b(1) == 0x01 && b(2) == 0x00 && b(3) == 0x00) {
+            return byteArrayOf(
+                (bytes[12].toInt() xor 0xFF).toByte(),
+                (bytes[13].toInt() xor 0xFF).toByte(),
+                (bytes[14].toInt() xor 0xFF).toByte(),
+                (bytes[15].toInt() xor 0xFF).toByte(),
+            )
+        }
+        return null
+    }
+
+    /**
+     * Returns true for IPv6 addresses embedding an IPv4 address (IPv4-mapped, IPv4-compatible,
+     * IPv4-translated, RFC 6052/8215 NAT64/DNS64, ISATAP, 6to4, or Teredo).
+     */
+    fun isEmbeddedIpv4Address(addr: InetAddress): Boolean {
+        if (addr !is Inet6Address) return false
+        val bytes = addr.address
+        return isWellKnownNat64Prefix(bytes) || isLocalUseNat64Prefix(bytes) || extractEmbeddedIpv4(bytes) != null
+    }
+
     fun isBlockedSpecialAddress(addr: InetAddress): Boolean {
         if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isLinkLocalAddress || addr.isMulticastAddress) {
             return true
         }
         if (addr is Inet6Address) {
             val bytes = addr.address
-            // Check IPv4-mapped IPv6 (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d)
-            val isV4Mapped = bytes.size == 16 && (0..9).all { bytes[it] == 0.toByte() } &&
-                ((bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()) || (bytes[10] == 0.toByte() && bytes[11] == 0.toByte()))
-            if (isV4Mapped) {
-                val v4 = byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+            // Fail closed on non-/96 RFC 6052/8215 NAT64 suffixes where IPv4 bits can sit in bytes 4..11.
+            if (isWellKnownNat64Prefix(bytes) && (4..11).any { bytes[it] != 0.toByte() }) {
+                return true
+            }
+            if (isLocalUseNat64Prefix(bytes) && (8..11).any { bytes[it] != 0.toByte() }) {
+                return true
+            }
+            extractEmbeddedIpv4(bytes)?.let { v4 ->
                 val v4Addr = runCatching { InetAddress.getByAddress(v4) }.getOrNull() ?: return true
                 if (isBlockedSpecialAddress(v4Addr)) return true
             }
-            // Check AWS IPv6 EC2 metadata endpoint fd00:ec2::254
-            val b0 = bytes[0].toInt() and 0xFF
-            val b1 = bytes[1].toInt() and 0xFF
-            val b2 = bytes[2].toInt() and 0xFF
-            val b3 = bytes[3].toInt() and 0xFF
-            if (b0 == 0xFD && b1 == 0x00 && b2 == 0x0E && b3 == 0xC2) {
+            // Check AWS IPv6 EC2 metadata endpoint fd00:ec2::254 (/128 exact match, not fd00:ec2::/32)
+            if (bytes.contentEquals(AWS_IPV6_METADATA_BYTES)) {
                 return true
             }
         }
@@ -454,8 +751,9 @@ object StreamUrlResolver {
             val bytes = addr.address
             val a = bytes[0].toInt() and 0xFF
             val b = bytes[1].toInt() and 0xFF
-            // 0.0.0.0/8 ("this network"), 127.0.0.0/8, 169.254.0.0/16, 100.100.100.200 (Alibaba metadata)
-            if (a == 0 || a == 127 || (a == 169 && b == 254)) return true
+            // 0.0.0.0/8 ("this network"), 127.0.0.0/8, 169.254.0.0/16, 240.0.0.0/4 (Class E / 255.255.255.255),
+            // and 100.100.100.200 (Alibaba metadata)
+            if (a == 0 || a == 127 || (a == 169 && b == 254) || a >= 240) return true
             if (a == 100 && b == 100 && (bytes[2].toInt() and 0xFF) == 100 && (bytes[3].toInt() and 0xFF) == 200) return true
         }
         return false
@@ -463,7 +761,8 @@ object StreamUrlResolver {
 
     /**
      * Returns true if [addr] belongs to a private LAN or CGNAT range (RFC 1918 IPv4,
-     * deprecated FEC0::/10, RFC 4193 IPv6 ULA fc00::/7, IPv4-mapped LAN IPv6, or RFC 6598 CGNAT).
+     * deprecated FEC0::/10, RFC 4193 IPv6 ULA fc00::/7, RFC 8215 Local-Use NAT64 64:ff9b:1::/48,
+     * NAT64/6to4/Teredo/IPv4-mapped LAN IPv6, or RFC 6598 CGNAT).
      */
     fun isPrivateLanAddress(addr: InetAddress): Boolean {
         if (addr.isSiteLocalAddress) return true
@@ -471,11 +770,8 @@ object StreamUrlResolver {
             val bytes = addr.address
             if (bytes.size == 16) {
                 if ((bytes[0].toInt() and 0xFE) == 0xFC) return true
-                val isV4Mapped = (0..9).all { bytes[it] == 0.toByte() } &&
-                    ((bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()) ||
-                        (bytes[10] == 0.toByte() && bytes[11] == 0.toByte()))
-                if (isV4Mapped) {
-                    val v4 = byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15])
+                if (isLocalUseNat64Prefix(bytes)) return true
+                extractEmbeddedIpv4(bytes)?.let { v4 ->
                     val v4Addr = runCatching { InetAddress.getByAddress(v4) }.getOrNull() ?: return true
                     if (isPrivateLanAddress(v4Addr)) return true
                 }
@@ -561,32 +857,156 @@ object StreamUrlResolver {
         return out
     }
 
-    /** Returns true if the user explicitly configured this source with an http:// endpoint. */
-    fun isSourceConfiguredOverHttp(secrets: SourceSecrets): Boolean =
-        listOf(
+    /** Returns true if the user explicitly configured this source's primary endpoint over http://. */
+    fun isSourceConfiguredOverHttp(secrets: SourceSecrets): Boolean {
+        val primaryUrls = listOf(
             secrets.xtreamBaseUrl,
-            secrets.xtreamBackupBaseUrl,
             secrets.playlistUrl,
-            secrets.epgUrl,
-        ).any { it.trim().startsWith("http://", ignoreCase = true) }
+        ).map { it.trim() }.filter { it.isNotEmpty() }
+        if (primaryUrls.isNotEmpty()) {
+            return primaryUrls.any { it.startsWith("http://", ignoreCase = true) }
+        }
+        return listOf(secrets.xtreamBackupBaseUrl, secrets.epgUrl)
+            .any { it.trim().startsWith("http://", ignoreCase = true) }
+    }
 
-    fun updateActiveConfiguredSecrets(allSecrets: Collection<SourceSecrets>) {
+    private fun isShortCredentialQueryParam(url: HttpUrl, index: Int): Boolean {
+        val key = url.queryParameterName(index).lowercase(Locale.ROOT)
+        if (key in CREDENTIAL_QUERY_PARAMS) return true
+        val value = url.queryParameterValue(index)?.trim().orEmpty()
+        if (key == "u") {
+            return (0 until url.querySize).any { other ->
+                val ok = url.queryParameterName(other).lowercase(Locale.ROOT)
+                ok == "p" || ok == "pass" || ok == "password" || ok == "pwd"
+            }
+        }
+        if (key == "p") {
+            val pairedWithUser = (0 until url.querySize).any { other ->
+                val ok = url.queryParameterName(other).lowercase(Locale.ROOT)
+                ok == "u" || ok == "user" || ok == "username"
+            }
+            return pairedWithUser || (value.length >= 4 && !RESOLUTION_P_PARAM_RE.matches(value))
+        }
+        return false
+    }
+
+    internal fun extractUrlSecrets(rawUrl: String): Set<String> {
+        val out = LinkedHashSet<String>()
+        fun addSig(v: String?) {
+            val t = v?.trim().orEmpty()
+            if (t.length >= 3) out.add(t)
+        }
+        val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return out
+        addSig(parsed.username)
+        addSig(parsed.password)
+        for (i in 0 until parsed.querySize) {
+            if (isShortCredentialQueryParam(parsed, i)) addSig(parsed.queryParameterValue(i))
+        }
+        parseXtreamPath(parsed.toString())?.let { parts ->
+            val httpEquivalent = parsed.newBuilder().scheme("http").build().toString()
+            if (parts.kind.isNotEmpty() || looksLikePlaintextXtreamPath(httpEquivalent)) {
+                addSig(decodePercentPreservingPlus(parts.user))
+                addSig(decodePercentPreservingPlus(parts.pass))
+            }
+        }
+        for (seg in parsed.pathSegments) {
+            val clean = seg.trim()
+            if (clean.length >= 16 && '.' !in clean && OPAQUE_PATH_TOKEN_RE.matches(clean)) {
+                addSig(clean)
+            }
+        }
+        return out
+    }
+
+    fun updateActiveConfiguredSecrets(
+        allSecrets: Collection<SourceSecrets>,
+        extraEpgUrls: Collection<String> = emptyList(),
+        smbDvrConfig: SmbDvrConfig? = null,
+        jellyfinConfig: JellyfinConfig? = null,
+    ) {
         val combined = LinkedHashSet<String>()
-        val httpSecrets = LinkedHashSet<String>()
-        val httpsSecrets = LinkedHashSet<String>()
+        val primaryHttpSecrets = LinkedHashSet<String>()
+        val primaryHttpsSecrets = LinkedHashSet<String>()
+        val epgHttpsSecrets = LinkedHashSet<String>()
         for (s in allSecrets) {
             val extracted = extractKnownSecrets(s)
             combined.addAll(extracted)
-            if (isSourceConfiguredOverHttp(s)) {
-                httpSecrets.addAll(extracted)
-            } else {
-                httpsSecrets.addAll(extracted)
+            // Scope explicit HTTP allowance strictly to primary endpoints so an http:// backup/EPG URL
+            // or secondary http:// source NEVER downgrades credentials protecting an https:// primary URL.
+            val xtreamPrimary = s.xtreamBaseUrl.trim()
+            if (xtreamPrimary.isNotEmpty()) {
+                val xCreds = listOf(s.xtreamUsername, s.xtreamPassword)
+                    .map { it.trim() }.filter { it.length >= 3 }
+                if (xtreamPrimary.startsWith("http://", ignoreCase = true)) {
+                    primaryHttpSecrets.addAll(xCreds)
+                } else {
+                    primaryHttpsSecrets.addAll(xCreds)
+                }
+            }
+            val playlistPrimary = s.playlistUrl.trim()
+            if (playlistPrimary.isNotEmpty()) {
+                val pCreds = extractUrlSecrets(playlistPrimary) +
+                    listOfNotNull(s.exportHeaderValue.trim().takeIf { it.length >= 3 })
+                combined.addAll(pCreds)
+                if (playlistPrimary.startsWith("http://", ignoreCase = true)) {
+                    primaryHttpSecrets.addAll(pCreds)
+                } else {
+                    primaryHttpsSecrets.addAll(pCreds)
+                }
+            }
+            val epgUrl = s.epgUrl.trim()
+            if (epgUrl.isNotEmpty()) {
+                val epgCreds = extractUrlSecrets(epgUrl)
+                combined.addAll(epgCreds)
+                if (!epgUrl.startsWith("http://", ignoreCase = true)) {
+                    epgHttpsSecrets.addAll(epgCreds)
+                }
+            }
+            // Stalker credentials always require HTTPS.
+            val stalkerCreds = listOf(s.portalUser, s.portalPassword, s.portalMac)
+                .map { it.trim() }.filter { it.length >= 3 }
+            primaryHttpsSecrets.addAll(stalkerCreds)
+        }
+        for (rawExtra in extraEpgUrls) {
+            val extraUrl = rawExtra.trim()
+            if (extraUrl.isNotEmpty()) {
+                val extraCreds = extractUrlSecrets(extraUrl)
+                combined.addAll(extraCreds)
+                if (!extraUrl.startsWith("http://", ignoreCase = true)) {
+                    epgHttpsSecrets.addAll(extraCreds)
+                }
             }
         }
-        httpsSecrets.removeAll(httpSecrets)
+        smbDvrConfig?.password?.trim()?.takeIf { it.length >= 3 }?.let { smbPass ->
+            combined.add(smbPass)
+            primaryHttpsSecrets.add(smbPass)
+        }
+        jellyfinConfig?.accessToken?.trim()?.takeIf { it.length >= 3 }?.let { jfToken ->
+            combined.add(jfToken)
+            val jfUrl = jellyfinConfig.serverUrl.trim()
+            if (!jfUrl.startsWith("http://", ignoreCase = true) || isStrictHttpsCredentialsEnabled()) {
+                primaryHttpsSecrets.add(jfToken)
+            }
+        }
+        val httpsSecrets = LinkedHashSet<String>(primaryHttpsSecrets.size + epgHttpsSecrets.size).apply {
+            addAll(primaryHttpsSecrets)
+            for (sec in epgHttpsSecrets) {
+                if (sec !in primaryHttpSecrets) add(sec)
+            }
+        }
         activeConfiguredSecretsRef.set(combined)
         httpsOnlyConfiguredSecretsRef.set(httpsSecrets)
+        configuredSecretsInitialized.set(true)
     }
+
+    internal fun resetConfiguredSecretsForTest() {
+        activeConfiguredSecretsRef.set(emptySet())
+        httpsOnlyConfiguredSecretsRef.set(emptySet())
+        configuredSecretsInitialized.set(false)
+        strictHttpsCredentialsRef.set(false)
+    }
+
+    fun areConfiguredSecretsInitialized(): Boolean = configuredSecretsInitialized.get()
 
     fun activeConfiguredSecrets(): Set<String> = activeConfiguredSecretsRef.get()
 
@@ -596,23 +1016,58 @@ object StreamUrlResolver {
      * Validates an explicit user-configured playback or provider URL:
      * - Always requires a safe http:// or https:// non-SSRF URL.
      * - Always allows https://.
-     * - Allows explicit http:// providers while still blocking unexpanded credential placeholders
-     *   and preventing secrets from HTTPS-only sources from leaking over cleartext HTTP.
+     * - Always blocks unexpanded credential placeholders (`{M3U_TOKEN}`, `{XU}`, `{XP}`, `{BASIC_AUTH}`).
+     * - Allows real-world IPTV http:// providers, http:// backup DNS mirrors, and http:// edge stream
+     *   redirects issued by https:// panels (Xtream/XUI/Flussonic/Cloudflare) by default.
+     * - When [enforceHttpsOnlySecrets] is explicitly enabled, fails closed on cold processes and blocks
+     *   secrets from HTTPS-only sources on cleartext HTTP URLs.
      */
+    internal fun containsCredentialPlaceholder(raw: String): Boolean =
+        hasUnexpandedCredentialPlaceholder(raw)
+
+    private fun hasUnexpandedCredentialPlaceholder(raw: String): Boolean {
+        fun containsAny(s: String): Boolean =
+            PLACEHOLDER_TOKEN in s || PLACEHOLDER_XTREAM_USER in s ||
+                PLACEHOLDER_XTREAM_PASS in s || PLACEHOLDER_BASIC_AUTH in s
+        if (containsAny(raw)) return true
+        return '%' in raw && containsAny(decodePercentPreservingPlus(raw))
+    }
+
     fun isSafePlaybackOrProviderTransport(
         raw: String,
         httpsOnlySecrets: Collection<String> = httpsOnlyConfiguredSecrets(),
+        requireInitializedSecrets: Boolean = true,
+        enforceHttpsOnlySecrets: Boolean = strictHttpsCredentialsRef.get(),
+        hasPrivateHeaders: Boolean = false,
     ): Boolean {
         if (!isSafeHttpUrl(raw)) return false
+        if (hasUnexpandedCredentialPlaceholder(raw)) return false
         val url = raw.toHttpUrlOrNull() ?: return false
         if (url.isHttps) return true
-        if (PLACEHOLDER_TOKEN in raw || PLACEHOLDER_XTREAM_USER in raw ||
-            PLACEHOLDER_XTREAM_PASS in raw || PLACEHOLDER_BASIC_AUTH in raw
-        ) {
-            return false
-        }
-        if (containsKnownSecret(url, httpsOnlySecrets)) {
-            return false
+        if (enforceHttpsOnlySecrets) {
+            if (hasPrivateHeaders) return false
+            val allKnown = if (httpsOnlySecrets.isNotEmpty()) {
+                LinkedHashSet<String>(httpsOnlySecrets.size + activeConfiguredSecretsRef.get().size).apply {
+                    addAll(httpsOnlySecrets)
+                    addAll(activeConfiguredSecretsRef.get())
+                }
+            } else {
+                activeConfiguredSecretsRef.get()
+            }
+            if (requireInitializedSecrets && !configuredSecretsInitialized.get() && allKnown.isEmpty()) {
+                // Cold process before secret store hydration: fail closed on credential-carrying HTTP URLs.
+                if (!isCredentialSafeTransport(raw, credentialed = true, knownSecrets = emptySet()) ||
+                    looksLikePlaintextXtreamPath(raw)
+                ) {
+                    return false
+                }
+            }
+            if (!isCredentialSafeTransport(raw, credentialed = false, knownSecrets = allKnown) ||
+                looksLikePlaintextXtreamPath(raw) ||
+                containsKnownSecret(url, allKnown)
+            ) {
+                return false
+            }
         }
         return true
     }
@@ -709,14 +1164,26 @@ object StreamUrlResolver {
         knownSecrets: Collection<String> = emptyList(),
     ): Boolean {
         val url = raw.toHttpUrlOrNull() ?: return false
+        return isCredentialSafeTransportParsed(url, raw, credentialed, knownSecrets)
+    }
+
+    internal fun isCredentialSafeTransportParsed(
+        url: HttpUrl,
+        raw: String,
+        credentialed: Boolean = false,
+        knownSecrets: Collection<String> = emptyList(),
+    ): Boolean {
+        if (hasUnexpandedCredentialPlaceholder(raw)) return false
         if (url.isHttps) return true
         if (credentialed || url.encodedUsername.isNotEmpty() || url.encodedPassword.isNotEmpty()) return false
-        if (PLACEHOLDER_TOKEN in raw || PLACEHOLDER_XTREAM_USER in raw ||
-            PLACEHOLDER_XTREAM_PASS in raw || PLACEHOLDER_BASIC_AUTH in raw
-        ) {
+        if ((0 until url.querySize).any { isShortCredentialQueryParam(url, it) }) {
             return false
         }
-        if (url.queryParameterNames.any { it.lowercase(Locale.ROOT) in CREDENTIAL_QUERY_PARAMS }) {
+        if (url.pathSegments.any { seg ->
+                val clean = seg.trim()
+                clean.length >= 16 && '.' !in clean && OPAQUE_PATH_TOKEN_RE.matches(clean)
+            }
+        ) {
             return false
         }
         if (containsKnownSecret(url, knownSecrets)) {
@@ -724,6 +1191,53 @@ object StreamUrlResolver {
         }
         return true
     }
+
+    /**
+     * Returns true if any header has a non-public name, contains a configured secret value, or
+     * carries a credentialed URL inside `Referer` / `Origin` (e.g. `?token=...` or opaque path token).
+     */
+    fun headersContainSensitiveMaterial(
+        headers: Iterable<Pair<String, String>>,
+        knownSecrets: Collection<String> = activeConfiguredSecrets(),
+    ): Boolean {
+        for ((rawName, rawValue) in headers) {
+            val name = rawName.trim().lowercase(Locale.ROOT)
+            if (name.isEmpty()) continue
+            if (name !in PUBLIC_HTTP_HEADERS) return true
+            val value = rawValue.trim()
+            if (value.isEmpty()) continue
+            if (knownSecrets.any { secret ->
+                    val s = secret.trim()
+                    if (s.length < 3) return@any false
+                    val isMac = MAC_ADDR_RE.matches(s)
+                    if (s.length >= 5 || isMac) {
+                        value.contains(s, ignoreCase = isMac)
+                    } else {
+                        value.equals(s, ignoreCase = false)
+                    }
+                }
+            ) {
+                return true
+            }
+            if (name == "referer" || name == "origin") {
+                val refUrl = value.toHttpUrlOrNull()
+                if (refUrl != null) {
+                    val httpProbe = refUrl.newBuilder().scheme("http").build().toString()
+                    if (!isCredentialSafeTransport(httpProbe, credentialed = false, knownSecrets = knownSecrets) ||
+                        looksLikePlaintextXtreamPath(httpProbe)
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    fun headersContainSensitiveMaterial(
+        headers: Map<String, String>,
+        knownSecrets: Collection<String> = activeConfiguredSecrets(),
+    ): Boolean = headersContainSensitiveMaterial(headers.entries.map { it.key to it.value }, knownSecrets)
 
     fun shouldAttachCustomHeadersForUrl(targetUrl: String, secrets: SourceSecrets): Boolean {
         val target = targetUrl.toHttpUrlOrNull() ?: return false
@@ -786,7 +1300,12 @@ object StreamUrlResolver {
                 }
             }
             SourceType.STALKER, SourceType.HDHOMERUN -> ""
-            SourceType.M3U_PLAYLIST -> secrets.discoveredEpgUrls.firstOrNull { isSafeHttpUrl(it) }.orEmpty()
+            SourceType.M3U_PLAYLIST -> {
+                val allowLan = isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
+                secrets.discoveredEpgUrls.firstOrNull {
+                    if (allowLan) isSafeHttpUrl(it) else isPublicNonLanHttpUrl(it)
+                }.orEmpty()
+            }
         }
     }
 
@@ -801,12 +1320,16 @@ object StreamUrlResolver {
             val url = resolveEffectiveEpgUrl(source, secrets, useBackupDns)
             return if (isSafeHttpUrl(url)) listOf(url) else emptyList()
         }
-        if (SourceType.fromString(source.sourceType) == SourceType.XTREAM) {
+        val parsedType = SourceType.fromString(source.sourceType)
+        if (parsedType == SourceType.XTREAM) {
             val xtUrl = resolveEffectiveEpgUrl(source, secrets, useBackupDns)
             return if (isSafeHttpUrl(xtUrl)) listOf(xtUrl) else emptyList()
         }
+        val allowLan = isSourceConfiguredOnPrivateLan(parsedType, secrets)
         val pool = if (discoveredThisSync.isNotEmpty()) discoveredThisSync else secrets.discoveredEpgUrls
-        return pool.asSequence().map { it.trim() }.filter { isSafeHttpUrl(it) }.distinct().take(4).toList()
+        return pool.asSequence().map { it.trim() }
+            .filter { if (allowLan) isSafeHttpUrl(it) else isPublicNonLanHttpUrl(it) }
+            .distinct().take(4).toList()
     }
 
     fun resolveLivePlayback(
@@ -821,11 +1344,14 @@ object StreamUrlResolver {
                 source?.userAgent?.ifBlank { globalDefaultUserAgent } ?: globalDefaultUserAgent
             },
         ).ifBlank { DEFAULT_USER_AGENT }
+        val allowPrivateLan = source?.sourceType == SourceType.HDHOMERUN.name ||
+            (source?.let { isSourceConfiguredOnPrivateLan(SourceType.fromString(it.sourceType), secrets) }
+                ?: isSourceConfiguredOnPrivateLan(secrets))
         if (source?.sourceType == SourceType.STALKER.name) {
             return ResolvedPlaybackRequest("stalker:${channel.channelId}", ua, resolvePortalLink = {
                 val command = StreamFieldCipher.open(channel.streamRef, secrets)
                 com.dialbird.app.data.ingest.StalkerPortal(secrets, ua).connect().tune(command)
-            })
+            }, allowPrivateLan = allowPrivateLan)
         }
         val url = resolveStreamRef(channel.streamRef, secrets, useBackupDns)
         val headers = LinkedHashMap<String, String>()
@@ -834,7 +1360,7 @@ object StreamUrlResolver {
             headers["Referer"] = ref
         }
         headers.putAll(safeCustomHeadersForUrl(url, secrets))
-        return ResolvedPlaybackRequest(url = url, userAgent = ua, headers = headers)
+        return ResolvedPlaybackRequest(url = url, userAgent = ua, headers = headers, allowPrivateLan = allowPrivateLan)
     }
 
     fun resolveSportsReplayPlayback(
@@ -847,15 +1373,18 @@ object StreamUrlResolver {
         val ua = sanitizeHeaderValue(
             source?.userAgent?.ifBlank { globalDefaultUserAgent } ?: globalDefaultUserAgent,
         ).ifBlank { DEFAULT_USER_AGENT }
+        val allowPrivateLan = source?.sourceType == SourceType.HDHOMERUN.name ||
+            (source?.let { isSourceConfiguredOnPrivateLan(SourceType.fromString(it.sourceType), secrets) }
+                ?: isSourceConfiguredOnPrivateLan(secrets))
         if (source?.sourceType == SourceType.STALKER.name) {
             return ResolvedPlaybackRequest("stalker:${replay.replayId}", ua, resolvePortalLink = {
                 com.dialbird.app.data.ingest.StalkerPortal(secrets, ua).connect().tune(StreamFieldCipher.open(replay.streamRef, secrets), replay = true)
-            })
+            }, allowPrivateLan = allowPrivateLan)
         }
         val url = resolveStreamRef(replay.streamRef, secrets, useBackupDns)
         val headers = LinkedHashMap<String, String>()
         headers.putAll(safeCustomHeadersForUrl(url, secrets))
-        return ResolvedPlaybackRequest(url = url, userAgent = ua, headers = headers)
+        return ResolvedPlaybackRequest(url = url, userAgent = ua, headers = headers, allowPrivateLan = allowPrivateLan)
     }
 
     fun isCatchupAvailable(channel: ChannelEntity, program: EpgProgramEntity, nowSec: Long): Boolean =
@@ -871,10 +1400,12 @@ object StreamUrlResolver {
         globalDefaultUserAgent: String = DEFAULT_USER_AGENT,
         nowEpochSec: Long = System.currentTimeMillis() / 1000L,
         useBackupDns: Boolean = false,
+        catchupOffsetMinutes: Int = 0,
     ): ResolvedPlaybackRequest? {
         if (!isCatchupAvailable(channel, program, nowEpochSec)) return null
-        val startSec = program.providerStartEpochSec()
-        val rawEndSec = program.providerEndEpochSec()
+        val archiveShiftSec = catchupOffsetMinutes.coerceIn(-720, 720).toLong() * 60L
+        val startSec = (program.providerStartEpochSec() + archiveShiftSec).coerceAtLeast(0L)
+        val rawEndSec = (program.providerEndEpochSec() + archiveShiftSec).coerceAtLeast(startSec + 60L)
         val endSec = if (startSec < nowEpochSec && rawEndSec > nowEpochSec) nowEpochSec else rawEndSec
         val durationSec = (endSec - startSec).coerceAtLeast(60L)
         val durationMin = ((durationSec + 59L) / 60L).coerceAtLeast(1L)
@@ -889,6 +1420,7 @@ object StreamUrlResolver {
         val rawTemplate = StreamFieldCipher.open(channel.catchupSource, secrets).trim()
         val tz = resolveServerTimeZone(source?.serverTimezone)
 
+        val openedStreamRef = StreamFieldCipher.open(channel.streamRef, secrets).trim()
         val finalUrl = when {
             rawTemplate.isNotBlank() -> {
                 val expandedTime = applyCatchupTemplate(rawTemplate, startSec, endSec, durationSec, durationMin, nowEpochSec, tz)
@@ -905,21 +1437,21 @@ object StreamUrlResolver {
                 }
                 expandTokens(hostResolved, secrets)
             }
-            cType == "xc" || (channel.streamRef.startsWith("xtream:live:") && secrets.xtreamBaseUrl.isNotBlank()) -> {
-                if (channel.streamRef.startsWith("xtream:live:") && secrets.xtreamBaseUrl.isNotBlank()) {
+            cType == "xc" || (openedStreamRef.startsWith("xtream:live:") && secrets.xtreamBaseUrl.isNotBlank()) -> {
+                if (openedStreamRef.startsWith("xtream:live:") && secrets.xtreamBaseUrl.isNotBlank()) {
                     val base = resolveEffectiveXtreamBase(secrets, useBackupDns = useBackupDns)
-                    val streamIdPart = channel.streamRef.removePrefix("xtream:live:").substringBefore('.')
+                    val streamIdPart = openedStreamRef.removePrefix("xtream:live:").substringBefore('.')
                     val u = urlEncodePreservingAt(secrets.xtreamUsername)
                     val p = urlEncodePreservingAt(secrets.xtreamPassword)
                     val formattedStart = formatInZone(startSec, "yyyy-MM-dd:HH-mm", tz)
                     "$base/timeshift/$u/$p/$durationMin/$formattedStart/$streamIdPart.ts"
                 } else {
-                    val mXc = XTREAM_PATH_RE.matchEntire(baseLiveUrl)
+                    val mXc = parseXtreamPath(baseLiveUrl)
                     if (mXc != null) {
-                        val base = mXc.groupValues[1]
-                        val u = mXc.groupValues[3]
-                        val p = mXc.groupValues[4]
-                        val tail = mXc.groupValues[5]
+                        val base = mXc.base
+                        val u = mXc.user
+                        val p = mXc.pass
+                        val tail = mXc.tail
                         val idPart = tail.substringBefore('?').substringBefore('.')
                         val query = tail.substringAfter('?', "").let { if (it.isNotEmpty()) "?$it" else "" }
                         val formattedStart = formatInZone(startSec, "yyyy-MM-dd:HH-mm", tz)
@@ -955,7 +1487,26 @@ object StreamUrlResolver {
             headers["Referer"] = ref
         }
         headers.putAll(safeCustomHeadersForUrl(finalUrl, secrets))
-        return ResolvedPlaybackRequest(url = finalUrl, userAgent = ua, headers = headers)
+        val allowPrivateLan = source?.sourceType == SourceType.HDHOMERUN.name ||
+            (source?.let { isSourceConfiguredOnPrivateLan(SourceType.fromString(it.sourceType), secrets) }
+                ?: isSourceConfiguredOnPrivateLan(secrets))
+        return ResolvedPlaybackRequest(url = finalUrl, userAgent = ua, headers = headers, allowPrivateLan = allowPrivateLan)
+    }
+
+    /** Flips an Xtream live URL between `.ts` and `.m3u8` for automatic format failover on panels whose active stream output differs. */
+    fun alternateXtreamLiveUrl(url: String): String? {
+        val m = XTREAM_PREFIXED_PATH_RE.matchEntire(url.trim()) ?: return null
+        if (!m.groupValues[2].equals("live", ignoreCase = true)) return null
+        val tail = m.groupValues[5]
+        val qIdx = tail.indexOf('?')
+        val pathPart = if (qIdx >= 0) tail.substring(0, qIdx) else tail
+        val queryPart = if (qIdx >= 0) tail.substring(qIdx) else ""
+        val swappedPath = when {
+            pathPart.endsWith(".ts", ignoreCase = true) -> pathPart.dropLast(3) + ".m3u8"
+            pathPart.endsWith(".m3u8", ignoreCase = true) -> pathPart.dropLast(5) + ".ts"
+            else -> return null
+        }
+        return "${m.groupValues[1]}/${m.groupValues[2]}/${m.groupValues[3]}/${m.groupValues[4]}/$swappedPath$queryPart"
     }
 
     internal fun resolveStreamRef(
@@ -977,6 +1528,13 @@ object StreamUrlResolver {
             val u = urlEncodePreservingAt(secrets.xtreamUsername)
             val p = urlEncodePreservingAt(secrets.xtreamPassword)
             return "$base/movie/$u/$p/$file"
+        }
+        if (ref.startsWith("xtream:series:")) {
+            val file = ref.removePrefix("xtream:series:")
+            val base = resolveEffectiveXtreamBase(secrets, useBackupDns)
+            val u = urlEncodePreservingAt(secrets.xtreamUsername)
+            val p = urlEncodePreservingAt(secrets.xtreamPassword)
+            return "$base/series/$u/$p/$file"
         }
         var url = expandTokens(ref, secrets)
         if (useBackupDns && secrets.xtreamBackupBaseUrl.isNotBlank()) {
@@ -1001,16 +1559,31 @@ object StreamUrlResolver {
         }
         var out = raw
         val ctx = buildRedactionContext("", secrets)
-        if (PLACEHOLDER_TOKEN in out) {
+        val parsedTargetHost = out.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
+        val playlistHost = secrets.playlistUrl.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
+        val xtreamHost = secrets.xtreamBaseUrl.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
+        val xtreamBackupHost = secrets.xtreamBackupBaseUrl.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
+        val epgHost = secrets.epgUrl.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
+        val tokenFromEpgOnly = secrets.playlistUrl.let(::extractTokenFromUrl).isBlank() &&
+            (extractTokenFromUrl(secrets.epgUrl).isNotBlank() || secrets.exportHeaderValue.isNotBlank())
+        val userPassFromEpgOnly = secrets.xtreamUsername.isBlank() && secrets.xtreamPassword.isBlank() &&
+            extractBasicAuth(secrets.playlistUrl) == null &&
+            QUERY_USER_RE.find(secrets.playlistUrl) == null &&
+            QUERY_PASS_RE.find(secrets.playlistUrl) == null &&
+            (extractBasicAuth(secrets.epgUrl) != null || QUERY_USER_RE.find(secrets.epgUrl) != null || QUERY_PASS_RE.find(secrets.epgUrl) != null)
+        val targetMatchesEpgHost = !parsedTargetHost.isNullOrEmpty() && parsedTargetHost == epgHost
+        val targetMatchesConfiguredOrigin = !parsedTargetHost.isNullOrEmpty() &&
+            (parsedTargetHost == playlistHost || parsedTargetHost == xtreamHost || parsedTargetHost == xtreamBackupHost)
+        if (PLACEHOLDER_TOKEN in out && (!tokenFromEpgOnly || targetMatchesEpgHost || targetMatchesConfiguredOrigin)) {
             out = out.replace(PLACEHOLDER_TOKEN, urlEncodePreservingAt(ctx.playlistToken))
         }
-        if (PLACEHOLDER_XTREAM_USER in out) {
+        if (PLACEHOLDER_XTREAM_USER in out && (!userPassFromEpgOnly || targetMatchesEpgHost)) {
             out = out.replace(PLACEHOLDER_XTREAM_USER, urlEncodePreservingAt(ctx.xtreamUsername))
         }
-        if (PLACEHOLDER_XTREAM_PASS in out) {
+        if (PLACEHOLDER_XTREAM_PASS in out && (!userPassFromEpgOnly || targetMatchesEpgHost)) {
             out = out.replace(PLACEHOLDER_XTREAM_PASS, urlEncodePreservingAt(ctx.xtreamPassword))
         }
-        if (PLACEHOLDER_BASIC_AUTH in out && ctx.xtreamUsername.isNotEmpty()) {
+        if (PLACEHOLDER_BASIC_AUTH in out && ctx.xtreamUsername.isNotEmpty() && (!userPassFromEpgOnly || targetMatchesEpgHost)) {
             out = out.replace(
                 PLACEHOLDER_BASIC_AUTH,
                 "${urlEncodePreservingAt(ctx.xtreamUsername)}:${urlEncodePreservingAt(ctx.xtreamPassword)}",
@@ -1019,36 +1592,43 @@ object StreamUrlResolver {
         return out
     }
 
+    private val PLACEHOLDER_SENTINELS = listOf(
+        PLACEHOLDER_TOKEN to "__DB_PH_TOK__",
+        PLACEHOLDER_XTREAM_USER to "__DB_PH_XU__",
+        PLACEHOLDER_XTREAM_PASS to "__DB_PH_XP__",
+        PLACEHOLDER_BASIC_AUTH to "__DB_PH_BA__",
+    )
+
+    private fun shieldPlaceholders(s: String): String =
+        PLACEHOLDER_SENTINELS.fold(s) { acc, (ph, tok) -> acc.replace(ph, tok) }
+
+    private fun unshieldPlaceholders(s: String): String =
+        PLACEHOLDER_SENTINELS.fold(s) { acc, (ph, tok) -> acc.replace(tok, ph) }
+
     private fun resolveRelativeCatchupUrl(baseLiveUrl: String, relative: String): String {
         if (relative.startsWith("?")) {
             val cleanBase = baseLiveUrl.substringBefore('?')
             return "$cleanBase$relative"
         }
-        val sentinelPairs = listOf(
-            PLACEHOLDER_TOKEN to "__DB_PH_TOK__",
-            PLACEHOLDER_XTREAM_USER to "__DB_PH_XU__",
-            PLACEHOLDER_XTREAM_PASS to "__DB_PH_XP__",
-            PLACEHOLDER_BASIC_AUTH to "__DB_PH_BA__",
-        )
-        fun shield(s: String): String = sentinelPairs.fold(s) { acc, (ph, tok) -> acc.replace(ph, tok) }
-        fun unshield(s: String): String = sentinelPairs.fold(s) { acc, (ph, tok) -> acc.replace(tok, ph) }
         return runCatching {
-            val resolved = URI(shield(baseLiveUrl)).resolve(shield(relative)).toString()
-            unshield(resolved)
+            val resolved = URI(shieldPlaceholders(baseLiveUrl)).resolve(shieldPlaceholders(relative)).toString()
+            unshieldPlaceholders(resolved)
         }.getOrDefault(appendUrlSuffix(baseLiveUrl, relative))
     }
 
     private fun swapHostIfMatching(url: String, primaryBase: String, backupBase: String): String {
-        val u = url.toHttpUrlOrNull() ?: return url
+        val shielded = shieldPlaceholders(url)
+        val u = shielded.toHttpUrlOrNull() ?: return url
         val p = normalizeXtreamBaseUrl(primaryBase).toHttpUrlOrNull() ?: return url
         val b = normalizeXtreamBaseUrl(backupBase).toHttpUrlOrNull() ?: return url
         if (u.scheme != p.scheme || u.host != p.host || u.port != p.port) return url
-        return u.newBuilder()
+        val swapped = u.newBuilder()
             .scheme(b.scheme)
             .host(b.host)
             .port(b.port)
             .build()
             .toString()
+        return unshieldPlaceholders(swapped)
     }
 
     internal fun resolveServerTimeZone(rawTz: String?): TimeZone {

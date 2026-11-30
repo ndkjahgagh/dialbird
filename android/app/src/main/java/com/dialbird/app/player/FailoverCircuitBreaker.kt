@@ -30,11 +30,39 @@ class FailoverCircuitBreaker(
     private val rapidEofWindowMs: Long = 30_000L,
     private val maxBehindLiveWindowReloadsPerWindow: Int = 4,
 ) {
+    private fun <V> boundedMap(): LinkedHashMap<String, V> =
+        object : LinkedHashMap<String, V>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean =
+                size > MAX_TRACKED_URLS
+        }
+
+    private val failureWindowMs: Long = 600_000L
     private val hopTimestampsMs = ArrayDeque<Long>()
-    private val endedTimestampsByUrl = HashMap<String, ArrayDeque<Long>>()
-    private val behindLiveTimestampsByUrl = HashMap<String, ArrayDeque<Long>>()
-    private val consecutiveFailuresByChannel = HashMap<String, Int>()
-    private val consecutiveCodecExhaustedByChannel = HashMap<String, Int>()
+    private val endedTimestampsByUrl = boundedMap<ArrayDeque<Long>>()
+    private val behindLiveTimestampsByUrl = boundedMap<ArrayDeque<Long>>()
+    private val consecutiveFailuresByChannel = boundedMap<ArrayDeque<Long>>()
+    private val consecutiveCodecExhaustedByChannel = boundedMap<ArrayDeque<Long>>()
+
+    private fun pruneTimestampDequeMap(map: LinkedHashMap<String, ArrayDeque<Long>>, cutoffMs: Long) {
+        val it = map.entries.iterator()
+        while (it.hasNext()) {
+            val deque = it.next().value
+            while (deque.isNotEmpty() && deque.peekFirst()!! < cutoffMs) {
+                deque.removeFirst()
+            }
+            if (deque.isEmpty()) it.remove()
+        }
+    }
+
+    private fun recordWindowedAttempt(map: LinkedHashMap<String, ArrayDeque<Long>>, key: String, nowMs: Long): Int {
+        val deque = map.getOrPut(key) { ArrayDeque() }
+        val cutoff = nowMs - failureWindowMs
+        while (deque.isNotEmpty() && deque.peekFirst()!! < cutoff) {
+            deque.removeFirst()
+        }
+        deque.addLast(nowMs)
+        return deque.size
+    }
 
     private fun canonicalKey(streamUrl: String): String {
         val base = streamUrl.substringBefore('?')
@@ -89,6 +117,11 @@ class FailoverCircuitBreaker(
         retryAfterMs: Long? = null,
     ): Pair<PlaybackEventDisposition, Long> {
         val chanKey = canonicalKey(streamUrl)
+        val pruneHorizon = nowMs - maxOf(windowMs, rapidEofWindowMs, failureWindowMs)
+        pruneTimestampDequeMap(endedTimestampsByUrl, pruneHorizon)
+        pruneTimestampDequeMap(behindLiveTimestampsByUrl, pruneHorizon)
+        pruneTimestampDequeMap(consecutiveFailuresByChannel, pruneHorizon)
+        pruneTimestampDequeMap(consecutiveCodecExhaustedByChannel, pruneHorizon)
 
         if (isStreamEnded) {
             if (!isLiveStream) {
@@ -128,8 +161,7 @@ class FailoverCircuitBreaker(
         }
 
         if (httpStatusCode == 429) {
-            val attempt = (consecutiveFailuresByChannel[chanKey] ?: 0) + 1
-            consecutiveFailuresByChannel[chanKey] = attempt
+            val attempt = recordWindowedAttempt(consecutiveFailuresByChannel, chanKey, nowMs)
             if (attempt >= maxConsecutiveFailuresPerUrl || (retryAfterMs ?: 0) > 300_000L) {
                 return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
             }
@@ -145,8 +177,7 @@ class FailoverCircuitBreaker(
             if (isMultiViewTile) {
                 return PlaybackEventDisposition.FALLBACK_SINGLE_VIEW to 0L
             }
-            val codecAttempts = (consecutiveCodecExhaustedByChannel[chanKey] ?: 0) + 1
-            consecutiveCodecExhaustedByChannel[chanKey] = codecAttempts
+            val codecAttempts = recordWindowedAttempt(consecutiveCodecExhaustedByChannel, chanKey, nowMs)
             if (codecAttempts > maxCodecExhaustedAttempts ||
                 (codecRetryAlreadyAttempted && maxCodecExhaustedAttempts <= 1)
             ) {
@@ -155,8 +186,7 @@ class FailoverCircuitBreaker(
             return PlaybackEventDisposition.RELOAD_SAME_URL_ZERO_PENALTY to (250L * codecAttempts)
         }
 
-        val failCount = (consecutiveFailuresByChannel[chanKey] ?: 0) + 1
-        consecutiveFailuresByChannel[chanKey] = failCount
+        val failCount = recordWindowedAttempt(consecutiveFailuresByChannel, chanKey, nowMs)
         if (failCount >= maxConsecutiveFailuresPerUrl) {
             return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
         }
@@ -192,6 +222,7 @@ class FailoverCircuitBreaker(
     }
 
     companion object {
+        private const val MAX_TRACKED_URLS = 256
         internal fun parseRetryAfterMs(value: String?, nowEpochMs: Long): Long? {
             val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             if (raw.all { it in '0'..'9' }) {

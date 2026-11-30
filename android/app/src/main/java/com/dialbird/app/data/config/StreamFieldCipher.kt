@@ -25,11 +25,20 @@ internal class StreamFieldCipher(encodedKey: String) {
 
         fun open(value: String, secrets: SourceSecrets): String {
             if (!value.startsWith(PREFIX)) return value
-            val bytes = Base64.getDecoder().decode(value.removePrefix(PREFIX))
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(Base64.getDecoder().decode(secrets.streamStorageKey), "AES"),
-                GCMParameterSpec(128, bytes, 0, 12))
-            return String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
+            val keyBytes = runCatching { Base64.getDecoder().decode(secrets.streamStorageKey.trim()) }.getOrNull()
+            if (keyBytes == null || keyBytes.size != 32) {
+                throw java.io.IOException("Missing or invalid stream storage key; re-sync source")
+            }
+            val bytes = runCatching { Base64.getDecoder().decode(value.removePrefix(PREFIX)) }.getOrNull()
+                ?.takeIf { it.size > 12 + 16 }
+                ?: throw java.io.IOException("Corrupted sealed stream reference")
+            return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, bytes, 0, 12))
+                String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
+            } catch (e: java.security.GeneralSecurityException) {
+                throw java.io.IOException("Could not decrypt stream reference; re-sync source", e)
+            }
         }
     }
 }

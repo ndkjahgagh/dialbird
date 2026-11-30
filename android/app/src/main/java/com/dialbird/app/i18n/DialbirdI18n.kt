@@ -279,6 +279,14 @@ object LocaleFormatters {
         return formatterFor("EEEMMMd", "EEE, MMM d", locale, zoneId).format(Instant.ofEpochMilli(epochMillis))
     }
 
+    fun formatFullDate(
+        epochMillis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        locale: Locale = Locale.getDefault(),
+    ): String {
+        return formatterFor("yMMMd", "MMM d, yyyy", locale, zoneId).format(Instant.ofEpochMilli(epochMillis))
+    }
+
     fun formatDateTimeWithZone(
         epochMillis: Long,
         zoneId: ZoneId = ZoneId.systemDefault(),
@@ -328,9 +336,10 @@ object LocaleFormatters {
         locale: Locale,
         zoneId: ZoneId,
     ): DateTimeFormatter {
-        val latnLocale = westernDigitLocale(locale)
-        val key = FormatterKey(skeleton, latnLocale.toLanguageTag(), zoneId.id)
+        val rawTag = locale.toLanguageTag()
+        val key = FormatterKey(skeleton, rawTag, zoneId.id)
         cache[key]?.let { return it }
+        val latnLocale = westernDigitLocale(locale)
         if (cache.size >= MAX_CACHE_ENTRIES) {
             cache.clear()
         }

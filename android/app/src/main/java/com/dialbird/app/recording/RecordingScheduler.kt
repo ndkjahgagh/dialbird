@@ -27,6 +27,13 @@ data class PaddedRecordingWindow(
     val postPaddingMinutes: Int,
 )
 
+sealed class RecordingRemoveResult {
+    data object Removed : RecordingRemoveResult()
+    data object BlockedActive : RecordingRemoveResult()
+    data class StorageDeleteFailed(val storage: String, val reason: String) : RecordingRemoveResult()
+    data object NasTargetMismatch : RecordingRemoveResult()
+}
+
 object RecordingScheduler {
     const val START = "com.dialbird.app.RECORD"
     const val STOP = "com.dialbird.app.STOP_RECORDING"
@@ -35,6 +42,75 @@ object RecordingScheduler {
     private const val RESUME_HINT = 2802
     private const val RESUME_CHANNEL = "dialbird_recording_resume"
     private const val MISSED_RESTART = "The device restarted and the recording window ended before capture could resume."
+    private const val PREF_PENDING_NAS_REMOVALS = "pending_nas_manifest_removals"
+    private val inFlightDeletions = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<RecordingRemoveResult>>()
+
+    fun isDeleting(id: String): Boolean = inFlightDeletions.containsKey(id)
+
+    internal data class PendingNasManifestRemoval(
+        val targetId: String,
+        val subdir: String,
+        val recordingId: String,
+    ) {
+        fun encode(): String = "$targetId|$subdir|$recordingId"
+        companion object {
+            fun decode(raw: String): PendingNasManifestRemoval? {
+                val first = raw.indexOf('|')
+                val last = raw.lastIndexOf('|')
+                if (first <= 0 || last <= first) return null
+                return PendingNasManifestRemoval(
+                    targetId = raw.substring(0, first),
+                    subdir = raw.substring(first + 1, last),
+                    recordingId = raw.substring(last + 1),
+                )
+            }
+        }
+    }
+
+    internal fun recordPendingNasManifestRemoval(context: Context, targetId: String, subdir: String, recordingId: String) {
+        val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+        val cur = prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty().toMutableSet()
+        cur.add(PendingNasManifestRemoval(targetId, subdir, recordingId).encode())
+        prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, cur).apply()
+    }
+
+    internal fun readPendingNasManifestRemovals(context: Context): List<PendingNasManifestRemoval> {
+        val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+        return prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty()
+            .mapNotNull(PendingNasManifestRemoval::decode)
+    }
+
+    internal fun clearPendingNasManifestRemoval(context: Context, entry: PendingNasManifestRemoval) {
+        val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+        val cur = prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty().toMutableSet()
+        if (cur.remove(entry.encode())) {
+            prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, cur).apply()
+        }
+    }
+
+    internal fun peakConcurrentInWindow(
+        intervals: List<Pair<Long, Long>>,
+        windowStartMs: Long,
+        windowEndMs: Long,
+    ): Int {
+        if (windowEndMs <= windowStartMs || intervals.isEmpty()) return 0
+        val events = ArrayList<Pair<Long, Int>>(intervals.size * 2)
+        for ((s, e) in intervals) {
+            if (s < windowEndMs && windowStartMs < e) {
+                events.add(maxOf(s, windowStartMs) to 1)
+                events.add(minOf(e, windowEndMs) to -1)
+            }
+        }
+        if (events.isEmpty()) return 0
+        events.sortWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
+        var active = 0
+        var peak = 0
+        for ((_, delta) in events) {
+            active += delta
+            if (active > peak) peak = active
+        }
+        return peak
+    }
 
     fun androidLimitMessage(context: Context): String =
         AppLocaleContext.wrap(context).getString(R.string.recordings_detail_android_limit)
@@ -80,11 +156,16 @@ object RecordingScheduler {
         } else {
             startMs
         }
+        val actualPre = if (startMs > adjustedStart) {
+            ((startMs - adjustedStart) / 60_000L).toInt().coerceIn(0, pre)
+        } else {
+            0
+        }
         val adjustedEnd = endMs + post * 60_000L
         return PaddedRecordingWindow(
             startMs = adjustedStart,
             endMs = adjustedEnd,
-            prePaddingMinutes = pre,
+            prePaddingMinutes = actualPre,
             postPaddingMinutes = post,
         )
     }
@@ -107,6 +188,10 @@ object RecordingScheduler {
             0,
             Intent(context, com.dialbird.app.MainActivity::class.java)
                 .setAction(RecordingService.OPEN_LIBRARY)
+                .putExtra(
+                    com.dialbird.app.reminder.ReminderAlarmReceiver.EXTRA_INTERNAL_TOKEN,
+                    com.dialbird.app.reminder.ReminderAlarmReceiver.internalIntentToken(context),
+                )
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -133,6 +218,7 @@ object RecordingScheduler {
         val dao = DialbirdDatabase.getInstance(context).recordingDao()
         val item = dao.find(id) ?: return@withContext
         if (item.status == Recording.SCHEDULED || item.status == Recording.ACTIVE) {
+            item.finalizeOpenHlsPlaylists(context)
             val status = if (item.hasSavedMedia(context)) Recording.PARTIAL else Recording.FAILED
             val resolvedCode = detailCode ?: when {
                 reason == ANDROID_LIMIT -> RecordingDetailCodes.ANDROID_LIMIT
@@ -176,6 +262,7 @@ object RecordingScheduler {
         item: Recording,
         prePaddingMinutes: Int = 0,
         postPaddingMinutes: Int = 0,
+        trims: List<ScheduledWindowTrim> = emptyList(),
     ): Recording {
         val now = System.currentTimeMillis()
         val window = applyPadding(
@@ -191,7 +278,7 @@ object RecordingScheduler {
             prePaddingMinutes = window.prePaddingMinutes,
             postPaddingMinutes = window.postPaddingMinutes,
         )
-        addInternal(context, padded, now)
+        addInternal(context, padded, now, trims)
         return padded
     }
 
@@ -208,11 +295,16 @@ object RecordingScheduler {
                 prePaddingMinutes = DvrPaddingPolicy.clampPre(item.prePaddingMinutes),
                 postPaddingMinutes = DvrPaddingPolicy.clampPost(item.postPaddingMinutes),
             )
-            addInternal(context, normalized, System.currentTimeMillis())
+            addInternal(context, normalized, System.currentTimeMillis(), emptyList())
         }
     }
 
-    private suspend fun addInternal(context: Context, item: Recording, now: Long) = withContext(Dispatchers.IO) {
+    private suspend fun addInternal(
+        context: Context,
+        item: Recording,
+        now: Long,
+        trims: List<ScheduledWindowTrim>,
+    ) = withContext(Dispatchers.IO) {
         val loc = AppLocaleContext.wrap(context)
         val db = DialbirdDatabase.getInstance(context)
         val dao = db.recordingDao()
@@ -226,47 +318,239 @@ object RecordingScheduler {
         val recordToInsert = item.copy(
             detailCode = item.detailCode ?: if (future) RecordingDetailCodes.SCHEDULED else RecordingDetailCodes.ACTIVE,
         )
+        val trimmedToRearm = ArrayList<Recording>()
+        val priorTrimSnapshots = ArrayList<Recording>()
         db.withTransaction {
-            val overlaps = dao.pending().filter {
-                it.startMs < recordToInsert.endMs && recordToInsert.startMs < it.endMs &&
-                    (groups[it.sourceId] ?: it.sourceId) == quota.account
+            for (trim in trims) {
+                val cur = dao.find(trim.recordingId) ?: continue
+                if (cur.status != Recording.SCHEDULED) continue
+                val effStart = if (trim.trimStart) maxOf(cur.startMs, trim.startMs) else cur.startMs
+                val effEnd = if (trim.trimEnd) minOf(cur.endMs, trim.endMs) else cur.endMs
+                val effPre = if (trim.trimStart) DvrPaddingPolicy.clampPre(minOf(cur.prePaddingMinutes, trim.prePaddingMinutes)) else cur.prePaddingMinutes
+                val effPost = if (trim.trimEnd) DvrPaddingPolicy.clampPost(minOf(cur.postPaddingMinutes, trim.postPaddingMinutes)) else cur.postPaddingMinutes
+                if (effEnd > effStart && (effStart != cur.startMs || effEnd != cur.endMs || effPre != cur.prePaddingMinutes || effPost != cur.postPaddingMinutes)) {
+                    if (dao.updateScheduledWindow(cur.id, effStart, effEnd, effPre, effPost) == 1) {
+                        priorTrimSnapshots.add(cur)
+                        if (effStart != cur.startMs) {
+                            trimmedToRearm.add(
+                                cur.copy(
+                                    startMs = effStart,
+                                    endMs = effEnd,
+                                    prePaddingMinutes = effPre,
+                                    postPaddingMinutes = effPost,
+                                )
+                            )
+                        }
+                    }
+                }
             }
-            require(overlaps.none { it.channelId == recordToInsert.channelId }) { loc.getString(R.string.recordings_err_duplicate_time) }
-            val changes = overlaps.flatMap { listOf(maxOf(it.startMs, recordToInsert.startMs) to 1, it.endMs to -1) }
-                .sortedWith(compareBy<Pair<Long, Int>> { it.first }.thenBy { it.second })
-            var used = 0
-            for ((_, change) in changes) {
-                used += change
-                require(used < quota.limit) { loc.getString(R.string.recordings_err_connection_overlap) }
+            val allPending = dao.pending()
+            val overlappingAny = allPending.filter {
+                it.startMs < recordToInsert.endMs && recordToInsert.startMs < it.endMs
+            }
+            require(overlappingAny.none { it.channelId == recordToInsert.channelId }) {
+                loc.getString(R.string.recordings_err_duplicate_time)
+            }
+            val accountIntervals = overlappingAny
+                .filter { (groups[it.sourceId] ?: it.sourceId) == quota.account }
+                .map { it.startMs to it.endMs }
+            require(peakConcurrentInWindow(accountIntervals, recordToInsert.startMs, recordToInsert.endMs) < quota.limit) {
+                loc.getString(R.string.recordings_err_connection_overlap)
+            }
+            val deviceIntervals = overlappingAny.map { it.startMs to it.endMs }
+            require(peakConcurrentInWindow(deviceIntervals, recordToInsert.startMs, recordToInsert.endMs) < ProviderQuota.DEVICE_LIMIT) {
+                loc.getString(R.string.recordings_err_device_limit, ProviderQuota.DEVICE_LIMIT)
             }
             dao.insert(recordToInsert)
             if (future) arm(context, recordToInsert)
+        }
+        val postCommitNow = System.currentTimeMillis()
+        for (trimmedRec in trimmedToRearm) {
+            if (trimmedRec.startMs > postCommitNow) {
+                if (hasExactAccess(context)) rearm(context, trimmedRec)
+            } else if (trimmedRec.endMs > postCommitNow) {
+                startDue(context, trimmedRec.id)
+            }
         }
         if (!future) try {
             ContextCompat.startForegroundService(context, service(context, START, recordToInsert.id))
         } catch (e: RuntimeException) {
             val limitMsg = androidLimitMessage(context)
             finishUnavailable(context, recordToInsert.id, limitMsg, RecordingDetailCodes.ANDROID_LIMIT)
+            // Compensate neighbor trims owned by this rejected immediate recording.
+            for (orig in priorTrimSnapshots) {
+                runCatching {
+                    if (dao.updateScheduledWindow(orig.id, orig.startMs, orig.endMs, orig.prePaddingMinutes, orig.postPaddingMinutes) == 1) {
+                        if (orig.startMs > System.currentTimeMillis() && hasExactAccess(context)) {
+                            rearm(context, orig)
+                        }
+                    }
+                }
+            }
             throw IllegalStateException(limitMsg, e)
         }
     }
 
-    suspend fun remove(context: Context, item: Recording) = withContext(Dispatchers.IO) {
+    suspend fun trimScheduledWindow(
+        context: Context,
+        id: String,
+        newStartMs: Long,
+        newEndMs: Long,
+        newPrePad: Int,
+        newPostPad: Int,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (newEndMs <= newStartMs) return@withContext false
         val dao = DialbirdDatabase.getInstance(context).recordingDao()
-        if (dao.deleteIdle(item.id) == 1) {
-            context.getSystemService(AlarmManager::class.java).cancel(alarm(context, item.id))
-            context.getSystemService(NotificationManager::class.java).cancel(item.id, RESUME_HINT)
-            if (!item.smbRelativePath.isNullOrBlank()) {
-                runCatching {
-                    val smbConfig = CredentialStore.getInstance(context).getSmbDvrConfig()
-                    SmbRecordingStorage.deleteRecording(smbConfig, item.smbRelativePath)
-                    SmbSharedDvrIndex.removeRecording(smbConfig, item.id)
+        val updated = dao.updateScheduledWindow(
+            id = id,
+            startMs = newStartMs,
+            endMs = newEndMs,
+            prePad = DvrPaddingPolicy.clampPre(newPrePad),
+            postPad = DvrPaddingPolicy.clampPost(newPostPad),
+        )
+        if (updated != 1) return@withContext false
+        val rec = dao.find(id) ?: return@withContext false
+        if (rec.status == Recording.SCHEDULED) {
+            val now = System.currentTimeMillis()
+            if (rec.startMs > now) {
+                if (hasExactAccess(context)) rearm(context, rec)
+            } else if (rec.endMs > now) {
+                startDue(context, rec.id)
+            }
+        }
+        true
+    }
+
+    suspend fun remove(
+        context: Context,
+        item: Recording,
+        forceRemoveRowOnly: Boolean = false,
+    ): RecordingRemoveResult = withContext(Dispatchers.IO) {
+        val dao = DialbirdDatabase.getInstance(context).recordingDao()
+        val deferred = kotlinx.coroutines.CompletableDeferred<RecordingRemoveResult>()
+        val existingInFlight = inFlightDeletions.putIfAbsent(item.id, deferred)
+        if (existingInFlight != null) {
+            return@withContext existingInFlight.await()
+        }
+        var claimedDeleting = false
+        var priorStatus = item.status
+        val outcome: RecordingRemoveResult = try {
+            val current = dao.find(item.id)
+            val isExpiredSharedNasActive = current != null &&
+                current.sourceId == Recording.NAS_SHARED_SOURCE_ID &&
+                current.status == Recording.ACTIVE &&
+                current.endMs > 0L &&
+                current.endMs + SmbSharedDvrIndex.STALE_ACTIVE_GRACE_MS < System.currentTimeMillis()
+            if (current == null) {
+                RecordingRemoveResult.Removed
+            } else if ((current.status == Recording.ACTIVE && !isExpiredSharedNasActive) || RecordingService.isRunning(current.id)) {
+                RecordingRemoveResult.BlockedActive
+            } else {
+                priorStatus = current.status
+                // Atomically claim durable DELETING state BEFORE touching storage so RecordingService
+                // and RecordingAlarmReceiver can never admit this recording concurrently.
+                val claimed = if (current.status == Recording.DELETING) {
+                    true
+                } else if (isExpiredSharedNasActive) {
+                    dao.claimDeletingExpiredSharedNas(current.id) == 1
+                } else {
+                    dao.claimDeleting(current.id) == 1
+                }
+                if (!claimed) {
+                    RecordingRemoveResult.BlockedActive
+                } else {
+                    claimedDeleting = true
+                    var preDeleteError: RecordingRemoveResult? = null
+                    if (!forceRemoveRowOnly) {
+                        if (!current.smbRelativePath.isNullOrBlank()) {
+                            val smbConfig = CredentialStore.getInstance(context).getSmbDvrConfig()
+                            if (!current.matchesSmbConfig(smbConfig)) {
+                                preDeleteError = RecordingRemoveResult.NasTargetMismatch
+                            } else {
+                                when (val smbRes = SmbRecordingStorage.deleteRecordingResult(smbConfig, current.smbRelativePath)) {
+                                    is SmbDeleteResult.Failed -> {
+                                        preDeleteError = RecordingRemoveResult.StorageDeleteFailed("SMB", smbRes.reason)
+                                    }
+                                    is SmbDeleteResult.Deleted, is SmbDeleteResult.NotFound -> {
+                                        val cleanRel = SmbRecordingStorage.sanitizeRelativeFilePath(current.smbRelativePath)
+                                        val origSubdir = cleanRel?.substringBeforeLast('\\', "").orEmpty()
+                                        var removedFromIndex = runCatching {
+                                            SmbSharedDvrIndex.removeRecording(smbConfig, current.id, subdirOverride = origSubdir)
+                                        }.getOrDefault(false)
+                                        if (!removedFromIndex) {
+                                            delay(400L)
+                                            removedFromIndex = runCatching {
+                                                SmbSharedDvrIndex.removeRecording(smbConfig, current.id, subdirOverride = origSubdir)
+                                            }.getOrDefault(false)
+                                        }
+                                        if (!removedFromIndex) {
+                                            val tid = current.smbTargetId ?: SmbRecordingStorage.computeTargetId(smbConfig).orEmpty()
+                                            if (tid.isNotEmpty()) {
+                                                recordPendingNasManifestRemoval(context, tid, origSubdir, current.id)
+                                            }
+                                            preDeleteError = RecordingRemoveResult.StorageDeleteFailed("SMB_INDEX", "index_cleanup_failed")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (preDeleteError == null && !current.safDocumentUri.isNullOrBlank()) {
+                            when (val safRes = RecordingStorage.deleteSafDocumentResult(context, current.safDocumentUri)) {
+                                is SafDeleteResult.Failed -> {
+                                    preDeleteError = RecordingRemoveResult.StorageDeleteFailed("SAF", safRes.reason)
+                                }
+                                is SafDeleteResult.Deleted, is SafDeleteResult.NotFound -> Unit
+                            }
+                        }
+                        if (preDeleteError == null) {
+                            val localDir = current.directory(context)
+                            if (localDir.exists() && !localDir.deleteRecursively()) {
+                                preDeleteError = RecordingRemoveResult.StorageDeleteFailed("INTERNAL", "delete_failed")
+                            }
+                        }
+                    }
+                    if (preDeleteError != null) {
+                        if (priorStatus != Recording.DELETING) {
+                            runCatching { dao.releaseDeleting(current.id, priorStatus) }
+                        }
+                        preDeleteError
+                    } else if (dao.deleteIdle(current.id) != 1) {
+                        if (priorStatus != Recording.DELETING) {
+                            runCatching { dao.releaseDeleting(current.id, priorStatus) }
+                        }
+                        RecordingRemoveResult.BlockedActive
+                    } else {
+                        val existingAlarm = PendingIntent.getBroadcast(
+                            context,
+                            0,
+                            Intent(context, RecordingAlarmReceiver::class.java)
+                                .setAction(START)
+                                .setData(Uri.parse("dialbird-recording:${current.id}")),
+                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
+                        )
+                        if (existingAlarm != null) {
+                            context.getSystemService(AlarmManager::class.java).cancel(existingAlarm)
+                            existingAlarm.cancel()
+                        }
+                        context.getSystemService(NotificationManager::class.java).cancel(current.id, RESUME_HINT)
+                        RecordingRemoveResult.Removed
+                    }
                 }
             }
-            RecordingStorage.deleteSafDocument(context, item.safDocumentUri)
-            item.directory(context).deleteRecursively()
+        } catch (t: Throwable) {
+            if (claimedDeleting && priorStatus != Recording.DELETING) {
+                runCatching { dao.releaseDeleting(item.id, priorStatus) }
+            }
+            deferred.completeExceptionally(t)
+            inFlightDeletions.remove(item.id, deferred)
+            throw t
         }
+        deferred.complete(outcome)
+        inFlightDeletions.remove(item.id, deferred)
+        outcome
     }
+
+    internal fun rearmPublic(context: Context, item: Recording) = rearm(context, item)
 
     private fun rearm(context: Context, item: Recording) {
         try { arm(context, item) }
@@ -278,7 +562,14 @@ object RecordingScheduler {
     suspend fun reconcile(context: Context, systemAction: String? = null) = withContext(Dispatchers.IO) {
         val dao = DialbirdDatabase.getInstance(context).recordingDao()
         val now = System.currentTimeMillis()
+        // Recover any orphaned DELETING rows left behind if the process died mid-delete.
+        for (orphan in dao.deleting()) {
+            if (isDeleting(orphan.id)) continue
+            val fallbackStatus = if (orphan.hasSavedMedia(context)) Recording.PARTIAL else Recording.FAILED
+            runCatching { dao.releaseDeleting(orphan.id, fallbackStatus) }
+        }
         for (item in dao.pending()) {
+            if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
             if (RecordingService.isRunning(item.id)) continue
             if (item.endMs <= now) {
                 finishUnavailable(context, item.id, expiredReason(context, item), expiredDetailCode(item))
@@ -318,8 +609,14 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
                     val id = intent.data?.schemeSpecificPart ?: return@launch
                     val dao = DialbirdDatabase.getInstance(context).recordingDao()
                     val item = dao.find(id) ?: return@launch
+                    if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return@launch
                     if (RecordingService.isRunning(id) || item.status !in setOf(Recording.ACTIVE, Recording.SCHEDULED)) return@launch
-                    if (item.endMs > System.currentTimeMillis()) {
+                    val now = System.currentTimeMillis()
+                    if (item.status == Recording.SCHEDULED && item.startMs > now + 2_000L) {
+                        if (RecordingScheduler.hasExactAccess(context)) {
+                            RecordingScheduler.rearmPublic(context, item)
+                        }
+                    } else if (item.endMs > now) {
                         if (!RecordingScheduler.isAfterBoot(item)) RecordingScheduler.startDue(context, id)
                     } else {
                         RecordingScheduler.finishUnavailable(
@@ -330,6 +627,10 @@ class RecordingAlarmReceiver : BroadcastReceiver() {
                         )
                     }
                 } else RecordingScheduler.reconcile(context, systemAction = intent.action)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Prevent background alarm failures from crashing the broadcast process.
             } finally { pending.finish() }
         }
     }

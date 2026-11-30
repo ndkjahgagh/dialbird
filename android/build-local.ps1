@@ -65,7 +65,7 @@ if (-not (Test-Path $KeystoreProps)) {
     throw "Play Store upload keystore.properties missing at $KeystoreProps"
 }
 
-$ExpectedSignerSha256 = "47560f79b1d808b88654a9f3553c601a9804574cf98cfa1ee3f959ca69efc9a7"
+$ExpectedSignerSha256 = "bbb92e22c1e0532226ea4c56d18393571fe75d483e302727e054d3f1f6abd6fa"
 if ($env:EXPECTED_SIGNER_SHA256) { $ExpectedSignerSha256 = $env:EXPECTED_SIGNER_SHA256.ToLowerInvariant() }
 
 $BuildToolsRoot = Join-Path $SdkRoot "build-tools"
@@ -96,40 +96,47 @@ if ($Clean) { $GradleTasks += "clean" }
 if (-not $SkipTests) { $GradleTasks += "testReleaseUnitTest" }
 $GradleTasks += @("lintRelease", "assembleRelease", "bundleRelease")
 
-Write-Host "[2/4] Running Gradle ($($GradleTasks -join ' '))..."
-$SubstDrive = $null
-$GradleWorkDir = $AndroidDir
-try {
-    if ($AndroidDir.Contains(",")) {
-        $usedLetters = [System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() }
-        $freeLetter = @('Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S') | Where-Object { $_ -notin $usedLetters } | Select-Object -First 1
-        if ($freeLetter) {
-            $SubstDrive = "${freeLetter}:"
-            [void](Invoke-NativeChecked { & cmd.exe /c "subst $SubstDrive ""$RepoDir""" } "subst $SubstDrive failed")
-            $GradleWorkDir = "$SubstDrive\android"
-            Write-Host "      Mapped comma-free build root $SubstDrive -> $RepoDir"
-        }
-    }
-
-    Push-Location $GradleWorkDir
+function Invoke-GradleInSubst {
+    param(
+        [string[]]$Tasks,
+        [string]$FailureLabel
+    )
+    $substDrive = $null
+    $workDir = $AndroidDir
     try {
-        $prevPref = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            & $GradleBat --no-daemon @GradleTasks
-            $gradleRc = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevPref
+        if ($AndroidDir.Contains(",")) {
+            $usedLetters = [System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() }
+            $freeLetter = @('Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S') | Where-Object { $_ -notin $usedLetters } | Select-Object -First 1
+            if ($freeLetter) {
+                $substDrive = "${freeLetter}:"
+                [void](Invoke-NativeChecked { & cmd.exe /c "subst $substDrive ""$RepoDir""" } "subst $substDrive failed")
+                $workDir = "$substDrive\android"
+                Write-Host "      Mapped comma-free build root $substDrive -> $RepoDir"
+            }
         }
-        if ($gradleRc -ne 0) { throw "Gradle build failed with exit code $gradleRc" }
+        Push-Location $workDir
+        try {
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & $GradleBat --no-daemon @Tasks
+                $rc = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevPref
+            }
+            if ($rc -ne 0) { throw "$FailureLabel (exit code $rc)" }
+        } finally {
+            Pop-Location
+        }
     } finally {
-        Pop-Location
-    }
-} finally {
-    if ($SubstDrive) {
-        & cmd.exe /c "subst $SubstDrive /D" 2>$null | Out-Null
+        if ($substDrive) {
+            & cmd.exe /c "subst $substDrive /D" 2>$null | Out-Null
+        }
     }
 }
+
+Write-Host "[2/4] Running Gradle ($($GradleTasks -join ' '))..."
+Invoke-GradleInSubst -Tasks $GradleTasks -FailureLabel "Gradle build failed"
 
 $ApkOut = Join-Path $AndroidDir "app\build\outputs\apk\release\app-release.apk"
 $AabOut = Join-Path $AndroidDir "app\build\outputs\bundle\release\app-release.aab"
@@ -168,14 +175,25 @@ $targetApi = [int]$manifestRoot.SelectSingleNode("uses-sdk").GetAttribute("targe
 if ($manifestRoot.GetAttribute("package") -ne "com.dialbird.app" -or $targetApi -lt 36) {
     throw "Unexpected release package or target SDK in the signed APK"
 }
+$manifestVersionName = $manifestRoot.GetAttribute("versionName", $androidNamespace)
 $usesPermissions = @($manifestRoot.SelectNodes("uses-permission") | ForEach-Object { $_.GetAttribute("name", $androidNamespace) })
-foreach ($required in @("SCHEDULE_EXACT_ALARM", "FOREGROUND_SERVICE_DATA_SYNC", "RECEIVE_BOOT_COMPLETED")) {
-    if ("android.permission.$required" -notin $usesPermissions) { throw "Missing recording permission: $required" }
+foreach ($required in @("SCHEDULE_EXACT_ALARM", "FOREGROUND_SERVICE_SPECIAL_USE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "RECEIVE_BOOT_COMPLETED")) {
+    if ("android.permission.$required" -notin $usesPermissions) { throw "Missing recording/playback permission: $required" }
 }
-foreach ($forbiddenPerm in @("USE_EXACT_ALARM", "SYSTEM_ALERT_WINDOW", "REQUEST_INSTALL_PACKAGES")) {
+foreach ($forbiddenPerm in @("USE_EXACT_ALARM", "SYSTEM_ALERT_WINDOW", "REQUEST_INSTALL_PACKAGES", "FOREGROUND_SERVICE_DATA_SYNC", "ACCESS_FINE_LOCATION", "NEARBY_WIFI_DEVICES")) {
     if ("android.permission.$forbiddenPerm" -in $usesPermissions) {
-        throw "Forbidden Play Store permission found in manifest: $forbiddenPerm"
+        throw "Forbidden Play Store / TV-blocking permission found in manifest: $forbiddenPerm"
     }
+}
+if ("com.google.android.gms.permission.AD_ID" -in $usesPermissions) {
+    throw "Forbidden AD_ID permission found in merged manifest"
+}
+$requiredFeatures = @($manifestRoot.SelectNodes("uses-feature") | Where-Object {
+    $req = $_.GetAttribute("required", $androidNamespace)
+    $req -eq "" -or $req -eq "true"
+} | ForEach-Object { $_.GetAttribute("name", $androidNamespace) })
+if ($requiredFeatures.Count -gt 0) {
+    throw "TV-blocking required <uses-feature> found in merged manifest: $($requiredFeatures -join ', ')"
 }
 
 Write-Host "--- jarsigner verify AAB ---"
@@ -282,11 +300,41 @@ try {
     $zip.Dispose()
 }
 
-Write-Host "[4/4] Publishing artifacts to $DistDir..."
 $DestApk = Join-Path $DistDir "dialbird-release.apk"
-$DestAab = Join-Path $DistDir "dialbird-release.aab"
 Copy-Item -LiteralPath $ApkOut -Destination $DestApk -Force
+if ($manifestVersionName) {
+    Copy-Item -LiteralPath $ApkOut -Destination (Join-Path $DistDir "Dialbird-$manifestVersionName.apk") -Force
+}
+
+Write-Host "[3b/4] Building and verifying per-ABI sideload APKs (arm64-v8a / armeabi-v7a)..."
+$SplitApksToPublish = @()
+Invoke-GradleInSubst -Tasks @("assembleRelease", "-PdialbirdAbiSplits=true") -FailureLabel "Per-ABI split assembleRelease failed"
+
+foreach ($abi in @("arm64-v8a", "armeabi-v7a")) {
+    $splitApk = Get-ChildItem (Join-Path $AndroidDir "app\build\outputs\apk\release") -Filter "*$abi*-release.apk" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $splitApk) { throw "Expected per-ABI release APK for $abi not found" }
+    $splitSignOut = Invoke-NativeChecked { & $Apksigner verify --print-certs --verbose $splitApk.FullName } "apksigner verify failed for $($splitApk.Name)"
+    $splitShaLine = $splitSignOut | Select-String -Pattern "Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)" | Select-Object -First 1
+    if (-not $splitShaLine -or ($ExpectedSignerSha256 -and $splitShaLine.Matches[0].Groups[1].Value.ToLowerInvariant() -ne $actualSha)) {
+        throw "Per-ABI APK signer SHA-256 mismatch on $($splitApk.Name)"
+    }
+    [void](Invoke-NativeChecked { & $Zipalign -c -P 16 4 $splitApk.FullName } "zipalign -c -P 16 4 failed for $($splitApk.Name)")
+    $SplitApksToPublish += [PSCustomObject]@{ Abi = $abi; Source = $splitApk.FullName }
+}
+
+Write-Host "[4/4] Publishing artifacts to $DistDir..."
+$DestAab = Join-Path $DistDir "dialbird-release.aab"
 Copy-Item -LiteralPath $AabOut -Destination $DestAab -Force
+if ($manifestVersionName) {
+    Copy-Item -LiteralPath $AabOut -Destination (Join-Path $DistDir "Dialbird-$manifestVersionName.aab") -Force
+}
+foreach ($sp in $SplitApksToPublish) {
+    $destSplit = Join-Path $DistDir "dialbird-release-$($sp.Abi).apk"
+    Copy-Item -LiteralPath $sp.Source -Destination $destSplit -Force
+    $spInfo = Get-Item $destSplit
+    $spHash = (Get-FileHash -Algorithm SHA256 $destSplit).Hash.ToLowerInvariant()
+    Write-Host ("APK ($($sp.Abi)): {0} | {1:N0} bytes ({2:N2} MB) | SHA256: {3}" -f $spInfo.FullName, $spInfo.Length, ($spInfo.Length / 1MB), $spHash)
+}
 
 $apkHash = (Get-FileHash -Algorithm SHA256 $DestApk).Hash.ToLowerInvariant()
 $aabHash = (Get-FileHash -Algorithm SHA256 $DestAab).Hash.ToLowerInvariant()

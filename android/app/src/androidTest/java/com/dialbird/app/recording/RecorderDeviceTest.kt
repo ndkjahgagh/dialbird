@@ -15,7 +15,9 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.MainActivity
+import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -86,10 +88,19 @@ class RecorderDeviceTest {
         try {
             feed().use { feed ->
                 db.playlistSourceDao().upsert(PlaylistSourceEntity(source, "Recorder test", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
+                CredentialStore.getInstance(context).setSecrets(source, SourceSecrets(playlistUrl = feed.base + "/playlist.m3u"))
                 db.channelDao().insertBatch(listOf(ChannelEntity(channelId = source, sourceId = source,
                     streamRef = feed.base + "/live.m3u8", title = "Test sports", bucket = "Sports")))
                 RecordingScheduler.add(context, live)
-                withTimeout(30_000) { while (live.media(context) == null) delay(100) }
+                withTimeout(30_000) {
+                    while (live.media(context) == null) {
+                        val current = db.recordingDao().find(live.id)
+                        if (current?.status == Recording.FAILED) {
+                            fail("Live HLS recording failed before producing media: ${current.detail}")
+                        }
+                        delay(100)
+                    }
+                }
                 val conflict = live.copy(id = UUID.randomUUID().toString(), startMs = now + 1)
                 assertTrue(runCatching { RecordingScheduler.add(context, conflict) }.isFailure)
                 context.startService(RecordingScheduler.service(context, RecordingScheduler.STOP, live.id))
@@ -148,6 +159,7 @@ class RecorderDeviceTest {
             }
             db.channelDao().deleteBySource(source)
             db.playlistSourceDao().deleteById(source)
+            CredentialStore.getInstance(context).deleteSecrets(source)
             scenario.close()
         }
     }

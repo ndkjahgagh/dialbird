@@ -59,6 +59,18 @@ internal class StreamCapacity {
         return true
     }
 
+    /** Atomically transfers an active recording lease to [newQuota]; restores previous lease if unavailable. */
+    fun transferRecording(owner: Any, newQuota: ProviderQuota): Boolean {
+        val prev = leases[owner]
+        if (prev != null && prev.account == newQuota.account && prev.pauseViewer == null) return true
+        if (prev != null) leases.remove(owner)
+        val ok = record(owner, newQuota)
+        if (!ok && prev != null) {
+            leases[owner] = prev
+        }
+        return ok
+    }
+
     fun release(owner: Any) { leases.remove(owner) }
 
     companion object { val device = StreamCapacity() }

@@ -20,6 +20,10 @@ internal class SyncRequests {
         calls.add(call)
     }
 
+    @Synchronized fun unregister(call: Call) {
+        calls.remove(call)
+    }
+
     @Synchronized private fun cancel() {
         cancelled = true
         calls.forEach { it.cancel() }
@@ -34,6 +38,7 @@ internal class SyncRequests {
         private val active = ThreadLocal<SyncRequests?>()
         fun checkActive() = active.get()?.checkActive()
         fun register(call: Call) = active.get()?.register(call)
+        fun unregister(call: Call) = active.get()?.unregister(call)
 
         suspend fun <T> run(block: suspend () -> T): T = coroutineScope {
             val requests = SyncRequests()
@@ -47,4 +52,10 @@ internal class SyncRequests {
             }
         }
     }
+}
+
+internal object IngestRegexes {
+    val MATCHUP_HINT_RE = Regex("""(?:@|\b(?:VS\.?|AT|V\.?)\b)""", RegexOption.IGNORE_CASE)
+    val CR_LF_RE = Regex("""[\r\n]+""")
+    val YEAR_HINT_RE = Regex("""\b(19\d{2}|20\d{2})\b""")
 }

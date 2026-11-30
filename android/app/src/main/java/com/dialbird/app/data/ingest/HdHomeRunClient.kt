@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.SmbRecordingStorage
@@ -60,29 +61,23 @@ data class HdHomeRunLineupResult(
  * Strictly enforces private LAN-only hosts via [SmbRecordingStorage.isAllowedLanSmbHost] so public WAN SSRF is impossible.
  */
 class HdHomeRunClient(
-    private val okHttpClient: OkHttpClient = IptvHttpClient.sharedBaseClient.newBuilder()
+    baseClient: OkHttpClient = IptvHttpClient.sharedBaseClient,
+) {
+    private val okHttpClient: OkHttpClient = baseClient.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
-        .build(),
-) {
+        .build()
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
 
-    fun normalizeHost(raw: String): String {
-        var cleaned = raw.trim()
-        cleaned = cleaned.removePrefix("http://").removePrefix("https://")
-        cleaned = cleaned.substringBefore('/').substringBefore('?').substringBefore('#').trim()
-        return cleaned
-    }
+    fun normalizeHost(raw: String): String = Companion.normalizeHost(raw)
 
-    fun isValidLanHost(rawHost: String): Boolean {
-        val host = normalizeHost(rawHost)
-        if (host.isEmpty()) return false
-        return SmbRecordingStorage.isAllowedLanSmbHost(host)
-    }
+    fun isValidLanHost(rawHost: String): Boolean = Companion.isValidLanHost(rawHost)
 
-    fun fetchDiscoverInfo(rawHost: String, userAgent: String = "Dialbird/2.5 (Android)"): HdHomeRunDiscoverInfo {
+    fun fetchDiscoverInfo(rawHost: String, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): HdHomeRunDiscoverInfo {
         val host = normalizeHost(rawHost)
         if (!isValidLanHost(host)) {
             throw IOException("HDHomeRun host must be a private LAN IP address or local hostname.")
@@ -95,13 +90,17 @@ class HdHomeRunClient(
 
     fun fetchLineup(
         rawHost: String,
-        userAgent: String = "Dialbird/2.5 (Android)",
+        userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
     ): HdHomeRunLineupResult {
         val host = normalizeHost(rawHost)
         if (!isValidLanHost(host)) {
             throw IOException("HDHomeRun host must be a private LAN IP address or local hostname.")
         }
-        val info = runCatching { fetchDiscoverInfo(host, userAgent) }.getOrElse {
+        val info = try {
+            fetchDiscoverInfo(host, userAgent)
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (_: Exception) {
             HdHomeRunDiscoverInfo(friendlyName = "HDHomeRun ($host)", baseUrl = "http://$host")
         }
         val lineupUrl = resolveSafeLineupUrl(host, info.lineupUrl)
@@ -119,7 +118,9 @@ class HdHomeRunClient(
         info: HdHomeRunDiscoverInfo,
         entries: List<HdHomeRunLineupEntry>,
     ): HdHomeRunLineupResult {
-        val expectedHost = normalizeHost(host).substringBefore(':').lowercase(Locale.US)
+        val expectedHost = parseAuthority(host)?.let { (h, _) ->
+            "http://${formatAuthority(h, null)}".toHttpUrlOrNull()?.host?.lowercase(Locale.US)
+        }.orEmpty()
         val candidates = ArrayList<MappedChannelCandidate>(entries.size)
         var skippedDrm = 0
         for ((idx, entry) in entries.withIndex()) {
@@ -146,6 +147,13 @@ class HdHomeRunClient(
                 }
             }.trim()
             val majorNum = guideNum.substringBefore('.').toIntOrNull()
+            val devKey = info.deviceId.trim().lowercase(Locale.US)
+            val gnKey = guideNum.lowercase(Locale.US)
+            val idKey = when {
+                devKey.isNotEmpty() && gnKey.isNotEmpty() -> "hdhr:$devKey:$gnKey"
+                gnKey.isNotEmpty() -> "hdhr:guide:$gnKey"
+                else -> ""
+            }
             candidates.add(
                 MappedChannelCandidate(
                     streamRef = streamUrl,
@@ -156,6 +164,7 @@ class HdHomeRunClient(
                     channelNumber = majorNum,
                     logoUrl = "",
                     sortOrder = idx,
+                    identityKey = idKey,
                 )
             )
         }
@@ -229,11 +238,11 @@ class HdHomeRunClient(
         val parsed = candidate.toHttpUrlOrNull()
         if (parsed != null &&
             (parsed.scheme.equals("http", ignoreCase = true) || parsed.scheme.equals("https", ignoreCase = true)) &&
-            SmbRecordingStorage.isAllowedLanSmbHost(parsed.host)
+            isValidLanHost(parsed.host)
         ) {
             return candidate
         }
-        return "http://$host/lineup.json"
+        return "http://${normalizeHost(host)}/lineup.json"
     }
 
     private fun getJsonText(url: String, userAgent: String): String {
@@ -241,8 +250,11 @@ class HdHomeRunClient(
             .url(url)
             .header("User-Agent", userAgent)
             .header("Accept", "application/json")
+            .tag(IptvHttpClient.OriginZonePolicy::class.java, IptvHttpClient.OriginZonePolicy(allowPrivateLan = true, lanOnly = true))
             .build()
-        okHttpClient.newCall(req).execute().use { resp ->
+        val call = okHttpClient.newCall(req)
+        SyncRequests.register(call)
+        call.execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IOException("HDHomeRun returned HTTP ${resp.code}")
             }
@@ -258,6 +270,65 @@ class HdHomeRunClient(
         const val HDHR_DISCOVERY_PORT = 65001
         const val OTA_GROUP_NAME = "OTA Antenna (HDHomeRun)"
         private const val MAX_JSON_BYTES = 4L * 1024L * 1024L
+        private val SCHEME_PREFIX_RE = Regex("^https?://", RegexOption.IGNORE_CASE)
+
+        fun parseAuthority(raw: String): Pair<String, Int?>? {
+            var cleaned = raw.trim().replaceFirst(SCHEME_PREFIX_RE, "")
+            cleaned = cleaned.substringBefore('/').substringBefore('?').substringBefore('#').trim()
+            if (cleaned.isEmpty() || cleaned.any { it.isWhitespace() || it == '@' }) return null
+            var host: String
+            var port: Int? = null
+            if (cleaned.startsWith("[")) {
+                val close = cleaned.indexOf(']')
+                if (close <= 1) return null
+                host = cleaned.substring(1, close).trim()
+                val rest = cleaned.substring(close + 1).trim()
+                if (rest.isNotEmpty()) {
+                    if (!rest.startsWith(":")) return null
+                    port = rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                }
+            } else {
+                val firstColon = cleaned.indexOf(':')
+                val lastColon = cleaned.lastIndexOf(':')
+                if (firstColon >= 0 && firstColon == lastColon) {
+                    host = cleaned.substring(0, firstColon).trim()
+                    port = cleaned.substring(firstColon + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                } else {
+                    // Bare IPv6 literal (multiple colons) or host without port
+                    host = cleaned
+                }
+            }
+            val zoneIdx = host.indexOf('%')
+            if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
+            while (host.endsWith('.')) host = host.dropLast(1)
+            if (host.isEmpty()) return null
+            return host to port
+        }
+
+        fun formatAuthority(host: String, port: Int?): String {
+            val clean = host.trim().removePrefix("[").removeSuffix("]")
+            val bracketed = if (':' in clean) "[$clean]" else clean
+            return if (port != null) "$bracketed:$port" else bracketed
+        }
+
+        fun normalizeHost(raw: String): String {
+            val parsed = parseAuthority(raw) ?: return ""
+            val canonical = "http://${formatAuthority(parsed.first, parsed.second)}".toHttpUrlOrNull()
+            return if (canonical != null) {
+                formatAuthority(canonical.host, parsed.second)
+            } else {
+                formatAuthority(parsed.first, parsed.second)
+            }
+        }
+
+        fun isValidLanHost(rawHost: String): Boolean {
+            val parsed = parseAuthority(rawHost) ?: return false
+            val authority = normalizeHost(rawHost)
+            if (authority.isEmpty()) return false
+            if ("http://$authority/discover.json".toHttpUrlOrNull() == null) return false
+            return SmbRecordingStorage.isAllowedLanSmbHost(authority) &&
+                StreamUrlResolver.isSafeHostString(parsed.first)
+        }
 
         /** Builds standard SiliconDust HDHomeRun UDP discovery request frame (type 0x0002 + CRC32). */
         internal fun buildDiscoveryRequestPacket(): ByteArray {

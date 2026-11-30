@@ -20,18 +20,21 @@ class FeedHealthStore {
         penaltySec: Long = 900L,
         nowMs: Long = System.currentTimeMillis(),
     ) {
-        val rec = records.getOrPut(channelId) { HealthRecord() }
-        synchronized(rec) {
-            while (rec.recentFailuresMs.isNotEmpty() && (nowMs - rec.recentFailuresMs.first()) > 600_000L) {
-                rec.recentFailuresMs.removeFirst()
+        records.compute(channelId) { _, existing ->
+            val rec = existing ?: HealthRecord()
+            synchronized(rec) {
+                while (rec.recentFailuresMs.isNotEmpty() && (nowMs - rec.recentFailuresMs.first()) > 600_000L) {
+                    rec.recentFailuresMs.removeFirst()
+                }
+                rec.recentFailuresMs.addLast(nowMs)
+                val durMs = maxOf(60_000L, penaltySec * 1000L)
+                rec.softPenaltyUntilMs = maxOf(rec.softPenaltyUntilMs, nowMs + durMs)
+                if (titleSnapshot.isNotEmpty()) rec.titleSnapshot = titleSnapshot
+                if (hardDead || rec.recentFailuresMs.size >= 3) {
+                    rec.deadCooldownUntilMs = maxOf(rec.deadCooldownUntilMs, nowMs + maxOf(300_000L, durMs))
+                }
             }
-            rec.recentFailuresMs.addLast(nowMs)
-            val durMs = maxOf(60_000L, penaltySec * 1000L)
-            rec.softPenaltyUntilMs = maxOf(rec.softPenaltyUntilMs, nowMs + durMs)
-            if (titleSnapshot.isNotEmpty()) rec.titleSnapshot = titleSnapshot
-            if (hardDead || rec.recentFailuresMs.size >= 3) {
-                rec.deadCooldownUntilMs = maxOf(rec.deadCooldownUntilMs, nowMs + maxOf(300_000L, durMs))
-            }
+            rec
         }
     }
 
@@ -40,19 +43,16 @@ class FeedHealthStore {
     }
 
     fun reconcileCatalogTitles(channelsById: Map<String, ChannelEntity>) {
-        val it = records.entries.iterator()
-        while (it.hasNext()) {
-            val (cid, rec) = it.next()
+        for (cid in records.keys.toList()) {
             val ch = channelsById[cid]
-            val shouldRemove = if (ch == null) {
-                true
-            } else {
-                synchronized(rec) {
-                    rec.titleSnapshot.isNotEmpty() && ch.title != rec.titleSnapshot
+            records.computeIfPresent(cid) { _, rec ->
+                if (ch == null) {
+                    null
+                } else {
+                    synchronized(rec) {
+                        if (rec.titleSnapshot.isNotEmpty() && ch.title != rec.titleSnapshot) null else rec
+                    }
                 }
-            }
-            if (shouldRemove) {
-                it.remove()
             }
         }
     }
@@ -69,10 +69,52 @@ class FeedHealthStore {
         }
     }
 
+    fun healthSnapshot(nowMs: Long = System.currentTimeMillis()): Map<String, Pair<Int, Int>> {
+        if (records.isEmpty()) return emptyMap()
+        val out = HashMap<String, Pair<Int, Int>>()
+        for (cid in records.keys.toList()) {
+            var entry: Pair<Int, Int>? = null
+            records.computeIfPresent(cid) { _, rec ->
+                synchronized(rec) {
+                    while (rec.recentFailuresMs.isNotEmpty() && (nowMs - rec.recentFailuresMs.first()) > 600_000L) {
+                        rec.recentFailuresMs.removeFirst()
+                    }
+                    val recent = rec.recentFailuresMs.size
+                    val tier = when {
+                        nowMs < rec.deadCooldownUntilMs -> 2
+                        nowMs < rec.softPenaltyUntilMs -> 1
+                        else -> 0
+                    }
+                    if (tier > 0 || recent > 0) {
+                        entry = tier to recent
+                        rec
+                    } else {
+                        null
+                    }
+                }
+            }
+            entry?.let { out[cid] = it }
+        }
+        return out
+    }
+
     fun unhealthyChannelIds(nowMs: Long = System.currentTimeMillis()): Set<String> {
         val out = HashSet<String>()
-        for ((cid, _) in records) {
-            if (healthTier(cid, nowMs).first > 0) out.add(cid)
+        for (cid in records.keys.toList()) {
+            var isUnhealthy = false
+            records.computeIfPresent(cid) { _, rec ->
+                synchronized(rec) {
+                    while (rec.recentFailuresMs.isNotEmpty() && (nowMs - rec.recentFailuresMs.first()) > 600_000L) {
+                        rec.recentFailuresMs.removeFirst()
+                    }
+                    val unhealthy = nowMs < rec.deadCooldownUntilMs || nowMs < rec.softPenaltyUntilMs
+                    isUnhealthy = unhealthy
+                    if (!unhealthy && rec.recentFailuresMs.isEmpty()) null else rec
+                }
+            }
+            if (isUnhealthy) {
+                out.add(cid)
+            }
         }
         return out
     }

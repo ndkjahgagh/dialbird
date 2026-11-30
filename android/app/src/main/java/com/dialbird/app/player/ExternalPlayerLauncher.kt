@@ -8,6 +8,9 @@ import com.dialbird.app.R
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.i18n.AppLocaleContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.net.InetAddress
+import java.util.Locale
 
 /**
  * Safely hands off a resolved IPTV / catch-up / replay stream URL + headers to an installed
@@ -18,22 +21,66 @@ object ExternalPlayerLauncher {
         LAUNCHED(null),
         INVALID_STREAM(R.string.err_external_invalid_stream),
         INSECURE_CREDENTIALS(R.string.err_external_insecure_creds),
+        BLOCKED_DESTINATION(R.string.cast_reject_dns_blocked),
         UNAVAILABLE(R.string.err_external_unavailable);
 
         fun resolveMessage(context: Context): String? =
             messageRes?.let { AppLocaleContext.wrap(context).getString(it) }
     }
 
+    /**
+     * Sender-side transport & DNS destination verification before delegating a materialized stream
+     * URL to an external player app. Call on [kotlinx.coroutines.Dispatchers.IO].
+     */
+    fun validateDestination(
+        request: ResolvedPlaybackRequest,
+        dnsLookup: (String) -> Array<InetAddress> = InetAddress::getAllByName,
+    ): Result? {
+        val trimmed = request.url.trim()
+        if (!StreamUrlResolver.isSafeHttpUrl(trimmed)) return Result.INVALID_STREAM
+        val parsed = trimmed.toHttpUrlOrNull() ?: return Result.INVALID_STREAM
+        val canonicalUrl = parsed.toString()
+        val hasPrivateHeaders = StreamUrlResolver.headersContainSensitiveMaterial(request.headers)
+        if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(
+                raw = canonicalUrl,
+                hasPrivateHeaders = hasPrivateHeaders,
+            )
+        ) {
+            return Result.INSECURE_CREDENTIALS
+        }
+        val addrs = runCatching { dnsLookup(parsed.host) }.getOrNull()
+        if (addrs == null || addrs.isEmpty()) return Result.BLOCKED_DESTINATION
+        if (addrs.any { StreamUrlResolver.isBlockedSpecialAddress(it) || StreamUrlResolver.isEmbeddedIpv4Address(it) }) {
+            return Result.BLOCKED_DESTINATION
+        }
+        if (!request.allowPrivateLan && addrs.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
+            return Result.BLOCKED_DESTINATION
+        }
+        return null
+    }
+
     fun launchExternalPlayer(
         context: Context,
         request: ResolvedPlaybackRequest,
         title: String,
+        dnsPreValidated: Boolean = false,
     ): Result {
-        val uri = runCatching { request.url.toUri() }.getOrNull() ?: return Result.INVALID_STREAM
-        val scheme = uri.scheme?.lowercase().orEmpty()
+        StreamUrlResolver.hydrateStrictHttpsPref(context)
+        val trimmed = request.url.trim()
+        if (!StreamUrlResolver.isSafeHttpUrl(trimmed)) return Result.INVALID_STREAM
+        val parsedHttp = trimmed.toHttpUrlOrNull() ?: return Result.INVALID_STREAM
+        val canonicalUrl = parsedHttp.toString()
+        val uri = runCatching { canonicalUrl.toUri() }.getOrNull() ?: return Result.INVALID_STREAM
+        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
         if (scheme != "http" && scheme != "https") return Result.INVALID_STREAM
-        if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(request.url)) {
+        val uriHost = uri.host.orEmpty().removeSurrounding("[", "]")
+        if (!uriHost.equals(parsedHttp.host, ignoreCase = true)) return Result.INVALID_STREAM
+        val hasPrivateHeaders = StreamUrlResolver.headersContainSensitiveMaterial(request.headers)
+        if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(canonicalUrl, hasPrivateHeaders = hasPrivateHeaders)) {
             return Result.INSECURE_CREDENTIALS
+        }
+        if (!dnsPreValidated) {
+            validateDestination(request.copy(url = canonicalUrl))?.let { return it }
         }
 
         val headerPairs = ArrayList<String>()
@@ -57,7 +104,7 @@ object ExternalPlayerLauncher {
         }
         val chooserTitle = AppLocaleContext.wrap(context).getString(R.string.player_external_chooser_title)
         val chooser = Intent.createChooser(viewIntent, chooserTitle).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION)
         }
         return runCatching {
             context.startActivity(chooser)

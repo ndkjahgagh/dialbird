@@ -6,8 +6,15 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import com.dialbird.app.R
 import com.dialbird.app.i18n.DialbirdStringMappers
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.rememberTvFocusRestoreScope
+import com.dialbird.app.ui.theme.ClubhouseFocus
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -56,13 +63,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -76,6 +90,11 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.sports.LeagueMeta
 import com.dialbird.app.sports.MetroRegionConfig
+import com.dialbird.app.ui.PlexCheckGlyph
+import com.dialbird.app.ui.theme.LocalDialbirdColors
+import com.dialbird.app.ui.theme.PlexCardDivider
+import com.dialbird.app.ui.theme.PlexMetadataTag
+import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.settings.LanSetupModal
 import com.dialbird.app.ui.settings.SourceEditorDialog
 import com.dialbird.app.ui.settings.SourceEditorTarget
@@ -83,18 +102,19 @@ import com.dialbird.app.ui.settings.TvCloneImportDialog
 import com.dialbird.app.ui.settings.editorFieldColors
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexAtmosphericBackdrop
 import com.dialbird.app.ui.theme.PlexBorderSubtle
 import com.dialbird.app.ui.theme.PlexCardSurface
 import com.dialbird.app.ui.theme.PlexCardSurfaceFocused
 import com.dialbird.app.ui.theme.PlexGold
 import com.dialbird.app.ui.theme.PlexInk
 import com.dialbird.app.ui.theme.PlexLiveGreen
+import com.dialbird.app.ui.theme.PlexObsidian
 import com.dialbird.app.ui.theme.PlexTextMuted
 import com.dialbird.app.ui.theme.PlexTextSubtle
 import com.dialbird.app.ui.theme.PlexWhite
 import com.dialbird.app.ui.theme.isConfirmKey
 import com.dialbird.app.ui.theme.parseHexColor
+import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import android.view.KeyEvent
@@ -110,24 +130,25 @@ fun OnboardingScreen(
     state: MainUiState,
     viewModel: MainViewModel,
 ) {
-    var step by remember(state.onboardingInitialStep) {
+    // UI-P1-17: Persist onboarding step across Activity recreation / process death.
+    var step by rememberSaveable(state.onboardingInitialStep) {
         mutableIntStateOf(state.onboardingInitialStep.coerceIn(0, 4))
     }
     var editorTarget by remember { mutableStateOf<SourceEditorTarget?>(null) }
     var showTvCloneImport by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
-    var hadPrivacyOpen by remember { mutableStateOf(false) }
     val primaryFocus = remember { FocusRequester() }
+    val stepContentFocus = remember { FocusRequester() }
     val privacyFocus = remember { FocusRequester() }
-    LaunchedEffect(showPrivacy) {
-        if (showPrivacy) {
-            hadPrivacyOpen = true
-        } else if (hadPrivacyOpen && state.isTvDevice) {
-            hadPrivacyOpen = false
-            androidx.compose.runtime.withFrameNanos { }
-            runCatching { privacyFocus.requestFocus() }
-        }
-    }
+    val focusRestoreScope = rememberTvFocusRestoreScope()
+
+    // UI-P0-13: Restore TV focus after dismissing Privacy, Source Editor, TV Clone, or LAN Setup modals.
+    val anyModalOpen = showPrivacy || editorTarget != null || showTvCloneImport || state.lanSetup.isActive
+    RestoreFocusOnOverlayDismiss(
+        overlayOpen = anyModalOpen,
+        restoreTargetProvider = { focusRestoreScope.lastFocused ?: stepContentFocus },
+        enabled = state.isTvDevice,
+    )
 
     BackHandler(enabled = step > 0 || state.onboardingCanDismiss) {
         if (step > 0) {
@@ -139,14 +160,15 @@ fun OnboardingScreen(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
         val shortWindow = maxHeight < 420.dp
-        val editingShortWindow = shortWindow && WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        val density = LocalDensity.current
+        val imeInsets = WindowInsets.ime
+        val editingShortWindow by remember(shortWindow, density, imeInsets) {
+            androidx.compose.runtime.derivedStateOf { shortWindow && imeInsets.getBottom(density) > 0 }
+        }
         val safeX = if (state.isTvDevice) maxWidth * 0.05f else 14.dp
         val safeY = if (state.isTvDevice) maxHeight * 0.05f else if (shortWindow) 2.dp else 12.dp
-        PlexAtmosphericBackdrop(
-            primary = Color(0xFF14243B),
-            accent = PlexGold,
-            modifier = Modifier.fillMaxSize(),
-        )
+        val activeLocale = rememberActiveDialbirdLocale()
+        val displayTitleFont = if (DialbirdLocales.needsSystemFont(activeLocale)) FontFamily.Default else FontFamily.Serif
 
         Column(
             modifier = Modifier
@@ -177,9 +199,11 @@ fun OnboardingScreen(
                                 else -> R.string.onboarding_title_connect_provider
                             }
                         ),
+                        fontFamily = displayTitleFont,
                         color = PlexWhite,
                         fontSize = if (state.isTvDevice) 26.sp else if (shortWindow) 17.sp else 22.sp,
                         fontWeight = FontWeight.Bold,
+                        modifier = Modifier.semantics { heading() },
                     )
                 }
 
@@ -194,14 +218,20 @@ fun OnboardingScreen(
             if (!editingShortWindow) Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 for (i in 0..4) {
+                    val segColor = when {
+                        i == step -> PlexGold
+                        i < step -> PlexGold.copy(alpha = 0.55f)
+                        else -> PlexBorderSubtle
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(if (i <= step) PlexGold else PlexBorderSubtle)
+                            .height(if (i == step) 5.dp else 3.dp)
+                            .clip(OnboardingProgressShape)
+                            .background(segColor),
                     )
                 }
             }
@@ -213,10 +243,13 @@ fun OnboardingScreen(
                         appLanguageTag = state.appLanguageTag,
                         onSelectLanguage = viewModel::setAppLanguage,
                         privacyFocus = privacyFocus,
-                        onPrivacy = { showPrivacy = true },
+                        onPrivacy = {
+                            focusRestoreScope.record(privacyFocus)
+                            showPrivacy = true
+                        },
                     )
                     1 -> MarketsStep(
-                        continueFocus = primaryFocus.takeIf { state.isTvDevice },
+                        firstFocus = stepContentFocus,
                         metros = state.availableMetros,
                         selectedRegions = state.selectedRegions,
                         selectedMetros = state.selectedMetros,
@@ -224,6 +257,7 @@ fun OnboardingScreen(
                         onToggleMetro = { viewModel.toggleMetroSelection(it) },
                     )
                     2 -> LeaguesStep(
+                        firstFocus = stepContentFocus,
                         leagues = state.availableLeagues,
                         enabledLeagues = state.enabledLeagues,
                         onToggleLeague = { viewModel.toggleLeagueSelection(it) },
@@ -231,11 +265,13 @@ fun OnboardingScreen(
                         onClearAll = { viewModel.setEnabledLeagues(emptySet()) },
                     )
                     3 -> TeamsStep(
-                        continueFocus = primaryFocus.takeIf { state.isTvDevice },
+                        firstFocus = stepContentFocus,
                         state = state,
                         onToggleTeam = { key, enabled -> viewModel.toggleMyTeamEnabled(key, enabled) },
                     )
                     else -> PlaylistStep(
+                        firstFocus = stepContentFocus,
+                        onRecordTriggerFocus = focusRestoreScope::record,
                         sources = state.sources,
                         isTvDevice = state.isTvDevice,
                         onAddXtream = { editorTarget = SourceEditorTarget(null, SourceType.XTREAM) },
@@ -248,36 +284,42 @@ fun OnboardingScreen(
                 }
             }
 
-            // Footer Navigation
-            val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-            val backArrow = if (isRtl) "→" else "←"
-            val forwardArrow = if (isRtl) "←" else "→"
-            if (!editingShortWindow) Row(
+            // Footer Navigation (UI-P1-02: Always keep compact Back / Continue reachable even when IME is open in landscape!)
+            // UI-P0-07: On TV, focus primary step content on Steps 1-4 (only focus footer on Step 0 or Step 4 with sources configured).
+            LaunchedEffect(step, state.isTvDevice, state.sources.isNotEmpty()) {
+                if (state.isTvDevice) {
+                    androidx.compose.runtime.withFrameNanos { }
+                    val target = when {
+                        step == 0 -> primaryFocus
+                        step == 4 && state.sources.isNotEmpty() -> primaryFocus
+                        else -> stepContentFocus
+                    }
+                    if (runCatching { target.requestFocus() }.isFailure) {
+                        runCatching { primaryFocus.requestFocus() }
+                    }
+                }
+            }
+            Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (step > 0) {
-                    PlexActionPill(stringResource(R.string.onboarding_back_with_arrow, backArrow), selected = false) { step -= 1 }
+                    PlexActionPill(stringResource(R.string.common_back), selected = false, maxLines = 1) { step -= 1 }
                 } else {
                     Spacer(Modifier.width(8.dp))
                 }
 
-                LaunchedEffect(step, state.isTvDevice) {
-                    if (state.isTvDevice) {
-                        androidx.compose.runtime.withFrameNanos { }
-                        runCatching { primaryFocus.requestFocus() }
-                    }
-                }
                 val nextLabel = when (step) {
-                    0 -> stringResource(R.string.onboarding_get_started_with_arrow, forwardArrow)
+                    0 -> stringResource(R.string.onboarding_get_started_with_arrow, "").trim()
                     4 -> stringResource(R.string.onboarding_finish_setup)
-                    else -> stringResource(R.string.onboarding_continue_with_arrow, forwardArrow)
+                    else -> stringResource(R.string.common_continue)
                 }
                 PlexActionPill(
                     label = nextLabel,
                     selected = true,
                     accentTint = PlexGold,
+                    maxLines = 1,
                     focusRequester = primaryFocus,
                 ) {
                     if (step < 4) {
@@ -291,18 +333,23 @@ fun OnboardingScreen(
 
         if (showPrivacy) PrivacyPolicyDialog { showPrivacy = false }
         editorTarget?.let { target ->
+            val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
+                resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
+            }
             SourceEditorDialog(
                 target = target,
                 secretStore = viewModel.secretStore,
                 onDismiss = { editorTarget = null },
                 onSave = viewModel::saveSourceAndSync,
                 onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
+                activeTimeZone = activeTimeZone,
             )
         }
 
         if (showTvCloneImport) {
             TvCloneImportDialog(
                 onDiscoverTvs = viewModel::discoverLanCloneTvs,
+                onProbeFingerprint = viewModel::probeLanCloneFingerprint,
                 onPullAndImport = viewModel::pullLanCloneAndImport,
                 onDismiss = { showTvCloneImport = false },
             )
@@ -335,23 +382,50 @@ private fun WelcomeStep(
                 Modifier.fillMaxWidth().heightIn(min = minViewportHeight),
                 contentAlignment = Alignment.Center,
             ) {
+                val palette = LocalDialbirdColors.current
                 Column(
                     Modifier.widthIn(max = 780.dp).fillMaxWidth()
-                        .background(PlexCardSurface, RoundedCornerShape(18.dp))
-                        .border(1.dp, PlexBorderSubtle, RoundedCornerShape(18.dp))
-                        .padding(horizontal = 20.dp, vertical = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .clip(OnboardingWelcomeCardShape)
+                        .drawWithCache {
+                            val sw = 1.dp.toPx()
+                            val half = sw / 2f
+                            val r = 18.dp.toPx()
+                            val cr = CornerRadius(r, r)
+                            val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                            val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                            val stroke = Stroke(width = sw)
+                            val topAccentH = 3.dp.toPx()
+                            val fill = palette.card
+                            val border = palette.borderSubtle.copy(alpha = 0.8f)
+                            val accent = palette.accent
+                            onDrawBehind {
+                                drawRoundRect(fill, cornerRadius = cr)
+                                drawRect(accent, Offset.Zero, Size(size.width, topAccentH))
+                                drawRoundRect(border, Offset(half, half), insetSize, insetCr, style = stroke)
+                            }
+                        }
+                        .padding(horizontal = 22.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Image(
-                            painterResource(R.drawable.dialbird_mark),
-                            contentDescription = null,
-                            modifier = Modifier.size(38.dp),
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(OnboardingLogoPlaqueShape)
+                                .background(PlexObsidian)
+                                .border(1.dp, PlexGold.copy(alpha = 0.35f), OnboardingLogoPlaqueShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                painterResource(R.drawable.dialbird_mark),
+                                contentDescription = null,
+                                modifier = Modifier.size(38.dp),
+                            )
+                        }
                         Text(
                             stringResource(R.string.onboarding_welcome_heading),
                             color = PlexWhite,
@@ -359,11 +433,6 @@ private fun WelcomeStep(
                             lineHeight = 26.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f),
-                        )
-                        PlexActionPill(
-                            stringResource(R.string.common_privacy_policy),
-                            focusRequester = privacyFocus,
-                            onClick = onPrivacy,
                         )
                     }
                     Text(
@@ -378,6 +447,7 @@ private fun WelcomeStep(
                         fontSize = 13.sp,
                         lineHeight = 18.sp,
                     )
+                    Spacer(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             stringResource(R.string.common_language),
@@ -386,6 +456,7 @@ private fun WelcomeStep(
                             fontWeight = FontWeight.Bold,
                         )
                         FlowRow(
+                            modifier = Modifier.selectableGroup(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
@@ -393,6 +464,7 @@ private fun WelcomeStep(
                                 label = stringResource(R.string.common_system_default),
                                 selected = appLanguageTag.isEmpty(),
                                 accentTint = PlexGold,
+                                selectable = true,
                                 onClick = { onSelectLanguage(DialbirdLocales.SYSTEM_TAG) },
                             )
                             DialbirdLocales.SUPPORTED.forEach { localeOption ->
@@ -400,10 +472,21 @@ private fun WelcomeStep(
                                     label = localeOption.endonym,
                                     selected = appLanguageTag == localeOption.tag,
                                     accentTint = PlexGold,
+                                    selectable = true,
                                     onClick = { onSelectLanguage(localeOption.tag) },
                                 )
                             }
                         }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        PlexActionPill(
+                            stringResource(R.string.common_privacy_policy),
+                            focusRequester = privacyFocus,
+                            onClick = onPrivacy,
+                        )
                     }
                 }
             }
@@ -414,7 +497,7 @@ private fun WelcomeStep(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MarketsStep(
-    continueFocus: FocusRequester?,
+    firstFocus: FocusRequester,
     metros: List<MetroRegionConfig>,
     selectedRegions: Set<String>,
     selectedMetros: Set<String>,
@@ -431,8 +514,9 @@ private fun MarketsStep(
         }
     }
 
+    // UI-P1-17: Use multi-column Adaptive grid on TV too (no more wasted 60% single-column strip).
     LazyVerticalGrid(
-        columns = if (continueFocus != null) GridCells.Fixed(1) else GridCells.Adaptive(minSize = 190.dp),
+        columns = GridCells.Adaptive(minSize = 210.dp),
         contentPadding = PaddingValues(vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -450,8 +534,14 @@ private fun MarketsStep(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    regions.forEach { reg ->
-                        PlexActionPill(DialbirdStringMappers.localizedRegionLabel(reg), selected = reg in selectedRegions) { onToggleRegion(reg) }
+                    regions.forEachIndexed { idx, reg ->
+                        PlexActionPill(
+                            label = DialbirdStringMappers.localizedRegionLabel(reg),
+                            selected = reg in selectedRegions,
+                            selectable = true,
+                            role = Role.Checkbox,
+                            focusRequester = if (idx == 0) firstFocus else null,
+                        ) { onToggleRegion(reg) }
                     }
                 }
 
@@ -461,7 +551,10 @@ private fun MarketsStep(
                     label = { Text(stringResource(R.string.onboarding_markets_search_label), color = PlexTextMuted, fontSize = 12.sp) },
                     singleLine = true,
                     colors = editorFieldColors(),
-                    modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 520.dp)
+                        .then(if (regions.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier),
                 )
             }
         }
@@ -472,7 +565,6 @@ private fun MarketsStep(
             val isSelected = metro.key in selectedMetros
             SelectableChoiceTile(
                 title = metro.displayName,
-                continueFocus = continueFocus,
                 subtitle = DialbirdStringMappers.localizedRegionLabel(metro.region),
                 selected = isSelected,
                 accentColor = PlexGold,
@@ -484,6 +576,7 @@ private fun MarketsStep(
 
 @Composable
 private fun LeaguesStep(
+    firstFocus: FocusRequester,
     leagues: List<LeagueMeta>,
     enabledLeagues: Set<String>,
     onToggleLeague: (String) -> Unit,
@@ -518,12 +611,16 @@ private fun LeaguesStep(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.weight(1f),
         ) {
-            items(leagues, key = { it.key }) { lg ->
+            items(leagues.size, key = { leagues[it].key }) { idx ->
+                val lg = leagues[idx]
+                // UI-P2-07: Never leak raw internal slug "COLLEGE-BASEBALL" — use localized league label cleanly.
+                val localizedTitle = DialbirdStringMappers.localizedLeagueLabel(lg.key, lg.label)
                 SelectableChoiceTile(
-                    title = DialbirdStringMappers.localizedLeagueLabel(lg.key, lg.label),
-                    subtitle = lg.key.uppercase(),
+                    title = localizedTitle,
+                    subtitle = "",
                     selected = lg.key in enabledLeagues,
                     accentColor = PlexLiveGreen,
+                    focusRequester = if (idx == 0) firstFocus else null,
                     onClick = { onToggleLeague(lg.key) },
                 )
             }
@@ -534,12 +631,12 @@ private fun LeaguesStep(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TeamsStep(
-    continueFocus: FocusRequester?,
+    firstFocus: FocusRequester,
     state: MainUiState,
     onToggleTeam: (String, Boolean) -> Unit,
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var filterLeague by remember { mutableStateOf<String?>(null) }
+    var filterLeague by rememberSaveable { mutableStateOf<String?>(null) }
 
     val teamLeaguesByKey = remember(state.myTeamEntities) {
         val parser = Json { ignoreUnknownKeys = true }
@@ -551,7 +648,20 @@ private fun TeamsStep(
         }
     }
 
-    val filteredTeams = remember(state.myTeamEntities, searchQuery, filterLeague) {
+    // UI-P2-06: Memoize available team leagues and fallback map outside composition loop.
+    val leagueFallbackByKey = remember(state.availableLeagues) {
+        state.availableLeagues.associate { it.key to it.label }
+    }
+    val availableTeamLeagueKeys = remember(state.availableLeagues, teamLeaguesByKey) {
+        val presentKeys = teamLeaguesByKey.values.flatten().toSet()
+        state.availableLeagues.map { it.key }.filter { it in presentKeys }
+    }
+
+    // Latch initial enabled state per league filter so toggling a team never teleports the focused tile off-screen.
+    val initialEnabledKeys = remember(filterLeague) {
+        state.myTeamEntities.filter { it.enabled }.mapTo(HashSet()) { it.teamKey }
+    }
+    val filteredTeams = remember(state.myTeamEntities, searchQuery, filterLeague, teamLeaguesByKey, initialEnabledKeys) {
         val q = searchQuery.trim()
         state.myTeamEntities.filter { team ->
             val leagueOk = filterLeague == null || filterLeague in teamLeaguesByKey[team.teamKey].orEmpty()
@@ -560,13 +670,14 @@ private fun TeamsStep(
                 team.shortName.contains(q, ignoreCase = true) ||
                 team.badgeCode.contains(q, ignoreCase = true)
             leagueOk && queryOk
-        }.sortedWith(compareBy({ !it.enabled }, { it.displayName }))
+        }.sortedWith(compareBy({ it.teamKey !in initialEnabledKeys }, { it.displayName }))
     }
 
     val enabledCount = remember(state.myTeamEntities) { state.myTeamEntities.count { it.enabled } }
 
+    // UI-P1-17: Multi-column Adaptive grid on TV too.
     LazyVerticalGrid(
-        columns = if (continueFocus != null) GridCells.Fixed(1) else GridCells.Adaptive(minSize = 210.dp),
+        columns = GridCells.Adaptive(minSize = 220.dp),
         contentPadding = PaddingValues(vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -596,16 +707,22 @@ private fun TeamsStep(
                 }
 
                 FlowRow(
+                    modifier = Modifier.selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    PlexActionPill(stringResource(R.string.onboarding_teams_all_count, state.myTeamEntities.size), selected = filterLeague == null) {
+                    PlexActionPill(
+                        label = stringResource(R.string.onboarding_teams_all_count, state.myTeamEntities.size),
+                        selected = filterLeague == null,
+                        selectable = true,
+                        focusRequester = firstFocus,
+                    ) {
                         filterLeague = null
                     }
-                    state.availableLeagues.map { it.key }.filter { league -> teamLeaguesByKey.values.any { league in it } }.forEach { key ->
-                        val fallback = state.availableLeagues.firstOrNull { it.key == key }?.label ?: key.uppercase()
+                    availableTeamLeagueKeys.forEach { key ->
+                        val fallback = leagueFallbackByKey[key] ?: key.uppercase()
                         val lbl = DialbirdStringMappers.localizedLeagueLabel(key, fallback)
-                        PlexActionPill(lbl, selected = filterLeague == key) { filterLeague = key }
+                        PlexActionPill(lbl, selected = filterLeague == key, selectable = true) { filterLeague = key }
                     }
                 }
             }
@@ -613,17 +730,19 @@ private fun TeamsStep(
         if (filteredTeams.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
             Text(stringResource(R.string.onboarding_teams_empty), color = PlexTextMuted, modifier = Modifier.padding(vertical = 12.dp))
         }
-        items(filteredTeams, key = { it.teamKey }) { team ->
-            val leagueLabels = buildList {
-                for (key in teamLeaguesByKey[team.teamKey].orEmpty()) {
-                    val fallback = state.availableLeagues.firstOrNull { it.key == key }?.label ?: continue
-                    add(DialbirdStringMappers.localizedLeagueLabel(key, fallback))
-                }
+        items(filteredTeams, key = { it.teamKey }, contentType = { "choice_tile" }) { team ->
+            val leagueKeys = teamLeaguesByKey[team.teamKey].orEmpty()
+            val resolvedSubtitle = if (leagueKeys.isEmpty()) {
+                team.badgeCode
+            } else {
+                leagueKeys.mapNotNull { key ->
+                    val fallback = leagueFallbackByKey[key] ?: return@mapNotNull null
+                    DialbirdStringMappers.localizedLeagueLabel(key, fallback)
+                }.joinToString(" · ").ifBlank { team.badgeCode }
             }
             SelectableChoiceTile(
                 title = team.displayName,
-                continueFocus = continueFocus,
-                subtitle = leagueLabels.joinToString(" · ").ifBlank { team.badgeCode },
+                subtitle = resolvedSubtitle,
                 selected = team.enabled,
                 accentColor = PlexGold,
                 onClick = { onToggleTeam(team.teamKey, !team.enabled) },
@@ -635,6 +754,8 @@ private fun TeamsStep(
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
 private fun PlaylistStep(
+    firstFocus: FocusRequester,
+    onRecordTriggerFocus: (FocusRequester) -> Unit,
     isTvDevice: Boolean,
     sources: List<PlaylistSourceEntity>,
     onAddXtream: () -> Unit,
@@ -644,11 +765,21 @@ private fun PlaylistStep(
     onStartQr: () -> Unit,
     onImportFromTv: () -> Unit,
 ) {
+    val xtreamFocus = remember { FocusRequester() }
+    val m3uFocus = remember { FocusRequester() }
+    val portalFocus = remember { FocusRequester() }
+    val hdhrFocus = remember { FocusRequester() }
+    val qrFocus = remember { FocusRequester() }
+    val cloneFocus = remember { FocusRequester() }
+    // On TV, Scan QR from Phone is the most ergonomic primary option; on handheld, Xtream is primary.
+    val effectiveQrFocus = if (isTvDevice) firstFocus else qrFocus
+    val effectiveXtreamFocus = if (isTvDevice) xtreamFocus else firstFocus
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
             text = stringResource(if (isTvDevice) R.string.onboarding_playlist_prompt_tv else R.string.onboarding_playlist_prompt_handheld),
@@ -656,34 +787,91 @@ private fun PlaylistStep(
             fontSize = 13.sp,
         )
 
+        // Primary recommended setup options
         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            PlexActionPill(stringResource(R.string.onboarding_add_xtream), selected = true, accentTint = PlexGold, onClick = onAddXtream)
-            PlexActionPill(stringResource(if (isTvDevice) R.string.onboarding_add_m3u_tv else R.string.onboarding_add_m3u_handheld), selected = true, accentTint = PlexLiveGreen, onClick = onAddM3u)
-            PlexActionPill(stringResource(R.string.onboarding_add_stalker), onClick = onAddPortal)
-            PlexActionPill(stringResource(R.string.onboarding_add_hdhomerun), onClick = onAddHdHomeRun)
-            PlexActionPill(stringResource(R.string.onboarding_scan_qr), selected = false, onClick = onStartQr)
-            PlexActionPill(stringResource(R.string.tv_clone_import_btn), selected = false, onClick = onImportFromTv)
+            if (isTvDevice) {
+                PlexActionPill(
+                    label = stringResource(R.string.onboarding_scan_qr),
+                    selected = true,
+                    accentTint = PlexGold,
+                    focusRequester = effectiveQrFocus,
+                    onClick = { onRecordTriggerFocus(effectiveQrFocus); onStartQr() },
+                )
+            }
+            PlexActionPill(
+                label = stringResource(R.string.onboarding_add_xtream),
+                selected = !isTvDevice,
+                accentTint = PlexGold,
+                focusRequester = effectiveXtreamFocus,
+                onClick = { onRecordTriggerFocus(effectiveXtreamFocus); onAddXtream() },
+            )
+            PlexActionPill(
+                label = stringResource(if (isTvDevice) R.string.onboarding_add_m3u_tv else R.string.onboarding_add_m3u_handheld),
+                selected = false,
+                accentTint = PlexLiveGreen,
+                focusRequester = m3uFocus,
+                onClick = { onRecordTriggerFocus(m3uFocus); onAddM3u() },
+            )
+        }
+
+        Spacer(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+
+        // Secondary provider / transfer options
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            PlexActionPill(
+                label = stringResource(R.string.onboarding_add_stalker),
+                focusRequester = portalFocus,
+                onClick = { onRecordTriggerFocus(portalFocus); onAddPortal() },
+            )
+            PlexActionPill(
+                label = stringResource(R.string.onboarding_add_hdhomerun),
+                focusRequester = hdhrFocus,
+                onClick = { onRecordTriggerFocus(hdhrFocus); onAddHdHomeRun() },
+            )
+            if (!isTvDevice) {
+                PlexActionPill(
+                    label = stringResource(R.string.onboarding_scan_qr),
+                    selected = false,
+                    focusRequester = effectiveQrFocus,
+                    onClick = { onRecordTriggerFocus(effectiveQrFocus); onStartQr() },
+                )
+            }
+            PlexActionPill(
+                label = stringResource(R.string.tv_clone_import_btn),
+                selected = false,
+                focusRequester = cloneFocus,
+                onClick = { onRecordTriggerFocus(cloneFocus); onImportFromTv() },
+            )
         }
 
         if (sources.isNotEmpty()) {
+            Spacer(Modifier.height(2.dp))
             Text(stringResource(R.string.onboarding_configured_sources, sources.size), color = PlexWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             sources.forEach { src ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(OnboardingChoiceTileShape)
                         .background(PlexCardSurface)
-                        .border(1.dp, PlexBorderSubtle, RoundedCornerShape(10.dp))
-                        .padding(12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .border(1.dp, PlexCardDivider, OnboardingChoiceTileShape)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(PlexLiveGreen))
                     val typeLabel = stringResource(DialbirdStringMappers.sourceTypeLabelRes(SourceType.fromString(src.sourceType)))
-                    Text(src.name, color = PlexWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        pluralStringResource(R.plurals.onboarding_source_channels, src.lastSyncChannelCount, typeLabel, src.lastSyncChannelCount),
-                        color = PlexLiveGreen,
-                        fontSize = 12.sp,
+                        text = src.name,
+                        color = PlexWhite,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PlexMetadataTag(
+                        text = pluralStringResource(R.plurals.onboarding_source_channels, src.lastSyncChannelCount, typeLabel, src.lastSyncChannelCount),
+                        tint = PlexLiveGreen,
                     )
                 }
             }
@@ -691,54 +879,73 @@ private fun PlaylistStep(
     }
 }
 
+private val OnboardingProgressShape = RoundedCornerShape(3.dp)
+private val OnboardingWelcomeCardShape = RoundedCornerShape(18.dp)
+private val OnboardingLogoPlaqueShape = RoundedCornerShape(12.dp)
+private val OnboardingChoiceTileShape = RoundedCornerShape(10.dp)
+
 @Composable
 private fun SelectableChoiceTile(
     title: String,
     subtitle: String,
     selected: Boolean,
     accentColor: Color,
-    continueFocus: FocusRequester? = null,
+    focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    var okArmed by remember { mutableStateOf(false) }
+    val okArmed = remember { BooleanArray(1) }
+    val palette = LocalDialbirdColors.current
+    val tileBg = when {
+        focused -> palette.cardFocused
+        selected -> palette.card
+        else -> palette.card
+    }
+    val selectedWash = if (selected && !focused) accentColor.copy(alpha = if (palette.isDark) 0.12f else 0.08f) else Color.Transparent
+    val borderColor = when {
+        focused -> palette.focusRing
+        selected -> accentColor
+        else -> palette.cardDivider
+    }
+    val checkFg = if (accentColor.luminance() > 0.177f) Color(0xFF0A110E) else palette.onAccent
     Row(
-        modifier = Modifier.then(if (continueFocus != null) Modifier.focusProperties { end = continueFocus } else Modifier)
+        modifier = Modifier
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(
-                when {
-                    focused -> PlexCardSurfaceFocused
-                    selected -> PlexCardSurfaceFocused
-                    else -> PlexCardSurface
+            .clip(OnboardingChoiceTileShape)
+            .drawWithCache {
+                val sw = if (focused) 2.5.dp.toPx() else 1.dp.toPx()
+                val half = sw / 2f
+                val r = 10.dp.toPx()
+                val cr = CornerRadius(r, r)
+                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                val stroke = Stroke(width = sw)
+                onDrawBehind {
+                    drawRoundRect(tileBg, cornerRadius = cr)
+                    if (selectedWash != Color.Transparent) {
+                        drawRoundRect(selectedWash, cornerRadius = cr)
+                    }
+                    drawRoundRect(borderColor, Offset(half, half), insetSize, insetCr, style = stroke)
                 }
-            )
-            .border(
-                width = if (focused) 2.dp else 1.dp,
-                color = when {
-                    focused -> PlexWhite
-                    selected -> accentColor
-                    else -> PlexBorderSubtle
-                },
-                shape = RoundedCornerShape(10.dp),
-            )
+            }
             .onFocusChanged {
                 focused = it.isFocused
-                if (!it.isFocused) okArmed = false
+                if (!it.isFocused) okArmed[0] = false
             }
             .onKeyEvent { ev ->
                 val native = ev.nativeKeyEvent
                 if (!isConfirmKey(native.keyCode)) return@onKeyEvent false
                 when (native.action) {
                     KeyEvent.ACTION_DOWN -> {
-                        if (native.repeatCount == 0) okArmed = true
+                        if (native.repeatCount == 0) okArmed[0] = true
                         true
                     }
                     KeyEvent.ACTION_UP -> {
-                        if (okArmed) {
-                            okArmed = false
-                            onClick()
-                        }
+                        // UI-P2-09: Guard key-up with !native.isCanceled.
+                        val fire = okArmed[0] && !native.isCanceled
+                        okArmed[0] = false
+                        if (fire) onClick()
                         true
                     }
                     else -> false
@@ -752,29 +959,35 @@ private fun SelectableChoiceTile(
     ) {
         Box(
             modifier = Modifier
-                .size(12.dp)
+                .size(20.dp)
                 .clip(CircleShape)
-                .background(if (selected) accentColor else PlexBorderSubtle),
-        )
+                .background(if (selected) accentColor else Color.Transparent)
+                .border(if (selected) 0.dp else 1.5.dp, if (selected) Color.Transparent else PlexBorderSubtle, CircleShape)
+                .clearAndSetSemantics { },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                PlexCheckGlyph(tint = checkFg, size = 12.dp)
+            }
+        }
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
                 color = PlexWhite,
                 fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.SemiBold,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = subtitle,
-                color = PlexTextSubtle,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (selected) {
-            Text("✓", color = accentColor, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    color = PlexTextSubtle,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

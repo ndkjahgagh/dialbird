@@ -20,7 +20,10 @@ object SportsReplayFilter {
         RegexOption.IGNORE_CASE,
     )
 
-    private val WORLD_SERIES = Regex("""\bworld\s+series\b""", RegexOption.IGNORE_CASE)
+    private val PROTECTED_SPORTS_PHRASES_RE = Regex(
+        """\b(?:world\s+series|championship\s+series|division\s+series|wild\s+card\s+series|nascar\s+(?:cup|xfinity|craftsman\s+truck|truck)\s+series|indycar\s+series|stadium\s+series|college\s+world\s+series|music\s+city\s+bowl|music\s+city\s+grand\s+prix)\b""",
+        RegexOption.IGNORE_CASE,
+    )
 
     private val EPISODE = Regex("""(?i)\b(?:s\d{1,2}[\s._-]*e\d{1,3}|\d{1,2}x\d{2}|season\s+\d+|episode\s+\d+|talk\s+show|tv\s+show|sitcom|highlights?|preview|podcast|interview|behind\s+the\s+scenes|pregame|postgame)\b""")
     private val EVENT = Regex("""(?i)\b(?:vs\.?|v\.|versus|full\s+(?:game|match|race|fight|event)|game\s+\d+|week\s+\d+|(?:game|match)\s*day\s+\d+|round\s+\d+|qualifying|practice\s+\d+|world\s+(?:cup|series)|super\s+bowl|(?:semi|quarter)[\s-]?finals?|(?:nba|nhl|wnba|ncaa|cup|conference|singles|doubles|men.s|women.s)\s+finals?|playoffs?|ufc\s+\d+|fight\s+night|wrestlemania|day\s+\d+|stage\s+\d+|inning\s+\d+|race\s+\d+)\b""")
@@ -39,7 +42,7 @@ object SportsReplayFilter {
         if (!isSportsReplayCategory(category) || title.isBlank()) return false
         val normalized = SmartChannelMapper.normalizeProviderText(title)
         if (EPISODE.containsMatchIn(normalized) || EXTRA.containsMatchIn(normalized) || NON_SPORTS_EXCLUDE_RE.containsMatchIn(
-            normalized.replace(WORLD_SERIES, "World Championship"))) return false
+            normalized.replace(PROTECTED_SPORTS_PHRASES_RE, "Sports Event"))) return false
         if (STRONG_EVENT.containsMatchIn(normalized)) return true
         val opponents = normalized.replace(RELEASE_YEAR, "").split(MATCHUP, limit = 2)
         if (RELEASE_YEAR.containsMatchIn(normalized)) {
@@ -207,7 +210,7 @@ object SportsReplayFilter {
                     ""
                 }
             }
-            if (dateToken.isEmpty() && entity.addedEpochSec <= 0L && baseKey.isNotEmpty()) {
+            if (dateToken.isEmpty() && entity.addedEpochSec <= 86_400L && baseKey.isNotEmpty()) {
                 undatedInvalid.add(baseKey to entity)
                 continue
             }
@@ -239,8 +242,8 @@ object SportsReplayFilter {
     fun isSportsReplayCategory(categoryName: String?): Boolean {
         val clean = SmartChannelMapper.normalizeProviderText(categoryName).trim()
         if (clean.isEmpty()) return false
-        val genreWords = clean.replace(WORLD_SERIES, "World Championship")
+        val genreWords = clean.replace(PROTECTED_SPORTS_PHRASES_RE, "Sports Event")
         if (NON_SPORTS_EXCLUDE_RE.containsMatchIn(genreWords)) return false
-        return SPORTS_REPLAY_CAT_RE.containsMatchIn(clean) || SPORTS_GROUP.containsMatchIn(clean)
+        return SPORTS_REPLAY_CAT_RE.containsMatchIn(genreWords) || SPORTS_GROUP.containsMatchIn(genreWords)
     }
 }

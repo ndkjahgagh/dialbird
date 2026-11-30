@@ -12,6 +12,7 @@ enum class NavSection(
     ALL_CHANNELS(R.string.nav_all_channels, R.string.nav_channels_short),
     MULTI_VIEW(R.string.nav_multi_view),
     RECORDINGS(R.string.nav_recordings),
+    VOD_LIBRARY(R.string.nav_on_demand, R.string.nav_on_demand_short),
     SETTINGS(R.string.nav_settings),
 }
 

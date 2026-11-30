@@ -31,6 +31,8 @@ ksp {
     arg("room.generateKotlin", "true")
 }
 
+val enableAbiSplits = providers.gradleProperty("dialbirdAbiSplits").orNull?.equals("true", ignoreCase = true) == true
+
 android {
     namespace = "com.dialbird.app"
     compileSdk = 36
@@ -41,13 +43,26 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 29
         targetSdk = 36
-        versionCode = 252
-        versionName = "2.5.2"
+        versionCode = 302
+        versionName = "3.0.2"
 
-        ndk {
-            abiFilters.clear()
-            abiFilters += "armeabi-v7a"
-            abiFilters += "arm64-v8a"
+        if (!enableAbiSplits) {
+            ndk {
+                abiFilters.clear()
+                abiFilters += "armeabi-v7a"
+                abiFilters += "arm64-v8a"
+            }
+        }
+    }
+
+    if (enableAbiSplits) {
+        splits {
+            abi {
+                isEnable = true
+                reset()
+                include("arm64-v8a", "armeabi-v7a")
+                isUniversalApk = false
+            }
         }
     }
 
@@ -84,11 +99,13 @@ android {
         }
         debug {
             isPseudoLocalesEnabled = true
-            ndk {
-                abiFilters.clear()
-                abiFilters += "armeabi-v7a"
-                abiFilters += "arm64-v8a"
-                abiFilters += "x86_64"
+            if (!enableAbiSplits) {
+                ndk {
+                    abiFilters.clear()
+                    abiFilters += "armeabi-v7a"
+                    abiFilters += "arm64-v8a"
+                    abiFilters += "x86_64"
+                }
             }
         }
     }
@@ -142,15 +159,28 @@ android {
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
             excludes += "DebugProbesKt.bin"
             excludes += "kotlin-tooling-metadata.json"
+            excludes += "org/bouncycastle/pqc/**"
+            excludes += "org/bouncycastle/x509/CertPathReviewerMessages*"
         }
+    }
+
+    sourceSets {
+        getByName("androidTest").assets.srcDirs("$projectDir/schemas")
     }
 }
 
 dependencies {
+    constraints {
+        implementation("org.bouncycastle:bcprov-jdk18on:1.80") {
+            because("G-L2: pin current BouncyCastle JCA provider for SMBJ")
+        }
+    }
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.tvprovider)
     implementation(libs.androidx.biometric)
+    implementation(libs.play.services.cast.framework)
+    implementation(libs.androidx.mediarouter)
     implementation("androidx.window:window:1.3.0")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
@@ -183,11 +213,13 @@ dependencies {
     implementation(libs.gson)
     implementation(libs.smbj)
     implementation(libs.slf4j.nop)
+    implementation(libs.tukaani.xz)
 
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation(libs.androidx.room.testing)
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation(libs.junit)
     testImplementation(libs.androidx.room.testing)
@@ -197,6 +229,15 @@ val verifyReleaseBuildConfig = tasks.register("verifyReleaseBuildConfig") {
     doLast {
         if (!keystorePropsFile.exists()) {
             throw GradleException("Release build requires DIALBIRD_KEYSTORE_PROPS, local.properties release.keystore.props, or ~/.dialbird-playstore-keystore/keystore.properties.")
+        }
+        val requiredKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+        val missing = requiredKeys.filter { keystoreProps.getProperty(it).isNullOrBlank() }
+        if (missing.isNotEmpty()) {
+            throw GradleException("Release keystore.properties is missing required keys: ${missing.joinToString(", ")}")
+        }
+        val storePath = keystoreProps.getProperty("storeFile").trim()
+        if (!file(storePath).isFile) {
+            throw GradleException("Release keystore file does not exist at configured storeFile path.")
         }
     }
 }

@@ -34,6 +34,12 @@ object RecordingDetailCodes {
     const val FAILOVER_RECOVERED = "FAILOVER_RECOVERED"
 }
 
+sealed class SafDeleteResult {
+    data object Deleted : SafDeleteResult()
+    data object NotFound : SafDeleteResult()
+    data class Failed(val reason: String) : SafDeleteResult()
+}
+
 object RecordingStorage {
     const val PREFS_NAME = "dialbird_prefs"
     const val PREF_DVR_SAF_TREE_URI = "dvr_saf_tree_uri"
@@ -114,11 +120,11 @@ object RecordingStorage {
     }
 
     fun buildSafFileName(recording: Recording): String {
-        val cleanTitle = recording.title
-            .replace(unsafeFilenameChars, "_")
-            .trim('_', ' ', '.')
-            .take(56)
-            .ifBlank { "recording" }
+        val cleanTitle = SmbRecordingStorage.sanitizeAsciiFileComponent(
+            raw = recording.title,
+            maxLen = 56,
+            fallback = "recording",
+        )
         val stamp = fileTimestampFormat.format(Instant.ofEpochMilli(recording.startMs.coerceAtLeast(0L)))
         val shortId = recording.id.take(8)
         return "Dialbird_${cleanTitle}_${stamp}_${shortId}.ts"
@@ -126,11 +132,12 @@ object RecordingStorage {
 
     fun createSafTsDocument(context: Context, treeUri: Uri, displayName: String): Uri? {
         if (!isSafTreeWritable(context, treeUri)) return null
-        val safeName = displayName
-            .replace(unsafeFilenameChars, "_")
-            .trim('_', ' ', '.')
-            .ifBlank { "recording_${System.currentTimeMillis()}" }
-            .let { if (it.endsWith(".ts", ignoreCase = true)) it else "$it.ts" }
+        val stripped = displayName.trim().removeSuffix(".ts").removeSuffix(".TS")
+        val safeName = SmbRecordingStorage.sanitizeAsciiFileComponent(
+            raw = stripped,
+            maxLen = 120,
+            fallback = "recording_${System.currentTimeMillis()}",
+        ) + ".ts"
         return runCatching {
             val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
             val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
@@ -184,13 +191,56 @@ object RecordingStorage {
         return size != 0L
     }
 
-    fun deleteSafDocument(context: Context, uriString: String?): Boolean {
-        if (uriString.isNullOrBlank()) return false
-        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return false
-        return runCatching {
-            DocumentsContract.deleteDocument(context.contentResolver, uri)
-        }.getOrDefault(false)
+    private enum class SafProbeState { EXISTS, DEFINITELY_MISSING, INDETERMINATE }
+
+    private fun probeSafDocument(context: Context, uri: Uri): SafProbeState {
+        return try {
+            val cursor = context.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                null,
+                null,
+                null,
+            ) ?: return SafProbeState.INDETERMINATE
+            cursor.use { c ->
+                if (c.moveToFirst()) SafProbeState.EXISTS else SafProbeState.DEFINITELY_MISSING
+            }
+        } catch (_: java.io.FileNotFoundException) {
+            if (DocumentsContract.isDocumentUri(context, uri)) SafProbeState.DEFINITELY_MISSING
+            else SafProbeState.INDETERMINATE
+        } catch (_: SecurityException) {
+            SafProbeState.INDETERMINATE
+        } catch (_: Exception) {
+            SafProbeState.INDETERMINATE
+        }
     }
+
+    fun deleteSafDocumentResult(context: Context, uriString: String?): SafDeleteResult {
+        if (uriString.isNullOrBlank()) return SafDeleteResult.NotFound
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull()
+            ?: return SafDeleteResult.Failed("invalid_uri")
+        val deleteError = try {
+            if (DocumentsContract.deleteDocument(context.contentResolver, uri)) {
+                return SafDeleteResult.Deleted
+            }
+            null
+        } catch (e: java.io.FileNotFoundException) {
+            return SafDeleteResult.NotFound
+        } catch (e: SecurityException) {
+            return SafDeleteResult.Failed("permission_denied")
+        } catch (e: Exception) {
+            e
+        }
+        // Only classify as NotFound on an authoritative missing-document result for this exact URI;
+        // unavailable USB drives or provider I/O failures must stay Failed for force-remove prompt.
+        if (probeSafDocument(context, uri) == SafProbeState.DEFINITELY_MISSING) {
+            return SafDeleteResult.NotFound
+        }
+        return SafDeleteResult.Failed(deleteError?.javaClass?.simpleName ?: "delete_returned_false")
+    }
+
+    fun deleteSafDocument(context: Context, uriString: String?): Boolean =
+        deleteSafDocumentResult(context, uriString) is SafDeleteResult.Deleted
 
     fun describeConfiguredTree(context: Context): String? {
         val treeUri = readSafTreeUri(context) ?: return null
@@ -224,6 +274,7 @@ data class Recording(
     val adMarkersJson: String? = null,
     @ColumnInfo(defaultValue = "0") val failoverCount: Int = 0,
     val originDevice: String? = null,
+    val smbTargetId: String? = null,
 ) {
     companion object {
         const val SCHEDULED = "Scheduled"
@@ -232,12 +283,20 @@ data class Recording(
         const val PARTIAL = "Partial"
         const val FAILED = "Failed"
         const val SKIPPED = "Skipped"
+        const val DELETING = "Deleting"
+        const val NAS_SHARED_SOURCE_ID = "nas_shared"
         const val PREF_DVR_SAF_TREE_URI = RecordingStorage.PREF_DVR_SAF_TREE_URI
         const val CHASE_PLAY_MIN_BYTES = RecordingStorage.CHASE_PLAY_MIN_BYTES
     }
 
     val isSmbStored: Boolean
         get() = !smbRelativePath.isNullOrBlank()
+
+    fun matchesSmbConfig(config: com.dialbird.app.data.config.SmbDvrConfig): Boolean {
+        if (smbRelativePath.isNullOrBlank() || smbTargetId.isNullOrBlank()) return false
+        val currentTargetId = SmbRecordingStorage.computeTargetId(config) ?: return false
+        return smbTargetId == currentTargetId
+    }
 
     val isExternalStorage: Boolean
         get() = !safDocumentUri.isNullOrBlank()
@@ -276,7 +335,7 @@ data class Recording(
         if (smbRel != null) {
             if (status == ACTIVE && activeBytes > 0L) return activeBytes
             val smbCfg = runCatching { CredentialStore.getInstance(context).getSmbDvrConfig() }.getOrNull()
-            val smbSize = smbCfg?.let { SmbRecordingStorage.recordingByteSize(it, smbRel) }
+            val smbSize = smbCfg?.takeIf(::matchesSmbConfig)?.let { SmbRecordingStorage.recordingByteSize(it, smbRel) }
             if (smbSize != null && smbSize >= 0L) {
                 return maxOf(smbSize, activeBytes)
             }
@@ -300,13 +359,19 @@ data class Recording(
     fun hasSavedMedia(context: Context): Boolean {
         val smbRel = smbRelativePath?.takeIf { it.isNotBlank() }
         if (smbRel != null) {
-            if (status == ACTIVE && RecordingService.activeBytesWritten(id) >= RecordingStorage.MIN_VALID_TS_BYTES) {
+            if (RecordingService.activeBytesWritten(id) >= RecordingStorage.MIN_VALID_TS_BYTES) {
                 return true
             }
             val smbCfg = runCatching { CredentialStore.getInstance(context).getSmbDvrConfig() }.getOrNull()
-            val smbSize = smbCfg?.let { SmbRecordingStorage.recordingByteSize(it, smbRel) }
-            if (smbSize != null && smbSize >= RecordingStorage.MIN_VALID_TS_BYTES) {
-                return true
+            if (smbCfg != null && matchesSmbConfig(smbCfg)) {
+                when (val res = SmbRecordingStorage.recordingSizeResult(smbCfg, smbRel)) {
+                    is SmbSizeResult.Found -> if (res.bytes >= RecordingStorage.MIN_VALID_TS_BYTES) return true
+                    is SmbSizeResult.Unreachable -> {
+                        // Never assume an unreachable NAS deleted saved media for an existing recording.
+                        if (status == COMPLETE || status == PARTIAL || status == ACTIVE) return true
+                    }
+                    is SmbSizeResult.NotFound -> Unit
+                }
             }
         }
         val safRaw = safDocumentUri?.takeIf { it.isNotBlank() }
@@ -323,42 +388,74 @@ data class Recording(
     }
 
     fun resolvePlaybackUris(context: Context): List<Uri> {
-        val minBytes = if (status == ACTIVE) CHASE_PLAY_MIN_BYTES else 1L
+        val minBytes = if (status == ACTIVE) CHASE_PLAY_MIN_BYTES else RecordingStorage.MIN_VALID_TS_BYTES
         val activeBytes = if (status == ACTIVE) RecordingService.activeBytesWritten(id) else 0L
+        val internalParts = mediaParts(context).filter { it.isFile && it.length() > 0L }
+        val internalUris = internalParts.map { Uri.fromFile(it) }
+
+        var primaryExternalUri: Uri? = null
         val smbRel = smbRelativePath?.takeIf { it.isNotBlank() }
         if (smbRel != null) {
             val smbUri = SmbRecordingStorage.buildSmbUri(smbRel)
             if (smbUri != null) {
-                if (status == ACTIVE) {
-                    if (activeBytes >= minBytes) return listOf(smbUri)
-                } else {
-                    val smbCfg = runCatching { CredentialStore.getInstance(context).getSmbDvrConfig() }.getOrNull()
-                    val smbSize = smbCfg?.let { SmbRecordingStorage.recordingByteSize(it, smbRel) }
-                    if (smbSize != null && smbSize >= RecordingStorage.MIN_VALID_TS_BYTES) {
-                        return listOf(smbUri)
+                val smbCfg = runCatching { CredentialStore.getInstance(context).getSmbDvrConfig() }.getOrNull()
+                    ?.takeIf(::matchesSmbConfig)
+                if (smbCfg != null) {
+                    if (status == ACTIVE) {
+                        if (internalParts.isEmpty()) {
+                            val smbSize = if (activeBytes >= minBytes) activeBytes
+                            else SmbRecordingStorage.recordingByteSize(smbCfg, smbRel) ?: 0L
+                            if (smbSize >= minBytes) primaryExternalUri = smbUri
+                        } else {
+                            val smbSize = SmbRecordingStorage.recordingByteSize(smbCfg, smbRel) ?: 0L
+                            if (smbSize >= RecordingStorage.MIN_VALID_TS_BYTES &&
+                                maxOf(smbSize + internalMediaBytes(context), activeBytes) >= minBytes
+                            ) {
+                                primaryExternalUri = smbUri
+                            }
+                        }
+                    } else {
+                        val smbSize = SmbRecordingStorage.recordingByteSize(smbCfg, smbRel)
+                        if (smbSize != null && smbSize >= RecordingStorage.MIN_VALID_TS_BYTES) {
+                            primaryExternalUri = smbUri
+                        }
                     }
                 }
             }
         }
-        val safRaw = safDocumentUri?.takeIf { it.isNotBlank() }
-        if (safRaw != null) {
-            val uri = runCatching { Uri.parse(safRaw) }.getOrNull()
-            if (uri != null) {
-                val size = RecordingStorage.safDocumentByteSize(context, uri)
-                if (size != null) {
-                    val effectiveBytes = if (size >= 0L) maxOf(size, activeBytes) else activeBytes
-                    val ready = if (status == ACTIVE) effectiveBytes >= minBytes else (size != 0L || effectiveBytes >= 1L)
-                    if (ready) return listOf(uri)
+        if (primaryExternalUri == null) {
+            val safRaw = safDocumentUri?.takeIf { it.isNotBlank() }
+            if (safRaw != null) {
+                val uri = runCatching { Uri.parse(safRaw) }.getOrNull()
+                if (uri != null) {
+                    val size = RecordingStorage.safDocumentByteSize(context, uri)
+                    if (size != null) {
+                        val ready = when {
+                            status == ACTIVE -> {
+                                if (size >= 0L) {
+                                    if (internalParts.isEmpty()) size >= minBytes
+                                    else size >= RecordingStorage.MIN_VALID_TS_BYTES &&
+                                        maxOf(size + internalMediaBytes(context), activeBytes) >= minBytes
+                                } else {
+                                    internalParts.isEmpty() && activeBytes >= minBytes
+                                }
+                            }
+                            else -> size >= RecordingStorage.MIN_VALID_TS_BYTES || (size < 0L && internalParts.isEmpty())
+                        }
+                        if (ready) primaryExternalUri = uri
+                    }
                 }
             }
         }
-        val parts = mediaParts(context).filter { it.isFile && it.length() > 0L }
-        if (parts.isEmpty()) return emptyList()
+        if (primaryExternalUri != null) {
+            return if (internalUris.isNotEmpty()) listOf(primaryExternalUri) + internalUris else listOf(primaryExternalUri)
+        }
+        if (internalParts.isEmpty()) return emptyList()
         if (status == ACTIVE) {
             val bytes = maxOf(internalMediaBytes(context), activeBytes)
             if (bytes < minBytes) return emptyList()
         }
-        return parts.map { Uri.fromFile(it) }
+        return internalUris
     }
 
     fun resolvePlaybackUri(context: Context): Uri? = resolvePlaybackUris(context).firstOrNull()
@@ -378,6 +475,15 @@ data class Recording(
             file.name.removePrefix("session-").toIntOrNull()?.let { it to file } else null
     }.sortedBy { it.first }
 
+    fun finalizeOpenHlsPlaylists(context: Context) {
+        val dir = directory(context)
+        if (!dir.isDirectory) return
+        val folders = listOf(dir) + sessions(dir).map { it.second }
+        for (folder in folders) {
+            finalizeOpenHlsPlaylistsInDir(folder)
+        }
+    }
+
     private fun partFiles(dir: File): List<File> {
         val playlist = File(dir, "index.m3u8")
         if (playlist.isFile && playlist.length() > 0) return listOf(playlist)
@@ -393,12 +499,227 @@ data class Recording(
     }
 }
 
+internal fun finalizeOpenHlsPlaylistsInDir(folder: File) {
+    if (!folder.isDirectory) return
+    for (file in folder.listFiles().orEmpty()) {
+        if (!file.isFile || !file.name.endsWith(".m3u8")) continue
+        runCatching {
+            val text = file.readText()
+            if ("#EXT-X-STREAM-INF" in text) return@runCatching
+            if ("#EXT-X-ENDLIST" in text && "#EXT-X-PLAYLIST-TYPE:EVENT" !in text) return@runCatching
+            var updated = text.replace("#EXT-X-PLAYLIST-TYPE:EVENT", "#EXT-X-PLAYLIST-TYPE:VOD")
+            if (!updated.endsWith("\n")) updated += "\n"
+            if ("#EXT-X-ENDLIST" !in updated) updated += "#EXT-X-ENDLIST\n"
+            val tmp = File(folder, "${file.name}.fin.tmp")
+            tmp.writeText(updated)
+            try {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    file.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
+        }
+    }
+}
+
+internal class MultipartTimeline(initialPartCount: Int) {
+    @Volatile
+    private var durationsMs = LongArray(initialPartCount.coerceAtLeast(1)) { -1L }
+    private val lock = Any()
+
+    constructor(initialDurationsMs: LongArray) : this(initialDurationsMs.size) {
+        if (initialDurationsMs.isNotEmpty()) {
+            initialDurationsMs.copyInto(durationsMs)
+        }
+    }
+
+    val partCount: Int
+        get() = synchronized(lock) { durationsMs.size }
+
+    fun prefillFromUris(uris: List<Uri>) {
+        val currentSize = synchronized(lock) { durationsMs.size }
+        uris.forEachIndexed { idx, uri ->
+            if (idx >= currentSize) return@forEachIndexed
+            if (!uri.scheme.equals("file", ignoreCase = true)) return@forEachIndexed
+            val path = uri.path ?: return@forEachIndexed
+            val file = File(path)
+            if (file.isFile && file.name.endsWith(".m3u8", ignoreCase = true)) {
+                val dur = parseLocalHlsDurationMs(file)
+                if (dur > 0L) updatePartDuration(idx, dur)
+            }
+        }
+    }
+
+    fun updatePartDuration(partIndex: Int, durationMs: Long) {
+        if (durationMs <= 0L) return
+        synchronized(lock) {
+            if (partIndex in durationsMs.indices) {
+                durationsMs[partIndex] = durationMs
+            }
+        }
+    }
+
+    fun syncFromTimeline(timeline: androidx.media3.common.Timeline) {
+        if (timeline.isEmpty) return
+        val window = androidx.media3.common.Timeline.Window()
+        synchronized(lock) {
+            val count = minOf(durationsMs.size, timeline.windowCount)
+            for (i in 0 until count) {
+                timeline.getWindow(i, window)
+                val dur = window.durationMs
+                if (dur != androidx.media3.common.C.TIME_UNSET && dur > 0L) {
+                    durationsMs[i] = dur
+                }
+            }
+        }
+    }
+
+    fun expandTo(newPartCount: Int) {
+        synchronized(lock) {
+            if (newPartCount > durationsMs.size) {
+                val expanded = LongArray(newPartCount) { idx -> if (idx < durationsMs.size) durationsMs[idx] else -1L }
+                durationsMs = expanded
+            }
+        }
+    }
+
+    fun knownPrefixMsOrNull(partIndex: Int): Long? = synchronized(lock) {
+        var sum = 0L
+        val limit = partIndex.coerceIn(0, durationsMs.size)
+        for (i in 0 until limit) {
+            val d = durationsMs[i]
+            if (d <= 0L) return null
+            sum += d
+        }
+        sum
+    }
+
+    fun knownPrefixMs(partIndex: Int): Long = knownPrefixMsOrNull(partIndex) ?: 0L
+
+    fun cumulativePositionMsOrNull(partIndex: Int, partPositionMs: Long): Long? {
+        val prefix = knownPrefixMsOrNull(partIndex) ?: return null
+        return prefix + partPositionMs.coerceAtLeast(0L)
+    }
+
+    fun cumulativePositionMs(partIndex: Int, partPositionMs: Long): Long =
+        knownPrefixMs(partIndex) + partPositionMs.coerceAtLeast(0L)
+
+    fun totalDurationMs(fallbackDurationMs: Long): Long = synchronized(lock) {
+        var knownSum = 0L
+        var allKnown = true
+        for (d in durationsMs) {
+            if (d > 0L) knownSum += d else allKnown = false
+        }
+        if (allKnown && knownSum > 0L) knownSum else maxOf(knownSum, fallbackDurationMs.coerceAtLeast(0L))
+    }
+
+    fun resolvePartAndOffset(cumulativeTargetMs: Long): Pair<Int, Long>? = synchronized(lock) {
+        var rem = cumulativeTargetMs.coerceAtLeast(0L)
+        for (i in durationsMs.indices) {
+            val d = durationsMs[i]
+            if (d <= 0L) {
+                return if (i == 0) 0 to rem else null
+            }
+            if (rem < d || i == durationsMs.lastIndex) {
+                val maxPos = if (i == durationsMs.lastIndex) (d - 1_000L).coerceAtLeast(0L) else (d - 1L).coerceAtLeast(0L)
+                return i to rem.coerceIn(0L, maxPos)
+            }
+            rem -= d
+        }
+        null
+    }
+
+    fun resolveRelativeJump(currentPartIndex: Int, currentPartPosMs: Long, deltaMs: Long): Pair<Int, Long> = synchronized(lock) {
+        var idx = currentPartIndex.coerceIn(0, durationsMs.lastIndex)
+        val safePos = currentPartPosMs.coerceAtLeast(0L)
+        var target = if (deltaMs > 0L && safePos > Long.MAX_VALUE - deltaMs) Long.MAX_VALUE else safePos + deltaMs
+        if (deltaMs >= 0L) {
+            while (idx < durationsMs.lastIndex) {
+                val d = durationsMs[idx]
+                if (d <= 0L || target < d) break
+                target -= d
+                idx++
+            }
+            val d = durationsMs[idx]
+            val maxPos = if (idx == durationsMs.lastIndex) {
+                (d - 1_000L).coerceAtLeast(0L)
+            } else {
+                (d - 1L).coerceAtLeast(0L)
+            }
+            val clamped = if (d > 0L) target.coerceIn(0L, maxPos) else target.coerceAtLeast(0L)
+            idx to clamped
+        } else {
+            while (idx > 0 && target < 0L) {
+                val prevDur = durationsMs[idx - 1]
+                if (prevDur <= 0L) {
+                    target = 0L
+                    break
+                }
+                idx--
+                target += prevDur
+            }
+            idx to target.coerceAtLeast(0L)
+        }
+    }
+
+    companion object {
+        private const val MAX_LOCAL_HLS_MANIFEST_BYTES = 4L * 1024L * 1024L
+        private val EXTINF_RE = Regex("""^#EXTINF:([0-9]+(?:\.[0-9]+)?)""")
+
+        internal fun parseLocalHlsDurationMs(playlistFile: File): Long = runCatching {
+            if (!playlistFile.isFile || playlistFile.length() > MAX_LOCAL_HLS_MANIFEST_BYTES) {
+                return@runCatching -1L
+            }
+            var isMaster = false
+            var totalSec = 0.0
+            playlistFile.bufferedReader().useLines { lines ->
+                for (rawLine in lines) {
+                    val trimmed = rawLine.trim()
+                    if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
+                        isMaster = true
+                        break
+                    }
+                    val match = EXTINF_RE.find(trimmed)
+                    if (match != null) {
+                        totalSec += match.groupValues[1].toDoubleOrNull() ?: 0.0
+                    }
+                }
+            }
+            if (isMaster) {
+                val sub = File(playlistFile.parentFile, "video.m3u8")
+                if (!sub.isFile || sub.length() > MAX_LOCAL_HLS_MANIFEST_BYTES) return@runCatching -1L
+                totalSec = 0.0
+                sub.bufferedReader().useLines { lines ->
+                    for (rawLine in lines) {
+                        val match = EXTINF_RE.find(rawLine.trim())
+                        if (match != null) {
+                            totalSec += match.groupValues[1].toDoubleOrNull() ?: 0.0
+                        }
+                    }
+                }
+            }
+            if (totalSec > 0.0) (totalSec * 1000.0).toLong() else -1L
+        }.getOrDefault(-1L)
+    }
+}
+
 @Dao
 interface RecordingDao {
     @Query("SELECT * FROM recordings ORDER BY startMs DESC") fun observe(): Flow<List<Recording>>
     @Query("SELECT * FROM recordings ORDER BY startMs DESC") suspend fun getAll(): List<Recording>
     @Query("SELECT * FROM recordings WHERE id=:id") suspend fun find(id: String): Recording?
-    @Query("SELECT * FROM recordings WHERE status IN ('Scheduled','Recording')") suspend fun pending(): List<Recording>
+    @Query("SELECT * FROM recordings WHERE status IN ('Scheduled','Recording') AND sourceId != 'nas_shared'") suspend fun pending(): List<Recording>
+    @Query("SELECT * FROM recordings WHERE status = 'Deleting'") suspend fun deleting(): List<Recording>
     @Insert suspend fun insert(record: Recording)
     @Query("UPDATE recordings SET status=:next, detail=:detail WHERE id=:id AND status=:expected")
     suspend fun transition(id: String, expected: String, next: String, detail: String = ""): Int
@@ -406,13 +727,26 @@ interface RecordingDao {
     suspend fun transitionWithCode(id: String, expected: String, next: String, detail: String = "", detailCode: String? = null): Int
     @Query("UPDATE recordings SET safDocumentUri=:safDocumentUri WHERE id=:id")
     suspend fun updateSafDocumentUri(id: String, safDocumentUri: String?): Int
-    @Query("UPDATE recordings SET smbRelativePath=:smbRelativePath WHERE id=:id")
-    suspend fun updateSmbRelativePath(id: String, smbRelativePath: String?): Int
+    @Query("UPDATE recordings SET smbRelativePath=:smbRelativePath, smbTargetId=:smbTargetId WHERE id=:id")
+    suspend fun updateSmbRelativePath(id: String, smbRelativePath: String?, smbTargetId: String?): Int
+    @Query("UPDATE recordings SET smbTargetId=:targetId WHERE smbRelativePath IS NOT NULL AND smbRelativePath != '' AND (smbTargetId IS NULL OR smbTargetId = '')")
+    suspend fun backfillMissingSmbTargetId(targetId: String): Int
+    @Query("UPDATE recordings SET smbTargetId=:targetId WHERE id=:id AND (smbTargetId IS NULL OR smbTargetId = '')")
+    suspend fun bindCorroboratedSmbTargetId(id: String, targetId: String): Int
     @Query("UPDATE recordings SET adMarkersJson=:adMarkersJson, failoverCount=:failoverCount WHERE id=:id")
     suspend fun updateCaptureMetadata(id: String, adMarkersJson: String?, failoverCount: Int): Int
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(record: Recording)
     @Query("SELECT * FROM recordings WHERE smbRelativePath IS NOT NULL AND smbRelativePath != ''")
     suspend fun getAllSmbStored(): List<Recording>
+    @Query("UPDATE recordings SET startMs=:startMs, endMs=:endMs, prePaddingMinutes=:prePad, postPaddingMinutes=:postPad WHERE id=:id AND status='Scheduled'")
+    suspend fun updateScheduledWindow(id: String, startMs: Long, endMs: Long, prePad: Int, postPad: Int): Int
+    @Query("UPDATE recordings SET status='Deleting' WHERE id=:id AND status != 'Recording' AND status != 'Deleting'")
+    suspend fun claimDeleting(id: String): Int
+    @Query("UPDATE recordings SET status='Deleting' WHERE id=:id AND sourceId = 'nas_shared' AND status = 'Recording'")
+    suspend fun claimDeletingExpiredSharedNas(id: String): Int
+    @Query("UPDATE recordings SET status=:restoreStatus WHERE id=:id AND status='Deleting'")
+    suspend fun releaseDeleting(id: String, restoreStatus: String): Int
     @Query("DELETE FROM recordings WHERE id=:id AND status != 'Recording'") suspend fun deleteIdle(id: String): Int
+    @Query("DELETE FROM recordings WHERE id=:id AND sourceId = 'nas_shared'") suspend fun deleteSharedIndexCacheRow(id: String): Int
 }
