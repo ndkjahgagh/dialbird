@@ -54,10 +54,22 @@ class JellyfinClient(
         synchronized(cacheLock) { itemCache.clear() }
     }
 
-    fun probeServer(rawServerUrl: String): JellyfinPublicSystemInfo {
+    fun probeServer(rawServerUrl: String): JellyfinPublicSystemInfo =
+        probeServerCanonical(rawServerUrl).first
+
+    fun probeServerCanonical(rawServerUrl: String): Pair<JellyfinPublicSystemInfo, String> {
         val base = normalizeServerUrl(rawServerUrl)
-        val raw = executeJson("GET", "$base/System/Info/Public", base, token = "", deviceId = "", deviceName = "Dialbird")
-        return json.decodeFromString(raw)
+        val (raw, finalUrl) = executeJsonWithFinalUrl(
+            method = "GET",
+            url = "$base/System/Info/Public",
+            serverBase = base,
+            token = "",
+            deviceId = "",
+            deviceName = "Dialbird",
+        )
+        val info = json.decodeFromString<JellyfinPublicSystemInfo>(raw)
+        val canonicalBase = extractCanonicalBaseUrl(base, finalUrl)
+        return info to canonicalBase
     }
 
     fun isQuickConnectEnabled(rawServerUrl: String): Boolean {
@@ -469,7 +481,25 @@ class JellyfinClient(
         deviceId: String,
         deviceName: String,
         bodyJson: String? = null,
-    ): String {
+    ): String = executeJsonWithFinalUrl(
+        method = method,
+        url = url,
+        serverBase = serverBase,
+        token = token,
+        deviceId = deviceId,
+        deviceName = deviceName,
+        bodyJson = bodyJson,
+    ).first
+
+    private fun executeJsonWithFinalUrl(
+        method: String,
+        url: String,
+        serverBase: String,
+        token: String,
+        deviceId: String,
+        deviceName: String,
+        bodyJson: String? = null,
+    ): Pair<String, HttpUrl> {
         val parsedBase = serverBase.toHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin URL")
         val allowLan = StreamUrlResolver.isPrivateLanHostString(parsedBase.host)
         val authHeader = buildAuthorizationHeader(
@@ -516,9 +546,9 @@ class JellyfinClient(
                         }
                         throw IOException(msg)
                     }
-                    val src = resp.body?.source() ?: return ""
+                    val src = resp.body?.source() ?: return "" to resp.request.url
                     if (src.request(MAX_JSON_BYTES + 1)) throw IOException("Jellyfin response exceeds 16 MiB")
-                    return src.readUtf8()
+                    return src.readUtf8() to resp.request.url
                 }
             } catch (e: IOException) {
                 lastError = e
@@ -611,6 +641,33 @@ class JellyfinClient(
                 .trimEnd('/')
         }
 
+        internal fun extractCanonicalBaseUrl(
+            initialBase: String,
+            finalProbeUrl: HttpUrl,
+            requireHttps: Boolean = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
+        ): String {
+            val initialParsed = initialBase.toHttpUrlOrNull() ?: return initialBase
+            if (initialParsed.isHttps && !finalProbeUrl.isHttps) return initialBase
+            if (!StreamUrlResolver.isPrivateLanHostString(initialParsed.host) &&
+                StreamUrlResolver.isPrivateLanHostString(finalProbeUrl.host)
+            ) {
+                return initialBase
+            }
+            val trimmedPath = finalProbeUrl.encodedPath.trimEnd('/')
+            val suffix = "/system/info/public"
+            if (!trimmedPath.lowercase(Locale.US).endsWith(suffix)) return initialBase
+            val basePath = trimmedPath.substring(0, trimmedPath.length - suffix.length)
+            val candidate = finalProbeUrl.newBuilder()
+                .encodedPath(if (basePath.isEmpty()) "/" else basePath)
+                .query(null)
+                .fragment(null)
+                .build()
+                .toString()
+                .trimEnd('/')
+            return runCatching { normalizeServerUrl(candidate, requireHttps = requireHttps) }
+                .getOrDefault(initialBase)
+        }
+
         fun buildAuthorizationHeader(
             deviceName: String,
             deviceId: String,
@@ -674,6 +731,8 @@ class JellyfinClient(
             tag: String,
             maxWidth: Int = 360,
             allowTagless: Boolean = false,
+            forceJpg: Boolean = false,
+            rawOriginal: Boolean = false,
         ): String {
             if (serverUrl.isBlank() || itemId.isBlank()) return ""
             if (tag.isBlank() && !allowTagless) return ""
@@ -685,14 +744,33 @@ class JellyfinClient(
             }
             val cleanBase = serverUrl.trim().trimEnd('/')
             val encId = URLEncoder.encode(itemId, "UTF-8")
+            if (rawOriginal) {
+                val query = if (tag.isNotBlank()) "?tag=${URLEncoder.encode(tag, "UTF-8")}" else ""
+                return "$cleanBase/Items/$encId/Images/$safeType$query"
+            }
             val clampedWidth = if (safeType.startsWith("Backdrop")) maxWidth.coerceIn(360, 1920) else maxWidth.coerceIn(120, 1280)
             val tagPart = if (tag.isNotBlank()) "tag=${URLEncoder.encode(tag, "UTF-8")}&" else ""
-            return "$cleanBase/Items/$encId/Images/$safeType?${tagPart}maxWidth=$clampedWidth&quality=85&format=jpg"
+            val formatPart = if (forceJpg) "&format=jpg" else ""
+            return "$cleanBase/Items/$encId/Images/$safeType?${tagPart}maxWidth=$clampedWidth&quality=85$formatPart"
         }
 
         /** Builds an unauthenticated Jellyfin primary artwork URL (NEVER embeds accessToken or api_key). */
-        fun buildPrimaryImageUrl(serverUrl: String, itemId: String, tag: String, maxWidth: Int = 360): String =
-            buildItemImageUrl(serverUrl, itemId, imageType = "Primary", tag = tag, maxWidth = maxWidth)
+        fun buildPrimaryImageUrl(
+            serverUrl: String,
+            itemId: String,
+            tag: String,
+            maxWidth: Int = 360,
+            forceJpg: Boolean = false,
+            rawOriginal: Boolean = false,
+        ): String = buildItemImageUrl(
+            serverUrl = serverUrl,
+            itemId = itemId,
+            imageType = "Primary",
+            tag = tag,
+            maxWidth = maxWidth,
+            forceJpg = forceJpg,
+            rawOriginal = rawOriginal,
+        )
 
         fun buildBackdropImageUrl(serverUrl: String, itemId: String, tag: String, maxWidth: Int = 1280): String {
             if (serverUrl.isBlank() || itemId.isBlank() || tag.isBlank()) return ""
@@ -902,7 +980,10 @@ class JellyfinClient(
                 ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
                 .orEmpty()
             val ownPrimaryTag = imageTags?.strIgnoreCase("Primary").orEmpty()
+                .ifBlank { obj.strIgnoreCase("PrimaryImageTag") }
             val ownThumbTag = imageTags?.strIgnoreCase("Thumb").orEmpty()
+            val albumPrimaryTag = obj.strIgnoreCase("AlbumPrimaryImageTag")
+            val albumId = obj.str("AlbumId")
             val backdropTag = backdropTags?.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull?.trim() }.orEmpty()
             val parentBackdropTags = obj["ParentBackdropImageTags"] as? JsonArray
             val parentBackdropTag = parentBackdropTags?.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull?.trim() }.orEmpty()
@@ -927,6 +1008,7 @@ class JellyfinClient(
                 parentThumbTargetId.isNotBlank() && parentThumbTag.isNotBlank() -> Triple("Thumb", parentThumbTag, parentThumbTargetId)
                 backdropTag.isNotBlank() -> Triple("Backdrop/0", backdropTag, id)
                 parentBackdropTargetId.isNotBlank() && parentBackdropTag.isNotBlank() -> Triple("Backdrop/0", parentBackdropTag, parentBackdropTargetId)
+                albumPrimaryTag.isNotBlank() -> Triple("Primary", albumPrimaryTag, albumId.ifBlank { id })
                 else -> Triple("Primary", "", if (isEpisode && seriesId.isNotBlank()) seriesId else id)
             }
             return JellyfinItem(

@@ -2,6 +2,7 @@ package com.dialbird.app.data.ingest
 
 import android.content.Context
 import coil.ImageLoader
+import coil.annotation.ExperimentalCoilApi
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -16,10 +17,14 @@ import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.StreamResetException
 import okio.BufferedSource
 import okio.ForwardingSource
 import okio.buffer
@@ -42,6 +47,10 @@ internal class CredentialTransportException(downgraded: Boolean) : IOException(
             generateSequence(cause) { it.cause }.filterIsInstance<CredentialTransportException>().firstOrNull()
     }
 }
+
+class NonImageArtworkResponseException(
+    val mimeType: String,
+) : IOException("Unexpected non-image artwork response ($mimeType)")
 
 sealed class ConditionalHttpResult {
     data object NotModified : ConditionalHttpResult()
@@ -382,9 +391,15 @@ class IptvHttpClient(
             if (!allowPrivateLan && initialResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
                 throw IOException("Blocked public-origin request resolving to private LAN IP")
             }
-            // Treat any mixed public+private RRset as public-origin so dual-stack spoofing cannot bypass cross-zone checks.
+            val isConfiguredDualStackLanRoot = allowPrivateLan &&
+                rootOriginHost != null &&
+                rootOriginHost.equals(initialUrl.host, ignoreCase = true) &&
+                StreamUrlResolver.isPrivateLanHostString(rootOriginHost) &&
+                initialResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }
+            // Treat any mixed public+private RRset as public-origin so dual-stack spoofing cannot bypass cross-zone checks,
+            // except for an explicitly configured private LAN root hostname (e.g. *.local / *.ts.net) resolving dual-stack.
             val initialStartedPublic = !allowPrivateLan ||
-                initialResolved.any { !StreamUrlResolver.isPrivateLanAddress(it) }
+                (!isConfiguredDualStackLanRoot && initialResolved.any { !StreamUrlResolver.isPrivateLanAddress(it) })
             val effectivePolicy = OriginZonePolicy(
                 allowPrivateLan = allowPrivateLan && !initialStartedPublic,
                 lanOnly = lanOnly,
@@ -560,7 +575,9 @@ class IptvHttpClient(
     }
 
     companion object {
-        internal const val COIL_ACCEPT_HEADER = "image/webp,image/jpeg,image/png,image/*;q=0.8"
+        internal const val COIL_ACCEPT_HEADER = "image/jpeg,image/png,image/webp,image/*;q=0.8"
+        private const val JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache_v2"
+        private const val LEGACY_JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache"
         private const val MAX_REDIRECTS = 5
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private val SAFE_CROSS_ORIGIN_REDIRECT_HEADERS = setOf(
@@ -742,7 +759,7 @@ class IptvHttpClient(
         }
 
         private fun rotateJellyfinDiskCacheToTrashLocked(appCtx: Context): File? {
-            val cacheDir = File(appCtx.cacheDir, "jellyfin_image_cache")
+            val cacheDir = File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR)
             if (!cacheDir.exists()) return null
             val trash = File(appCtx.cacheDir, "jellyfin_image_cache_trash_${System.nanoTime()}")
             if (cacheDir.renameTo(trash)) return trash
@@ -756,9 +773,36 @@ class IptvHttpClient(
                 if (primaryTrash != null) {
                     runCatching { primaryTrash.deleteRecursively() }
                 }
+                val legacyDir = File(appCtx.cacheDir, LEGACY_JELLYFIN_DISK_CACHE_DIR)
+                if (legacyDir.exists()) {
+                    runCatching { legacyDir.deleteRecursively() }
+                }
                 appCtx.cacheDir
                     .listFiles { f -> f.isDirectory && f.name.startsWith("jellyfin_image_cache_trash_") }
                     ?.forEach { leftover -> runCatching { leftover.deleteRecursively() } }
+            }
+        }
+
+        @OptIn(ExperimentalCoilApi::class)
+        fun evictJellyfinDiskCacheKeysAsync(
+            @Suppress("UNUSED_PARAMETER") context: Context,
+            keys: Collection<String>,
+        ) {
+            val cleanKeys = keys.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .toList()
+            if (cleanKeys.isEmpty()) return
+            val loader = jellyfinImageLoaderRef ?: return
+            for (k in cleanKeys) {
+                runCatching { loader.memoryCache?.remove(MemoryCache.Key(k)) }
+            }
+            diskCleanupScope.launch {
+                val disk = loader.diskCache ?: return@launch
+                for (k in cleanKeys) {
+                    runCatching { disk.remove(k) }
+                }
             }
         }
 
@@ -785,8 +829,35 @@ class IptvHttpClient(
                 t is java.io.EOFException ||
                     t is java.net.SocketException ||
                     t is java.net.ProtocolException ||
+                    t is StreamResetException ||
+                    t is ConnectionShutdownException ||
                     t.message?.contains("unexpected end of stream", ignoreCase = true) == true
             }
+
+        private fun validateJellyfinArtworkResponse(resp: Response): Response {
+            if (!resp.isSuccessful) return resp
+            val body = resp.body
+            if (body == null || body.contentLength() == 0L) {
+                resp.close()
+                throw NonImageArtworkResponseException("empty")
+            }
+            val mediaType = body.contentType() ?: resp.header("Content-Type")?.toMediaTypeOrNull()
+            if (mediaType != null) {
+                val type = mediaType.type.lowercase(Locale.ROOT)
+                val subtype = mediaType.subtype.lowercase(Locale.ROOT)
+                if (type == "text" || "json" in subtype || "xml" in subtype || "html" in subtype) {
+                    resp.close()
+                    throw NonImageArtworkResponseException("$type/$subtype")
+                }
+            } else {
+                val rawCt = resp.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                if (rawCt.isNotEmpty() && (rawCt.startsWith("text/") || "json" in rawCt || "xml" in rawCt || "html" in rawCt)) {
+                    resp.close()
+                    throw NonImageArtworkResponseException(rawCt)
+                }
+            }
+            return resp
+        }
 
         internal fun createJellyfinArtworkHttpClient(
             allowedOrigin: HttpUrl,
@@ -801,13 +872,15 @@ class IptvHttpClient(
                     interceptors().clear()
                     networkInterceptors().clear()
                 }
-                .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .connectionPool(ConnectionPool(4, 15, TimeUnit.SECONDS))
                 .dns(effectiveDns)
                 .addInterceptor { chain ->
                     val req = chain.request()
                     if (!sameOrigin(req.url, allowedOrigin)) {
                         throw IOException("Blocked cross-origin Jellyfin artwork request")
                     }
+                    val strictHttps = strictHttpsProvider()
                     val builder = req.newBuilder()
                         .header("Accept", COIL_ACCEPT_HEADER)
                         .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
@@ -819,11 +892,11 @@ class IptvHttpClient(
                             ),
                         )
                     val authHeader = authHeaderProvider()?.let(StreamUrlResolver::sanitizeHeaderValue).orEmpty()
-                    if (authHeader.isNotEmpty() && (req.url.isHttps || !strictHttpsProvider())) {
+                    if (authHeader.isNotEmpty() && isTrustedJellyfinAuthOrigin(req.url, allowedOrigin) && (req.url.isHttps || !strictHttps)) {
                         builder.header("Authorization", authHeader)
                     }
                     val prepared = builder.build()
-                    try {
+                    val resp = try {
                         chain.proceed(prepared)
                     } catch (e: IOException) {
                         if (!prepared.method.equals("GET", ignoreCase = true) ||
@@ -834,6 +907,7 @@ class IptvHttpClient(
                         }
                         chain.proceed(prepared.newBuilder().header("Connection", "close").build())
                     }
+                    validateJellyfinArtworkResponse(resp)
                 }
                 .addInterceptor(
                     SafeRedirectAndSsrfInterceptor(
@@ -844,13 +918,24 @@ class IptvHttpClient(
                 )
                 .addInterceptor { chain ->
                     val req = chain.request()
-                    if (!isAllowedJellyfinArtworkUrl(req.url, allowedOrigin)) {
+                    val strictHttps = strictHttpsProvider()
+                    if (!isAllowedJellyfinArtworkUrl(req.url, allowedOrigin, strictHttps = strictHttps)) {
                         throw IOException("Blocked redirected cross-origin Jellyfin artwork request")
                     }
+                    val isCrossHost = !req.url.host.equals(allowedOrigin.host, ignoreCase = true)
                     val builder = req.newBuilder()
-                    if (req.header("Authorization").isNullOrBlank()) {
+                    if (isCrossHost) {
+                        val resolved = runCatching { effectiveDns.lookup(req.url.host) }.getOrNull()
+                        if (resolved.isNullOrEmpty() || resolved.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
+                            throw IOException("Blocked redirected cross-origin Jellyfin artwork request to private LAN IP")
+                        }
+                        builder.tag(OriginZonePolicy::class.java, OriginZonePolicy(allowPrivateLan = false, lanOnly = false))
+                    }
+                    if (!isTrustedJellyfinAuthOrigin(req.url, allowedOrigin)) {
+                        builder.removeHeader("Authorization")
+                    } else if (req.header("Authorization").isNullOrBlank()) {
                         val authHeader = authHeaderProvider()?.let(StreamUrlResolver::sanitizeHeaderValue).orEmpty()
-                        if (authHeader.isNotEmpty() && (req.url.isHttps || !strictHttpsProvider())) {
+                        if (authHeader.isNotEmpty() && (req.url.isHttps || !strictHttps)) {
                             builder.header("Authorization", authHeader)
                         }
                     }
@@ -858,15 +943,18 @@ class IptvHttpClient(
                 }
                 .addNetworkInterceptor { chain ->
                     val req = chain.request()
-                    if (!isAllowedJellyfinArtworkUrl(req.url, allowedOrigin)) {
+                    if (!isAllowedJellyfinArtworkUrl(req.url, allowedOrigin, strictHttps = strictHttpsProvider())) {
                         throw IOException("Blocked redirected cross-origin Jellyfin artwork request")
+                    }
+                    if (!isTrustedJellyfinAuthOrigin(req.url, allowedOrigin) && !req.header("Authorization").isNullOrBlank()) {
+                        throw IOException("Blocked unauthorized cross-origin Jellyfin artwork credential header")
                     }
                     chain.proceed(req)
                 }
                 .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .callTimeout(25, TimeUnit.SECONDS)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(25, TimeUnit.SECONDS)
+                .callTimeout(35, TimeUnit.SECONDS)
                 .build()
         }
 
@@ -905,6 +993,7 @@ class IptvHttpClient(
                 )
                 created = ImageLoader.Builder(appCtx)
                     .okHttpClient { createJellyfinArtworkHttpClient(allowedOrigin) }
+                    .networkObserverEnabled(false)
                     .allowHardware(false)
                     .allowRgb565(false)
                     .fetcherDispatcher(Dispatchers.IO.limitedParallelism(3))
@@ -918,7 +1007,7 @@ class IptvHttpClient(
                         if (diskCapBytes > 0L) {
                             diskCache {
                                 DiskCache.Builder()
-                                    .directory(File(appCtx.cacheDir, "jellyfin_image_cache"))
+                                    .directory(File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR))
                                     .maxSizeBytes(diskCapBytes)
                                     .build()
                             }
@@ -933,19 +1022,26 @@ class IptvHttpClient(
                 jellyfinImageLoaderRef = created
                 jellyfinPinnedOriginRef = allowedOrigin
             }
-            if (trashDir != null) {
-                deleteJellyfinTrashAsync(appCtx, trashDir)
-            }
+            deleteJellyfinTrashAsync(appCtx, trashDir)
             return created
         }
 
-        internal fun isAllowedJellyfinArtworkUrl(candidate: HttpUrl, allowedOrigin: HttpUrl): Boolean {
+        internal fun isTrustedJellyfinAuthOrigin(candidate: HttpUrl, allowedOrigin: HttpUrl): Boolean =
+            candidate.host.equals(allowedOrigin.host, ignoreCase = true) &&
+                (candidate.scheme.equals(allowedOrigin.scheme, ignoreCase = true) || (!allowedOrigin.isHttps && candidate.isHttps))
+
+        internal fun isAllowedJellyfinArtworkUrl(
+            candidate: HttpUrl,
+            allowedOrigin: HttpUrl,
+            strictHttps: Boolean = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
+        ): Boolean {
+            if (!StreamUrlResolver.isSafeHttpUrl(candidate.toString())) return false
             if (sameOrigin(candidate, allowedOrigin)) return true
-            val isStandardJfUpgrade = allowedOrigin.port == 8096 && candidate.port == 8920
-            return !allowedOrigin.isHttps &&
-                candidate.isHttps &&
-                candidate.host.equals(allowedOrigin.host, ignoreCase = true) &&
-                (candidate.port == 443 || candidate.port == allowedOrigin.port || isStandardJfUpgrade)
+            if (strictHttps && allowedOrigin.isHttps && !candidate.isHttps) return false
+            if (candidate.host.equals(allowedOrigin.host, ignoreCase = true)) {
+                return true
+            }
+            return StreamUrlResolver.isPublicNonLanHttpUrl(candidate.toString())
         }
 
         private fun sameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
@@ -990,6 +1086,7 @@ class IptvHttpClient(
                         .callTimeout(20, TimeUnit.SECONDS)
                         .build()
                 }
+                .networkObserverEnabled(false)
                 .fetcherDispatcher(Dispatchers.IO.limitedParallelism(4))
                 .decoderDispatcher(Dispatchers.Default.limitedParallelism(2))
                 .memoryCache {

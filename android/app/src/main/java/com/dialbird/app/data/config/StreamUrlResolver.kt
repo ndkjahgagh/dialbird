@@ -477,6 +477,7 @@ object StreamUrlResolver {
         ".localdomain",
         ".corp",
         ".intranet",
+        ".ts.net",
     )
 
     /**

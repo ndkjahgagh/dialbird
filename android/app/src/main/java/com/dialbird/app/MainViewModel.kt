@@ -4045,7 +4045,21 @@ class MainViewModel(
                 base
             }
         }
+        val shouldResyncJellyfinAuth = curSnap.jellyfin.isConfigured && !(rules.restricted && rules.lockReplays)
+        val resyncSessionGen = jellyfinSessionGen.get()
         parentFilterJob = viewModelScope.launch {
+            if (shouldResyncJellyfinAuth) {
+                launch(Dispatchers.IO) {
+                    val cfg = runCatching { secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
+                    val curRules = _uiState.value.parent
+                    if (cfg.isConfigured &&
+                        jellyfinSessionGen.get() == resyncSessionGen &&
+                        !(curRules.restricted && curRules.lockReplays)
+                    ) {
+                        syncJellyfinArtworkAuth(cfg)
+                    }
+                }
+            }
             val (allowed, allowedById, visibleFiltered, orderedBuckets, filteredCw, progressMap, customGroups) =
                 withContext(Dispatchers.Default) {
                     val rawCh = latestRawEnabledChannels.get().ifEmpty { curSnap.allEnabledChannels }
@@ -12477,14 +12491,14 @@ class MainViewModel(
             val client = getOrCreateJellyfinClient()
             val initResult = withContext(Dispatchers.IO) {
                 runCatching {
-                    val info = client.probeServer(normalizedUrl)
-                    val enabled = client.isQuickConnectEnabled(normalizedUrl)
+                    val (info, canonicalUrl) = client.probeServerCanonical(normalizedUrl)
+                    val enabled = client.isQuickConnectEnabled(canonicalUrl)
                     if (!enabled) throw IllegalStateException(str(R.string.jellyfin_err_quick_connect_disabled))
-                    val qc = client.initiateQuickConnect(normalizedUrl, existingDeviceId, devName)
-                    info to qc
+                    val qc = client.initiateQuickConnect(canonicalUrl, existingDeviceId, devName)
+                    Triple(info, canonicalUrl, qc)
                 }
             }
-            val (serverInfo, qcState) = initResult.getOrElse { err ->
+            val (serverInfo, canonicalUrl, qcState) = initResult.getOrElse { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
                 _uiState.update { cur ->
                     cur.copy(jellyfin = cur.jellyfin.copy(authBusy = false, authError = err.message ?: str(R.string.jellyfin_err_connect_failed)))
@@ -12494,7 +12508,7 @@ class MainViewModel(
             _uiState.update { cur ->
                 cur.copy(
                     jellyfin = cur.jellyfin.copy(
-                        serverUrl = normalizedUrl,
+                        serverUrl = canonicalUrl,
                         serverName = serverInfo.serverName,
                         quickConnectCode = qcState.code,
                         quickConnectSecret = qcState.secret,
@@ -12508,16 +12522,16 @@ class MainViewModel(
             while (isActive && SystemClock.elapsedRealtime() < deadlineMs) {
                 delay(3_000L)
                 val poll = withContext(Dispatchers.IO) {
-                    runCatching { client.pollQuickConnect(normalizedUrl, qcState.secret, existingDeviceId, devName) }
+                    runCatching { client.pollQuickConnect(canonicalUrl, qcState.secret, existingDeviceId, devName) }
                 }.getOrNull() ?: continue
                 if (poll.authenticated) {
                     val authRes = withContext(Dispatchers.IO) {
-                        runCatching { client.authenticateWithQuickConnect(normalizedUrl, qcState.secret, existingDeviceId, devName) }
+                        runCatching { client.authenticateWithQuickConnect(canonicalUrl, qcState.secret, existingDeviceId, devName) }
                     }
                     authRes.onSuccess { auth ->
                         try {
                             saveJellyfinSession(
-                                serverUrl = normalizedUrl,
+                                serverUrl = canonicalUrl,
                                 serverName = serverInfo.serverName,
                                 auth = auth,
                                 deviceId = existingDeviceId,
@@ -12615,13 +12629,13 @@ class MainViewModel(
             .ifBlank { JellyfinClient.generateDeviceId() }
         val devName = jellyfinDeviceName()
         val client = getOrCreateJellyfinClient()
-        val (serverInfo, auth) = withContext(Dispatchers.IO) {
-            val info = client.probeServer(normalizedUrl)
-            val a = client.authenticateByName(normalizedUrl, cleanUser, password, existingDeviceId, devName)
-            info to a
+        val (serverInfo, canonicalUrl, auth) = withContext(Dispatchers.IO) {
+            val (info, resolvedUrl) = client.probeServerCanonical(normalizedUrl)
+            val a = client.authenticateByName(resolvedUrl, cleanUser, password, existingDeviceId, devName)
+            Triple(info, resolvedUrl, a)
         }
         saveJellyfinSession(
-            serverUrl = normalizedUrl,
+            serverUrl = canonicalUrl,
             serverName = serverInfo.serverName,
             auth = auth,
             deviceId = existingDeviceId,
@@ -12661,18 +12675,15 @@ class MainViewModel(
                 refreshActiveConfiguredSecrets()
                 val committedCredGen = jellyfinCredentialGen.incrementAndGet()
                 jellyfinSessionGen.incrementAndGet()
-                val rotatedSession = prev.isConfigured &&
-                    (prev.userId != updated.userId || !prev.serverUrl.equals(updated.serverUrl, ignoreCase = true))
-                Triple(updated, committedCredGen, rotatedSession)
+                updated to committedCredGen
             }
         } ?: throw kotlinx.coroutines.CancellationException("Jellyfin authentication attempt was cancelled or superseded")
-        val (next, committedCredGen, rotatedSession) = committed
+        val (next, committedCredGen) = committed
         jellyfinClientInstance?.clearCache()
         withContext(Dispatchers.Main.immediate) {
             if (jellyfinCredentialGen.get() != committedCredGen) return@withContext
-            if (rotatedSession) {
-                IptvHttpClient.shutdownJellyfinImageLoader(getApplication())
-            }
+            // Always flush and rotate the Jellyfin image loader on fresh login/reconnect so stale/poisoned artwork caches clear.
+            IptvHttpClient.shutdownJellyfinImageLoader(getApplication())
             syncJellyfinArtworkAuth(next)
             _uiState.update { cur ->
                 cur.copy(
@@ -12975,6 +12986,32 @@ class MainViewModel(
         if (!jf.isConfigured || (st.parent.restricted && st.parent.lockReplays) || jf.isLoadingItems || !jf.browseHasMore) return
         _uiState.update { cur -> cur.copy(jellyfin = cur.jellyfin.copy(isLoadingItems = true)) }
         fetchJellyfinBrowseItemsInternal(jf.selectedViewId ?: "*", startIndex = jf.browseNextStartIndex, searchTerm = jf.searchQuery, append = true)
+    }
+
+    fun retryActiveJellyfinView() {
+        val st = _uiState.value
+        if (!st.jellyfin.isConfigured || (st.parent.restricted && st.parent.lockReplays)) return
+        val jf = st.jellyfin
+        val cleanQuery = jf.searchQuery.trim()
+        if (jf.selectedViewId != null || cleanQuery.isNotEmpty()) {
+            val targetParentId = jf.selectedViewId ?: "*"
+            _uiState.update { cur ->
+                cur.copy(
+                    jellyfin = cur.jellyfin.copy(
+                        isLoadingItems = true,
+                        homeError = null,
+                    ),
+                )
+            }
+            fetchJellyfinBrowseItemsInternal(
+                parentId = targetParentId,
+                startIndex = 0,
+                searchTerm = cleanQuery,
+                append = false,
+            )
+        } else {
+            loadJellyfinHome(forceRefresh = true)
+        }
     }
 
     private fun fetchJellyfinBrowseItemsInternal(parentId: String, startIndex: Int, searchTerm: String, append: Boolean) {

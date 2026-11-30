@@ -684,25 +684,26 @@ private fun ClubhouseNavigation(
         }
     }
     val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    val compactBar = sections.size >= 7
     Row(
         Modifier.fillMaxWidth().padding(bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compactBar) 6.dp else 8.dp),
     ) {
         Row(
             Modifier.weight(1f).horizontalScroll(rememberScrollState()).focusGroup().selectableGroup(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compactBar) 2.dp else 4.dp),
         ) {
-            Image(painterResource(R.drawable.dialbird_mark), null, Modifier.size(35.dp))
+            Image(painterResource(R.drawable.dialbird_mark), null, Modifier.size(if (compactBar) 28.dp else 35.dp))
             Text(
                 stringResource(R.string.app_name),
                 color = com.dialbird.app.ui.theme.PlexAccentText,
-                fontSize = 25.sp,
+                fontSize = if (compactBar) 20.sp else 25.sp,
                 fontFamily = DialbirdWordmarkFontFamily,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = (-0.25).sp,
-                modifier = Modifier.padding(start = 3.dp, end = 12.dp),
+                modifier = Modifier.padding(start = 3.dp, end = if (compactBar) 8.dp else 12.dp),
             )
             sections.forEach { section ->
                 androidx.compose.runtime.key(section) {
@@ -711,6 +712,7 @@ private fun ClubhouseNavigation(
                         active = section == selected,
                         tabRequester = sectionRequesters[section],
                         activeContentDownRequester = if (section == selected) activeContentDownRequester else null,
+                        compact = compactBar,
                         onSelect = onSelect,
                     )
                 }
@@ -722,6 +724,7 @@ private fun ClubhouseNavigation(
             isSyncing = isSyncing,
             hasSyncError = hasSyncError,
             hasEnabledSources = hasEnabledSources,
+            compact = compactBar,
         )
     }
     Spacer(Modifier.fillMaxWidth().height(1.dp).background(palette.accentText.copy(alpha = 0.35f)))
@@ -733,6 +736,7 @@ private fun ClubhouseNavTab(
     active: Boolean,
     tabRequester: FocusRequester?,
     activeContentDownRequester: FocusRequester?,
+    compact: Boolean = false,
     onSelect: (NavSection) -> Unit,
 ) {
     val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
@@ -780,14 +784,14 @@ private fun ClubhouseNavTab(
             }
             .onFocusChanged { focused = it.isFocused }
             .selectable(active, role = Role.Tab, onClick = { onSelect(section) })
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = if (compact) 7.dp else 10.dp),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
             text = label,
             color = tabFg,
-            fontSize = 14.sp,
+            fontSize = if (compact) 13.sp else 14.sp,
             fontWeight = if (active || focused) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -810,6 +814,7 @@ private fun ClubhouseStatusClock(
     isSyncing: Boolean,
     hasSyncError: Boolean,
     hasEnabledSources: Boolean,
+    compact: Boolean = false,
 ) {
     val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
     val nowSec = com.dialbird.app.ui.theme.LocalMinuteClockEpoch.current / 1000L
@@ -830,7 +835,7 @@ private fun ClubhouseStatusClock(
             .clip(CircleShape)
             .background(palette.card)
             .border(1.dp, palette.cardDivider, CircleShape)
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = 5.dp)
             .semantics(mergeDescendants = true) {
                 liveRegion = LiveRegionMode.Polite
                 contentDescription = statusDesc
@@ -853,7 +858,7 @@ private fun ClubhouseStatusClock(
             text = if (isSyncing) stringResource(R.string.common_syncing_clock, clockLabel) else clockLabel,
             color = palette.textMuted,
             style = TabularTextStyle,
-            fontSize = 13.sp,
+            fontSize = if (compact) 12.sp else 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )

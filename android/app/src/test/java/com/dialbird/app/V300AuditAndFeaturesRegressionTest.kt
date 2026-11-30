@@ -15,6 +15,7 @@ import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.NonImageArtworkResponseException
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.player.DynamicAdaptiveLoadControl
@@ -43,6 +44,9 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.ErrorCode
+import okhttp3.internal.http2.StreamResetException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -384,19 +388,34 @@ class V300AuditAndFeaturesRegressionTest {
         assertFalse(IptvHttpClient.COIL_ACCEPT_HEADER.contains("image/avif", ignoreCase = true))
         assertTrue(IptvHttpClient.COIL_ACCEPT_HEADER.contains("image/webp", ignoreCase = true))
         assertTrue(IptvHttpClient.COIL_ACCEPT_HEADER.contains("image/jpeg", ignoreCase = true))
+        assertTrue(IptvHttpClient.COIL_ACCEPT_HEADER.contains("image/png", ignoreCase = true))
+        assertTrue(IptvHttpClient.COIL_ACCEPT_HEADER.indexOf("image/jpeg") < IptvHttpClient.COIL_ACCEPT_HEADER.indexOf("image/webp"))
 
         val httpOrigin = "http://jf.example.com".toHttpUrl()
         val httpsUpgraded = "https://jf.example.com/Items/123/Images/Primary".toHttpUrl()
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl(httpsUpgraded, httpOrigin))
+        assertTrue(IptvHttpClient.isTrustedJellyfinAuthOrigin(httpsUpgraded, httpOrigin))
 
         val httpCustomPortOrigin = "http://jf.example.com:8096".toHttpUrl()
         val httpsCustomPort = "https://jf.example.com:8096/Items/123/Images/Primary".toHttpUrl()
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl(httpsCustomPort, httpCustomPortOrigin))
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com/Items/123/Images/Primary".toHttpUrl(), httpCustomPortOrigin))
+        assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com:8443/Items/123/Images/Primary".toHttpUrl(), httpCustomPortOrigin))
+        assertTrue(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://jf.example.com:8443/Items/123/Images/Primary".toHttpUrl(), httpCustomPortOrigin))
 
-        // Cross-host redirects and HTTPS -> HTTP downgrades stay blocked
-        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://evil.example.com/Items/123/Images/Primary".toHttpUrl(), httpOrigin))
-        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://jf.example.com/Items/123/Images/Primary".toHttpUrl(), "https://jf.example.com".toHttpUrl()))
+        // Public CDN cross-host redirects are allowed WITHOUT auth; private LAN cross-host pivots stay blocked
+        val publicCdn = "https://cdn.example.com/Items/123/Images/Primary".toHttpUrl()
+        assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl(publicCdn, httpOrigin))
+        assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin(publicCdn, httpOrigin))
+        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://192.168.1.99/Items/123/Images/Primary".toHttpUrl(), httpOrigin))
+        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://other.tail123.ts.net/Items/123/Images/Primary".toHttpUrl(), httpOrigin))
+
+        // HTTPS -> HTTP downgrades NEVER carry auth and are blocked under strictHttps
+        val downgradeHttp = "http://jf.example.com/Items/123/Images/Primary".toHttpUrl()
+        val httpsOrigin = "https://jf.example.com".toHttpUrl()
+        assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin(downgradeHttp, httpsOrigin))
+        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl(downgradeHttp, httpsOrigin, strictHttps = true))
+        assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl(downgradeHttp, httpsOrigin, strictHttps = false))
 
         val envelopeJson = """
             {
@@ -444,13 +463,19 @@ class V300AuditAndFeaturesRegressionTest {
 
     @Test
     fun jellyfinArtwork_imageTypeFallbacks_formatJpg_andHttpsPortUpgrades() {
-        // Explicit JPEG format avoids Android TV WebP/SkiaSharp edge cases while never embedding tokens
+        // Default URLs omit format=jpg (matching jellyfin-androidtv/web); forceJpg & rawOriginal support fallback modes without tokens
         val primaryUrl = JellyfinClient.buildPrimaryImageUrl("http://192.168.1.50:8096", "movie-1", "tag1", 280)
-        assertEquals("http://192.168.1.50:8096/Items/movie-1/Images/Primary?tag=tag1&maxWidth=280&quality=85&format=jpg", primaryUrl)
+        assertEquals("http://192.168.1.50:8096/Items/movie-1/Images/Primary?tag=tag1&maxWidth=280&quality=85", primaryUrl)
+        val forcedJpgUrl = JellyfinClient.buildPrimaryImageUrl("http://192.168.1.50:8096", "movie-1", "tag1", 280, forceJpg = true)
+        assertEquals("http://192.168.1.50:8096/Items/movie-1/Images/Primary?tag=tag1&maxWidth=280&quality=85&format=jpg", forcedJpgUrl)
+        val rawUrl = JellyfinClient.buildPrimaryImageUrl("http://192.168.1.50:8096", "movie-1", "tag1", 280, rawOriginal = true)
+        assertEquals("http://192.168.1.50:8096/Items/movie-1/Images/Primary?tag=tag1", rawUrl)
+        val rawTaglessUrl = JellyfinClient.buildItemImageUrl("http://192.168.1.50:8096", "movie-1", "Primary", "", 280, allowTagless = true, rawOriginal = true)
+        assertEquals("http://192.168.1.50:8096/Items/movie-1/Images/Primary", rawTaglessUrl)
         val thumbUrl = JellyfinClient.buildItemImageUrl("https://jf.example.com", "ep-1", "Thumb", "ttag", 280)
-        assertEquals("https://jf.example.com/Items/ep-1/Images/Thumb?tag=ttag&maxWidth=280&quality=85&format=jpg", thumbUrl)
+        assertEquals("https://jf.example.com/Items/ep-1/Images/Thumb?tag=ttag&maxWidth=280&quality=85", thumbUrl)
         val backdropUrl = JellyfinClient.buildItemImageUrl("https://jf.example.com", "m-2", "Backdrop/0", "btag", 280)
-        assertEquals("https://jf.example.com/Items/m-2/Images/Backdrop/0?tag=btag&maxWidth=360&quality=85&format=jpg", backdropUrl)
+        assertEquals("https://jf.example.com/Items/m-2/Images/Backdrop/0?tag=btag&maxWidth=360&quality=85", backdropUrl)
         // Unsafe/path-traversal imageType clamps back to Primary; empty inputs return blank
         val traversalUrl = JellyfinClient.buildItemImageUrl("https://jf.example.com", "m-2", "../../etc/passwd", "btag", 280)
         assertTrue(traversalUrl.contains("/Images/Primary?"))
@@ -458,19 +483,29 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals("", JellyfinClient.buildItemImageUrl("https://jf.example.com", "", "Primary", "tag", 280))
         assertEquals("", JellyfinClient.buildItemImageUrl("https://jf.example.com", "m-2", "Primary", "", 280))
 
-        // Jellyfin standard HTTP (8096) -> HTTPS (8920) and HTTP -> HTTPS 443 are allowed; HTTPS cross-port redirects stay blocked
+        // Same-host safe port redirects (HTTP -> HTTPS custom port, HTTPS -> HTTPS, HTTP -> HTTP) stay allowed & trusted
         val http8096 = "http://jf.example.com:8096".toHttpUrl()
+        val https8920 = "https://jf.example.com:8920".toHttpUrl()
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com:8920/Items/1/Images/Primary".toHttpUrl(), http8096))
+        assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com:8443/Items/1/Images/Primary".toHttpUrl(), http8096))
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com/Items/1/Images/Primary".toHttpUrl(), http8096))
-        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com/Items/1/Images/Primary".toHttpUrl(), "https://jf.example.com:8920".toHttpUrl()))
-        // HTTP -> HTTP different port, HTTPS -> HTTP downgrade, and cross-host redirects stay blocked
-        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://jf.example.com:80/Items/1/Images/Primary".toHttpUrl(), http8096))
-        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://jf.example.com:8096/Items/1/Images/Primary".toHttpUrl(), "https://jf.example.com:8920".toHttpUrl()))
-        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://other.example.com:8920/Items/1/Images/Primary".toHttpUrl(), http8096))
+        assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com/Items/1/Images/Primary".toHttpUrl(), https8920))
+        assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://jf.example.com:80/Items/1/Images/Primary".toHttpUrl(), http8096))
+        assertTrue(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://jf.example.com/Items/1/Images/Primary".toHttpUrl(), https8920))
+        // HTTPS -> HTTP downgrade never gets auth and is rejected under strictHttps
+        assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin("http://jf.example.com:8096/Items/1/Images/Primary".toHttpUrl(), https8920))
+        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://jf.example.com:8096/Items/1/Images/Primary".toHttpUrl(), https8920, strictHttps = true))
+        assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://jf.example.com:8096/Items/1/Images/Primary".toHttpUrl(), https8920, strictHttps = false))
+        // Cross-host public CDN is allowed without auth; cross-host private LAN & loopback stay blocked
+        assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://other.example.com:8920/Items/1/Images/Primary".toHttpUrl(), http8096))
+        assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://other.example.com:8920/Items/1/Images/Primary".toHttpUrl(), http8096))
+        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://192.168.1.1/Items/1/Images/Primary".toHttpUrl(), "http://192.168.1.50:8096".toHttpUrl()))
+        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://router.local/Items/1/Images/Primary".toHttpUrl(), "http://192.168.1.50:8096".toHttpUrl()))
+        assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://127.0.0.1:8096/Items/1/Images/Primary".toHttpUrl(), http8096))
 
         val fallbackJson = """
             {
-              "TotalRecordCount": 5,
+              "TotalRecordCount": 7,
               "Items": [
                 {
                   "Id": "m-lower",
@@ -498,6 +533,19 @@ class V300AuditAndFeaturesRegressionTest {
                   "BackdropImageTags": ["bd-own"]
                 },
                 {
+                  "Id": "m-primary-flat",
+                  "Name": "Flat Primary Tag",
+                  "Type": "Movie",
+                  "PrimaryImageTag": "flat-ptag"
+                },
+                {
+                  "Id": "m-album-tag",
+                  "Name": "Album Primary Tag",
+                  "Type": "Movie",
+                  "AlbumId": "alb-9",
+                  "AlbumPrimaryImageTag": "alb-ptag"
+                },
+                {
                   "Id": "m-empty",
                   "Name": "No Art",
                   "Type": "Movie"
@@ -506,7 +554,7 @@ class V300AuditAndFeaturesRegressionTest {
             }
         """.trimIndent()
         val items = JellyfinClient.parseItemsEnvelopePage(fallbackJson).items
-        assertEquals(5, items.size)
+        assertEquals(7, items.size)
         assertEquals("Primary", items[0].primaryImageType)
         assertEquals("ltag-1", items[0].primaryImageTag)
         assertEquals("Thumb", items[1].primaryImageType)
@@ -517,7 +565,13 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals("ser-7", items[2].primaryImageItemId)
         assertEquals("Backdrop/0", items[3].primaryImageType)
         assertEquals("bd-own", items[3].primaryImageTag)
-        assertEquals("", items[4].primaryImageTag)
+        assertEquals("Primary", items[4].primaryImageType)
+        assertEquals("flat-ptag", items[4].primaryImageTag)
+        assertEquals("m-primary-flat", items[4].primaryImageItemId)
+        assertEquals("Primary", items[5].primaryImageType)
+        assertEquals("alb-ptag", items[5].primaryImageTag)
+        assertEquals("alb-9", items[5].primaryImageItemId)
+        assertEquals("", items[6].primaryImageTag)
     }
 
     @Test
@@ -525,8 +579,10 @@ class V300AuditAndFeaturesRegressionTest {
         val fakeDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> = when (hostname) {
                 "jf.example.com" -> listOf(InetAddress.getByName("93.184.216.34"))
-                "evil.example.com" -> listOf(InetAddress.getByName("93.184.216.35"))
+                "cdn.example.com" -> listOf(InetAddress.getByName("93.184.216.35"))
+                "rebind-lan.example.com" -> listOf(InetAddress.getByName("192.168.1.1"))
                 "192.168.1.50" -> listOf(InetAddress.getByName("192.168.1.50"))
+                "192.168.1.1" -> listOf(InetAddress.getByName("192.168.1.1"))
                 else -> throw UnknownHostException(hostname)
             }
         }
@@ -534,7 +590,7 @@ class V300AuditAndFeaturesRegressionTest {
         val authVal = JellyfinClient.buildAuthorizationHeader("Shield TV", "dev-1", token = "secret-jf-token")
         IptvHttpClient.setJellyfinArtworkAuth(lanOrigin, authVal)
         try {
-            // 1. Same-origin LAN request attaches Authorization, Accept, User-Agent
+            // 1. Same-origin LAN request pins HTTP/1.1 and attaches Authorization, Accept, User-Agent
             var seenReq: Request? = null
             val lanClient = IptvHttpClient.createJellyfinArtworkHttpClient(
                 allowedOrigin = lanOrigin,
@@ -550,7 +606,8 @@ class V300AuditAndFeaturesRegressionTest {
                     .body(ByteArray(4).toResponseBody("image/jpeg".toMediaType()))
                     .build()
             }.build()
-            lanClient.newCall(Request.Builder().url("http://192.168.1.50:8096/Items/abc/Images/Primary?tag=1&format=jpg").build())
+            assertEquals(listOf(Protocol.HTTP_1_1), lanClient.protocols)
+            lanClient.newCall(Request.Builder().url("http://192.168.1.50:8096/Items/abc/Images/Primary?tag=1").build())
                 .execute().use { resp -> assertEquals(200, resp.code) }
             assertEquals(authVal, seenReq?.header("Authorization"))
             assertEquals(IptvHttpClient.COIL_ACCEPT_HEADER, seenReq?.header("Accept"))
@@ -572,7 +629,7 @@ class V300AuditAndFeaturesRegressionTest {
                     .body(ByteArray(4).toResponseBody("image/jpeg".toMediaType()))
                     .build()
             }.build()
-            strictLanClient.newCall(Request.Builder().url("http://192.168.1.50:8096/Items/abc/Images/Primary?tag=1&format=jpg").build())
+            strictLanClient.newCall(Request.Builder().url("http://192.168.1.50:8096/Items/abc/Images/Primary?tag=1").build())
                 .execute().use { resp -> assertEquals(200, resp.code) }
             assertNull(strictSeenReq?.header("Authorization"))
 
@@ -596,7 +653,7 @@ class V300AuditAndFeaturesRegressionTest {
                         .protocol(Protocol.HTTP_1_1)
                         .code(301)
                         .message("Moved Permanently")
-                        .header("Location", "https://jf.example.com:8920/Items/abc/Images/Primary?tag=1&format=jpg")
+                        .header("Location", "https://jf.example.com:8920/Items/abc/Images/Primary?tag=1")
                         .body("".toResponseBody("text/plain".toMediaType()))
                         .build()
                 } else {
@@ -609,40 +666,135 @@ class V300AuditAndFeaturesRegressionTest {
                         .build()
                 }
             }.build()
-            redirectClient.newCall(Request.Builder().url("http://jf.example.com:8096/Items/abc/Images/Primary?tag=1&format=jpg").build())
+            redirectClient.newCall(Request.Builder().url("http://jf.example.com:8096/Items/abc/Images/Primary?tag=1").build())
                 .execute().use { resp -> assertEquals(200, resp.code) }
             assertEquals(2, seenHops.size)
             assertEquals(authVal, seenHops[0].header("Authorization"))
             assertEquals(8920, seenHops[1].url.port)
             assertEquals(authVal, seenHops[1].header("Authorization"))
 
-            // 5. Cross-origin redirect to evil.example.com is blocked
-            val evilRedirectClient = IptvHttpClient.createJellyfinArtworkHttpClient(
+            // 5. Cross-host redirect to public CDN succeeds AND strictly strips Authorization
+            val cdnHops = mutableListOf<Request>()
+            val cdnRedirectClient = IptvHttpClient.createJellyfinArtworkHttpClient(
                 allowedOrigin = publicOrigin,
                 upstreamDns = fakeDns,
                 strictHttpsProvider = { false },
             ).newBuilder().addInterceptor { chain ->
                 val r = chain.request()
+                cdnHops.add(r)
+                if (r.url.host == "jf.example.com") {
+                    Response.Builder()
+                        .request(r)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://cdn.example.com/poster.jpg")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(r)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(ByteArray(4).toResponseBody("image/jpeg".toMediaType()))
+                        .build()
+                }
+            }.build()
+            cdnRedirectClient.newCall(Request.Builder().url("http://jf.example.com:8096/Items/abc/Images/Primary?tag=1").build())
+                .execute().use { resp -> assertEquals(200, resp.code) }
+            assertEquals(2, cdnHops.size)
+            assertEquals(authVal, cdnHops[0].header("Authorization"))
+            assertEquals("cdn.example.com", cdnHops[1].url.host)
+            assertNull(cdnHops[1].header("Authorization"))
+
+            // 5b. LAN origin redirecting to another private LAN IP OR DNS-rebind host resolving to LAN IP is blocked
+            IptvHttpClient.setJellyfinArtworkAuth(lanOrigin, authVal)
+            for (pivotTarget in listOf("http://192.168.1.1/admin.jpg", "https://rebind-lan.example.com/admin.jpg")) {
+                val lanPivotClient = IptvHttpClient.createJellyfinArtworkHttpClient(
+                    allowedOrigin = lanOrigin,
+                    upstreamDns = fakeDns,
+                    strictHttpsProvider = { false },
+                ).newBuilder().addInterceptor { chain ->
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", pivotTarget)
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                }.build()
+                try {
+                    lanPivotClient.newCall(Request.Builder().url("http://192.168.1.50:8096/Items/abc/Images/Primary?tag=1").build())
+                        .execute().close()
+                    fail("Expected LAN artwork pivot redirect to $pivotTarget to be blocked")
+                } catch (e: IOException) {
+                    assertTrue(e.message.orEmpty().contains("cross-origin", ignoreCase = true))
+                }
+            }
+
+            // 5c. Same-host HTTPS -> HTTP downgrade strips Authorization when !strictHttps and blocks when strictHttps
+            val httpsPublicOrigin = "https://jf.example.com".toHttpUrl()
+            IptvHttpClient.setJellyfinArtworkAuth(httpsPublicOrigin, authVal)
+            val downgradeHops = mutableListOf<Request>()
+            val downgradeClient = IptvHttpClient.createJellyfinArtworkHttpClient(
+                allowedOrigin = httpsPublicOrigin,
+                upstreamDns = fakeDns,
+                strictHttpsProvider = { false },
+            ).newBuilder().addInterceptor { chain ->
+                val r = chain.request()
+                downgradeHops.add(r)
+                if (r.url.isHttps) {
+                    Response.Builder()
+                        .request(r)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "http://jf.example.com/Items/abc/Images/Primary?tag=1")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(r)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(ByteArray(4).toResponseBody("image/jpeg".toMediaType()))
+                        .build()
+                }
+            }.build()
+            downgradeClient.newCall(Request.Builder().url("https://jf.example.com/Items/abc/Images/Primary?tag=1").build())
+                .execute().use { resp -> assertEquals(200, resp.code) }
+            assertEquals(2, downgradeHops.size)
+            assertEquals(authVal, downgradeHops[0].header("Authorization"))
+            assertNull(downgradeHops[1].header("Authorization"))
+
+            val strictDowngradeClient = IptvHttpClient.createJellyfinArtworkHttpClient(
+                allowedOrigin = httpsPublicOrigin,
+                upstreamDns = fakeDns,
+                strictHttpsProvider = { true },
+            ).newBuilder().addInterceptor { chain ->
                 Response.Builder()
-                    .request(r)
+                    .request(chain.request())
                     .protocol(Protocol.HTTP_1_1)
                     .code(302)
                     .message("Found")
-                    .header("Location", "https://evil.example.com/steal.jpg")
+                    .header("Location", "http://jf.example.com/Items/abc/Images/Primary?tag=1")
                     .body("".toResponseBody("text/plain".toMediaType()))
                     .build()
             }.build()
             try {
-                evilRedirectClient.newCall(Request.Builder().url("http://jf.example.com:8096/Items/abc/Images/Primary?tag=1").build())
+                strictDowngradeClient.newCall(Request.Builder().url("https://jf.example.com/Items/abc/Images/Primary?tag=1").build())
                     .execute().close()
-                fail("Expected cross-origin artwork redirect to be blocked")
+                fail("Expected strict HTTPS downgrade artwork redirect to be blocked")
             } catch (e: IOException) {
                 assertTrue(e.message.orEmpty().contains("cross-origin", ignoreCase = true))
             }
 
-            // 6. Direct cross-origin request is blocked
+            // 6. Direct cross-origin request is still blocked
             try {
-                lanClient.newCall(Request.Builder().url("https://evil.example.com/Items/abc/Images/Primary").build())
+                lanClient.newCall(Request.Builder().url("https://cdn.example.com/Items/abc/Images/Primary").build())
                     .execute().close()
                 fail("Expected direct cross-origin artwork request to be blocked")
             } catch (e: IOException) {
@@ -690,8 +842,16 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals("", items[1].primaryImageTag)
         assertEquals("", JellyfinClient.buildItemImageUrl("http://192.168.1.50:8096", items[1].primaryImageItemId, "Primary", "", 280))
         assertEquals(
-            "http://192.168.1.50:8096/Items/series-99/Images/Primary?maxWidth=280&quality=85&format=jpg",
+            "http://192.168.1.50:8096/Items/series-99/Images/Primary?maxWidth=280&quality=85",
             JellyfinClient.buildItemImageUrl("http://192.168.1.50:8096", items[1].primaryImageItemId, "Primary", "", 280, allowTagless = true),
+        )
+        assertEquals(
+            "http://192.168.1.50:8096/Items/series-99/Images/Primary?maxWidth=280&quality=85&format=jpg",
+            JellyfinClient.buildItemImageUrl("http://192.168.1.50:8096", items[1].primaryImageItemId, "Primary", "", 280, allowTagless = true, forceJpg = true),
+        )
+        assertEquals(
+            "http://192.168.1.50:8096/Items/series-99/Images/Primary",
+            JellyfinClient.buildItemImageUrl("http://192.168.1.50:8096", items[1].primaryImageItemId, "Primary", "", 280, allowTagless = true, rawOriginal = true),
         )
 
         // shutdownJellyfinImageLoader clears auth cleanly and subsequent setJellyfinArtworkAuth re-binds it
@@ -705,7 +865,7 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(auth, IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
         IptvHttpClient.clearJellyfinArtworkAuth()
 
-        // safeArtworkFailureDetail classifies errors without leaking raw URLs/hostnames/tokens
+        // safeArtworkFailureDetail / classifyArtworkFailure classify errors without leaking raw URLs/hostnames/tokens
         assertEquals(
             "cross-origin-blocked",
             com.dialbird.app.ui.vod.safeArtworkFailureDetail(IOException("Blocked redirected cross-origin Jellyfin artwork request")),
@@ -721,6 +881,22 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(
             "dns-error",
             com.dialbird.app.ui.vod.safeArtworkFailureDetail(UnknownHostException("secret.lan.host")),
+        )
+        assertEquals(
+            "non-image (text/html)",
+            com.dialbird.app.ui.vod.classifyArtworkFailure(NonImageArtworkResponseException("text/html")),
+        )
+        assertEquals(
+            "non-image (empty)",
+            com.dialbird.app.ui.vod.classifyArtworkFailure(NonImageArtworkResponseException("empty")),
+        )
+        assertEquals(
+            "http2-reset",
+            com.dialbird.app.ui.vod.classifyArtworkFailure(StreamResetException(ErrorCode.CANCEL)),
+        )
+        assertEquals(
+            "load-error",
+            com.dialbird.app.ui.vod.classifyArtworkFailure(IOException("http://192.168.1.50:8096/secret?api_key=123")),
         )
         val arbitrary = com.dialbird.app.ui.vod.safeArtworkFailureDetail(IOException("http://192.168.1.50:8096/secret?api_key=123"))
         assertEquals("", arbitrary)
@@ -1076,5 +1252,227 @@ class V300AuditAndFeaturesRegressionTest {
         for (secret in listOf("fd00::1234", "alice", "secret", "aa:bb:cc:dd:ee:ff", "11-22-33-44-55-66", "sid99", "nas.local")) {
             assertFalse("Expected '$secret' to be redacted in: $redacted", redacted.contains(secret, ignoreCase = true))
         }
+    }
+
+    @Test
+    fun v302JellyfinArtworkFixes_nonImageGuard_http2ResetRetry_tailscale_dualStackLan_andCanonicalProbe() {
+        val fakeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = when (hostname) {
+                "192.168.1.50" -> listOf(InetAddress.getByName("192.168.1.50"))
+                "jellyfin.local" -> listOf(
+                    InetAddress.getByName("192.168.1.50"),
+                    InetAddress.getByName("2001:4860:4860::8888"),
+                )
+                "media.tail12345.ts.net" -> listOf(InetAddress.getByName("100.64.0.42"))
+                "mixed.example.com" -> listOf(
+                    InetAddress.getByName("192.168.1.20"),
+                    InetAddress.getByName("93.184.216.34"),
+                )
+                "lan-only.example.com" -> listOf(InetAddress.getByName("192.168.1.42"))
+                "jf.example.com" -> listOf(InetAddress.getByName("93.184.216.34"))
+                "media.example.com" -> listOf(InetAddress.getByName("93.184.216.35"))
+                else -> throw UnknownHostException(hostname)
+            }
+        }
+        val lanOrigin = "http://192.168.1.50:8096".toHttpUrl()
+
+        // 1. NonImageArtworkResponseException blocks 2xx HTML / JSON / SVG / 0-byte bodies before DiskCache commit
+        fun executeArtworkWithResponse(
+            code: Int,
+            bytes: ByteArray,
+            mediaType: okhttp3.MediaType?,
+        ): Response {
+            val client = IptvHttpClient.createJellyfinArtworkHttpClient(
+                allowedOrigin = lanOrigin,
+                upstreamDns = fakeDns,
+                strictHttpsProvider = { false },
+            ).newBuilder().addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Not Found")
+                    .body(bytes.toResponseBody(mediaType))
+                    .build()
+            }.build()
+            return client.newCall(
+                Request.Builder().url("http://192.168.1.50:8096/Items/m1/Images/Primary?tag=1").build()
+            ).execute()
+        }
+
+        val rejectedCases = listOf(
+            Triple("<html>challenge</html>".toByteArray(), "text/html; charset=utf-8".toMediaType(), "text/html"),
+            Triple("""{"error":"waf"}""".toByteArray(), "application/json".toMediaType(), "application/json"),
+            Triple("<svg/>".toByteArray(), "image/svg+xml".toMediaType(), "image/svg+xml"),
+            Triple(ByteArray(0), "image/jpeg".toMediaType(), "empty"),
+        )
+        for ((payload, mime, expectedMime) in rejectedCases) {
+            try {
+                executeArtworkWithResponse(200, payload, mime).close()
+                fail("Expected NonImageArtworkResponseException for $expectedMime")
+            } catch (e: NonImageArtworkResponseException) {
+                assertEquals(expectedMime, e.mimeType)
+            }
+        }
+        // Valid binary/octet-stream, omitted Content-Type, and non-2xx HTML (e.g. 404) pass through cleanly
+        executeArtworkWithResponse(200, ByteArray(8), "application/octet-stream".toMediaType()).use { assertEquals(200, it.code) }
+        executeArtworkWithResponse(200, ByteArray(8), null).use { assertEquals(200, it.code) }
+        executeArtworkWithResponse(404, "<html>not found</html>".toByteArray(), "text/html".toMediaType()).use { assertEquals(404, it.code) }
+
+        // 2. StreamResetException & ConnectionShutdownException are retryable (NonImageArtworkResponseException is not)
+        assertTrue(IptvHttpClient.isRetryableStaleStreamIo(StreamResetException(ErrorCode.CANCEL)))
+        assertTrue(IptvHttpClient.isRetryableStaleStreamIo(ConnectionShutdownException()))
+        assertFalse(IptvHttpClient.isRetryableStaleStreamIo(NonImageArtworkResponseException("text/html")))
+
+        var resetAttempts = 0
+        val resetHeaders = mutableListOf<String?>()
+        val resetRetryClient = IptvHttpClient.createJellyfinArtworkHttpClient(
+            allowedOrigin = lanOrigin,
+            upstreamDns = fakeDns,
+            strictHttpsProvider = { false },
+        ).newBuilder().addInterceptor { chain ->
+            resetAttempts++
+            resetHeaders.add(chain.request().header("Connection"))
+            if (resetAttempts == 1) throw StreamResetException(ErrorCode.REFUSED_STREAM)
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(ByteArray(4).toResponseBody("image/jpeg".toMediaType()))
+                .build()
+        }.build()
+        resetRetryClient.newCall(Request.Builder().url("http://192.168.1.50:8096/Items/m1/Images/Primary?tag=1").build())
+            .execute().use { assertEquals(200, it.code) }
+        assertEquals(2, resetAttempts)
+        assertNull(resetHeaders[0])
+        assertEquals("close", resetHeaders[1])
+
+        // 3. Tailscale *.ts.net is treated as private LAN (blocked for public logos, allowed for user-configured Jellyfin)
+        assertTrue(StreamUrlResolver.isPrivateLanHostString("media.tail12345.ts.net"))
+        assertFalse(StreamUrlResolver.isPublicNonLanHttpUrl("https://media.tail12345.ts.net/Items/1/Images/Primary"))
+        assertEquals("", StreamUrlResolver.sanitizePublicLogoUrl("https://media.tail12345.ts.net/logo.png"))
+
+        val tsOrigin = "https://media.tail12345.ts.net".toHttpUrl()
+        val tsClient = IptvHttpClient.createJellyfinArtworkHttpClient(
+            allowedOrigin = tsOrigin,
+            upstreamDns = fakeDns,
+            strictHttpsProvider = { true },
+        ).newBuilder().addInterceptor { chain ->
+            val pol = chain.request().tag(IptvHttpClient.OriginZonePolicy::class.java)
+            assertTrue("Expected Tailscale origin to allow private LAN CGNAT", pol?.allowPrivateLan == true)
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(ByteArray(4).toResponseBody("image/jpeg".toMediaType()))
+                .build()
+        }.build()
+        tsClient.newCall(Request.Builder().url("https://media.tail12345.ts.net/Items/m1/Images/Primary?tag=1").build())
+            .execute().use { assertEquals(200, it.code) }
+
+        // 4. Dual-stack configured LAN root (*.local resolving to RFC1918 + global IPv6) retains allowPrivateLan=true,
+        // while mixed public+LAN RRset on a public hostname stays strictly blocked from pivoting to LAN
+        val dualStackOrigin = "http://jellyfin.local:8096".toHttpUrl()
+        var dualStackPolicy: IptvHttpClient.OriginZonePolicy? = null
+        val dualStackClient = IptvHttpClient.createJellyfinArtworkHttpClient(
+            allowedOrigin = dualStackOrigin,
+            upstreamDns = fakeDns,
+            strictHttpsProvider = { false },
+        ).newBuilder().addInterceptor { chain ->
+            dualStackPolicy = chain.request().tag(IptvHttpClient.OriginZonePolicy::class.java)
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(ByteArray(4).toResponseBody("image/jpeg".toMediaType()))
+                .build()
+        }.build()
+        dualStackClient.newCall(Request.Builder().url("http://jellyfin.local:8096/Items/m1/Images/Primary?tag=1").build())
+            .execute().use { assertEquals(200, it.code) }
+        assertTrue("Expected dual-stack LAN root to retain allowPrivateLan=true", dualStackPolicy?.allowPrivateLan == true)
+
+        val mixedPublicClient = IptvHttpClient.createGuardedClient(
+            upstreamDns = fakeDns,
+            defaultAllowPrivateLan = true,
+        ).newBuilder().addInterceptor { chain ->
+            val req = chain.request()
+            if (req.url.host == "mixed.example.com") {
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "http://lan-only.example.com/admin")
+                    .body("".toResponseBody("text/plain".toMediaType()))
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("ok".toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+        }.build()
+        try {
+            mixedPublicClient.newCall(
+                Request.Builder()
+                    .url("https://mixed.example.com/start")
+                    .tag(
+                        IptvHttpClient.OriginZonePolicy::class.java,
+                        IptvHttpClient.OriginZonePolicy(allowPrivateLan = true, rootOriginHost = "mixed.example.com"),
+                    )
+                    .build()
+            ).execute().close()
+            fail("Expected public hostname with mixed RRset redirecting to LAN to stay blocked")
+        } catch (e: IOException) {
+            assertTrue(e.message.orEmpty().contains("cross-zone", ignoreCase = true))
+        }
+
+        // 5. JellyfinClient.probeServerCanonical captures canonical post-redirect origin/subpath and refuses HTTPS->HTTP downgrade
+        val canonicalHttp = IptvHttpClient.createGuardedClient(
+            upstreamDns = fakeDns,
+            defaultAllowPrivateLan = true,
+        ).newBuilder().addInterceptor { chain ->
+            val req = chain.request()
+            when {
+                req.url.host == "jf.example.com" && !req.url.isHttps -> Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(301)
+                    .message("Moved Permanently")
+                    .header("Location", "https://media.example.com:8443/jellyfin/System/Info/Public")
+                    .body("".toResponseBody("text/plain".toMediaType()))
+                    .build()
+                req.url.host == "jf.example.com" && req.url.isHttps -> Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "http://media.example.com/System/Info/Public")
+                    .body("".toResponseBody("text/plain".toMediaType()))
+                    .build()
+                else -> Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"ServerName":"Canonical JF","Id":"srv2","Version":"10.10.6"}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        }.build()
+        val canonicalClient = JellyfinClient(canonicalHttp)
+        val (canonInfo, canonUrl) = canonicalClient.probeServerCanonical("http://jf.example.com:8096")
+        assertEquals("Canonical JF", canonInfo.serverName)
+        assertEquals("https://media.example.com:8443/jellyfin", canonUrl)
+        // Backward-compatible probeServer still returns JellyfinPublicSystemInfo
+        assertEquals("Canonical JF", canonicalClient.probeServer("http://jf.example.com:8096").serverName)
+        // HTTPS input redirecting to cleartext HTTP must NOT persist the downgraded HTTP base URL
+        val (_, nonDowngradedUrl) = canonicalClient.probeServerCanonical("https://jf.example.com")
+        assertEquals("https://jf.example.com", nonDowngradedUrl)
     }
 }

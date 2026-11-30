@@ -1617,6 +1617,10 @@
     <string name="jellyfin_err_quick_connect_expired">快捷连接码已过期，请重新获取。</string>
     <string name="jellyfin_err_load_failed">无法加载 Jellyfin 媒体库</string>
     <string name="jellyfin_err_playback_failed">无法启动 Jellyfin 播放</string>
+    <plurals name="jellyfin_artwork_load_failed">
+        <item quantity="other">无法加载海报（%1$s · %2$d 项失败）</item>
+    </plurals>
+    <string name="jellyfin_retry_artwork">重试海报</string>
     <string name="vod_badge_short">点播</string>
     <string name="vod_home">主页</string>
     <string name="vod_movies">电影</string>

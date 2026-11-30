@@ -1747,6 +1747,15 @@
     <string name="jellyfin_err_quick_connect_expired">انتهت صلاحية رمز Quick Connect. اطلب رمزًا جديدًا.</string>
     <string name="jellyfin_err_load_failed">تعذّر تحميل مكتبة Jellyfin</string>
     <string name="jellyfin_err_playback_failed">تعذّر بدء تشغيل Jellyfin</string>
+    <plurals name="jellyfin_artwork_load_failed">
+        <item quantity="zero">تعذّر تحميل الأغلفة (%1$s · فشل %2$d)</item>
+        <item quantity="one">تعذّر تحميل الغلاف (%1$s · فشل %2$d)</item>
+        <item quantity="two">تعذّر تحميل الغلافين (%1$s · فشل %2$d)</item>
+        <item quantity="few">تعذّر تحميل الأغلفة (%1$s · فشل %2$d)</item>
+        <item quantity="many">تعذّر تحميل الأغلفة (%1$s · فشل %2$d)</item>
+        <item quantity="other">تعذّر تحميل الأغلفة (%1$s · فشل %2$d)</item>
+    </plurals>
+    <string name="jellyfin_retry_artwork">إعادة تحميل الأغلفة</string>
     <string name="vod_badge_short">VOD</string>
     <string name="vod_home">الرئيسية</string>
     <string name="vod_movies">أفلام</string>

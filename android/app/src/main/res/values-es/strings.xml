@@ -1643,6 +1643,12 @@
     <string name="jellyfin_err_quick_connect_expired">El código de Quick Connect expiró. Solicita uno nuevo.</string>
     <string name="jellyfin_err_load_failed">No se pudo cargar la biblioteca de Jellyfin</string>
     <string name="jellyfin_err_playback_failed">No se pudo iniciar la reproducción de Jellyfin</string>
+    <plurals name="jellyfin_artwork_load_failed">
+        <item quantity="one">No se pudo cargar la carátula (%1$s · %2$d fallida)</item>
+        <item quantity="many">No se pudieron cargar las carátulas (%1$s · %2$d fallidas)</item>
+        <item quantity="other">No se pudieron cargar las carátulas (%1$s · %2$d fallidas)</item>
+    </plurals>
+    <string name="jellyfin_retry_artwork">Reintentar carátulas</string>
     <string name="vod_badge_short">VOD</string>
     <string name="vod_home">Inicio</string>
     <string name="vod_movies">Películas</string>

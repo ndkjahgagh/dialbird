@@ -1657,6 +1657,11 @@
     <string name="jellyfin_err_quick_connect_expired">Quick Connect code expired. Request a new code.</string>
     <string name="jellyfin_err_load_failed">Could not load Jellyfin library</string>
     <string name="jellyfin_err_playback_failed">Could not start Jellyfin playback</string>
+    <plurals name="jellyfin_artwork_load_failed">
+        <item quantity="one">Artwork could not load (%1$s · %2$d failed)</item>
+        <item quantity="other">Artwork could not load (%1$s · %2$d failed)</item>
+    </plurals>
+    <string name="jellyfin_retry_artwork">Retry artwork</string>
     <string name="vod_badge_short">VOD</string>
     <string name="vod_home">Home</string>
     <string name="vod_movies">Movies</string>

@@ -60,11 +60,38 @@ import java.util.concurrent.TimeUnit
 
 /** Diagnostics are created from enum values. Arbitrary strings and application logs never enter this buffer. */
 object FeedbackEvents {
-    enum class Event { APP_OPENED, PLAYER_RECOVERY, SYNC_COMPLETED, SYNC_FAILED }
+    enum class Event { APP_OPENED, PLAYER_RECOVERY, SYNC_COMPLETED, SYNC_FAILED, JELLYFIN_ARTWORK_FAILED }
+    enum class ArtworkFailureReason {
+        HTTP_504_OFFLINE,
+        HTTP_401,
+        HTTP_403,
+        HTTP_404,
+        HTTP_500,
+        HTTP_OTHER,
+        NON_IMAGE,
+        HTTP2_RESET,
+        STREAM_EOF,
+        TLS_ERROR,
+        TIMEOUT,
+        DNS_ERROR,
+        DECODE_FAILED,
+        CROSS_ORIGIN_BLOCKED,
+        LAN_ZONE_BLOCKED,
+        SPECIAL_IP_BLOCKED,
+        TOO_MANY_REDIRECTS,
+        REDIRECT_BLOCKED,
+        UNSAFE_URL_BLOCKED,
+        DNS_NXDOMAIN,
+        LOAD_ERROR,
+    }
     private val events = ArrayDeque<String>()
     @Synchronized fun record(event: Event) {
         if (events.size == 16) events.removeFirst()
         events.addLast("${System.currentTimeMillis() / 1000} ${event.name}")
+    }
+    @Synchronized fun recordArtworkFailure(reason: ArtworkFailureReason) {
+        if (events.size == 16) events.removeFirst()
+        events.addLast("${System.currentTimeMillis() / 1000} ${Event.JELLYFIN_ARTWORK_FAILED.name}:${reason.name}")
     }
     @Synchronized fun preview(): String =
         (listOf("Dialbird ${BuildConfig.VERSION_NAME}", "Android API ${Build.VERSION.SDK_INT}") + events).joinToString("\n")
