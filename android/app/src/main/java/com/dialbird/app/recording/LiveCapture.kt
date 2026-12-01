@@ -31,6 +31,53 @@ internal class CaptureError(
 private class TemporaryResponse(val code: Int) : IOException("Provider returned HTTP $code.")
 private class PartialExternalSegmentException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
+/**
+ * Decides when an in-progress (EVENT) HLS track playlist is rewritten. Rewriting the whole playlist after
+ * every segment makes total flash I/O grow quadratically over long recordings, so non-final writes are
+ * batched.
+ *
+ * The staleness bound must stay tight for chase-play: Media3's HLS playlist tracker raises a
+ * PlaylistStuckException (fatal for the single-variant local playlist under the fail-fast policy) when an
+ * EVENT playlist has not changed for 3.5 target durations. Writes only happen on capture polls (every
+ * target/2) and the player re-reads an unchanged playlist every target/2, so the observed gap between
+ * changes is about bound + 1 target duration. Bounding staleness at 1.5 target durations (capped at
+ * [MAX_STALENESS_MS]) keeps that gap at ~2.5 target durations, a full target duration below the stuck limit.
+ * Finalizing (stop, session rotation, end of capture) always writes, regardless of this policy.
+ */
+internal object PlaylistWriteThrottle {
+    const val MAX_PENDING_SEGMENTS = 10
+    const val MAX_STALENESS_MS = 6_000L
+    /** Media3 DefaultHlsPlaylistTracker's default playlist-stuck coefficient (in target durations). */
+    const val PLAYER_STUCK_TARGET_DURATIONS = 3.5
+
+    /** Longest a pending segment may stay unpublished for a playlist with [targetDurationMs]. */
+    fun stalenessBoundMs(targetDurationMs: Long): Long =
+        if (targetDurationMs <= 0L) MAX_STALENESS_MS else minOf(MAX_STALENESS_MS, targetDurationMs * 3 / 2)
+
+    /**
+     * @param pendingSegments segments appended since the last playlist write.
+     * @param writtenSegments segments contained in the last written playlist (0 = never written).
+     * @param msSinceLastWrite monotonic milliseconds since the last write.
+     * @param targetDurationMs the playlist's #EXT-X-TARGETDURATION in ms (<= 0 = unknown, uses [MAX_STALENESS_MS]).
+     * @param forced true for structural changes (discontinuity, new init map, failover/reopen) that must land promptly.
+     */
+    fun shouldWrite(
+        pendingSegments: Int,
+        writtenSegments: Int,
+        msSinceLastWrite: Long,
+        targetDurationMs: Long,
+        forced: Boolean = false,
+    ): Boolean {
+        if (pendingSegments <= 0) return false
+        if (forced) return true
+        // The first segment is always published so chase-play can start promptly.
+        if (writtenSegments <= 0) return true
+        if (pendingSegments >= MAX_PENDING_SEGMENTS) return true
+        // A negative delta means the clock source is unreliable; prefer freshness over savings.
+        return msSinceLastWrite < 0L || msSinceLastWrite >= stalenessBoundMs(targetDurationMs)
+    }
+}
+
 /** One writer per recording. Files referenced by the offline playlists have already been fully written. */
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class LiveCapture(
@@ -94,6 +141,11 @@ internal class LiveCapture(
         var lastCapturedUri: String? = null
         val mapFiles = mutableMapOf<Triple<String, Long, Long>, String>()
         val lines = StringBuilder()
+        /** Number of segments present in the last playlist written to disk. */
+        var writtenCount = 0
+        var lastWriteElapsedMs = 0L
+        /** A discontinuity / map change was appended but not yet written. */
+        var structuralChangePending = false
     }
     private val persistedTrackStates = mutableMapOf<String, PersistedTrackState>()
 
@@ -130,13 +182,46 @@ internal class LiveCapture(
     private fun writeTrackPlaylist(trackId: String, state: PersistedTrackState, finalize: Boolean) {
         if (state.count <= 0) return
         val playlistType = if (finalize) "VOD" else "EVENT"
-        val endTag = if (finalize) "#EXT-X-ENDLIST\n" else ""
-        writeText(
-            "$trackId.m3u8",
-            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${state.maxDuration}\n" +
-                "#EXT-X-PLAYLIST-TYPE:$playlistType\n#EXT-X-MEDIA-SEQUENCE:0\n" +
-                state.lines + endTag,
-        )
+        // Stream the header and the accumulated segment lines straight to disk instead of concatenating
+        // them into a fresh (ever-growing) String on every write.
+        writeText("$trackId.m3u8") { out ->
+            out.append("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:")
+                .append(state.maxDuration.toString())
+                .append("\n#EXT-X-PLAYLIST-TYPE:").append(playlistType)
+                .append("\n#EXT-X-MEDIA-SEQUENCE:0\n")
+            out.writeChunked(state.lines)
+            if (finalize) out.append("#EXT-X-ENDLIST\n")
+        }
+        state.writtenCount = state.count
+        state.lastWriteElapsedMs = android.os.SystemClock.elapsedRealtime()
+        state.structuralChangePending = false
+    }
+
+    /** Writes the in-progress (EVENT) playlist when [PlaylistWriteThrottle] says the on-disk copy is due. */
+    private fun maybeWriteTrackPlaylist(trackId: String, state: PersistedTrackState, forced: Boolean = false) {
+        // Segments streamed to external (SAF) storage bump the count but have no playlist lines.
+        if (state.lines.isEmpty()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (PlaylistWriteThrottle.shouldWrite(
+                pendingSegments = state.count - state.writtenCount,
+                writtenSegments = state.writtenCount,
+                msSinceLastWrite = now - state.lastWriteElapsedMs,
+                targetDurationMs = state.maxDuration * 1000L,
+                forced = forced || state.structuralChangePending,
+            )
+        ) {
+            writeTrackPlaylist(trackId, state, finalize = false)
+        }
+    }
+
+    /** Publishes any throttled-but-unwritten segments of the in-progress playlists (e.g. before a reopen/failover). */
+    private fun flushPendingPlaylists() {
+        if (!activeDir.isDirectory) return
+        for ((trackId, state) in persistedTrackStates) {
+            if (state.count > state.writtenCount && state.lines.isNotEmpty()) {
+                runCatching { writeTrackPlaylist(trackId, state, finalize = false) }
+            }
+        }
     }
 
     private fun finalizeActivePlaylists() {
@@ -177,6 +262,8 @@ internal class LiveCapture(
     private fun trySwitchToBackupFeed(): Boolean {
         val nextReq = runCatching { backupRequestProvider?.invoke() }.getOrNull() ?: return false
         val nextOrigin = nextReq.url.toHttpUrlOrNull() ?: return false
+        // Publish any throttled tail before switching feeds; the old session may be finalized or appended to next.
+        flushPendingPlaylists()
         activeRequest = nextReq
         origin = nextOrigin
         rotatedOnFailover = true
@@ -263,6 +350,7 @@ internal class LiveCapture(
                                 continue
                             }
                             HlsCaptureOutcome.REOPEN_ORIGIN -> {
+                                flushPendingPlaylists()
                                 missedSegments = true
                                 backoff(failures++)
                                 continue
@@ -457,10 +545,16 @@ internal class LiveCapture(
                     ?: throw CaptureError(msg(R.string.recordings_capture_invalid_hls_segment, "Invalid HLS segment."), RecordingDetailCodes.STREAM_ERROR)
                 saveSegment(url, segment, name)
                 val discontinuity = playlist.discontinuitySequence + segment.relativeDiscontinuitySequence
-                if (state.lastDiscontinuity != null && (gap || state.lastDiscontinuity != discontinuity)) state.lines.append("#EXT-X-DISCONTINUITY\n")
+                if (state.lastDiscontinuity != null && (gap || state.lastDiscontinuity != discontinuity)) {
+                    state.lines.append("#EXT-X-DISCONTINUITY\n")
+                    state.structuralChangePending = true
+                }
                 gap = false
                 state.lastDiscontinuity = discontinuity
-                if (map != state.lastMap && map != null) state.lines.append("#EXT-X-MAP:URI=\"$map\"\n")
+                if (map != state.lastMap && map != null) {
+                    state.lines.append("#EXT-X-MAP:URI=\"$map\"\n")
+                    state.structuralChangePending = true
+                }
                 state.lastMap = map
                 val seconds = segment.durationUs / 1_000_000.0
                 state.maxDuration = maxOf(state.maxDuration, ceil(seconds).toInt())
@@ -469,8 +563,11 @@ internal class LiveCapture(
                 state.lastCapturedUri = url.toString()
                 next = seq + 1
                 lastProgressMs = android.os.SystemClock.elapsedRealtime()
-                writeTrackPlaylist(id, state, finalize = false)
+                maybeWriteTrackPlaylist(id, state)
             }
+            // Time-based flush even when this poll brought no new segment, so a throttled tail never
+            // stays invisible to chase-play for longer than the staleness bound.
+            maybeWriteTrackPlaylist(id, state)
             if (!playlist.hasEndTag && android.os.SystemClock.elapsedRealtime() - lastProgressMs >
                 maxOf(45_000L, playlist.targetDurationUs / 1000 * 4)
             ) {
@@ -880,8 +977,24 @@ internal class LiveCapture(
     }
 
     private fun writeText(name: String, text: String) {
+        writeText(name) { it.write(text) }
+    }
+
+    /** Copies [text] in chunks; `Writer.append(CharSequence)` would first materialise a full String copy. */
+    private fun java.io.Writer.writeChunked(text: StringBuilder) {
+        val chunk = CharArray(8 * 1024)
+        var start = 0
+        while (start < text.length) {
+            val end = minOf(start + chunk.size, text.length)
+            text.getChars(start, end, chunk, 0)
+            write(chunk, 0, end - start)
+            start = end
+        }
+    }
+
+    private inline fun writeText(name: String, write: (java.io.Writer) -> Unit) {
         val tmp = File(activeDir, "playlist.tmp")
-        tmp.writeText(text)
+        tmp.bufferedWriter().use { write(it) }
         try {
             Files.move(tmp.toPath(), File(activeDir, name).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } catch (_: java.nio.file.AtomicMoveNotSupportedException) {

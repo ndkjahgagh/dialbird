@@ -65,7 +65,7 @@ import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdShapeControl
 import com.dialbird.app.ui.theme.DialbirdWordmarkFontFamily
-import com.dialbird.app.ui.theme.PlexCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.TabularTextStyle
 import androidx.compose.foundation.Image
 import androidx.compose.ui.geometry.Offset
@@ -99,17 +99,17 @@ import com.dialbird.app.ui.onboarding.OnboardingScreen
 import com.dialbird.app.ui.player.PlayerScreen
 import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.sports.SportsScreen
-import com.dialbird.app.ui.theme.PlexActionPill
+import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexDrawerBlack
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexInk
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexObsidian
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexTopUtilityRow
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdDrawerBlack
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInk
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdTopUtilityRow
+import com.dialbird.app.ui.theme.DialbirdWhite
 import java.util.TimeZone
 
 @Composable
@@ -284,7 +284,7 @@ fun DialbirdRootApp(
                 // Keep one content host in composition while navigation changes around it.
                 Row(Modifier.fillMaxSize().padding(horizontal = safeX, vertical = safeY)) {
                     if (showRail) {
-                        PlexNavigationRail(
+                        DialbirdNavigationRail(
                             sections = navSections,
                             activeSection = state.activeSection,
                             onSelectSection = viewModel::selectSection,
@@ -315,7 +315,7 @@ fun DialbirdRootApp(
                         ) {
                             // UI-P1-02: Render compact single-line top bar in short landscape windows instead of hiding all header chrome.
                             if (!state.isTvDevice) {
-                                PlexTopUtilityRow(
+                                DialbirdTopUtilityRow(
                                     state = state,
                                     syncStatusTextFlow = viewModel.syncStatusText,
                                     activeTimeZone = activeTimeZone,
@@ -443,17 +443,15 @@ fun DialbirdRootApp(
                         .padding(start = 16.dp, end = 14.dp, top = 14.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = banner.secondsRemaining?.let { stringResource(R.string.nav_reminder_tuning_in, it) }
-                            ?: stringResource(R.string.nav_reminder_missed),
-                        color = com.dialbird.app.ui.theme.PlexAccentText,
-                        style = TabularTextStyle,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
+                    // The 1 Hz countdown is collected only inside this leaf (state slicing 2b),
+                    // so each tick recomposes one Text instead of the whole root.
+                    ReminderBannerHeadline(
+                        missed = banner.missed,
+                        countdownFlow = viewModel.reminderCountdown,
                     )
                     Text(
                         text = banner.reminder.title,
-                        color = PlexWhite,
+                        color = DialbirdWhite,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 2,
@@ -462,17 +460,17 @@ fun DialbirdRootApp(
                     if (banner.channelTitle.isNotBlank()) {
                         Text(
                             text = banner.channelTitle,
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PlexActionPill(stringResource(R.string.nav_reminder_tune_now), selected = true, accentTint = PlexLiveGreen) {
+                        DialbirdActionPill(stringResource(R.string.nav_reminder_tune_now), selected = true, accentTint = DialbirdLiveGreen) {
                             viewModel.tuneActiveReminderBanner()
                         }
-                        PlexActionPill(stringResource(R.string.common_dismiss), focusRequester = dismissFocus) {
+                        DialbirdActionPill(stringResource(R.string.common_dismiss), focusRequester = dismissFocus) {
                             viewModel.dismissReminderBanner()
                         }
                     }
@@ -590,7 +588,7 @@ private fun DialbirdToastOverlay(
                 } else {
                     act.label
                 }
-                PlexActionPill(
+                DialbirdActionPill(
                     label = actionLabel,
                     selected = true,
                     accentTint = effectivePalette.accent,
@@ -599,7 +597,7 @@ private fun DialbirdToastOverlay(
                 ) {
                     onInvokeAction()
                 }
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_dismiss),
                     selected = false,
                     maxLines = 1,
@@ -700,7 +698,7 @@ private fun ClubhouseNavigation(
             Image(painterResource(R.drawable.dialbird_mark), null, Modifier.size(if (compactBar) 28.dp else 35.dp))
             Text(
                 stringResource(R.string.app_name),
-                color = com.dialbird.app.ui.theme.PlexAccentText,
+                color = com.dialbird.app.ui.theme.DialbirdAccentText,
                 fontSize = if (compactBar) 20.sp else 25.sp,
                 fontFamily = DialbirdWordmarkFontFamily,
                 fontWeight = FontWeight.Bold,
@@ -853,7 +851,7 @@ private fun ClubhouseStatusClock(
             hasEnabledSources -> palette.liveGreen
             else -> palette.textMuted
         }
-        PlexSyncStatusGlyph(
+        DialbirdSyncStatusGlyph(
             isSyncing = isSyncing,
             hasError = hasSyncError,
             hasEnabledSources = hasEnabledSources,
@@ -872,7 +870,7 @@ private fun ClubhouseStatusClock(
 }
 
 @Composable
-private fun PlexNavigationRail(
+private fun DialbirdNavigationRail(
     sections: List<NavSection>,
     activeSection: NavSection,
     onSelectSection: (NavSection) -> Unit,
@@ -884,7 +882,7 @@ private fun PlexNavigationRail(
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Column(
         modifier = modifier
-            .background(PlexDrawerBlack, DialbirdShapeCard)
+            .background(DialbirdDrawerBlack, DialbirdShapeCard)
             .drawBehind {
                 val sw = 1.dp.toPx()
                 val edgeX = if (isRtl) sw / 2f else size.width - sw / 2f
@@ -991,8 +989,8 @@ private fun NavigationItem(
         )
         .heightIn(min = 48.dp)
     val icon: @Composable () -> Unit = {
-        if (section != null) PlexSectionIcon(section, foreground, size = 20.dp, active = selected)
-        else PlexMoreGlyph(foreground, size = 20.dp)
+        if (section != null) DialbirdSectionIcon(section, foreground, size = 20.dp, active = selected)
+        else DialbirdMoreGlyph(foreground, size = 20.dp)
     }
     // UI-P1-01: Never strip navigation labels at high fontScale; gently cap compact stacked nav-bar fontScale to 1.3f.
     val currentDensity = LocalDensity.current
@@ -1005,7 +1003,7 @@ private fun NavigationItem(
         CompositionLocalProvider(LocalDensity provides cappedDensity) {
             Text(
                 text = label,
-                color = if (selected && !focused && !stacked) PlexWhite else foreground,
+                color = if (selected && !focused && !stacked) DialbirdWhite else foreground,
                 fontSize = if (stacked) 11.sp else 14.sp,
                 lineHeight = if (stacked) 14.sp else 20.sp,
                 fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
@@ -1055,11 +1053,11 @@ private val phoneMoreSections = setOf(
 private fun PhoneBottomNavBar(
     activeSection: NavSection, onSelectSection: (NavSection) -> Unit, onOpenMore: () -> Unit,
 ) {
-    val dividerColor = PlexCardDivider
+    val dividerColor = DialbirdCardDivider
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(PlexDrawerBlack)
+            .background(DialbirdDrawerBlack)
             .drawBehind {
                 val sw = 1.dp.toPx()
                 drawLine(dividerColor, Offset(0f, sw / 2f), Offset(size.width, sw / 2f), strokeWidth = sw)
@@ -1103,44 +1101,60 @@ private fun PhoneMoreDialog(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (showCastOption) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (isCastConnected) R.string.cast_manage_device else R.string.cast_to_tv),
                     modifier = Modifier.fillMaxWidth(),
                     selected = isCastConnected,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     onClick = onOpenCastPicker,
                 )
             }
-            PlexActionPill(stringResource(R.string.nav_recordings), selected = activeSection == NavSection.RECORDINGS,
+            DialbirdActionPill(stringResource(R.string.nav_recordings), selected = activeSection == NavSection.RECORDINGS,
                 modifier = Modifier.fillMaxWidth()) { onSelectSection(NavSection.RECORDINGS) }
             if (showOnDemand) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.nav_on_demand),
                     modifier = Modifier.fillMaxWidth(),
                     selected = activeSection == NavSection.VOD_LIBRARY,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     onClick = { onSelectSection(NavSection.VOD_LIBRARY) },
                 )
             }
             if (multiViewSupported) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.nav_multi_view), modifier = Modifier.fillMaxWidth(),
                     selected = activeSection == NavSection.MULTI_VIEW,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     onClick = { onSelectSection(NavSection.MULTI_VIEW) },
                 )
             }
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.nav_settings_and_sources), modifier = Modifier.fillMaxWidth(),
                 selected = activeSection == NavSection.SETTINGS,
-                accentTint = PlexGold,
+                accentTint = DialbirdGold,
                 onClick = { onSelectSection(NavSection.SETTINGS) },
             )
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.nav_sync_playlists_and_guide), modifier = Modifier.fillMaxWidth(),
                 enabled = canSync,
                 onClick = onSyncNow,
             )
         }
     }
+}
+
+@Composable
+private fun ReminderBannerHeadline(
+    missed: Boolean,
+    countdownFlow: StateFlow<Int?>,
+) {
+    val seconds by countdownFlow.collectAsStateWithLifecycle()
+    Text(
+        text = seconds?.takeUnless { missed }?.let { stringResource(R.string.nav_reminder_tuning_in, it) }
+            ?: stringResource(R.string.nav_reminder_missed),
+        color = com.dialbird.app.ui.theme.DialbirdAccentText,
+        style = TabularTextStyle,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+    )
 }

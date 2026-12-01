@@ -223,11 +223,11 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(stringResource(R.string.common_cancel), enabled = !busy, onClick = onDismiss)
+                DialbirdActionPill(stringResource(R.string.common_cancel), enabled = !busy, onClick = onDismiss)
                 if (showBiometricUnlock) {
-                    PlexActionPill(stringResource(R.string.parental_use_biometrics), enabled = !busy, accentTint = PlexLiveGreen) {
+                    DialbirdActionPill(stringResource(R.string.parental_use_biometrics), enabled = !busy, accentTint = DialbirdLiveGreen) {
                         error = null
-                        val hostActivity = activity ?: return@PlexActionPill
+                        val hostActivity = activity ?: return@DialbirdActionPill
                         launchParentalBiometricPrompt(
                             activity = hostActivity,
                             onAuthenticated = {
@@ -239,7 +239,7 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                         )
                     }
                 }
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(
                         when {
                             isTv && create && !tvConfirmStep -> R.string.common_continue
@@ -248,7 +248,7 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                         }
                     ),
                     selected = true,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     enabled = canSubmit,
                     onClick = ::submitNow,
                 )
@@ -281,7 +281,7 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                 },
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(stringResource(if (create) R.string.parental_create_pin_body else R.string.parental_enter_pin_body), color = PlexTextMuted, fontSize = 13.sp)
+            Text(stringResource(if (create) R.string.parental_create_pin_body else R.string.parental_enter_pin_body), color = DialbirdTextMuted, fontSize = 13.sp)
             if (isTv) {
                 // UI-P1-15: TV-safe masked keypad + direct 0-9 remote keys (avoids full-screen TV soft keyboard exposure).
                 if (create) {
@@ -294,14 +294,14 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                                 .weight(1f)
                                 .height(4.dp)
                                 .clip(PinStepBarShape)
-                                .background(if (tvConfirmStep) PlexLiveGreen else PlexAccentText),
+                                .background(if (tvConfirmStep) DialbirdLiveGreen else DialbirdAccentText),
                         )
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(4.dp)
                                 .clip(PinStepBarShape)
-                                .background(if (tvConfirmStep) PlexAccentText else PlexCardDivider),
+                                .background(if (tvConfirmStep) DialbirdAccentText else DialbirdCardDivider),
                         )
                     }
                 }
@@ -309,7 +309,7 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                     text = stringResource(
                         if (create && tvConfirmStep) R.string.parental_confirm_pin_label else R.string.parental_pin_label,
                     ),
-                    color = PlexAccentText,
+                    color = DialbirdAccentText,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -317,8 +317,8 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(PinDisplayShape)
-                        .background(PlexObsidian)
-                        .border(1.dp, if (error != null) PlexRose else PlexBorderSubtle, PinDisplayShape)
+                        .background(DialbirdObsidian)
+                        .border(1.dp, if (error != null) DialbirdRose else DialbirdBorderSubtle, PinDisplayShape)
                         .padding(horizontal = 14.dp, vertical = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -333,17 +333,17 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                                 modifier = Modifier
                                     .size(14.dp)
                                     .clip(CircleShape)
-                                    .background(if (filled) PlexAccentText else Color.Transparent)
+                                    .background(if (filled) DialbirdAccentText else Color.Transparent)
                                     .border(
                                         width = if (filled) 0.dp else 1.5.dp,
-                                        color = if (filled) Color.Transparent else PlexBorderSubtle,
+                                        color = if (filled) Color.Transparent else DialbirdBorderSubtle,
                                         shape = CircleShape,
                                     ),
                             )
                         }
                     }
                 }
-                Text(stringResource(R.string.parental_tv_pin_hint), color = PlexTextSubtle, fontSize = 12.sp)
+                Text(stringResource(R.string.parental_tv_pin_hint), color = DialbirdTextSubtle, fontSize = 12.sp)
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -355,7 +355,7 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             digits.forEachIndexed { colIdx, digit ->
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = digit.toString(),
                                     enabled = !busy && activeTvValue.length < 8,
                                     focusRequester = if (rowIdx == 0 && colIdx == 0) initialFocus else null,
@@ -368,11 +368,11 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                         modifier = Modifier.widthIn(max = 340.dp).fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     ) {
-                        PlexActionPill(stringResource(R.string.common_clear), enabled = !busy && activeTvValue.isNotEmpty()) {
+                        DialbirdActionPill(stringResource(R.string.common_clear), enabled = !busy && activeTvValue.isNotEmpty()) {
                             if (create && tvConfirmStep) confirm = "" else pin = ""
                             error = null
                         }
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = "⌫",
                             enabled = !busy && activeTvValue.isNotEmpty(),
                             contentDescription = stringResource(R.string.common_delete),
@@ -388,7 +388,7 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                         label = { Text(label) },
                         supportingText = {
                             if (value.length < 4) {
-                                Text(stringResource(R.string.parental_pin_length_hint), color = PlexTextSubtle, fontSize = 12.sp)
+                                Text(stringResource(R.string.parental_pin_length_hint), color = DialbirdTextSubtle, fontSize = 12.sp)
                             }
                         },
                         isError = error != null,
@@ -404,12 +404,12 @@ internal fun ParentPinDialog(viewModel: MainViewModel, create: Boolean, onDismis
                 if (create) pinField(stringResource(R.string.parental_confirm_pin_label), confirm, isFirst = false) { confirm = it }
             }
             if (activeTvValue.length < 4 && isTv) {
-                Text(stringResource(R.string.parental_pin_length_hint), color = PlexTextSubtle, fontSize = 12.sp)
+                Text(stringResource(R.string.parental_pin_length_hint), color = DialbirdTextSubtle, fontSize = 12.sp)
             }
             error?.let {
                 Text(
                     it,
-                    color = PlexRose,
+                    color = DialbirdRose,
                     fontSize = 13.sp,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
@@ -505,22 +505,22 @@ internal fun ParentRestrictions(state: MainUiState, viewModel: MainViewModel, on
             dialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             onDispose { dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
         }
-        Text(stringResource(R.string.parental_replay_controls_note), color = PlexTextMuted, fontSize = 13.sp)
-        PlexActionPill(
+        Text(stringResource(R.string.parental_replay_controls_note), color = DialbirdTextMuted, fontSize = 13.sp)
+        DialbirdActionPill(
             stringResource(R.string.parental_lock_sports_replays),
             selected = rules.lockReplays,
             selectable = true,
-            accentTint = if (rules.lockReplays) PlexRose else null,
+            accentTint = if (rules.lockReplays) DialbirdRose else null,
             role = Role.Checkbox,
             focusRequester = firstFocus,
         ) {
             viewModel.changeParentRules(rules.copy(lockReplays = !rules.lockReplays))
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
         // UI-P1-15: Biometric toggle lives solely on the main Parental Controls Settings card (removed duplicate here).
         Row(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            PlexActionPill(stringResource(R.string.browse_groups), selected = groupMode, selectable = true, role = Role.Tab) { groupMode = true; search = "" }
-            PlexActionPill(stringResource(R.string.nav_channels_short), selected = !groupMode, selectable = true, role = Role.Tab) { groupMode = false; search = "" }
+            DialbirdActionPill(stringResource(R.string.browse_groups), selected = groupMode, selectable = true, role = Role.Tab) { groupMode = true; search = "" }
+            DialbirdActionPill(stringResource(R.string.nav_channels_short), selected = !groupMode, selectable = true, role = Role.Tab) { groupMode = false; search = "" }
         }
         ClubhouseTextField(
             value = search,
@@ -532,11 +532,11 @@ internal fun ParentRestrictions(state: MainUiState, viewModel: MainViewModel, on
         LazyColumn(modifier = Modifier.weight(1f, fill = false).heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (groupMode) items(groups, key = { it.first }, contentType = { "parent_group" }) { (group, grpLabel) ->
                 val locked = group in rules.groups
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(if (locked) R.string.parental_locked_item else R.string.parental_allowed_item, grpLabel),
                     selected = locked,
                     selectable = true,
-                    accentTint = if (locked) PlexRose else null,
+                    accentTint = if (locked) DialbirdRose else null,
                     role = Role.Checkbox,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -545,11 +545,11 @@ internal fun ParentRestrictions(state: MainUiState, viewModel: MainViewModel, on
             } else items(channels, key = { it.channelId }, contentType = { "parent_ch" }) { ch ->
                 val key = ch.canonicalKey.takeIf { it.isNotEmpty() }?.let { "feed:$it" } ?: ch.channelId
                 val locked = key in rules.channels || ch.channelId in rules.channels
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(if (locked) R.string.parental_locked_item else R.string.parental_allowed_item, ch.title),
                     selected = locked,
                     selectable = true,
-                    accentTint = if (locked) PlexRose else null,
+                    accentTint = if (locked) DialbirdRose else null,
                     role = Role.Checkbox,
                     modifier = Modifier.fillMaxWidth(),
                 ) {

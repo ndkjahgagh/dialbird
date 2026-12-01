@@ -1,5 +1,6 @@
 package com.dialbird.app
 
+import com.dialbird.app.data.config.CaptionStylePrefs
 import com.dialbird.app.data.config.CaptionStylePresets
 import com.dialbird.app.data.config.LanOnboardingServer
 import com.dialbird.app.data.config.LanTvCloneClient
@@ -35,14 +36,59 @@ class Dialbird255UiAuditTest {
         assertFalse(arabicCode.contains(' '))
     }
 
+    private fun assertStrictlyAscending(label: String, values: List<Int>) {
+        assertTrue("$label must not be empty", values.isNotEmpty())
+        assertTrue("$label must be strictly ascending: $values", values.zipWithNext().all { (a, b) -> a < b })
+    }
+
+    @Test
+    fun captionTextScalePresetsAreOrderedIncludeTheDefaultAndSurviveNormalization() {
+        val presets = CaptionStylePresets.TEXT_SCALE_PERCENTS
+        assertStrictlyAscending("TEXT_SCALE_PERCENTS", presets)
+        assertTrue("100% (unscaled) must be offered", 100 in presets)
+        assertTrue("both smaller and larger sizes must be offered", presets.any { it < 100 } && presets.any { it > 100 })
+        assertTrue("the default scale must be selectable", CaptionStylePrefs().textScalePercent in presets)
+        for (pct in presets) {
+            assertEquals("preset $pct must be within the normalized bounds", pct, CaptionStylePrefs(textScalePercent = pct).normalized().textScalePercent)
+        }
+    }
+
+    @Test
+    fun captionBackgroundAlphaPresetsSpanTransparentToOpaque() {
+        val presets = CaptionStylePresets.BG_ALPHA_PERCENTS
+        assertStrictlyAscending("BG_ALPHA_PERCENTS", presets)
+        assertEquals("a fully transparent option", 0, presets.first())
+        assertEquals("a fully opaque option", 100, presets.last())
+        assertTrue("the default opacity must be selectable", CaptionStylePrefs().bgAlphaPercent in presets)
+        for (alpha in presets) {
+            assertEquals(alpha, CaptionStylePrefs(bgAlphaPercent = alpha).normalized().bgAlphaPercent)
+        }
+    }
+
+    @Test
+    fun captionEdgeTypePresetsAreDistinctIncludeNoneAndTheDefault() {
+        val presets = CaptionStylePresets.EDGE_TYPES
+        assertEquals("edge types must be distinct: $presets", presets.size, presets.toSet().size)
+        assertTrue("EDGE_TYPE_NONE (0) must be offered", 0 in presets)
+        assertTrue("the default edge type must be selectable", CaptionStylePrefs().edgeType in presets)
+        for (edge in presets) {
+            assertEquals("edge type $edge must survive normalization", edge, CaptionStylePrefs(edgeType = edge).normalized().edgeType)
+        }
+    }
+
+    @Test
+    fun captionOffsetStepsAreSymmetricAndWithinTheClamp() {
+        val steps = CaptionStylePresets.OFFSET_STEP_DELTAS_MS
+        assertTrue(steps.contains(-500L))
+        assertTrue(steps.contains(500L))
+        for (d in steps) {
+            assertTrue("step $d needs its mirror ${-d}", steps.contains(-d))
+            assertTrue(d in CaptionStylePresets.MIN_OFFSET_MS..CaptionStylePresets.MAX_OFFSET_MS)
+        }
+    }
+
     @Test
     fun captionStylePresetsSplitNegativeLeadAndPositiveDelayCleanly() {
-        assertEquals(listOf(75, 100, 125, 150, 175, 200), CaptionStylePresets.TEXT_SCALE_PERCENTS)
-        assertEquals(listOf(0, 25, 50, 70, 85, 100), CaptionStylePresets.BG_ALPHA_PERCENTS)
-        assertEquals(listOf(0, 1, 2), CaptionStylePresets.EDGE_TYPES)
-        assertTrue(CaptionStylePresets.OFFSET_STEP_DELTAS_MS.contains(-500L))
-        assertTrue(CaptionStylePresets.OFFSET_STEP_DELTAS_MS.contains(500L))
-
         // Negative offsets advance TextRenderer presentation time (lead > 0, overlay delay == 0).
         assertEquals(1_500_000L, CaptionStylePresets.textRendererLeadUs(-1_500L))
         assertEquals(0L, CaptionStylePresets.cueOverlayDelayMs(-1_500L))

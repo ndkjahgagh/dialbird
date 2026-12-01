@@ -49,6 +49,14 @@ enum class CloneClientErrorCode {
     NETWORK_ERROR,
 }
 
+/** Outcome of comparing a typed Security Code against the probed certificate's code. */
+enum class SasEntryResult {
+    TOO_SHORT,
+    INVALID,
+    MISMATCH,
+    MATCH,
+}
+
 class CloneClientException(
     val code: CloneClientErrorCode,
     val httpStatus: Int = 0,
@@ -67,6 +75,13 @@ object LanTvCloneClient {
     const val DISCOVERY_QUERY = "DIALBIRD_CLONE_DISCOVER_V1"
     const val DISCOVERY_REPLY_PREFIX = "DIALBIRD_CLONE_HERE_V1|"
     const val MIN_FINGERPRINT_HEX_CHARS = 32
+
+    /** Hex length of the visual Security Code from [formatVisualVerificationCode] (80 bits). */
+    const val SAS_HEX_CHARS = 20
+
+    /** Minimum leading Security Code characters (32 bits) the user must type from the sharing TV. */
+    const val MIN_SAS_ENTRY_CHARS = 8
+    private val SAS_SEPARATORS = setOf('-', ':', '.', '·', '‐', '‑', '‒', '–', '—', '−')
     private const val MAX_RESPONSE_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES + 512 * 1024
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -94,6 +109,60 @@ object LanTvCloneClient {
             .chunked(4)
             .joinToString("-")
     }
+
+    /**
+     * Normalizes a Security Code typed on the receiving TV: drops whitespace and dash/colon
+     * separators, uppercases, maps any Unicode decimal digit (Arabic-Indic, Devanagari, full-width)
+     * to ASCII, folds full-width Latin letters, and maps the look-alikes O→0 and I/L→1 (none of which
+     * are hex letters, so the mapping is unambiguous). Returns null if any other character remains.
+     */
+    fun normalizeSasEntry(raw: String): String? {
+        val out = StringBuilder(raw.length)
+        for (ch in raw) {
+            val c = if (ch in '！'..'～') (ch.code - 0xFEE0).toChar() else ch
+            when {
+                c.isWhitespace() || c in SAS_SEPARATORS -> Unit
+                Character.isDigit(c) -> {
+                    val d = Character.digit(c, 10)
+                    if (d < 0) return null
+                    out.append('0' + d)
+                }
+                else -> when (val u = c.uppercaseChar()) {
+                    in 'A'..'F' -> out.append(u)
+                    'O' -> out.append('0')
+                    'I', 'L' -> out.append('1')
+                    else -> return null
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    /**
+     * Compares the Security Code the user TYPED from the sharing TV's screen against the code derived
+     * from the certificate the probe actually received. Only [SasEntryResult.MATCH] may lead to pinning
+     * [certSha256ColonHex] and releasing the PIN. The receiving TV must never display the derived code,
+     * otherwise a LAN impostor's code could simply be copied back.
+     */
+    fun checkTypedVerificationCode(certSha256ColonHex: String, typed: String): SasEntryResult {
+        val expected = normalizeFingerprintHex(formatVisualVerificationCode(certSha256ColonHex))
+        if (expected.length != SAS_HEX_CHARS) return SasEntryResult.MISMATCH
+        val entry = normalizeSasEntry(typed) ?: return SasEntryResult.INVALID
+        if (entry.length < MIN_SAS_ENTRY_CHARS) return SasEntryResult.TOO_SHORT
+        if (entry.length > expected.length) return SasEntryResult.MISMATCH
+        val same = MessageDigest.isEqual(
+            entry.toByteArray(Charsets.US_ASCII),
+            expected.substring(0, entry.length).toByteArray(Charsets.US_ASCII),
+        )
+        return if (same) SasEntryResult.MATCH else SasEntryResult.MISMATCH
+    }
+
+    /**
+     * The PIN may only be sent once a fingerprint of at least [MIN_FINGERPRINT_HEX_CHARS] hex chars is
+     * pinned, i.e. after a typed Security Code matched or the user transcribed the fingerprint manually.
+     */
+    fun isPinReleaseAllowed(pinnedFingerprint: String): Boolean =
+        normalizeFingerprintHex(pinnedFingerprint).length >= MIN_FINGERPRINT_HEX_CHARS
 
     /** Formats the first 32 hex chars (128 bits) of a SHA-256 fingerprint into readable 4-char groups. */
     fun formatFingerprintPrefix128(certSha256ColonHex: String): String {

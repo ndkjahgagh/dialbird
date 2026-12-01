@@ -4,6 +4,8 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DedupRow
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.sports.UserMarketPrefs
@@ -1258,6 +1260,96 @@ object SmartChannelMapper {
         )
     }
 
+    /** canonicalKey prefix of every Dispatcharr row (see [mapDispatcharrCandidate]). */
+    const val DISPATCHARR_CANONICAL_PREFIX: String = "dsp:"
+
+    fun isDispatcharrRow(ch: ChannelEntity): Boolean = ch.canonicalKey.startsWith(DISPATCHARR_CANONICAL_PREFIX)
+
+    private val DISPATCHARR_TEAM_GROUP_RE = Regex("""\bTEAMS?\b""", RegexOption.IGNORE_CASE)
+    private val DISPATCHARR_EVENT_GROUP_RE = Regex("""\b(?:EVENTS?|GAMES?|MATCH(?:ES)?|PPV|LIVE SPORTS?)\b""", RegexOption.IGNORE_CASE)
+    private val DISPATCHARR_TEAM_LEAGUE_RE = Regex("""\b(?:NFL|NBA|NHL|MLB)\b""", RegexOption.IGNORE_CASE)
+    private val SPORTS_SEMANTIC_BUCKETS = setOf("Live Events", "Hidden US Team Feeds", "Hidden UK/CA Sports")
+
+    /**
+     * Hidden, never-displayed sports-matching bucket for a Dispatcharr row. Dispatcharr rows keep the server's
+     * group-title as their visible bucket, but SportsChannelMatcher keys its tiers on Dialbird's semantic buckets
+     * (Live Events / Hidden US Team Feeds / local affiliates). This derives the equivalent semantic class from the
+     * raw metadata so locals, team feeds and event channels still match games. Non-Dispatcharr rows return their
+     * own bucket unchanged.
+     */
+    fun sportsMatchBucket(ch: ChannelEntity): String {
+        if (!isDispatcharrRow(ch)) return ch.bucket
+        val smart = classifyChannelGroup(
+            mode = ClassificationMode.RAW_PROVIDER_SMART_FILTER,
+            includeUnmatchedGroups = true,
+            groupTitle = ch.rawGroup,
+            title = ch.title,
+            tvgName = ch.tvgName,
+        ).bucket
+        return when {
+            smart in SPORTS_SEMANTIC_BUCKETS -> smart
+            ch.callSign.isNotEmpty() && ch.network.isNotEmpty() -> "US Local TV"
+            DISPATCHARR_TEAM_GROUP_RE.containsMatchIn(ch.rawGroup) &&
+                (DISPATCHARR_TEAM_LEAGUE_RE.containsMatchIn(ch.rawGroup) || DISPATCHARR_TEAM_LEAGUE_RE.containsMatchIn(ch.title)) ->
+                "Hidden US Team Feeds"
+            DISPATCHARR_TEAM_GROUP_RE.containsMatchIn(ch.rawGroup) || DISPATCHARR_EVENT_GROUP_RE.containsMatchIn(ch.rawGroup) ->
+                "Live Events"
+            else -> ch.bucket
+        }
+    }
+
+    /** True when [source] is a Dispatcharr-managed source (single source of truth; no smart rewriting). */
+    fun isDispatcharrSource(source: PlaylistSourceEntity?): Boolean =
+        source != null && SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR
+
+    /**
+     * Maps a Dispatcharr candidate WITHOUT any smart renaming/grouping/filtering/dedup: title, tvg-name,
+     * group-title, logo, tvg-chno and M3U order are kept as Dispatcharr publishes them. Call sign, network and
+     * quality metrics are still derived as hidden metadata (sports matching, search, parental, multiview).
+     * canonicalKey is unique per channel ("dsp:<channelId>") so cross-source dedup never touches these rows.
+     */
+    fun mapDispatcharrCandidate(source: PlaylistSourceEntity, cand: MappedChannelCandidate): ChannelEntity {
+        val channelId = makeDeterministicChannelId(source.id, cand.identityKey.ifBlank { cand.streamRef })
+        val tvgId = sanitizeMetadataField(cand.tvgId)
+        val tvgName = sanitizeMetadataField(cand.tvgName)
+        val title = sanitizeMetadataField(cand.title).ifBlank { tvgName }.ifBlank { "Untitled" }
+        val grp = sanitizeMetadataField(cand.rawGroup).ifBlank { "Uncategorized" }
+        val cs = extractCallSign(title = title, tvgName = tvgName, allowAmbiguous = false)
+        val net = detectNetwork(grp, title, tvgName)
+        val (fpsTier, heightPx) = detectQualityMetrics(title, tvgName, groupTitle = grp)
+        val normBlob = normalizeSearchBlob("$title $tvgName")
+        val paddedBlob = if (normBlob.isNotEmpty()) " $normBlob " else " "
+        return ChannelEntity(
+            channelId = channelId,
+            sourceId = source.id,
+            streamRef = cand.streamRef,
+            tvgId = tvgId,
+            tvgIdLower = tvgId.lowercase(Locale.US).ifEmpty { "dialbird-name:" + channelId },
+            tvgName = tvgName,
+            title = title,
+            rawGroup = grp,
+            bucket = grp,
+            visibility = "visible",
+            channelNumber = cand.channelNumber,
+            logoUrl = cand.logoUrl,
+            callSign = cs,
+            network = net,
+            canonicalKey = DISPATCHARR_CANONICAL_PREFIX + channelId,
+            secondaryNetworkKey = "",
+            fpsTier = fpsTier,
+            heightPx = heightPx,
+            hasCatchup = false,
+            catchupType = "",
+            catchupDays = 0,
+            catchupSource = "",
+            streamUserAgent = cand.streamUserAgent,
+            streamReferer = cand.streamReferer,
+            normBlob = normBlob,
+            paddedBlob = paddedBlob,
+            sortOrder = cand.sortOrder.coerceAtLeast(0),
+        )
+    }
+
     fun buildChannelEntitiesForSource(
         source: PlaylistSourceEntity,
         candidates: List<MappedChannelCandidate>,
@@ -1287,6 +1379,7 @@ object SmartChannelMapper {
         channels: List<ChannelEntity>,
         marketPrefs: UserMarketPrefs,
     ): List<ChannelEntity> {
+        if (isDispatcharrSource(source)) return emptyList()
         if (ClassificationMode.fromString(source.classificationMode) != ClassificationMode.RAW_PROVIDER_SMART_FILTER) {
             return emptyList()
         }
@@ -1486,9 +1579,11 @@ object SmartChannelMapper {
         healthTiers: Map<String, Pair<Int, Int>> = emptyMap(),
         verifiedStats: Map<String, VerifiedStreamStats> = emptyMap(),
     ): List<ChannelEntity> {
+        val typeMap = sourcesById.mapValues { it.value.sourceType }
         val targetCopyKey = normalizeCopyFallbackKey(target.title)
         val filtered = candidates.filter { cand ->
-            cand.channelId != target.channelId && cand.channelId !in triedChannelIds
+            cand.channelId != target.channelId && cand.channelId !in triedChannelIds &&
+                !DispatcharrFailoverPolicy.isRedundantHop(target, cand, typeMap)
         }
         val exactSameSrc = mutableListOf<ChannelEntity>()
         val exactAltSrc = mutableListOf<ChannelEntity>()

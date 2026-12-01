@@ -8,7 +8,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.ui.semantics.heading
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
-import com.dialbird.app.ui.theme.PlexAccentText
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -57,7 +57,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import com.dialbird.app.ui.theme.ClubhouseTextField
-import com.dialbird.app.ui.theme.PlexDrawerBlack
+import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -108,21 +108,21 @@ import com.dialbird.app.sports.selectHealthyFeedIndex
 import com.dialbird.app.ui.LocalVectorBadge
 import com.dialbird.app.ui.parseHexColor
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexBorderSubtle
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexCardSurfaceFocused
-import com.dialbird.app.ui.theme.PlexDoubleRingCard
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexInfoCard
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexMetadataTag
-import com.dialbird.app.ui.theme.PlexObsidian
-import com.dialbird.app.ui.theme.PlexRose
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexTextSubtle
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInfoCard
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdTextSubtle
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.confidenceColor
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
@@ -230,9 +230,9 @@ fun SportsScreen(
                         }
                     }
                 }
-                PlexActionPill(stringResource(R.string.common_refresh)) { viewModel.refreshSportsData(force = true) }
+                DialbirdActionPill(stringResource(R.string.common_refresh)) { viewModel.refreshSportsData(force = true) }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
         }
 
         when (activeTab) {
@@ -325,7 +325,7 @@ private fun MyTeamsTab(
     if (state.myTeams.isEmpty()) {
         val noneEnabled = state.myTeamEntities.none { it.enabled }
         Box(restoredSportsFocus(state.pendingContentFocusRestore && (noneEnabled || state.hasLoadedScoresOnce), viewModel)) {
-            PlexInfoCard(
+            DialbirdInfoCard(
                 title = stringResource(if (!state.hasLoadedScoresOnce && !noneEnabled) R.string.sports_loading_my_teams else R.string.sports_your_teams),
                 body = stringResource(if (noneEnabled) R.string.sports_choose_teams_body else R.string.sports_fetching_schedules_body),
                 actionLabel = stringResource(R.string.sports_choose_teams),
@@ -401,27 +401,27 @@ private fun MyTeamsTab(
                 ) {
                     Text(
                         stringResource(R.string.sports_games_today),
-                        color = PlexWhite,
+                        color = DialbirdWhite,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.semantics { heading() },
                     )
                     if (schedule.gamesToday.isNotEmpty()) {
                         val liveCount = remember(schedule.gamesToday) { schedule.gamesToday.count { it.game.isLive } }
-                        PlexMetadataTag(
+                        DialbirdMetadataTag(
                             text = if (liveCount > 0) {
                                 stringResource(R.string.sports_today_live_count, liveCount, schedule.gamesToday.size)
                             } else {
                                 stringResource(R.string.sports_today_count, schedule.gamesToday.size)
                             },
-                            tint = if (liveCount > 0) PlexLiveGreen else PlexAccentText,
+                            tint = if (liveCount > 0) DialbirdLiveGreen else DialbirdAccentText,
                         )
                     }
                 }
                 if (schedule.gamesToday.isEmpty()) {
                     Text(
                         text = stringResource(if (!state.hasLoadedScoresOnce) R.string.sports_loading_todays_games else R.string.sports_no_games_today),
-                        color = PlexTextMuted,
+                        color = DialbirdTextMuted,
                         fontSize = 13.sp,
                     )
                 } else {
@@ -501,7 +501,7 @@ private fun MyTeamsTab(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     dayGroup.dayHeader,
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.semantics { heading() },
@@ -583,7 +583,7 @@ private fun MyTeamsTab(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     stringResource(R.string.sports_all_my_teams),
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.semantics { heading() },
@@ -597,7 +597,7 @@ private fun MyTeamsTab(
                     itemsIndexed(state.myTeams, key = { _, it -> "team_${it.key}" }, contentType = { _, _ -> "sports_team_card" }) { idx, team ->
                         val teamFocus = remember(team.key) { FocusRequester() }
                         val nextOrLive = team.liveGame ?: team.nextGame
-                        PlexDoubleRingCard(
+                        DialbirdDoubleRingCard(
                             modifier = Modifier.width(210.dp)
                                 .focusRequester(if (idx == 0) fallbackFocus else teamFocus)
                                 .then(restoredSportsFocus(restoreTeamTarget == "team_${team.key}", viewModel)),
@@ -621,14 +621,14 @@ private fun MyTeamsTab(
                                 ) {
                                     LocalVectorBadge(team.badgeCode, team.primaryColor, team.accentColor, 38.dp)
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(team.displayName, color = PlexWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(team.displayName, color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
                                             text = if (team.liveGame != null) {
                                                 stringResource(R.string.sports_live_now)
                                             } else {
                                                 pluralStringResource(R.plurals.sports_upcoming_count, team.upcoming14d.size, team.upcoming14d.size)
                                             },
-                                            color = if (team.liveGame != null) PlexLiveGreen else PlexTextMuted,
+                                            color = if (team.liveGame != null) DialbirdLiveGreen else DialbirdTextMuted,
                                             fontSize = 11.sp,
                                         )
                                     }
@@ -643,7 +643,7 @@ private fun MyTeamsTab(
                                     )
                                     Text(
                                         text = "${nextOrLive.shortTitle} · $nextStatus",
-                                        color = PlexTextMuted,
+                                        color = DialbirdTextMuted,
                                         fontSize = 11.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -752,7 +752,7 @@ private fun MyTeamsSpotlightBanner(
         allScheduledGames.firstOrNull { it.game.gameId == focusedGameId }?.game
             ?: activeTeam?.let { MyTeamsSchedulePolicy.collectTeamUpcomingGames(it, nowSec).firstOrNull() }
     }
-    val defaultAccent = PlexGold
+    val defaultAccent = DialbirdGold
     val primaryColor = remember(activeTeam?.primaryColor) { parseHexColor(activeTeam?.primaryColor) ?: Color(0xFF1F2937) }
     val accentColor = remember(activeTeam?.accentColor, defaultAccent) { parseHexColor(activeTeam?.accentColor) ?: defaultAccent }
     val bestIdx = remember(focusedGame, unhealthyIds) { focusedGame?.let { selectHealthyFeedIndex(it.feeds, unhealthyIds) } ?: 0 }
@@ -760,7 +760,7 @@ private fun MyTeamsSpotlightBanner(
     val allOffline = focusedGame != null && focusedGame.feeds.isNotEmpty() && focusedGame.feeds.all { it.channelId in unhealthyIds }
     val actionKind = focusedGame?.let { GameScorecardPolicy.resolvePrimaryActionKind(it, topFeed, allOffline) } ?: PrimaryActionKind.NONE
     val statusCategory = focusedGame?.let(GameScorecardPolicy::classifyGameStatus)
-    val cardBg = PlexCardSurface
+    val cardBg = DialbirdCardSurface
     val bannerBrush = remember(primaryColor, cardBg, isRtl) {
         val stops = if (isRtl) {
             listOf(cardBg, primaryColor.copy(alpha = 0.16f))
@@ -769,7 +769,7 @@ private fun MyTeamsSpotlightBanner(
         }
         Brush.horizontalGradient(colors = stops)
     }
-    val borderColor = if (palette.isDark) accentColor.copy(alpha = 0.48f) else PlexBorderSubtle
+    val borderColor = if (palette.isDark) accentColor.copy(alpha = 0.48f) else DialbirdBorderSubtle
 
     Box(
         modifier = Modifier
@@ -794,12 +794,12 @@ private fun MyTeamsSpotlightBanner(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            PlexMetadataTag(
+                            DialbirdMetadataTag(
                                 text = stat,
                                 tint = when (statusCategory) {
-                                    GameStatusCategory.LIVE -> PlexLiveGreen
-                                    GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> PlexRose
-                                    else -> PlexAccentText
+                                    GameStatusCategory.LIVE -> DialbirdLiveGreen
+                                    GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> DialbirdRose
+                                    else -> DialbirdAccentText
                                 },
                             )
                             if (showScorePill) {
@@ -811,7 +811,7 @@ private fun MyTeamsSpotlightBanner(
                                     .uppercase(Locale.ROOT)
                                 Text(
                                     text = "$awayCode $awayScore – $homeScore $homeCode".trim(),
-                                    color = if (focusedGame.isLive) PlexLiveGreen else PlexWhite,
+                                    color = if (focusedGame.isLive) DialbirdLiveGreen else DialbirdWhite,
                                     style = TabularTextStyle,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
@@ -822,7 +822,7 @@ private fun MyTeamsSpotlightBanner(
                     }
                     Text(
                         text = focusedGame?.title ?: activeTeam?.displayName ?: stringResource(R.string.nav_sports_my_teams),
-                        color = PlexWhite,
+                        color = DialbirdWhite,
                         fontSize = if (isPhoneCompact) 16.sp else 19.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -835,7 +835,7 @@ private fun MyTeamsSpotlightBanner(
                         if (sub.isNotBlank()) {
                             Text(
                                 text = sub,
-                                color = PlexTextMuted,
+                                color = DialbirdTextMuted,
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -851,10 +851,10 @@ private fun MyTeamsSpotlightBanner(
                 ) {
                     when (actionKind) {
                         PrimaryActionKind.WATCH_REPLAY -> {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.sports_action_watch_replay_title),
                                 selected = true,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 onClick = { onOpenReplay(focusedGame, activeTeam?.key) },
                             )
                         }
@@ -862,10 +862,10 @@ private fun MyTeamsSpotlightBanner(
                         PrimaryActionKind.TUNE_PREGAME,
                         PrimaryActionKind.VIEW_BROADCASTS -> {
                             if (focusedGame.feeds.isNotEmpty() && !allOffline) {
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = primaryActionDisplayLabel(actionKind),
                                     selected = true,
-                                    accentTint = if (actionKind == PrimaryActionKind.WATCH_LIVE) PlexLiveGreen else PlexGold,
+                                    accentTint = if (actionKind == PrimaryActionKind.WATCH_LIVE) DialbirdLiveGreen else DialbirdGold,
                                     onClick = { onOpenGame(focusedGame, bestIdx, activeTeam?.key) },
                                 )
                             }
@@ -873,7 +873,7 @@ private fun MyTeamsSpotlightBanner(
                         else -> Unit
                     }
                     if (focusedGame.feeds.size > 1) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.sports_action_broadcasts_count, focusedGame.feeds.size),
                             onClick = { onChooseBroadcast(focusedGame) },
                         )
@@ -902,10 +902,10 @@ private fun SpotlightReminderPill(
     if (focusedGame.startTs <= nowSec) return
     val existingRem = reminders.firstOrNull { it.gameId == focusedGame.gameId }
     val chId = topFeed?.channelId.orEmpty()
-    PlexActionPill(
+    DialbirdActionPill(
         label = stringResource(if (existingRem != null) R.string.sports_reminder_set_check else R.string.guide_set_reminder),
         selected = existingRem != null,
-        accentTint = PlexGold,
+        accentTint = DialbirdGold,
         onClick = { onToggleReminder(focusedGame, chId, existingRem) },
     )
 }
@@ -961,14 +961,14 @@ private fun GameHubTab(
                 .fillMaxWidth()
                 .selectableGroup()
                 .clip(SportsLeagueBarShape)
-                .background(PlexDrawerBlack)
-                .border(1.dp, PlexCardDivider, SportsLeagueBarShape),
+                .background(DialbirdDrawerBlack)
+                .border(1.dp, DialbirdCardDivider, SportsLeagueBarShape),
             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             item(key = "lg_all", contentType = "league_chip") {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.sports_all_events),
                     modifier = restoredSportsFocus(restoreLeague, viewModel),
                     focusRequester = allEventsFocus,
@@ -984,16 +984,16 @@ private fun GameHubTab(
                         modifier = Modifier
                             .width(1.dp)
                             .height(24.dp)
-                            .background(PlexCardDivider),
+                            .background(DialbirdCardDivider),
                     )
                 }
             }
             items(visibleLeagues, key = { it.key }, contentType = { "league_chip" }) { lg ->
-                PlexActionPill(
+                DialbirdActionPill(
                     label = DialbirdStringMappers.localizedLeagueLabel(lg.key, lg.label),
                     selected = state.selectedLeague == lg.key,
                     selectable = true,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     maxLines = 1,
                     onClick = { viewModel.selectLeague(lg.key) },
                 )
@@ -1006,11 +1006,11 @@ private fun GameHubTab(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 SPORTS_CFB_FILTERS.forEach { (k, labelRes) ->
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(labelRes),
                         selected = state.selectedSubfilter == k,
                         selectable = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         maxLines = 1,
                         onClick = { viewModel.selectSubfilter(k) },
                     )
@@ -1034,13 +1034,13 @@ private fun GameHubTab(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     listOfNotNull(stringResource(R.string.sports_scores_stale_notice), lastUpdateSentence).joinToString(" "),
-                    color = com.dialbird.app.ui.theme.PlexAccentText, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                    color = com.dialbird.app.ui.theme.DialbirdAccentText, fontSize = 13.sp, modifier = Modifier.weight(1f),
                 )
-                PlexActionPill(stringResource(R.string.common_retry)) { viewModel.refreshSportsData(force = true) }
+                DialbirdActionPill(stringResource(R.string.common_retry)) { viewModel.refreshSportsData(force = true) }
             }
         }
         if (visibleLeagues.isEmpty() && events.isEmpty()) {
-            PlexInfoCard(
+            DialbirdInfoCard(
                 title = stringResource(R.string.sports_no_events_title),
                 body = stringResource(R.string.sports_no_events_body),
                 actionLabel = stringResource(R.string.sports_choose_leagues),
@@ -1057,7 +1057,7 @@ private fun GameHubTab(
                         com.dialbird.app.ui.theme.DialbirdShimmerBox(Modifier.fillMaxWidth().height(128.dp), cornerRadius = 10.dp)
                     }
                 }
-            } else PlexInfoCard(
+            } else DialbirdInfoCard(
                 title = stringResource(
                     when {
                         state.scoresStale -> R.string.sports_scores_unavailable_title
@@ -1245,20 +1245,20 @@ private fun GameReplaysTab(
                 modifier = Modifier.weight(1f).then(restoredSportsFocus(replayMissing, viewModel)),
             )
             if (isVoiceAvailable && launchVoice != null) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_voice),
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     contentDescription = voiceSearchReplaysDesc,
                     onClick = { launchVoice(voiceSearchReplaysPrompt) { spoken -> query = spoken } },
                 )
             }
             if (query.isNotBlank()) {
-                PlexActionPill(stringResource(R.string.common_clear)) { query = "" }
+                DialbirdActionPill(stringResource(R.string.common_clear)) { query = "" }
             }
         }
 
         if (continueWatchingReplays.isEmpty() && catchupGames.isEmpty() && filteredVod.isEmpty()) {
-            PlexInfoCard(
+            DialbirdInfoCard(
                 title = stringResource(if (query.isBlank()) R.string.sports_no_replays_title else R.string.sports_no_matching_replays_title),
                 body = stringResource(if (query.isBlank()) R.string.sports_no_replays_body else R.string.sports_no_matching_replays_body),
                 actionLabel = stringResource(if (query.isBlank()) R.string.sports_manage_sources else R.string.sports_clear_search),
@@ -1276,7 +1276,7 @@ private fun GameReplaysTab(
                 item(key = "cw_header", contentType = "replays_header") {
                     Text(
                         stringResource(R.string.sports_continue_watching),
-                        color = PlexAccentText,
+                        color = DialbirdAccentText,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.semantics { heading() },
@@ -1290,7 +1290,7 @@ private fun GameReplaysTab(
                             } else 0f
                             val isCatchup = item.itemType.equals("catchup", ignoreCase = true)
                             val cwTargetKey = "cw_${item.itemKey}"
-                            PlexDoubleRingCard(
+                            DialbirdDoubleRingCard(
                                 modifier = Modifier.width(248.dp).then(restoredSportsFocus(restoreReplay == cwTargetKey, viewModel)),
                                 onClick = {
                                     replayTarget = cwTargetKey
@@ -1303,7 +1303,7 @@ private fun GameReplaysTab(
                                 ) {
                                     Text(
                                         text = item.title,
-                                        color = PlexWhite,
+                                        color = DialbirdWhite,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
@@ -1314,9 +1314,9 @@ private fun GameReplaysTab(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        PlexMetadataTag(
+                                        DialbirdMetadataTag(
                                             text = stringResource(if (isCatchup) R.string.common_catchup else R.string.common_replay),
-                                            tint = if (isCatchup) PlexLiveGreen else PlexAccentText,
+                                            tint = if (isCatchup) DialbirdLiveGreen else DialbirdAccentText,
                                         )
                                         val timeLabel = if (item.durationMs > 0L) {
                                             "${LocaleFormatters.formatDuration(item.positionMs, isRtl)} / ${LocaleFormatters.formatDuration(item.durationMs, isRtl)}"
@@ -1325,7 +1325,7 @@ private fun GameReplaysTab(
                                         }
                                         Text(
                                             text = timeLabel,
-                                            color = PlexTextMuted,
+                                            color = DialbirdTextMuted,
                                             style = TabularTextStyle,
                                             fontSize = 11.sp,
                                             maxLines = 1,
@@ -1338,13 +1338,13 @@ private fun GameReplaysTab(
                                                     .fillMaxWidth()
                                                     .height(3.dp)
                                                     .clip(SportsProgressShape)
-                                                    .background(PlexCardDivider),
+                                                    .background(DialbirdCardDivider),
                                             ) {
                                                 Box(
                                                     modifier = Modifier
                                                         .fillMaxWidth(frac)
                                                         .fillMaxHeight()
-                                                        .background(com.dialbird.app.ui.theme.PlexAccentText),
+                                                        .background(com.dialbird.app.ui.theme.DialbirdAccentText),
                                                 )
                                             }
                                         }
@@ -1359,31 +1359,31 @@ private fun GameReplaysTab(
                 item(key = "cu_header") {
                     Text(
                         stringResource(R.string.sports_catchup_game_replays),
-                        color = PlexAccentText,
+                        color = DialbirdAccentText,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.semantics { heading() },
                     )
                 }
                 items(catchupGames, key = { "cu_${it.gameId}" }) { g ->
-                    PlexDoubleRingCard(modifier = restoredSportsFocus(restoreReplay == "cu_${g.gameId}", viewModel), onClick = { replayTarget = "cu_${g.gameId}"; viewModel.openGameReplayIfAvailable(g) }) {
+                    DialbirdDoubleRingCard(modifier = restoredSportsFocus(restoreReplay == "cu_${g.gameId}", viewModel), onClick = { replayTarget = "cu_${g.gameId}"; viewModel.openGameReplayIfAvailable(g) }) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Text(g.title, color = PlexWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(g.title, color = DialbirdWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val leagueLabel = DialbirdStringMappers.localizedLeagueLabel(g.league, g.leagueLabel)
                                 Text(
                                     text = "$leagueLabel · ${g.catchupProgram?.title.orEmpty()}",
-                                    color = PlexTextMuted,
+                                    color = DialbirdTextMuted,
                                     fontSize = 12.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            PlexMetadataTag(stringResource(R.string.common_catchup), PlexLiveGreen)
+                            DialbirdMetadataTag(stringResource(R.string.common_catchup), DialbirdLiveGreen)
                         }
                     }
                 }
@@ -1392,7 +1392,7 @@ private fun GameReplaysTab(
                 item(key = "vod_header", contentType = "replays_header") {
                     Text(
                         stringResource(R.string.sports_provider_replay_archive, filteredVod.size),
-                        color = PlexAccentText,
+                        color = DialbirdAccentText,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.semantics { heading() },
@@ -1400,15 +1400,15 @@ private fun GameReplaysTab(
                 }
                 items(filteredVod, key = { it.replayId }, contentType = { "vod_replay_card" }) { rep: SportsReplayEntity ->
                     val progress = state.progressByKey[PlaybackProgressEntity.buildKey("replay", rep.replayId)]
-                    PlexDoubleRingCard(modifier = restoredSportsFocus(restoreReplay == rep.replayId, viewModel), onClick = { replayTarget = rep.replayId; viewModel.openSportsReplay(rep) }) {
+                    DialbirdDoubleRingCard(modifier = restoredSportsFocus(restoreReplay == rep.replayId, viewModel), onClick = { replayTarget = rep.replayId; viewModel.openSportsReplay(rep) }) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(rep.title, color = PlexWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(rep.categoryName, color = PlexTextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(rep.title, color = DialbirdWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(rep.categoryName, color = DialbirdTextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (progress != null && progress.durationMs > 0L && progress.positionMs >= 5_000L) {
                                     val frac = (progress.positionMs.toFloat() / progress.durationMs.toFloat()).coerceIn(0f, 1f)
                                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -1417,20 +1417,20 @@ private fun GameReplaysTab(
                                                 .fillMaxWidth(0.6f)
                                                 .height(3.dp)
                                                 .clip(SportsProgressShape)
-                                                .background(PlexCardDivider),
+                                                .background(DialbirdCardDivider),
                                         ) {
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth(frac)
                                                     .fillMaxHeight()
-                                                    .background(com.dialbird.app.ui.theme.PlexAccentText),
+                                                    .background(com.dialbird.app.ui.theme.DialbirdAccentText),
                                             )
                                         }
                                     }
                                 }
                             }
-                            // UI-P2-07 & UI-P1-09: Clean localized replay badge with WCAG AA PlexAccentText (no raw MP4/MKV/TS).
-                            PlexMetadataTag(stringResource(R.string.common_replay), PlexAccentText)
+                            // UI-P2-07 & UI-P1-09: Clean localized replay badge with WCAG AA DialbirdAccentText (no raw MP4/MKV/TS).
+                            DialbirdMetadataTag(stringResource(R.string.common_replay), DialbirdAccentText)
                         }
                     }
                 }
@@ -1455,7 +1455,7 @@ private fun GameScorecard(
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val liveRailColor = PlexLiveGreen
+    val liveRailColor = DialbirdLiveGreen
     val bestIdx = remember(game.feeds, unhealthyIds) { selectHealthyFeedIndex(game.feeds, unhealthyIds) }
     val topFeed = game.feeds.getOrNull(bestIdx)
     val allOffline = remember(game.feeds, unhealthyIds) {
@@ -1490,7 +1490,7 @@ private fun GameScorecard(
         Modifier
     }
 
-    PlexDoubleRingCard(
+    DialbirdDoubleRingCard(
         modifier = modifier.heightIn(min = 128.dp),
         onFocused = onFocused,
         onLongClick = onLongClick,
@@ -1514,30 +1514,30 @@ private fun GameScorecard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PlexMetadataTag(
+                    DialbirdMetadataTag(
                         text = statusText,
                         tint = when (statusCategory) {
-                            GameStatusCategory.LIVE -> PlexLiveGreen
-                            GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> PlexRose
-                            else -> PlexTextMuted
+                            GameStatusCategory.LIVE -> DialbirdLiveGreen
+                            GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> DialbirdRose
+                            else -> DialbirdTextMuted
                         },
                     )
                     if (!sportDisambiguationLabel.isNullOrBlank()) {
-                        PlexMetadataTag(text = DialbirdStringMappers.localizedSportDisambiguationLabel(sportDisambiguationLabel), tint = PlexAccentText)
+                        DialbirdMetadataTag(text = DialbirdStringMappers.localizedSportDisambiguationLabel(sportDisambiguationLabel), tint = DialbirdAccentText)
                     } else if (matchedTeamNames.size >= 2) {
                         val vsTag = if (matchedTeamNames.size == 2) {
                             stringResource(R.string.sports_vs_joiner, matchedTeamNames[0], matchedTeamNames[1])
                         } else {
                             matchedTeamNames.joinToString(" · ")
                         }
-                        PlexMetadataTag(text = vsTag, tint = PlexAccentText)
+                        DialbirdMetadataTag(text = vsTag, tint = DialbirdAccentText)
                     }
                 }
                 if (networkText.isNotBlank()) {
-                    // UI-P1-09: Use PlexAccentText instead of PlexGold directly for text (passes WCAG AA on focused dark cards).
+                    // UI-P1-09: Use DialbirdAccentText instead of DialbirdGold directly for text (passes WCAG AA on focused dark cards).
                     Text(
                         text = networkText,
-                        color = PlexAccentText,
+                        color = DialbirdAccentText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -1548,7 +1548,7 @@ private fun GameScorecard(
 
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (homeName.isBlank() && awayName.isBlank()) {
-                    Text(game.title, color = PlexWhite, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                    Text(game.title, color = DialbirdWhite, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 } else {
                     ScorecardTeamRow(
@@ -1568,7 +1568,7 @@ private fun GameScorecard(
                 }
             }
 
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1578,11 +1578,11 @@ private fun GameScorecard(
                 Text(
                     text = actionLabel,
                     color = when (actionKind) {
-                        PrimaryActionKind.WATCH_LIVE -> PlexLiveGreen
+                        PrimaryActionKind.WATCH_LIVE -> DialbirdLiveGreen
                         PrimaryActionKind.TUNE_PREGAME,
                         PrimaryActionKind.WATCH_REPLAY,
-                        PrimaryActionKind.VIEW_BROADCASTS -> PlexAccentText
-                        else -> PlexTextSubtle
+                        PrimaryActionKind.VIEW_BROADCASTS -> DialbirdAccentText
+                        else -> DialbirdTextSubtle
                     },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -1600,7 +1600,7 @@ private fun GameScorecard(
                 if (detail.isNotBlank()) {
                     Text(
                         text = detail,
-                        color = PlexTextMuted,
+                        color = DialbirdTextMuted,
                         fontSize = 11.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1620,13 +1620,13 @@ private fun ScorecardTeamRow(
     isLeading: Boolean = false,
     isTrailingFinal: Boolean = false,
 ) {
-    val nameColor = if (isTrailingFinal) PlexTextMuted else PlexWhite
+    val nameColor = if (isTrailingFinal) DialbirdTextMuted else DialbirdWhite
     val nameWeight = if (isTrailingFinal) FontWeight.Medium else FontWeight.Bold
     val scoreColor = when {
-        isLive && isLeading -> PlexLiveGreen
-        isLive -> PlexWhite
-        isTrailingFinal -> PlexTextMuted
-        else -> PlexWhite
+        isLive && isLeading -> DialbirdLiveGreen
+        isLive -> DialbirdWhite
+        isTrailingFinal -> DialbirdTextMuted
+        else -> DialbirdWhite
     }
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1683,7 +1683,7 @@ fun BroadcastPickerDialog(
         initialFocusRequester = activeFocusRequester.takeIf { feeds.isEmpty() },
         autoFocusCloseOnTv = feeds.isEmpty(),
     ) {
-        Text(title, color = PlexTextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(title, color = DialbirdTextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
         val isKeyboardMode = androidx.compose.ui.platform.LocalInputModeManager.current.inputMode == androidx.compose.ui.input.InputMode.Keyboard
         LaunchedEffect(isTv, isKeyboardMode, targetIdx, feeds.size) {
@@ -1705,7 +1705,7 @@ fun BroadcastPickerDialog(
                 val isOffline = feed.channelId in unhealthyIds
                 val isRec = !isOffline && idx == recommendedIndex
                 val dimmed = isOffline && !isCurrent
-                PlexDoubleRingCard(
+                DialbirdDoubleRingCard(
                     modifier = Modifier.fillMaxWidth().let {
                         if (idx == targetIdx) it.focusRequester(activeFocusRequester) else it
                     },
@@ -1724,7 +1724,7 @@ fun BroadcastPickerDialog(
                         ) {
                             Text(
                                 text = feed.title,
-                                color = if (dimmed) PlexTextMuted else PlexWhite,
+                                color = if (dimmed) DialbirdTextMuted else DialbirdWhite,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
@@ -1734,17 +1734,17 @@ fun BroadcastPickerDialog(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                if (isOffline) PlexMetadataTag(stringResource(R.string.common_offline), PlexRose)
-                                if (isCurrent) PlexMetadataTag(stringResource(R.string.sports_active_check), PlexLiveGreen)
-                                else if (isRec) PlexMetadataTag(stringResource(R.string.sports_recommended_badge), PlexAccentText)
-                                PlexMetadataTag(DialbirdStringMappers.localizedFeedBadgeLabel(feed), confidenceColor(feed.carriageConfidence))
-                                PlexMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(feed.heightPx, feed.fpsTier), PlexTextMuted)
+                                if (isOffline) DialbirdMetadataTag(stringResource(R.string.common_offline), DialbirdRose)
+                                if (isCurrent) DialbirdMetadataTag(stringResource(R.string.sports_active_check), DialbirdLiveGreen)
+                                else if (isRec) DialbirdMetadataTag(stringResource(R.string.sports_recommended_badge), DialbirdAccentText)
+                                DialbirdMetadataTag(DialbirdStringMappers.localizedFeedBadgeLabel(feed), confidenceColor(feed.carriageConfidence))
+                                DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(feed.heightPx, feed.fpsTier), DialbirdTextMuted)
                             }
                         }
                         if (!isCurrent && !isOffline) {
                             Text(
                                 text = stringResource(R.string.common_watch),
-                                color = if (isRec) PlexAccentText else PlexTextMuted,
+                                color = if (isRec) DialbirdAccentText else DialbirdTextMuted,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -1786,10 +1786,10 @@ private fun TeamScheduleDialog(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             LocalVectorBadge(team.badgeCode, team.primaryColor, team.accentColor, 40.dp)
-            Text(pluralStringResource(R.plurals.sports_team_games_count, games.size, games.size), color = PlexTextMuted, fontSize = 12.sp)
+            Text(pluralStringResource(R.plurals.sports_team_games_count, games.size, games.size), color = DialbirdTextMuted, fontSize = 12.sp)
         }
         if (games.isEmpty()) {
-            Text(stringResource(R.string.sports_no_upcoming_for_team, team.displayName), color = PlexTextMuted, fontSize = 14.sp)
+            Text(stringResource(R.string.sports_no_upcoming_for_team, team.displayName), color = DialbirdTextMuted, fontSize = 14.sp)
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
@@ -1805,22 +1805,22 @@ private fun TeamScheduleDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(SportsSubTabShape)
-                            .background(PlexObsidian)
-                            .border(1.dp, PlexCardDivider, SportsSubTabShape)
+                            .background(DialbirdObsidian)
+                            .border(1.dp, DialbirdCardDivider, SportsSubTabShape)
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            PlexMetadataTag(
+                            DialbirdMetadataTag(
                                 DialbirdStringMappers.localizedGameTopStatus(g, true, activeTimeZone, use24Hour, activeLocale),
                                 when (statusCategory) {
-                                    GameStatusCategory.LIVE -> PlexLiveGreen
-                                    GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> PlexRose
-                                    else -> PlexAccentText
+                                    GameStatusCategory.LIVE -> DialbirdLiveGreen
+                                    GameStatusCategory.POSTPONED, GameStatusCategory.CANCELED -> DialbirdRose
+                                    else -> DialbirdAccentText
                                 },
                             )
                             val net = GameScorecardPolicy.formatPrimaryNetwork(g, topFeed)
-                            if (net.isNotBlank()) PlexMetadataTag(net, PlexTextMuted)
+                            if (net.isNotBlank()) DialbirdMetadataTag(net, DialbirdTextMuted)
                         }
                         Text(
                             text = stringResource(
@@ -1828,7 +1828,7 @@ private fun TeamScheduleDialog(
                                 GameScorecardPolicy.formatTeamDisplayName(g.awayTeam),
                                 GameScorecardPolicy.formatTeamDisplayName(g.homeTeam),
                             ),
-                            color = PlexWhite,
+                            color = DialbirdWhite,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -1837,28 +1837,28 @@ private fun TeamScheduleDialog(
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             when {
                                 actionKind == PrimaryActionKind.WATCH_REPLAY -> {
-                                    PlexActionPill(primaryActionDisplayLabel(actionKind), selected = true, accentTint = PlexGold) { onOpenReplay(g) }
+                                    DialbirdActionPill(primaryActionDisplayLabel(actionKind), selected = true, accentTint = DialbirdGold) { onOpenReplay(g) }
                                 }
                                 actionKind != PrimaryActionKind.NONE && g.feeds.isNotEmpty() && !allOffline -> {
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = primaryActionDisplayLabel(actionKind),
                                         selected = true,
-                                        accentTint = if (actionKind == PrimaryActionKind.WATCH_LIVE) PlexLiveGreen else PlexGold,
+                                        accentTint = if (actionKind == PrimaryActionKind.WATCH_LIVE) DialbirdLiveGreen else DialbirdGold,
                                     ) { onSelectGame(g, bestIdx) }
                                     if (g.feeds.size > 1) {
-                                        PlexActionPill(stringResource(R.string.sports_action_broadcasts_count, g.feeds.size)) { onChooseBroadcast(g) }
+                                        DialbirdActionPill(stringResource(R.string.sports_action_broadcasts_count, g.feeds.size)) { onChooseBroadcast(g) }
                                     }
                                 }
                                 else -> {
-                                    PlexMetadataTag(primaryActionDisplayLabel(PrimaryActionKind.NONE), PlexTextMuted)
+                                    DialbirdMetadataTag(primaryActionDisplayLabel(PrimaryActionKind.NONE), DialbirdTextMuted)
                                 }
                             }
                             if (!g.isLive && !g.isCompleted && g.startTs > nowSec) {
                                 val rem = reminders.firstOrNull { it.gameId == g.gameId }
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = stringResource(if (rem != null) R.string.sports_reminder_short_check else R.string.sports_remind_me),
                                     selected = rem != null,
-                                    accentTint = PlexGold,
+                                    accentTint = DialbirdGold,
                                 ) { onToggleReminder(g, topFeed?.channelId.orEmpty(), rem) }
                             }
                         }
@@ -1882,7 +1882,7 @@ private fun SportsSubTabItem(
     Box(
         Modifier.defaultMinSize(minHeight = 48.dp, minWidth = 48.dp)
             .clip(SportsSubTabShape)
-            .background(if (focused) PlexCardSurfaceFocused else Color.Transparent)
+            .background(if (focused) DialbirdCardSurfaceFocused else Color.Transparent)
             // UI-P2-02: Unified ClubhouseFocus border instead of solid white border.
             .border(if (focused) 2.5.dp else 0.dp, if (focused) ClubhouseFocus else Color.Transparent, SportsSubTabShape)
             .onFocusChanged { focused = it.isFocused }
@@ -1902,7 +1902,7 @@ private fun SportsSubTabItem(
         ) {
             Text(
                 text = label,
-                color = if (active || focused) PlexWhite else PlexTextMuted,
+                color = if (active || focused) DialbirdWhite else DialbirdTextMuted,
                 fontSize = 15.sp,
                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
             )
@@ -1911,7 +1911,7 @@ private fun SportsSubTabItem(
                     .width(32.dp)
                     .height(3.dp)
                     .clip(SportsIndicatorShape)
-                    .background(if (active) PlexAccentText else Color.Transparent),
+                    .background(if (active) DialbirdAccentText else Color.Transparent),
             )
         }
     }

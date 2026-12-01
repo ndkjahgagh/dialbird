@@ -1,5 +1,6 @@
 package com.dialbird.app.cast
 
+import androidx.compose.runtime.Immutable
 import android.app.Dialog
 import android.content.Context
 import android.net.Uri
@@ -51,6 +52,7 @@ enum class CastErrorReason {
     SESSION_START_FAILED,
 }
 
+@Immutable
 data class CastSessionUiState(
     val isSupported: Boolean = false,
     val hasRoutes: Boolean = false,

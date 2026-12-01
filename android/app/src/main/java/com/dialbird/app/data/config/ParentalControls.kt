@@ -171,6 +171,8 @@ internal class ParentalControls(
  * biometric unlock and forces PIN entry instead.
  */
 internal interface BiometricKeyBackend {
+    /** True when the enrolled biometric key alias exists. Must never create a key. */
+    fun keyExists(): Boolean
     fun ensureKeyCreated()
     fun deleteKey()
     fun initEncryptCipher(): Cipher
@@ -179,6 +181,11 @@ internal interface BiometricKeyBackend {
 internal object AndroidKeyStoreBiometricBackend : BiometricKeyBackend {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "dialbird_parental_bio_v1"
+
+    override fun keyExists(): Boolean {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        return ks.containsAlias(KEY_ALIAS)
+    }
 
     override fun ensureKeyCreated() {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -235,20 +242,55 @@ internal object ParentalBiometricKey {
         backend.deleteKey()
     }
 
-    /** Returns an initialized encrypt [Cipher] or `null` if the key was permanently invalidated. */
+    /**
+     * Returns an initialized encrypt [Cipher] for the unlock prompt, or `null` when biometric unlock
+     * cannot be used and the caller must fall back to PIN entry.
+     *
+     * Fails closed: this NEVER creates a key. Keys are only created by the explicit enrol flow
+     * ([enrollOrResetKey]). If the alias is missing (keystore wiped, backup restored onto another
+     * device, alias deleted) or the key was invalidated by a new biometric enrolment, any leftover
+     * key material is deleted and [onInvalidated] is invoked so the caller clears
+     * `biometric_parental_enabled` and requires the PIN (and an explicit re-enrol) from then on.
+     * Silently re-creating the key here would let a newly enrolled fingerprint/face unlock parental
+     * controls, defeating `setInvalidatedByBiometricEnrollment(true)`.
+     */
     fun preparePromptCipher(
         backend: BiometricKeyBackend = AndroidKeyStoreBiometricBackend,
         onInvalidated: () -> Unit = {},
     ): Cipher? {
-        return try {
-            backend.ensureKeyCreated()
-            backend.initEncryptCipher()
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            backend.deleteKey()
-            onInvalidated()
-            null
+        return when (val decision = decidePromptCipher(backend)) {
+            is PromptCipherDecision.Ready -> decision.cipher
+            PromptCipherDecision.DisableBiometric -> {
+                runCatching { backend.deleteKey() }
+                onInvalidated()
+                null
+            }
+            PromptCipherDecision.TransientFailure -> null
+        }
+    }
+
+    internal sealed class PromptCipherDecision {
+        data class Ready(val cipher: Cipher) : PromptCipherDecision()
+        /** Key missing or permanently invalidated: biometric unlock must be turned off. */
+        object DisableBiometric : PromptCipherDecision()
+        /** Unexpected keystore error: fall back to PIN for this attempt only. */
+        object TransientFailure : PromptCipherDecision()
+    }
+
+    /** Pure decision step for [preparePromptCipher]; never calls [BiometricKeyBackend.ensureKeyCreated]. */
+    internal fun decidePromptCipher(backend: BiometricKeyBackend): PromptCipherDecision {
+        val exists = try {
+            backend.keyExists()
         } catch (_: Exception) {
-            null
+            return PromptCipherDecision.TransientFailure
+        }
+        if (!exists) return PromptCipherDecision.DisableBiometric
+        return try {
+            PromptCipherDecision.Ready(backend.initEncryptCipher())
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            PromptCipherDecision.DisableBiometric
+        } catch (_: Exception) {
+            PromptCipherDecision.TransientFailure
         }
     }
 

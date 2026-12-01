@@ -61,6 +61,20 @@ data class SyncSummary(
     val errorMessages: List<String>,
 )
 
+data class DispatcharrChangeCheckResult(
+    val checkedSources: Int,
+    val refreshedSourceIds: List<String>,
+    val epgRefreshedSourceIds: List<String>,
+    val deferredSourceIds: List<String>,
+    val errors: List<String>,
+) {
+    val anyCatalogChanged: Boolean get() = refreshedSourceIds.isNotEmpty()
+
+    companion object {
+        val EMPTY = DispatcharrChangeCheckResult(0, emptyList(), emptyList(), emptyList(), emptyList())
+    }
+}
+
 data class ExtraEpgInput(
     val id: String,
     val name: String,
@@ -84,6 +98,7 @@ class SyncRepository(
 ) {
     private val xtreamClient = XtreamClient(httpClient)
     private val hdHomeRunClient = HdHomeRunClient(httpClient.client)
+    private val dispatcharrClient = DispatcharrClient(httpClient)
 
     private fun msg(@StringRes id: Int, fallback: String, vararg args: Any): String {
         val ctx = context ?: return fallback
@@ -253,14 +268,233 @@ class SyncRepository(
             if (sources.isEmpty()) {
                 return@run SyncSummary(0, 0, 0, 0, emptyList())
             }
-            val (aliasRows, activeTvgIdsLower, maxCatchupDays) = loadActiveGuideContext()
-            val aliasesBySource = aliasRows.groupBy { it.sourceId }
+            var guideCtx = loadActiveGuideContext()
 
             var okCount = 0
             var failCount = 0
             val errors = mutableListOf<String>()
 
-            for (src in sources) {
+            for (enabledSrc in sources) {
+                var src = enabledSrc
+                var catalogCheckError: String? = null
+                if (SourceType.fromString(src.sourceType) == SourceType.DISPATCHARR) {
+                    // Dispatcharr changes (numbering, names, groups, logos) are followed even in EPG-only scope:
+                    // a cheap M3U fingerprint check triggers a catalog refresh only when something changed. Like
+                    // the foreground watcher, the catalog rebuild is deferred while playback, Cast or a recording
+                    // is active (DEFER); the guide refresh below still runs in that case.
+                    val check = refreshDispatcharrCatalogIfChangedLocked(
+                        src,
+                        globalDefaultUserAgent,
+                        UserMarketPrefs(),
+                        busy = isDispatcharrRefreshBusy(),
+                    )
+                    if (check.error != null) {
+                        // Record the catalog-check error but still try the guide (the M3U fetch alone may fail).
+                        catalogCheckError = check.error
+                        errors.add("${src.name}: ${check.error}")
+                    }
+                    if (check.catalogRefreshed) {
+                        src = check.updatedSource
+                        guideCtx = loadActiveGuideContext()
+                    }
+                }
+                val epgOutcome = refreshEpgOnlyForSourceLocked(src, globalDefaultUserAgent, guideCtx)
+                if (catalogCheckError != null) {
+                    // updateSyncMeta in the EPG step overwrote lastSyncError; keep the catalog error visible.
+                    db.playlistSourceDao().updateSyncError(src.id, catalogCheckError)
+                }
+                if (epgOutcome.errorMessage.isBlank() && catalogCheckError == null) {
+                    okCount++
+                } else {
+                    failCount++
+                    if (epgOutcome.errorMessage.isNotBlank()) errors.add("${src.name}: ${epgOutcome.errorMessage}")
+                }
+            }
+
+            val nowSec = System.currentTimeMillis() / 1000L
+            pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
+            SyncSummary(
+                syncedSources = okCount,
+                failedSources = failCount,
+                totalVisibleChannels = db.channelDao().countVisibleChannels(),
+                totalReplays = db.sportsReplayDao().countEnabledReplays(),
+                errorMessages = errors,
+            )
+        }
+    }
+
+    /** Playback (incl. Cast) or a recording is active: Dispatcharr catalog rebuilds wait for the next idle check. */
+    private fun isDispatcharrRefreshBusy(): Boolean =
+        com.dialbird.app.data.sync.PlaybackActivityGate.isPlaybackActiveOrRecent() ||
+            com.dialbird.app.recording.RecordingService.hasRunningRecordings()
+
+    private data class DispatcharrCatalogCheck(
+        val updatedSource: PlaylistSourceEntity,
+        val action: DispatcharrRefreshAction,
+        val catalogRefreshed: Boolean = false,
+        val error: String? = null,
+        val warning: String? = null,
+    )
+
+    /**
+     * Cheap Dispatcharr change check (caller holds [globalSyncMutex]): downloads the small M3U output, compares
+     * its fingerprint with the stored one and, when it changed (or the source has no channels yet), refreshes the
+     * catalog from the already-downloaded bytes and re-runs cross-source dedup. Never throws (except cancellation).
+     */
+    private suspend fun refreshDispatcharrCatalogIfChangedLocked(
+        source: PlaylistSourceEntity,
+        globalDefaultUserAgent: String,
+        marketPrefs: UserMarketPrefs,
+        busy: Boolean,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+        runFullSourceSync: Boolean = false,
+    ): DispatcharrCatalogCheck {
+        val secrets = try {
+            secretProvider.getSecrets(source.id)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            return DispatcharrCatalogCheck(
+                source,
+                DispatcharrRefreshAction.NONE,
+                error = msg(R.string.err_sync_creds_unlock_retry, "Credential storage unavailable. Try again after unlocking the device."),
+            )
+        }
+        val cfg = DispatcharrConfig.fromSecrets(secrets)
+            ?: return DispatcharrCatalogCheck(
+                source,
+                DispatcharrRefreshAction.NONE,
+                error = msg(R.string.err_sync_dispatcharr_url_invalid, "The Dispatcharr server address is missing or invalid. Edit the source."),
+            )
+        val ua = StreamUrlResolver.sanitizeHeaderValue(source.userAgent.ifBlank { globalDefaultUserAgent })
+            .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+        val bytes = try {
+            dispatcharrClient.fetchPlaylistBytes(cfg, ua)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            SyncRequests.checkActive()
+            return DispatcharrCatalogCheck(source, DispatcharrRefreshAction.NONE, error = providerError(e, secrets))
+        }
+        val fp = DispatcharrIngest.fingerprint(cfg, bytes)
+        val action = DispatcharrRefreshPolicy.decide(
+            storedFingerprint = source.playlistEtag,
+            freshFingerprint = fp,
+            hasChannels = db.channelDao().countForSource(source.id) > 0,
+            lastSyncEpochSec = source.lastSyncEpochSec,
+            nowSec = nowSec,
+            busy = busy,
+        )
+        if (action != DispatcharrRefreshAction.FULL_SOURCE_SYNC) return DispatcharrCatalogCheck(source, action)
+        if (runFullSourceSync) {
+            val outcome = syncSingleSourceLocked(source, globalDefaultUserAgent, marketPrefs, prefetched = bytes)
+            if (outcome.playlistError != null) {
+                return DispatcharrCatalogCheck(source, action, error = outcome.playlistError)
+            }
+            val refreshed = db.playlistSourceDao().getById(source.id) ?: source
+            return DispatcharrCatalogCheck(refreshed, action, catalogRefreshed = true, warning = outcome.warning)
+        }
+        val res = syncPlaylistLocked(source, globalDefaultUserAgent, marketPrefs, prefetchedDispatcharrPlaylist = bytes)
+        if (res.playlistError != null) {
+            return DispatcharrCatalogCheck(source, action, error = res.playlistError)
+        }
+        deduplicateLocked()
+        // The caller's EPG step persists sync meta (fingerprint, budget) from the returned source.
+        return DispatcharrCatalogCheck(res.updatedSource, action, catalogRefreshed = true, warning = res.replayWarning.ifBlank { null })
+    }
+
+    /**
+     * Foreground/background change watcher for Dispatcharr sources (Plex-style "follow the server"). For each
+     * enabled DISPATCHARR source it fetches the M3U output, compares fingerprints and runs a full source refresh
+     * (catalog + EPG) only on change, or an EPG-only refresh when the guide is older than
+     * [DispatcharrRefreshPolicy.EPG_MAX_AGE_SEC]. Work is deferred while [isBusy] (playback/recording). Returns an
+     * empty result without waiting when another sync holds the lock. Errors are collected, never thrown.
+     */
+    suspend fun checkDispatcharrSourcesForChanges(
+        globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
+        marketPrefs: UserMarketPrefs = UserMarketPrefs(),
+        isBusy: () -> Boolean = ::isDispatcharrRefreshBusy,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+    ): DispatcharrChangeCheckResult {
+        if (!globalSyncMutex.tryLock()) return DispatcharrChangeCheckResult.EMPTY
+        try {
+            return SyncRequests.run {
+                val dispatcharrSources = db.playlistSourceDao().getEnabled()
+                    .filter { SourceType.fromString(it.sourceType) == SourceType.DISPATCHARR }
+                if (dispatcharrSources.isEmpty()) return@run DispatcharrChangeCheckResult.EMPTY
+                try {
+                    StreamUrlResolver.updateActiveConfiguredSecrets(
+                        allSecrets = secretProvider.allSecrets().values,
+                        extraEpgUrls = secretProvider.allExtraEpgUrls().values,
+                        smbDvrConfig = secretProvider.getSmbDvrConfig(),
+                        jellyfinConfig = secretProvider.getJellyfinConfig(),
+                    )
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    return@run DispatcharrChangeCheckResult.EMPTY.copy(
+                        errors = listOf(msg(R.string.err_sync_creds_unavailable, "Credential storage unavailable. Unlock the device and retry.")),
+                    )
+                }
+                val refreshed = ArrayList<String>()
+                val epgRefreshed = ArrayList<String>()
+                val deferred = ArrayList<String>()
+                val errors = ArrayList<String>()
+                var guideCtx: ActiveGuideContext? = null
+                for (src in dispatcharrSources) {
+                    val check = refreshDispatcharrCatalogIfChangedLocked(
+                        source = src,
+                        globalDefaultUserAgent = globalDefaultUserAgent,
+                        marketPrefs = marketPrefs,
+                        busy = isBusy(),
+                        nowSec = nowSec,
+                        runFullSourceSync = true,
+                    )
+                    if (check.error != null) {
+                        errors.add("${src.name}: ${check.error}")
+                        db.playlistSourceDao().updateSyncError(src.id, check.error)
+                        continue
+                    }
+                    when (check.action) {
+                        DispatcharrRefreshAction.FULL_SOURCE_SYNC -> {
+                            refreshed.add(src.id)
+                            guideCtx = null
+                            check.warning?.let { errors.add("${src.name}: $it") }
+                        }
+                        DispatcharrRefreshAction.EPG_ONLY -> {
+                            val ctx = guideCtx ?: loadActiveGuideContext().also { guideCtx = it }
+                            val outcome = refreshEpgOnlyForSourceLocked(src, globalDefaultUserAgent, ctx)
+                            if (outcome.errorMessage.isBlank()) {
+                                epgRefreshed.add(src.id)
+                            } else {
+                                errors.add("${src.name}: ${outcome.errorMessage}")
+                            }
+                        }
+                        DispatcharrRefreshAction.DEFER -> deferred.add(src.id)
+                        DispatcharrRefreshAction.NONE -> Unit
+                    }
+                }
+                if (epgRefreshed.isNotEmpty()) {
+                    pruneExpiredEpgInBatches(System.currentTimeMillis() / 1000L - 14L * 86_400L)
+                }
+                DispatcharrChangeCheckResult(
+                    checkedSources = dispatcharrSources.size,
+                    refreshedSourceIds = refreshed,
+                    epgRefreshedSourceIds = epgRefreshed,
+                    deferredSourceIds = deferred,
+                    errors = errors,
+                )
+            }
+        } finally {
+            globalSyncMutex.unlock()
+        }
+    }
+
+    /** EPG-only refresh of one source (caller holds [globalSyncMutex]); persists sync meta and returns the outcome. */
+    private suspend fun refreshEpgOnlyForSourceLocked(
+        src: PlaylistSourceEntity,
+        globalDefaultUserAgent: String,
+        guideCtx: ActiveGuideContext,
+    ): EpgSyncOutcome {
+                val (aliasRows, activeTvgIdsLower, maxCatchupDays) = guideCtx
+                val aliasesBySource = mapOf(src.id to aliasRows.filter { it.sourceId == src.id })
                 val secrets = secretProvider.getSecrets(src.id)
                 val ua = src.userAgent.ifBlank { globalDefaultUserAgent }
                 val visCount = db.channelDao().countVisibleForSource(src.id)
@@ -326,12 +560,6 @@ class SyncRepository(
                 }
 
                 val epgSucceeded = epgOutcome.errorMessage.isBlank()
-                if (!epgSucceeded) {
-                    failCount++
-                    errors.add("${src.name}: ${epgOutcome.errorMessage}")
-                } else {
-                    okCount++
-                }
                 db.playlistSourceDao().updateSyncMeta(
                     id = src.id,
                     epochSec = if (epgSucceeded) nowSec else src.lastSyncEpochSec,
@@ -346,18 +574,7 @@ class SyncRepository(
                     epgLastModified = epgOutcome.lastModified,
                     serverTimezone = src.serverTimezone,
                 )
-            }
-
-            val nowSec = System.currentTimeMillis() / 1000L
-            pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
-            SyncSummary(
-                syncedSources = okCount,
-                failedSources = failCount,
-                totalVisibleChannels = db.channelDao().countVisibleChannels(),
-                totalReplays = db.sportsReplayDao().countEnabledReplays(),
-                errorMessages = errors,
-            )
-        }
+                return epgOutcome
     }
 
     suspend fun syncSingleSource(
@@ -379,11 +596,26 @@ class SyncRepository(
                 if (e is CancellationException) throw e
                 return@run msg(R.string.err_sync_creds_unavailable, "Credential storage unavailable. Unlock the device and retry.")
             }
+            val outcome = syncSingleSourceLocked(source, globalDefaultUserAgent, marketPrefs, prefetched = null)
+            outcome.playlistError ?: outcome.warning
+        }
+    }
+
+    private data class SingleSourceOutcome(val playlistError: String?, val warning: String?)
+
+    /** Full refresh (catalog + EPG) of one source; caller holds [globalSyncMutex] inside [SyncRequests.run]. */
+    private suspend fun syncSingleSourceLocked(
+        source: PlaylistSourceEntity,
+        globalDefaultUserAgent: String,
+        marketPrefs: UserMarketPrefs,
+        prefetched: ByteArray?,
+    ): SingleSourceOutcome {
+        run {
             val ua = source.userAgent.ifBlank { globalDefaultUserAgent }
-            val plRes = syncPlaylistLocked(source, globalDefaultUserAgent, marketPrefs)
+            val plRes = syncPlaylistLocked(source, globalDefaultUserAgent, marketPrefs, prefetchedDispatcharrPlaylist = prefetched)
             if (plRes.playlistError != null) {
                 db.playlistSourceDao().updateSyncError(source.id, plRes.playlistError)
-                return@run plRes.playlistError
+                return SingleSourceOutcome(playlistError = plRes.playlistError, warning = null)
             }
 
             deduplicateLocked()
@@ -421,7 +653,7 @@ class SyncRepository(
                 epgLastModified = epgOutcome.lastModified,
                 serverTimezone = plRes.updatedSource.serverTimezone,
             )
-            warning.ifBlank { null }
+            return SingleSourceOutcome(playlistError = null, warning = warning.ifBlank { null })
         }
     }
 
@@ -498,10 +730,21 @@ class SyncRepository(
                     portal.channels { cand, _ -> tally(cand.rawGroup) }
                 }
                 SourceType.HDHOMERUN -> {
-                    val host = hdHomeRunClient.normalizeHost(secrets.hdhomerunHost)
-                    if (host.isNotEmpty() && hdHomeRunClient.isValidLanHost(host)) {
+                    val host = hdHomeRunClient.normalizeBase(secrets.hdhomerunHost)
+                    if (host.isNotEmpty() && hdHomeRunClient.isValidLanBase(host)) {
                         hdHomeRunClient.fetchLineup(host, ua).candidates.forEach { tally(it.rawGroup) }
                     }
+                }
+                SourceType.DISPATCHARR -> {
+                    val cfg = DispatcharrConfig.fromSecrets(secrets)
+                        ?: throw IOException(msg(R.string.err_sync_dispatcharr_url_invalid, "The Dispatcharr server address is missing or invalid. Edit the source."))
+                    val bytes = dispatcharrClient.fetchPlaylistBytes(cfg, ua)
+                    DispatcharrIngest.parsePlaylist(
+                        stream = java.io.ByteArrayInputStream(bytes),
+                        cfg = cfg,
+                        redactionCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets),
+                        allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.DISPATCHARR, secrets),
+                    ) { cand -> tally(cand.rawGroup) }
                 }
                 SourceType.M3U_PLAYLIST -> {
                     val url = secrets.playlistUrl.trim()
@@ -657,6 +900,7 @@ class SyncRepository(
         globalDefaultUserAgent: String,
         marketPrefs: UserMarketPrefs,
         previousSourceCount: Int? = null,
+        prefetchedDispatcharrPlaylist: ByteArray? = null,
     ): PlaylistSyncInternalResult {
         val secrets = try {
             secretProvider.getSecrets(source.id)
@@ -1012,9 +1256,142 @@ class SyncRepository(
                     }
                 }
 
+                SourceType.DISPATCHARR -> {
+                    // Dispatcharr is the single source of truth: no group filter, no smart mapper, no fallback.
+                    val cfg = DispatcharrConfig.fromSecrets(secrets)
+                        ?: throw IOException(
+                            msg(R.string.err_sync_dispatcharr_url_invalid, "The Dispatcharr server address is missing or invalid. Edit the source."),
+                        )
+                    val hasExistingChannels = resolvedPrevSourceCount > 0
+                    val keyRotated = secrets.streamStorageKey.isBlank()
+                    val storedSecrets = if (keyRotated) {
+                        secrets.copy(streamStorageKey = StreamFieldCipher.newKey())
+                    } else secrets
+                    val allowLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.DISPATCHARR, storedSecrets)
+                    val cipher = StreamFieldCipher(storedSecrets.streamStorageKey)
+                    val tokenContext = StreamUrlResolver.buildRedactionContext(source.id, storedSecrets)
+                    val discover = try {
+                        dispatcharrClient.fetchDiscover(cfg, ua)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val bytes = prefetchedDispatcharrPlaylist ?: dispatcharrClient.fetchPlaylistBytes(cfg, ua)
+                    val fp = DispatcharrIngest.fingerprint(cfg, bytes)
+                    val sampleRef = if (hasExistingChannels && !keyRotated) db.channelDao().sampleSealedStreamRef(source.id) else null
+                    val keyMatchesRows = sampleRef == null || runCatching { StreamFieldCipher.open(sampleRef, storedSecrets) }.isSuccess
+                    val canUseCache = hasExistingChannels && !keyRotated && keyMatchesRows &&
+                        fp == source.playlistEtag && !db.channelDao().needsStreamProtection(source.id)
+                    if (canUseCache) {
+                        freshCatalog = false
+                    } else {
+                        db.channelDao().deleteBySourceSync(stagingId)
+                        val batch = ArrayList<ChannelEntity>(500)
+                        val seenIds = HashSet<String>()
+                        val newIdByTvgLower = HashMap<String, String>()
+                        val newIdByNum = HashMap<Int, String?>()
+                        var vis = 0
+                        val stats = DispatcharrIngest.parsePlaylist(
+                            stream = java.io.ByteArrayInputStream(bytes),
+                            cfg = cfg,
+                            redactionCtx = tokenContext,
+                            allowPrivateLan = allowLan,
+                        ) { cand ->
+                            SyncRequests.checkActive()
+                            rawCount++
+                            val ent = SmartChannelMapper.mapDispatcharrCandidate(source, cand)
+                            if (seenIds.add(ent.channelId)) {
+                                if (!ent.tvgIdLower.startsWith("dialbird-name:")) {
+                                    newIdByTvgLower.putIfAbsent(ent.tvgIdLower, ent.channelId)
+                                }
+                                ent.channelNumber?.let { num ->
+                                    if (newIdByNum.containsKey(num)) newIdByNum[num] = null else newIdByNum[num] = ent.channelId
+                                }
+                                sawVisible = true
+                                vis++
+                                batch.add(
+                                    ent.copy(
+                                        channelId = "__stg__${ent.channelId}",
+                                        sourceId = stagingId,
+                                        streamRef = cipher.seal(ent.streamRef),
+                                        streamReferer = cipher.seal(ent.streamReferer),
+                                    ),
+                                )
+                                if (batch.size >= 500) {
+                                    db.channelDao().insertBatchSync(batch)
+                                    batch.clear()
+                                }
+                            }
+                        }
+                        if (stats.truncated) {
+                            throw IOException(msg(R.string.err_sync_playlist_catalog_limit, "Playlist exceeds the catalog limit. Existing channels retained."))
+                        }
+                        if (batch.isNotEmpty()) {
+                            db.channelDao().insertBatchSync(batch)
+                            batch.clear()
+                        }
+                        if ((stats.parsedCount == 0 && !stats.validHeader) || (hasExistingChannels && stats.parsedCount == 0)) {
+                            throw IOException(msg(R.string.err_sync_invalid_playlist, "Invalid playlist. Existing catalog retained."))
+                        }
+                        guardEmptyCatalogOverwrite()
+                        // Durably persist streamStorageKey BEFORE committing sealed rows (same contract as M3U).
+                        val latestPreCommit = secretProvider.getSecrets(source.id)
+                        if (keyRotated || latestPreCommit.streamStorageKey != storedSecrets.streamStorageKey) {
+                            secretProvider.setSecrets(
+                                source.id,
+                                latestPreCommit.copy(streamStorageKey = storedSecrets.streamStorageKey),
+                            )
+                            if (secretProvider.getSecrets(source.id).streamStorageKey != storedSecrets.streamStorageKey) {
+                                throw IOException("Could not persist stream encryption key")
+                            }
+                        }
+                        // Keep favorites/prefs when a channel's identity changes (e.g. auth mode switch) by
+                        // re-pointing them via tvg-id (Dispatcharr default: the channel number) or number.
+                        val dspRemap = if (hasExistingChannels) {
+                            val refIds = collectUserReferencedIds()
+                            if (refIds.isEmpty()) emptyMap() else {
+                                val oldRows = db.channelDao().getByIds(refIds.toList())
+                                    .filter { it.sourceId == source.id && it.channelId !in seenIds }
+                                buildMap {
+                                    for (old in oldRows) {
+                                        val candidateNewId = newIdByTvgLower[old.tvgIdLower]
+                                            ?: old.channelNumber?.let { newIdByNum[it] }
+                                        if (candidateNewId != null && candidateNewId in seenIds && candidateNewId != old.channelId) {
+                                            put(old.channelId, candidateNewId)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            emptyMap()
+                        }
+                        db.withTransaction {
+                            db.channelDao().commitStagingChannels(stagingId, source.id)
+                            remapChannelIdsLocked(dspRemap)
+                            db.sportsReplayDao().replaceSourceReplays(source.id, emptyList())
+                        }
+                        visibleCount = vis
+                    }
+                    newPlaylistEtag = fp
+                    newPlaylistLastMod = ""
+                    // Budget = min(user override, Dispatcharr TunerCount), device-clamped. configuredMaxConnections is
+                    // never written back for DISPATCHARR: null means "Auto (from Dispatcharr)". TunerCount is an
+                    // aggregate over all provider profiles; above the device limit it says nothing about real
+                    // capacity, so Auto stays conservative and no "verified" limit is shown for it.
+                    val rawTuner = discover?.tunerCount
+                    effectiveMaxConn = DispatcharrConnectionBudget.effective(secrets.configuredMaxConnections, rawTuner, source.maxConnections)
+                    val usableTuner = DispatcharrConnectionBudget.usableTunerCount(rawTuner)
+                    if (usableTuner != null) {
+                        db.playlistSourceDao().saveVerifiedLimit(source.id, usableTuner, effectiveMaxConn)
+                    } else if (rawTuner != null) {
+                        db.playlistSourceDao().clearVerifiedLimit(source.id, effectiveMaxConn)
+                    }
+                }
+
                 SourceType.HDHOMERUN -> {
-                    val host = hdHomeRunClient.normalizeHost(secrets.hdhomerunHost)
-                    require(host.isNotEmpty() && hdHomeRunClient.isValidLanHost(host)) {
+                    val host = hdHomeRunClient.normalizeBase(secrets.hdhomerunHost)
+                    require(host.isNotEmpty() && hdHomeRunClient.isValidLanBase(host)) {
                         "HDHomeRun host must be a private LAN IP address or local hostname."
                     }
                     val lineup = hdHomeRunClient.fetchLineup(host, ua)
@@ -1503,6 +1880,18 @@ class SyncRepository(
     }
 
     private fun providerError(error: Throwable, secrets: SourceSecrets): String = when (error) {
+        is DispatcharrHttpException -> when {
+            error.code == 401 || error.code == 403 ->
+                msg(R.string.err_sync_dispatcharr_auth, "Dispatcharr refused access. Check the XC username and password or Network Access settings.")
+            // Same rule as DispatcharrClient.probe: the profile is ignored in XC mode (get.php/xmltv.php), so a
+            // 404 there means a wrong address / unavailable XC output, not a missing profile.
+            error.code == 404 && secrets.dispatcharrProfile.isNotBlank() &&
+                DispatcharrConfig.fromSecrets(secrets)?.usesXcAuth != true ->
+                msg(R.string.err_sync_dispatcharr_profile, "The Dispatcharr channel profile was not found. Check its name.")
+            error.code == 404 && secrets.dispatcharrUrl.isNotBlank() ->
+                msg(R.string.source_dispatcharr_err_not_dispatcharr, "This address does not look like a Dispatcharr server.")
+            else -> StreamUrlResolver.redactSecretsForLog(error.message ?: "HTTP ${error.code}", secrets).take(180)
+        }
         is java.net.SocketTimeoutException -> msg(R.string.err_sync_provider_timeout, "The provider took too long to respond. Try syncing again.")
         is java.net.ConnectException, is java.net.NoRouteToHostException -> msg(R.string.err_sync_provider_connect, "Could not connect to the provider. Check the server address and try again.")
         is java.net.UnknownHostException -> msg(R.string.err_sync_provider_host, "The provider address could not be found. Check the server address.")
@@ -1547,7 +1936,7 @@ class PeriodicSyncWorker(
         val db = DialbirdDatabase.getInstance(applicationContext)
         val creds = CredentialStore.getInstance(applicationContext)
         // Auto-migrate any legacy plaintext extra EPG URLs into CredentialStore before syncing (column-only clear, D09).
-        runCatching {
+        val legacyMigration = runCatching {
             val legacyExtra = db.extraEpgSourceDao().getAll().filter { it.epgUrl.isNotBlank() }
             if (legacyExtra.isNotEmpty()) {
                 creds.setExtraEpgUrlsBatch(legacyExtra.associate { it.id to it.epgUrl.trim() })
@@ -1562,6 +1951,8 @@ class PeriodicSyncWorker(
                 jellyfinConfig = creds.getJellyfinConfig(),
             )
         }
+        legacyMigration.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        if (isStopped) return Result.retry()
         val defaultUa = prefs.getString("default_user_agent", StreamUrlResolver.DEFAULT_USER_AGENT)
             ?: StreamUrlResolver.DEFAULT_USER_AGENT
         val scope = BackgroundSyncScope.fromString(prefs.getString(PREF_BG_SYNC_SCOPE, null))
@@ -1585,8 +1976,9 @@ class PeriodicSyncWorker(
                 repo.syncAllEnabledSources(defaultUa, marketPrefs)
             }
         }
+        if (isStopped) return Result.retry()
         // Also refresh extra standalone XMLTV feeds during periodic background sync (D-L7).
-        runCatching {
+        val extraEpgRefresh = runCatching {
             val extraSources = db.extraEpgSourceDao().getEnabled()
             if (extraSources.isNotEmpty()) {
                 val extraById = extraSources.associateBy { it.id }
@@ -1610,6 +2002,8 @@ class PeriodicSyncWorker(
                 }
             }
         }
+        extraEpgRefresh.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        if (isStopped) return Result.retry()
 
         // Load catalog metadata once and share across Auto-DVR evaluation and StartupCatalogCache rebuild.
         val sharedParentRules = ParentalControls(applicationContext).rules()
@@ -1618,7 +2012,7 @@ class PeriodicSyncWorker(
         var cachedChannelPrefs: Map<String, com.dialbird.app.data.db.ChannelPrefEntity>? = null
 
         // Evaluate enabled Auto-DVR rules against newly refreshed EPG programs in background.
-        runCatching {
+        val autoDvrPass = runCatching {
             val autoDvrRules = db.autoDvrRuleDao().getEnabled()
             if (autoDvrRules.isNotEmpty()) {
                 val nowSec = System.currentTimeMillis() / 1000L
@@ -1679,12 +2073,16 @@ class PeriodicSyncWorker(
                     },
                     teamAliasesByQuery = teamAliases,
                     winningSourceByChannelId = winningSourceByCh,
+                    // Worker context: never start a foreground service directly (Android 12+ FGS limits).
+                    startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
                 )
             }
         }
+        autoDvrPass.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        if (isStopped) return Result.retry()
 
         // Keep the fast-startup playlist/channel + EPG summary cache warm after background syncs.
-        runCatching {
+        val startupCacheRefresh = runCatching {
             if (!sharedParentRules.enabled && StartupCatalogCache.isEnabled(applicationContext)) {
                 val sources = cachedAllSources ?: db.playlistSourceDao().getAll()
                 val enabledSources = sources.filter { it.enabled }
@@ -1775,6 +2173,9 @@ class PeriodicSyncWorker(
                 StartupCatalogCache.save(applicationContext, snapshot)
             }
         }
+        startupCacheRefresh.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        // Never run the blocking WAL checkpoint after WorkManager has stopped this worker.
+        if (isStopped) return Result.retry()
 
         // Compact WAL and refresh SQLite query planner stats once sync completes.
         DialbirdDatabase.runWalMaintenance(

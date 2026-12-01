@@ -904,7 +904,7 @@ class V300AuditAndFeaturesRegressionTest {
     }
 
     @Test
-    fun v301AllGoogleReviewFixes_ssrf_smb_stats_scoreAlerts_sliver_liveOffset_parentalVod_andDeletingSync() = runBlocking {
+    fun v301_lanEditorProbe_enforcesSsrfGuardWhenAPublicHostResolvesToTheLan() = runBlocking<Unit> {
         // 1. LanPlaylistEditorHandler probe enforces SafeRedirectAndSsrfInterceptor (followRedirects = false) and allowPrivateLan = false for public hosts
         val lanIpDns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> = when (hostname) {
@@ -946,7 +946,10 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(1, probeResp.results.size)
         assertFalse(probeResp.results.single().ok)
         assertEquals("IOException", probeResp.results.single().error)
+    }
 
+    @Test
+    fun v301_smbPasswordReuse_blockedOnEndpointChangeOrEncryptionDowngrade() {
         // 2. MainViewModel.resolveSmbPasswordSafely blocks password reuse on endpoint change or SMB2 encryption downgrade
         val existingSmb = com.dialbird.app.data.config.SmbDvrConfig(
             enabled = true,
@@ -970,7 +973,10 @@ class V300AuditAndFeaturesRegressionTest {
             "",
             MainViewModel.resolveSmbPasswordSafely(existingSmb, "192.168.1.50", "dvr", "nasuser", "WORKGROUP", true, ""),
         )
+    }
 
+    @Test
+    fun v301_verifiedStreamStats_persistsMoreThan200EntriesAndLazyLoads() {
         // 3. VerifiedStreamStatsStore persists > 200 entries cleanly and lazy-loads in getVerified / snapshot
         val tmpStats = Files.createTempFile("vstats_v301", ".json").toFile()
         try {
@@ -984,7 +990,10 @@ class V300AuditAndFeaturesRegressionTest {
         } finally {
             tmpStats.delete()
         }
+    }
 
+    @Test
+    fun v301_scoreAlertMonitor_noFloodNoPhantomAlertAndSimultaneousDeltasKept() {
         // 4. ScoreAlertMonitor: empty myTeamKeys never floods, blank -> "0" no phantom alert, simultaneous 2-game delta preserved
         val mon = ScoreAlertMonitor(cooldownMs = 15_000L)
         fun game(id: String, team: String, awayScore: String, homeScore: String) = GameEventItem(
@@ -1005,7 +1014,10 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals("g1", firstAlert?.gameId)
         val secondAlert = mon.evaluate(listOf(game("g1", "kc", "7", "0"), game("g2", "buf", "7", "0")), enabled = true, myTeamKeys = setOf("kc", "buf"), nowMs = 40_000L)
         assertEquals("g2", secondAlert?.gameId)
+    }
 
+    @Test
+    fun v301_guideTimelineCells_preserveTheGapBeforeAnEdgeSliver() {
         // 5. TvGuideScreen.buildTimelineCells preserves gaps before <60s edge slivers
         val ch = testChannel("c1")
         val p1 = EpgProgramEntity(sourceId = "src1", tvgIdLower = "c1", startEpochSec = 0L, endEpochSec = 1_800L, title = "Early")
@@ -1025,12 +1037,18 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals("No Info", cells[1].title)
         assertEquals(1_800L, cells[1].startSec)
         assertEquals(10_800L, cells[1].endSec)
+    }
 
+    @Test
+    fun v301_liveBehindOffset_handlesZeroJitterAndSlowClockFallthrough() {
         // 6. IptvPlayerPool.computeLiveBehindOffsetMs handles 0ms, minor jitter, and slow-clock fallthrough
         assertEquals(0L, com.dialbird.app.player.IptvPlayerPool.computeLiveBehindOffsetMs(0L, 600_000L, 585_000L, 595_000L))
         assertEquals(0L, com.dialbird.app.player.IptvPlayerPool.computeLiveBehindOffsetMs(-200L, 600_000L, 585_000L, 595_000L))
         assertEquals(60_000L, com.dialbird.app.player.IptvPlayerPool.computeLiveBehindOffsetMs(-120_000L, 600_000L, 540_000L, 590_000L))
+    }
 
+    @Test
+    fun v301_parentalGroupLock_appliesToVodCategoriesAndVodContinueWatching() {
         // 7. ParentalGate enforces ParentRules.groups on VOD categories and iptv_vod Continue Watching even when lockReplays = false
         val groupOnlyLock = com.dialbird.app.data.config.ParentRules(
             enabled = true,
@@ -1045,6 +1063,30 @@ class V300AuditAndFeaturesRegressionTest {
         assertTrue(com.dialbird.app.data.config.ParentalGate.allowsVodCategory("", groupOnlyLock.copy(unlocked = true)))
         assertTrue(com.dialbird.app.data.config.ParentalGate.allowsVodCategory("Action", groupOnlyLock))
 
+
+        val vodCw = com.dialbird.app.data.db.PlaybackProgressEntity(
+            itemKey = "iptv_vod:99",
+            itemType = "iptv_vod",
+            itemId = "99",
+            title = "Locked VOD",
+            channelId = "Adult",
+            positionMs = 10_000L,
+            durationMs = 100_000L,
+            updatedAtEpochMs = 1_000L,
+        )
+        val unresVodCw = vodCw.copy(itemKey = "iptv_vod:100", itemId = "100", channelId = null)
+        val okVodCw = vodCw.copy(itemKey = "iptv_vod:101", itemId = "101", channelId = "Action")
+        val keptVod = com.dialbird.app.data.config.ParentalGate.filterContinueWatching(
+            items = listOf(vodCw, unresVodCw, okVodCw),
+            rules = groupOnlyLock,
+            recordings = emptyList(),
+            allEnabledChannels = emptyList(),
+        )
+        assertEquals(listOf("iptv_vod:101"), keptVod.map { it.itemKey })
+    }
+
+    @Test
+    fun v301_jellyfinHomeFeed_respectsAllowedLibrariesAndTagsMultiLibraryItems() {
         // 7b. JellyfinClient.fetchHomeFeed suppresses cross-library Home rails when allowedViewPredicate excludes a library,
         // keeps multi-library Home items blank when unlocked/untagged, and tags them when tagMultiViewHomeItems=true
         val jfRequests = mutableListOf<String>()
@@ -1126,26 +1168,10 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(listOf("Kids"), restrictedAllAllowedHome.resumeItems.map { it.libraryViewName })
         assertEquals(listOf("Kids"), restrictedAllAllowedHome.nextUpItems.map { it.libraryViewName })
         assertEquals(listOf("Kids"), restrictedAllAllowedHome.latestItems.map { it.libraryViewName })
-        val vodCw = com.dialbird.app.data.db.PlaybackProgressEntity(
-            itemKey = "iptv_vod:99",
-            itemType = "iptv_vod",
-            itemId = "99",
-            title = "Locked VOD",
-            channelId = "Adult",
-            positionMs = 10_000L,
-            durationMs = 100_000L,
-            updatedAtEpochMs = 1_000L,
-        )
-        val unresVodCw = vodCw.copy(itemKey = "iptv_vod:100", itemId = "100", channelId = null)
-        val okVodCw = vodCw.copy(itemKey = "iptv_vod:101", itemId = "101", channelId = "Action")
-        val keptVod = com.dialbird.app.data.config.ParentalGate.filterContinueWatching(
-            items = listOf(vodCw, unresVodCw, okVodCw),
-            rules = groupOnlyLock,
-            recordings = emptyList(),
-            allEnabledChannels = emptyList(),
-        )
-        assertEquals(listOf("iptv_vod:101"), keptVod.map { it.itemKey })
+    }
 
+    @Test
+    fun v301_sharedNasIndex_neverClobbersADeletingLocalRow() {
         // 8. SmbSharedDvrIndex.planRemoteUpserts never clobbers a DELETING local row
         val delId = UUID.randomUUID().toString()
         val delRec = Recording(

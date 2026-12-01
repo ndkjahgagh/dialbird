@@ -4,60 +4,227 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
+import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.os.IBinder
+import android.content.res.Configuration
+import android.os.Handler
+import android.os.Looper
+import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.MediaStyleNotificationHelper
 import com.dialbird.app.MainActivity
 import com.dialbird.app.R
 import com.dialbird.app.i18n.AppLocaleContext
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
- * Opt-in foreground service that keeps handheld Live TV audio alive when the app is backgrounded.
- * Stays completely stopped with zero overhead unless explicitly started by the mobile playback flow.
+ * Pure decisions for opt-in handheld background live audio. Kept free of Android types so they can
+ * be unit tested; [MediaPlaybackService] and the ViewModel delegate to it.
  */
-class MediaPlaybackService : Service() {
+object BackgroundPlaybackPolicy {
+
+    data class Inputs(
+        val isTvDevice: Boolean,
+        val backgroundAudioEnabled: Boolean,
+        /** Cast connecting or connected: the receiver plays, there is no local session to keep alive. */
+        val castActive: Boolean,
+        /** A temporarily unlocked parental session must never outlive the foreground UI. */
+        val parentalUnlocked: Boolean,
+        val singlePlayerOpen: Boolean,
+        val isLiveStream: Boolean,
+        val isPaused: Boolean,
+        val hasError: Boolean,
+        /** Content is allowed under the locked parental rules (same gate as PiP). */
+        val contentAllowedWhileLocked: Boolean,
+        val hasLocalPlayer: Boolean,
+        /** The local player has a Media3 session the service can adopt (single-view slot 0). */
+        val hasMediaSession: Boolean,
+        val playWhenReady: Boolean,
+        val playbackEnded: Boolean,
+    )
+
+    /** Whether the app should start [MediaPlaybackService] when the activity leaves the foreground. */
+    fun shouldContinueInBackground(i: Inputs): Boolean {
+        if (i.isTvDevice || !i.backgroundAudioEnabled || i.castActive) return false
+        if (i.parentalUnlocked) return false
+        if (!i.singlePlayerOpen || !i.isLiveStream || i.isPaused || i.hasError) return false
+        if (!i.contentAllowedWhileLocked) return false
+        if (!i.hasLocalPlayer || !i.hasMediaSession) return false
+        return i.playWhenReady && !i.playbackEnded
+    }
+
+    enum class StartDecision { START, REFUSE_NOT_REQUESTED, REFUSE_TELEVISION, REFUSE_NO_SESSION }
+
+    /** Service-side guard for an ACTION_START that already reached onStartCommand. */
+    fun startDecision(startRequested: Boolean, isTelevision: Boolean, hasSession: Boolean): StartDecision = when {
+        !startRequested -> StartDecision.REFUSE_NOT_REQUESTED
+        isTelevision -> StartDecision.REFUSE_TELEVISION
+        !hasSession -> StartDecision.REFUSE_NO_SESSION
+        else -> StartDecision.START
+    }
+
+    /** Same heuristic as MainActivity.isTvDevice (TV UI mode, leanback, legacy TV, or a touchless D-pad box). */
+    fun isTelevisionLike(
+        uiModeTelevision: Boolean,
+        hasLeanback: Boolean,
+        hasLegacyTelevision: Boolean,
+        hasTouchscreen: Boolean,
+        dpadNavigation: Boolean,
+    ): Boolean = uiModeTelevision || hasLeanback || hasLegacyTelevision || (!hasTouchscreen && dpadNavigation)
+
+    /** The session is only handed to the service (and thus the media notification) while it is active. */
+    fun shouldExposeSession(serviceActive: Boolean, hasSession: Boolean): Boolean = serviceActive && hasSession
+
+    const val MISSING_SESSION_STOP_GRACE_MS = 10_000L
+    const val IDLE_STOP_GRACE_MS = 30_000L
+    const val ERROR_STOP_GRACE_MS = 120_000L
+
+    /**
+     * How long the running service waits before stopping itself, or null to keep running.
+     * A stopped/ended player or a vanished session means playback stopped; the grace covers slot
+     * rebuilds (new session published right after the old one is withdrawn) and error recovery.
+     */
+    fun serviceStopDelayMs(hasSession: Boolean, playbackState: Int, hasPlayerError: Boolean): Long? = when {
+        !hasSession -> MISSING_SESSION_STOP_GRACE_MS
+        playbackState == Player.STATE_IDLE && hasPlayerError -> ERROR_STOP_GRACE_MS
+        playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED -> IDLE_STOP_GRACE_MS
+        else -> null
+    }
+
+    /** Live IPTV has no playlist; previous/next would only seek inside the live window. */
+    val SESSION_BLOCKED_PLAYER_COMMANDS: IntArray = intArrayOf(
+        Player.COMMAND_SEEK_TO_PREVIOUS,
+        Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+        Player.COMMAND_SEEK_TO_NEXT,
+        Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+    )
+}
+
+/**
+ * Process-wide hand-off of the single Media3 [MediaSession] owned by [IptvPlayerPool] (slot 0,
+ * single view) to [MediaPlaybackService]. The service never builds its own session, so there is
+ * never a second session for the same player (duplicate session ids crash Media3).
+ */
+object BackgroundSessionRegistry {
+
+    /** Implemented by the pool's session player so the service can set notification title/subtitle. */
+    interface DisplayMetadataSink {
+        fun setDisplayMetadata(title: String, subtitle: String)
+    }
+
+    interface Observer {
+        fun onSessionPublished(session: MediaSession)
+        fun onSessionWithdrawn(session: MediaSession)
+    }
+
+    @Volatile
+    var current: MediaSession? = null
+        private set
+
+    private val observers = CopyOnWriteArraySet<Observer>()
+
+    fun publish(session: MediaSession) {
+        current = session
+        observers.forEach { runCatching { it.onSessionPublished(session) } }
+    }
+
+    /** Must be called before [MediaSession.release]; observers detach synchronously on the main thread. */
+    fun withdraw(session: MediaSession) {
+        if (current === session) current = null
+        observers.forEach { runCatching { it.onSessionWithdrawn(session) } }
+    }
+
+    internal fun addObserver(observer: Observer) {
+        observers.add(observer)
+    }
+
+    internal fun removeObserver(observer: Observer) {
+        observers.remove(observer)
+    }
+}
+
+/**
+ * Opt-in Media3 [MediaSessionService] that keeps handheld Live TV audio alive when the app is
+ * backgrounded. It adopts the session owned by [IptvPlayerPool] (published via
+ * [BackgroundSessionRegistry]); the foreground notification is the Media3 media notification
+ * ([DefaultMediaNotificationProvider], MediaStyle, session token, system media controls / lockscreen
+ * / Android 13+ media carousel). It stays completely stopped with zero overhead unless explicitly
+ * started by the mobile background-audio flow (never on TV, never while casting, never while a
+ * parental session is unlocked; see [BackgroundPlaybackPolicy.shouldContinueInBackground]).
+ *
+ * Not exported and declares no MediaSessionService intent filter: only in-process code (the media
+ * notification's own controller) connects, and live TV has no playback resumption.
+ */
+@OptIn(UnstableApi::class)
+class MediaPlaybackService : MediaSessionService() {
 
     private var currentTitle: String = ""
     private var currentSubtitle: String = ""
-    private var currentIsPlaying: Boolean = true
     private var foregroundActive: Boolean = false
+    private var attachedSession: MediaSession? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    private val stopCheckRunnable = Runnable { onStopGraceElapsed() }
+
+    private val playerListener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (events.containsAny(Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_PLAYER_ERROR)) {
+                scheduleStopCheck()
+            }
+        }
+    }
+
+    private val registryObserver = object : BackgroundSessionRegistry.Observer {
+        override fun onSessionPublished(session: MediaSession) {
+            runOnMain { if (foregroundActive) attach(session) }
+        }
+
+        override fun onSessionWithdrawn(session: MediaSession) {
+            runOnMain {
+                if (attachedSession === session) {
+                    detach()
+                    scheduleStopCheck()
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel()
+        val provider = DefaultMediaNotificationProvider.Builder(AppLocaleContext.wrap(this))
+            .setNotificationId(NOTIF_ID)
+            .setChannelId(NOTIFICATION_CHANNEL_ID)
+            .setChannelName(R.string.notif_bg_audio_channel_name)
+            .build()
+        provider.setSmallIcon(R.drawable.ic_stat_dialbird)
+        setMediaNotificationProvider(provider)
+        BackgroundSessionRegistry.addObserver(registryObserver)
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+        val session = attachedSession
+        return if (BackgroundPlaybackPolicy.shouldExposeSession(foregroundActive, session != null)) session else null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START -> {
-                currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
-                currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE).orEmpty()
-                currentIsPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true)
-                try {
-                    startForeground(
-                        NOTIF_ID,
-                        buildNotification(),
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-                    )
-                    if (!startRequested) {
-                        stopForegroundAndExit()
-                        return START_NOT_STICKY
-                    }
-                    foregroundActive = true
-                    isRunning = true
-                } catch (_: RuntimeException) {
-                    foregroundActive = false
-                    isRunning = false
-                    startRequested = false
-                    stopSelfResult(startId)
-                }
-            }
+        if (intent == null) {
+            // Sticky restart after process death: the pool (and its session) are gone.
+            if (!foregroundActive) stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
+            ACTION_START -> handleStart(intent, startId)
             ACTION_UPDATE -> {
                 if (!foregroundActive) {
                     stopSelfResult(startId)
@@ -65,10 +232,10 @@ class MediaPlaybackService : Service() {
                 }
                 currentTitle = intent.getStringExtra(EXTRA_TITLE) ?: currentTitle
                 currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: currentSubtitle
-                currentIsPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, currentIsPlaying)
-                refreshNotification()
+                applyDisplayMetadata()
             }
             ACTION_TOGGLE_PAUSE -> {
+                // Legacy action (pre-Media3 notification); play/pause now goes through the session.
                 sendBroadcast(Intent(ACTION_TOGGLE_PAUSE).setPackage(packageName))
                 if (!foregroundActive) stopSelfResult(startId)
             }
@@ -77,31 +244,167 @@ class MediaPlaybackService : Service() {
                 stopForegroundAndExit()
             }
             else -> {
-                if (!foregroundActive) stopSelfResult(startId)
+                // Media3 notification actions / media buttons and Media3's own start-self intent.
+                // Only forwarded during an active run: a stale notification action must never drive
+                // the pool's player (MediaSession.getSession(uri) would still find it) after a stop.
+                if (foregroundActive) {
+                    super.onStartCommand(intent, flags, startId)
+                } else {
+                    // A stale PendingIntent may have used startForegroundService(); satisfy the
+                    // foreground contract before stopping so the platform never crashes the app.
+                    promoteThenExit()
+                }
             }
         }
         return START_NOT_STICKY
     }
 
+    private fun handleStart(intent: Intent, startId: Int) {
+        currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
+        currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE).orEmpty()
+        val session = BackgroundSessionRegistry.current
+        val decision = BackgroundPlaybackPolicy.startDecision(
+            startRequested = startRequested,
+            isTelevision = isTelevision(this),
+            hasSession = session != null,
+        )
+        if (decision != BackgroundPlaybackPolicy.StartDecision.START || session == null) {
+            promoteThenExit()
+            return
+        }
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIF_ID,
+                buildProvisionalNotification(session),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        } catch (_: RuntimeException) {
+            foregroundActive = false
+            isRunning = false
+            startRequested = false
+            stopSelfResult(startId)
+            return
+        }
+        val alreadyAttached = foregroundActive && attachedSession === session
+        foregroundActive = true
+        isRunning = true
+        // Media3 now owns the notification (same id/channel): it replaces the provisional one with the
+        // MediaStyle notification and manages foreground state from the player's state.
+        attach(session)
+        if (alreadyAttached) {
+            // A repeated START just re-posted the provisional notification over Media3's; Media3 only
+            // re-posts on the next player event, so request the media notification again now.
+            runCatching { onUpdateNotification(session, session.player.playWhenReady) }
+        }
+    }
+
+    private fun attach(session: MediaSession) {
+        if (attachedSession === session) {
+            applyDisplayMetadata()
+            scheduleStopCheck()
+            return
+        }
+        detach()
+        attachedSession = session
+        applyDisplayMetadata()
+        runCatching { session.player.addListener(playerListener) }
+        if (!isSessionAdded(session)) addSession(session)
+        scheduleStopCheck()
+    }
+
+    private fun detach() {
+        val session = attachedSession ?: return
+        attachedSession = null
+        runCatching { session.player.removeListener(playerListener) }
+        runCatching { if (isSessionAdded(session)) removeSession(session) }
+    }
+
+    private fun applyDisplayMetadata() {
+        val sink = attachedSession?.player as? BackgroundSessionRegistry.DisplayMetadataSink ?: return
+        val appName = AppLocaleContext.wrap(this).getString(R.string.app_name)
+        sink.setDisplayMetadata(currentTitle.ifBlank { appName }, currentSubtitle)
+    }
+
+    private fun scheduleStopCheck() {
+        mainHandler.removeCallbacks(stopCheckRunnable)
+        if (!foregroundActive) return
+        val delay = currentStopDelayMs() ?: return
+        mainHandler.postDelayed(stopCheckRunnable, delay)
+    }
+
+    private fun currentStopDelayMs(): Long? {
+        val player = attachedSession?.player
+        return BackgroundPlaybackPolicy.serviceStopDelayMs(
+            hasSession = player != null,
+            playbackState = player?.playbackState ?: Player.STATE_IDLE,
+            hasPlayerError = player?.playerError != null,
+        )
+    }
+
+    private fun onStopGraceElapsed() {
+        if (!foregroundActive || currentStopDelayMs() == null) return
+        // Playback has stopped for good: tell the app to close the background player, then exit.
+        sendBroadcast(Intent(ACTION_STOP).setPackage(packageName))
+        stopForegroundAndExit()
+    }
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        // Only the adopted session of an active background run may post or promote a notification.
+        if (!foregroundActive || session !== attachedSession) return
+        super.onUpdateNotification(session, startInForegroundRequired)
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         sendBroadcast(Intent(ACTION_STOP).setPackage(packageName))
         stopForegroundAndExit()
+        // No session is attached any more, so Media3's default just stops the service.
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        BackgroundSessionRegistry.removeObserver(registryObserver)
+        mainHandler.removeCallbacks(stopCheckRunnable)
         foregroundActive = false
         isRunning = false
         startRequested = false
+        detach()
+        // Never leave a session attached to a dead service (it would keep a listener to it).
+        getSessions().forEach { runCatching { removeSession(it) } }
+        removeNotification()
         super.onDestroy()
     }
 
+    private fun promoteThenExit() {
+        runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIF_ID,
+                buildProvisionalNotification(null),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+        }
+        stopForegroundAndExit()
+    }
+
     private fun stopForegroundAndExit() {
+        mainHandler.removeCallbacks(stopCheckRunnable)
         foregroundActive = false
         isRunning = false
         startRequested = false
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        detach()
+        removeNotification()
         stopSelf()
+    }
+
+    private fun removeNotification() {
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        // Media3 detaches (not removes) the notification while paused; make sure it goes away.
+        runCatching { getSystemService(NotificationManager::class.java)?.cancel(NOTIF_ID) }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post { block() }
     }
 
     private fun ensureNotificationChannel() {
@@ -118,49 +421,23 @@ class MediaPlaybackService : Service() {
         )
     }
 
-    private fun refreshNotification() {
-        getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification())
-    }
-
-    private fun buildNotification(): Notification {
+    /**
+     * Shown for the instant between startForeground() and Media3's first notification update (same
+     * id/channel, so Media3 replaces it). Already MediaStyle with the session token when available.
+     */
+    private fun buildProvisionalNotification(session: MediaSession?): Notification {
         val localized = AppLocaleContext.wrap(this)
         val appName = localized.getString(R.string.app_name)
-        val openIntent = Intent(this, MainActivity::class.java)
-            .setAction(ACTION_OPEN_PLAYER)
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        val openPendingIntent = PendingIntent.getActivity(
-            this,
-            REQ_OPEN,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val togglePendingIntent = PendingIntent.getService(
-            this,
-            REQ_TOGGLE_PAUSE,
-            Intent(this, MediaPlaybackService::class.java).setAction(ACTION_TOGGLE_PAUSE),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val stopPendingIntent = PendingIntent.getService(
-            this,
-            REQ_STOP,
-            Intent(this, MediaPlaybackService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        val toggleIcon = if (currentIsPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
-        val toggleLabel = localized.getString(if (currentIsPlaying) R.string.common_pause else R.string.common_resume)
-
         return NotificationCompat.Builder(localized, NOTIFICATION_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_dialbird)
             .setContentTitle(currentTitle.ifBlank { appName })
             .setContentText(currentSubtitle.ifBlank { localized.getString(R.string.notif_bg_audio_playing) })
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setOngoing(currentIsPlaying)
+            .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(openPendingIntent)
-            .addAction(toggleIcon, toggleLabel, togglePendingIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, localized.getString(R.string.common_stop), stopPendingIntent)
+            .setContentIntent(openPlayerPendingIntent(this))
+            .apply { if (session != null) setStyle(MediaStyleNotificationHelper.MediaStyle(session)) }
             .build()
     }
 
@@ -179,8 +456,6 @@ class MediaPlaybackService : Service() {
         const val NOTIF_ID = 2810
 
         private const val REQ_OPEN = 2811
-        private const val REQ_TOGGLE_PAUSE = 2812
-        private const val REQ_STOP = 2813
 
         @Volatile
         var isRunning: Boolean = false
@@ -189,12 +464,42 @@ class MediaPlaybackService : Service() {
         @Volatile
         private var startRequested: Boolean = false
 
+        /** Session activity / notification content intent: brings the app back to the player. */
+        fun openPlayerPendingIntent(context: Context): PendingIntent {
+            val openIntent = Intent(context, MainActivity::class.java)
+                .setAction(ACTION_OPEN_PLAYER)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            return PendingIntent.getActivity(
+                context,
+                REQ_OPEN,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        fun isTelevision(context: Context): Boolean {
+            val pm = context.packageManager
+            @Suppress("DEPRECATION")
+            val legacyTv = pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+            return BackgroundPlaybackPolicy.isTelevisionLike(
+                uiModeTelevision = context.getSystemService(UiModeManager::class.java)?.currentModeType ==
+                    Configuration.UI_MODE_TYPE_TELEVISION,
+                hasLeanback = pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK),
+                hasLegacyTelevision = legacyTv,
+                hasTouchscreen = pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN),
+                dpadNavigation = context.resources.configuration.navigation == Configuration.NAVIGATION_DPAD,
+            )
+        }
+
         fun start(
             context: Context,
             title: String,
             subtitle: String = "",
             isPlaying: Boolean = true,
         ): Boolean {
+            // No session to adopt (e.g. casting released slot 0) means no media notification: refuse
+            // up front instead of starting a foreground service that would immediately exit.
+            if (BackgroundSessionRegistry.current == null) return false
             startRequested = true
             val intent = Intent(context, MediaPlaybackService::class.java)
                 .setAction(ACTION_START)

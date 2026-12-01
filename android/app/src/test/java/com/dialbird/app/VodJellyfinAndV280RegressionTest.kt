@@ -264,7 +264,7 @@ class VodJellyfinAndV280RegressionTest {
         )
         assertFalse(ConfigBackupCodec.containsSensitiveSecrets(sanitizedJson))
         val sanitizedDecoded = ConfigBackupCodec.decodeJson(sanitizedJson, allowPlaintextCredentials = false)
-        assertEquals(7, sanitizedDecoded.schemaVersion)
+        assertEquals(ConfigBackupCodec.PRE_DISPATCHARR_SCHEMA_VERSION, sanitizedDecoded.schemaVersion) // no DISPATCHARR source -> v7
         assertFalse(sanitizedDecoded.settings.multiViewSmartScaling)
         assertTrue(sanitizedDecoded.settings.iptvVodEnabled)
         assertFalse(sanitizedDecoded.settings.jellyfinEnabled)

@@ -720,6 +720,7 @@ class RecordingService : Service() {
         private val activeBytes = ConcurrentHashMap<String, Long>()
 
         fun isRunning(id: String): Boolean = id in running
+        fun hasRunningRecordings(): Boolean = running.isNotEmpty()
         fun activeBytesWritten(id: String): Long = activeBytes[id] ?: 0L
 
         private fun recordingFailure(context: android.content.Context, error: Exception): Pair<String, String> {

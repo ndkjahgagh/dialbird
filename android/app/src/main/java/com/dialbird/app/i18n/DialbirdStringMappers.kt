@@ -268,6 +268,7 @@ object DialbirdStringMappers {
         SourceType.XTREAM -> R.string.source_type_xtream
         SourceType.M3U_PLAYLIST -> R.string.source_type_m3u
         SourceType.HDHOMERUN -> R.string.source_type_hdhomerun
+        SourceType.DISPATCHARR -> R.string.source_type_dispatcharr
     }
 
     @StringRes

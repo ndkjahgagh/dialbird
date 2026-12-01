@@ -4,6 +4,7 @@ import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.GroupPrefEntity
+import com.dialbird.app.data.db.SourceType
 import java.util.Locale
 
 /**
@@ -82,7 +83,8 @@ internal object CatalogSortPolicy {
             val customTitle = pref?.customTitle?.trim()?.takeIf { it.isNotEmpty() }
             val effectiveTitle = when {
                 customTitle != null -> customTitle
-                compiledTitleOptimizer != null -> compiledTitleOptimizer.clean(ch.title)
+                compiledTitleOptimizer != null && sourceTypeBySourceId[ch.sourceId] != SourceType.DISPATCHARR.name ->
+                    compiledTitleOptimizer.clean(ch.title)
                 else -> ch.title
             }
             val effectiveCh = if (effectiveBucket != ch.bucket || effectiveTitle != ch.title) {

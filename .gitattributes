@@ -10,3 +10,6 @@
 *.ps1 text eol=crlf
 *.apk binary
 *.ttf binary
+gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary

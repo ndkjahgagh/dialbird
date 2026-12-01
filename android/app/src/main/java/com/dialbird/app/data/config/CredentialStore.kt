@@ -31,6 +31,10 @@ data class SourceSecrets(
     val portalUser: String = "",
     val portalPassword: String = "",
     val hdhomerunHost: String = "",
+    /** DISPATCHARR: normalized base URL (no trailing '/', no query/userinfo). */
+    val dispatcharrUrl: String = "",
+    /** DISPATCHARR: optional channel profile name (ignored when XC credentials are set). */
+    val dispatcharrProfile: String = "",
 )
 
 @Serializable

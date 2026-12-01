@@ -155,7 +155,9 @@ object CastStreamPlanner {
             return CastPlanResult.Rejected(CastRejectReason.TRANSPORT_BLOCKED)
         }
 
-        val contentType = inferContentType(castUrl, isLive)
+        val contentType = inferContentTypeForSource(castUrl, isLive, sourceType)
+        // Artwork stays public-only for every source type (incl. a LAN Dispatcharr's logo cache):
+        // the Chromecast receiver never gets a private-LAN logo URL.
         val safeArtwork = StreamUrlResolver.sanitizePublicLogoUrl(logoUrl)
         val safeStartMs = if (isLive) 0L else startPositionMs.coerceAtLeast(0L)
         val hasPipeHeaders = parsedPipe.userAgent.isNotEmpty() || parsedPipe.referer.isNotEmpty()
@@ -233,6 +235,9 @@ object CastStreamPlanner {
         streamRefHint: String = "",
     ): String {
         if (!isLive) return url
+        // Dispatcharr serves its own XC-style `/live/{user}/{pass}/{channel_id}` endpoint; it is not an
+        // Xtream panel and has no `.m3u8` twin for that path, so never rewrite its URLs.
+        if (sourceType == SourceType.DISPATCHARR) return url
         val httpUrl = url.toHttpUrlOrNull() ?: return url
         val encSegs = httpUrl.encodedPathSegments
         val lastIdx = encSegs.indexOfLast { it.isNotEmpty() }
@@ -258,6 +263,23 @@ object CastStreamPlanner {
             .build()
             .toString()
     }
+
+    /**
+     * [inferContentType] with one source-specific correction: Dispatcharr live channels
+     * (`/proxy/ts/stream/<uuid>`, XC `/live/U/P/<id>`) are raw MPEG-TS, so an extension-less live URL
+     * without an explicit HLS/DASH hint is labelled `video/mp2t` instead of the generic HLS guess.
+     * Casting is not blocked; behaviour otherwise matches other plain-TS sources.
+     */
+    internal fun inferContentTypeForSource(url: String, isLive: Boolean, sourceType: SourceType?): String {
+        val inferred = inferContentType(url, isLive)
+        if (sourceType != SourceType.DISPATCHARR || !isLive) return inferred
+        if (inferred != HLS_CONTENT_TYPE) return inferred
+        // With isLive=false the HLS type is only returned for an explicit extension/query hint.
+        val explicitHls = inferContentType(url, isLive = false) == HLS_CONTENT_TYPE
+        return if (explicitHls) inferred else "video/mp2t"
+    }
+
+    private const val HLS_CONTENT_TYPE = "application/x-mpegURL"
 
     internal fun inferContentType(url: String, isLive: Boolean): String {
         val noFragment = url.substringBefore('#')

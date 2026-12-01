@@ -121,6 +121,8 @@ object StreamUrlResolver {
     private val MAC_ADDR_RE = Regex("""^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$""", RegexOption.IGNORE_CASE)
     fun isValidMacAddress(mac: String): Boolean = MAC_ADDR_RE.matches(mac)
     private val activeConfiguredSecretsRef = AtomicReference<Set<String>>(emptySet())
+    // Origins (host + port key) of configured Dispatcharr servers; see [isConfiguredDispatcharrProxyUrl].
+    private val dispatcharrOriginsRef = AtomicReference<Set<com.dialbird.app.data.ingest.LanArtworkOriginPolicy.Pin>>(emptySet())
     private val httpsOnlyConfiguredSecretsRef = AtomicReference<Set<String>>(emptySet())
     private val configuredSecretsInitialized = java.util.concurrent.atomic.AtomicBoolean(false)
     private val strictHttpsCredentialsRef = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -530,6 +532,7 @@ object StreamUrlResolver {
             secrets.xtreamBaseUrl,
             secrets.playlistUrl,
             secrets.portalUrl,
+            secrets.dispatcharrUrl,
         ).map { it.trim() }.filter { it.isNotEmpty() }
         return primaryUrls.any { raw ->
             val parsed = raw.toHttpUrlOrNull()
@@ -561,6 +564,10 @@ object StreamUrlResolver {
                 val parsed = secrets.portalUrl.trim().toHttpUrlOrNull()
                 parsed != null && isSafeHostString(parsed.host) && isPrivateLanHostString(parsed.host)
             }
+            SourceType.DISPATCHARR -> {
+                val parsed = secrets.dispatcharrUrl.trim().toHttpUrlOrNull()
+                parsed != null && isSafeHostString(parsed.host) && isPrivateLanHostString(parsed.host)
+            }
         }
 
     /** Strips irrelevant cross-type credential fields so imported/saved sources carry only their type's endpoints. */
@@ -576,6 +583,8 @@ object StreamUrlResolver {
                 portalUser = "",
                 portalPassword = "",
                 hdhomerunHost = "",
+                dispatcharrUrl = "",
+                dispatcharrProfile = "",
             )
             SourceType.XTREAM -> secrets.copy(
                 playlistUrl = "",
@@ -584,6 +593,8 @@ object StreamUrlResolver {
                 portalUser = "",
                 portalPassword = "",
                 hdhomerunHost = "",
+                dispatcharrUrl = "",
+                dispatcharrProfile = "",
             )
             SourceType.STALKER -> secrets.copy(
                 playlistUrl = "",
@@ -592,6 +603,8 @@ object StreamUrlResolver {
                 xtreamUsername = "",
                 xtreamPassword = "",
                 hdhomerunHost = "",
+                dispatcharrUrl = "",
+                dispatcharrProfile = "",
             )
             SourceType.HDHOMERUN -> secrets.copy(
                 playlistUrl = "",
@@ -603,6 +616,19 @@ object StreamUrlResolver {
                 portalMac = "",
                 portalUser = "",
                 portalPassword = "",
+                dispatcharrUrl = "",
+                dispatcharrProfile = "",
+            )
+            // Dispatcharr derives playlist/EPG URLs from its base URL; keep only its own fields + XC creds.
+            SourceType.DISPATCHARR -> SourceSecrets(
+                xtreamUsername = secrets.xtreamUsername,
+                xtreamPassword = secrets.xtreamPassword,
+                streamStorageKey = secrets.streamStorageKey,
+                sharedConnectionAccount = secrets.sharedConnectionAccount,
+                configuredMaxConnections = secrets.configuredMaxConnections,
+                epgCacheScope = secrets.epgCacheScope,
+                dispatcharrUrl = secrets.dispatcharrUrl,
+                dispatcharrProfile = secrets.dispatcharrProfile,
             )
         }
 
@@ -624,6 +650,64 @@ object StreamUrlResolver {
         if (looksLikePlaintextXtreamPath(httpEquivalent)) return ""
         if (ConfigBackupCodec.urlMayContainCredentialsParsed(parsed, trimmed, activeConfiguredSecrets())) return ""
         return trimmed
+    }
+
+    /**
+     * Logo sanitizer scoped to ONE configured private-LAN source origin (e.g. a LAN Dispatcharr's
+     * `/api/channels/logos/<id>/cache/`). A private-LAN logo is kept only when its host + port key equals
+     * [lanOrigin] and it carries no token, basic auth, userinfo or credential query; everything else goes
+     * through [sanitizePublicLogoUrl] (public-only).
+     */
+    fun sanitizeSourceScopedLogoUrl(
+        raw: String?,
+        lanOrigin: com.dialbird.app.data.ingest.LanArtworkOriginPolicy.Pin?,
+    ): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (lanOrigin != null && trimmed.isNotEmpty() && trimmed.length <= 1024) {
+            val low = trimmed.lowercase(Locale.US)
+            val authorityAndPath = trimmed.substringBefore('?').substringBefore('#')
+            val parsed = if ((low.startsWith("http://") || low.startsWith("https://")) && '\\' !in authorityAndPath) {
+                trimmed.toHttpUrlOrNull()
+            } else {
+                null
+            }
+            if (parsed != null &&
+                isSafeHostString(parsed.host) &&
+                isPrivateLanHostString(parsed.host) &&
+                com.dialbird.app.data.ingest.LanArtworkOriginPolicy.pinOf(parsed.host, parsed.port) == lanOrigin
+            ) {
+                val hasCredentialMaterial = parsed.encodedUsername.isNotEmpty() ||
+                    parsed.encodedPassword.isNotEmpty() ||
+                    extractTokenFromUrl(trimmed).isNotEmpty() ||
+                    BASIC_AUTH_IN_TEXT_RE.containsMatchIn(trimmed) ||
+                    (0 until parsed.querySize).any { isShortCredentialQueryParam(parsed, it) } ||
+                    containsKnownSecret(parsed, activeConfiguredSecrets()) ||
+                    hasUnexpandedCredentialPlaceholder(trimmed)
+                return if (hasCredentialMaterial) "" else trimmed
+            }
+        }
+        return sanitizePublicLogoUrl(raw)
+    }
+
+    /**
+     * True when [url] is a `<prefix>/proxy/ts/stream/<uuid>` channel URL on the origin (host + port key)
+     * of a configured Dispatcharr source (registry refreshed in [updateActiveConfiguredSecrets]).
+     */
+    /** Origin pin of a configured HDHomeRun base ("host[:port][/path]") when it is a valid private-LAN base. */
+    internal fun hdhomerunProxyOriginPin(rawBase: String): com.dialbird.app.data.ingest.LanArtworkOriginPolicy.Pin? {
+        if (rawBase.isBlank()) return null
+        val base = com.dialbird.app.data.ingest.HdHomeRunClient.normalizeBase(rawBase)
+        if (base.isEmpty() || !com.dialbird.app.data.ingest.HdHomeRunClient.isValidLanBase(base)) return null
+        val parsed = "http://$base/".toHttpUrlOrNull() ?: return null
+        if (!isPrivateLanHostString(parsed.host)) return null
+        return com.dialbird.app.data.ingest.LanArtworkOriginPolicy.pinOf(parsed.host, parsed.port)
+    }
+
+    fun isConfiguredDispatcharrProxyUrl(url: HttpUrl): Boolean {
+        val origins = dispatcharrOriginsRef.get()
+        if (origins.isEmpty()) return false
+        val pin = com.dialbird.app.data.ingest.LanArtworkOriginPolicy.pinOf(url.host, url.port)
+        return pin in origins && com.dialbird.app.data.ingest.DispatcharrUrls.isDispatcharrProxyStreamPath(url)
     }
 
     fun isSafeHostString(rawHost: String): Boolean {
@@ -863,6 +947,7 @@ object StreamUrlResolver {
         val primaryUrls = listOf(
             secrets.xtreamBaseUrl,
             secrets.playlistUrl,
+            secrets.dispatcharrUrl,
         ).map { it.trim() }.filter { it.isNotEmpty() }
         if (primaryUrls.isNotEmpty()) {
             return primaryUrls.any { it.startsWith("http://", ignoreCase = true) }
@@ -963,6 +1048,18 @@ object StreamUrlResolver {
                     epgHttpsSecrets.addAll(epgCreds)
                 }
             }
+            // Dispatcharr XC credentials travel in xtreamUsername/xtreamPassword; scope them by the
+            // Dispatcharr base URL scheme (no xtreamBaseUrl is stored for this source type).
+            val dispatcharrPrimary = s.dispatcharrUrl.trim()
+            if (dispatcharrPrimary.isNotEmpty() && xtreamPrimary.isEmpty()) {
+                val dCreds = listOf(s.xtreamUsername, s.xtreamPassword)
+                    .map { it.trim() }.filter { it.length >= 3 }
+                if (dispatcharrPrimary.startsWith("http://", ignoreCase = true)) {
+                    primaryHttpSecrets.addAll(dCreds)
+                } else {
+                    primaryHttpsSecrets.addAll(dCreds)
+                }
+            }
             // Stalker credentials always require HTTPS.
             val stalkerCreds = listOf(s.portalUser, s.portalPassword, s.portalMac)
                 .map { it.trim() }.filter { it.length >= 3 }
@@ -997,12 +1094,28 @@ object StreamUrlResolver {
         }
         activeConfiguredSecretsRef.set(combined)
         httpsOnlyConfiguredSecretsRef.set(httpsSecrets)
+        // Private-LAN artwork (e.g. a LAN Dispatcharr's own logo cache) is allowed only for hosts of
+        // user-configured private-LAN sources; keep that registry in step with the configured sources.
+        com.dialbird.app.data.ingest.LanArtworkOriginPolicy.updateFromSecrets(allSecrets)
+        dispatcharrOriginsRef.set(
+            LinkedHashSet<com.dialbird.app.data.ingest.LanArtworkOriginPolicy.Pin>().apply {
+                for (s in allSecrets) {
+                    com.dialbird.app.data.ingest.DispatcharrUrls.originPinOfBaseUrl(s.dispatcharrUrl)?.let { add(it) }
+                    // Plex-style HDHomeRun path to Dispatcharr ("host:9191/hdhr"): its lineup streams are the same
+                    // credential-free /proxy/ts/stream/<uuid> URLs, so its (private-LAN) origin gets the same
+                    // shape-limited strict-HTTPS exemption. A real tuner's /auto/v<n> URLs never match that path.
+                    hdhomerunProxyOriginPin(s.hdhomerunHost)?.let { add(it) }
+                }
+            },
+        )
         configuredSecretsInitialized.set(true)
     }
 
     internal fun resetConfiguredSecretsForTest() {
         activeConfiguredSecretsRef.set(emptySet())
         httpsOnlyConfiguredSecretsRef.set(emptySet())
+        com.dialbird.app.data.ingest.LanArtworkOriginPolicy.clear()
+        dispatcharrOriginsRef.set(emptySet())
         configuredSecretsInitialized.set(false)
         strictHttpsCredentialsRef.set(false)
     }
@@ -1180,8 +1293,17 @@ object StreamUrlResolver {
         if ((0 until url.querySize).any { isShortCredentialQueryParam(url, it) }) {
             return false
         }
-        if (url.pathSegments.any { seg ->
+        // A configured Dispatcharr server publishes stable per-channel proxy URLs whose last segment is a
+        // channel UUID (not a credential). Exempt ONLY that segment, ONLY on a configured Dispatcharr origin;
+        // userinfo and credential queries were rejected above and the known-secret check below still applies.
+        val exemptSegment = if (isConfiguredDispatcharrProxyUrl(url)) {
+            com.dialbird.app.data.ingest.DispatcharrUrls.proxyStreamUuidSegmentIndex(url)
+        } else {
+            -1
+        }
+        if (url.pathSegments.withIndex().any { (idx, seg) ->
                 val clean = seg.trim()
+                idx != exemptSegment &&
                 clean.length >= 16 && '.' !in clean && OPAQUE_PATH_TOKEN_RE.matches(clean)
             }
         ) {
@@ -1281,6 +1403,12 @@ object StreamUrlResolver {
         secrets: SourceSecrets,
         useBackupDns: Boolean = false,
     ): String {
+        if (SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR) {
+            // Always derived from the Dispatcharr base URL; explicit/discovered EPG URLs are ignored.
+            return com.dialbird.app.data.ingest.DispatcharrConfig.fromSecrets(secrets)
+                ?.let(com.dialbird.app.data.ingest.DispatcharrUrls::epgUrl)
+                .orEmpty()
+        }
         val explicit = secrets.epgUrl.trim()
         if (explicit.isNotEmpty()) {
             return if (useBackupDns && secrets.xtreamBackupBaseUrl.isNotBlank()) {
@@ -1301,6 +1429,7 @@ object StreamUrlResolver {
                 }
             }
             SourceType.STALKER, SourceType.HDHOMERUN -> ""
+            SourceType.DISPATCHARR -> ""
             SourceType.M3U_PLAYLIST -> {
                 val allowLan = isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
                 secrets.discoveredEpgUrls.firstOrNull {
@@ -1316,6 +1445,10 @@ object StreamUrlResolver {
         discoveredThisSync: List<String> = emptyList(),
         useBackupDns: Boolean = false,
     ): List<String> {
+        if (SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR) {
+            val dspUrl = resolveEffectiveEpgUrl(source, secrets, useBackupDns)
+            return if (isSafeHttpUrl(dspUrl)) listOf(dspUrl) else emptyList()
+        }
         val explicit = secrets.epgUrl.trim()
         if (explicit.isNotEmpty()) {
             val url = resolveEffectiveEpgUrl(source, secrets, useBackupDns)

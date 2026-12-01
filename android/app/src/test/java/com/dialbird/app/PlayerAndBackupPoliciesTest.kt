@@ -237,7 +237,7 @@ class PlayerAndBackupPoliciesTest {
         assertFalse(sanitizedJson.contains("verySecretPassword"))
         val decoded = ConfigBackupCodec.decodeJson(sanitizedJson)
         assertEquals("Dialbird", decoded.app)
-        assertEquals(ConfigBackupCodec.CURRENT_SCHEMA_VERSION, decoded.schemaVersion)
+        assertEquals(ConfigBackupCodec.PRE_DISPATCHARR_SCHEMA_VERSION, decoded.schemaVersion) // no DISPATCHARR source -> v7
         assertFalse(decoded.includesCredentials)
         assertNull(decoded.sources[0].secrets)
         assertEquals(listOf("ch_1"), decoded.favoriteChannelIds)

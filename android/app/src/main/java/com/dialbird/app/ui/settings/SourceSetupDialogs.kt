@@ -103,11 +103,19 @@ import com.dialbird.app.LanSetupUiState
 import com.dialbird.app.R
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.DiscoveredCloneTv
+import com.dialbird.app.data.config.SasEntryResult
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.ingest.DiscoveredDispatcharr
 import com.dialbird.app.data.ingest.DiscoveredHdHomeRunTuner
+import com.dialbird.app.data.ingest.DispatcharrProbeResult
+import com.dialbird.app.data.ingest.DispatcharrUrls
+import com.dialbird.app.data.ingest.HdHomeRunClient
+import com.dialbird.app.data.ingest.HdHomeRunDiscoverInfo
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.StalkerPortal
@@ -128,19 +136,19 @@ import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
-import com.dialbird.app.ui.theme.PlexAccentText
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexBorderSubtle
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexDrawerBlack
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexObsidian
-import com.dialbird.app.ui.theme.PlexRose
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexTextSubtle
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdDrawerBlack
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdTextSubtle
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.clubhouseFieldColors
 import com.dialbird.app.ui.theme.dialbirdSwitchColors
@@ -155,7 +163,17 @@ import java.time.LocalDate
 import java.util.TimeZone
 import java.util.UUID
 
-private val SOURCE_EDITOR_TYPES = listOf(SourceType.XTREAM, SourceType.M3U_PLAYLIST, SourceType.STALKER, SourceType.HDHOMERUN)
+private val SOURCE_EDITOR_TYPES = listOf(
+    SourceType.DISPATCHARR,
+    SourceType.XTREAM,
+    SourceType.M3U_PLAYLIST,
+    SourceType.STALKER,
+    SourceType.HDHOMERUN,
+)
+
+/** Catch-up offset applies to provider types with catch-up archives (not OTA tuners or Dispatcharr). */
+private fun sourceHasCatchupOffset(type: SourceType): Boolean =
+    type != SourceType.HDHOMERUN && type != SourceType.DISPATCHARR
 private val SOURCE_PRIORITY_OPTIONS = listOf(0, 10, 20, 30)
 private val SourceDialogShape = RoundedCornerShape(16.dp)
 private val SourceInsetShape = RoundedCornerShape(10.dp)
@@ -170,8 +188,8 @@ private fun SourceFormSection(
         modifier = modifier
             .fillMaxWidth()
             .clip(SourceInsetShape)
-            .background(PlexDrawerBlack)
-            .border(0.75.dp, PlexBorderSubtle.copy(alpha = 0.45f), SourceInsetShape)
+            .background(DialbirdDrawerBlack)
+            .border(0.75.dp, DialbirdBorderSubtle.copy(alpha = 0.45f), SourceInsetShape)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         content = content,
@@ -212,6 +230,11 @@ data class SourceEditorDraft(
     val hdhomerunHost: String = "",
     val manualExpiryDate: String = "",
     val catchupOffset: String = "",
+    val dispatcharrUrl: String = "",
+    val dispatcharrProfile: String = "",
+    val dispatcharrUser: String = "",
+    val dispatcharrPass: String = "",
+    val dispatcharrAutoConnections: Boolean = true,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -224,6 +247,9 @@ fun SourceEditorDialog(
     initialDraft: SourceEditorDraft? = null,
     onDraftChanged: ((SourceEditorDraft) -> Unit)? = null,
     onDiscoverHdHomeRun: (suspend () -> List<DiscoveredHdHomeRunTuner>)? = null,
+    onTestDispatcharr: (suspend (url: String, profile: String, user: String, pass: String) -> DispatcharrProbeResult)? = null,
+    onDiscoverDispatcharr: (suspend () -> List<DiscoveredDispatcharr>)? = null,
+    onProbeHdHomeRun: (suspend (String) -> HdHomeRunDiscoverInfo?)? = null,
     activeTimeZone: TimeZone = TimeZone.getDefault(),
     initialCatchupOffsetMinutes: Int = 0,
     onCatchupOffsetSaved: (String, Int) -> Unit = { _, _ -> },
@@ -265,7 +291,7 @@ fun SourceEditorDialog(
             maxWidth = 460.dp,
             autoFocusCloseOnTv = true,
         ) {
-            Text(stringResource(R.string.source_creds_unavailable_body), color = PlexTextMuted, fontSize = 13.sp)
+            Text(stringResource(R.string.source_creds_unavailable_body), color = DialbirdTextMuted, fontSize = 13.sp)
         }
         return
     }
@@ -324,8 +350,39 @@ fun SourceEditorDialog(
     var portalPassword by remember(existingId, presetType) { mutableStateOf(initialDraft?.portalPassword ?: existingSecrets.portalPassword) }
     var xtreamBase by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamBase ?: existingSecrets.xtreamBaseUrl) }
     var xtreamBackup by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamBackup ?: existingSecrets.xtreamBackupBaseUrl) }
-    var xtreamUser by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamUser ?: existingSecrets.xtreamUsername) }
-    var xtreamPass by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamPass ?: existingSecrets.xtreamPassword) }
+    // A DISPATCHARR source stores its optional XC credentials in xtreamUsername/xtreamPassword; keep them out of the
+    // Xtream fields so switching the type pill never carries them over to another provider.
+    val existingIsDispatcharr = existing?.let { SourceType.fromString(it.sourceType) } == SourceType.DISPATCHARR
+    val existingHdhrBase = existingSecrets.hdhomerunHost
+        .takeIf { existing?.let { e -> SourceType.fromString(e.sourceType) } == SourceType.HDHOMERUN }
+    val existingXtreamUser = if (existingIsDispatcharr) "" else existingSecrets.xtreamUsername
+    val existingXtreamPass = if (existingIsDispatcharr) "" else existingSecrets.xtreamPassword
+    val existingDispatcharrUser = if (existingIsDispatcharr) existingSecrets.xtreamUsername else ""
+    val existingDispatcharrPass = if (existingIsDispatcharr) existingSecrets.xtreamPassword else ""
+    val existingDispatcharrAuto = !existingIsDispatcharr || existingSecrets.configuredMaxConnections == null
+    var xtreamUser by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamUser ?: existingXtreamUser) }
+    var xtreamPass by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamPass ?: existingXtreamPass) }
+    var dispatcharrUrl by remember(existingId, presetType) {
+        mutableStateOf(initialDraft?.dispatcharrUrl ?: existingSecrets.dispatcharrUrl)
+    }
+    var dispatcharrProfile by remember(existingId, presetType) {
+        mutableStateOf(initialDraft?.dispatcharrProfile ?: existingSecrets.dispatcharrProfile)
+    }
+    var dispatcharrUser by remember(existingId, presetType) { mutableStateOf(initialDraft?.dispatcharrUser ?: existingDispatcharrUser) }
+    var dispatcharrPass by remember(existingId, presetType) { mutableStateOf(initialDraft?.dispatcharrPass ?: existingDispatcharrPass) }
+    var dispatcharrAutoConnections by remember(existingId, presetType) {
+        mutableStateOf(initialDraft?.dispatcharrAutoConnections ?: existingDispatcharrAuto)
+    }
+    var showDispatcharrPass by remember(existingId, presetType) { mutableStateOf(false) }
+    var testingDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
+    var dispatcharrTestMessage by remember(existingId, presetType) { mutableStateOf<String?>(null) }
+    var dispatcharrTestOk by remember(existingId, presetType) { mutableStateOf(false) }
+    var findingDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
+    var discoveredDispatcharr by remember(existingId, presetType) { mutableStateOf<List<DiscoveredDispatcharr>>(emptyList()) }
+    var dispatcharrFindNotice by remember(existingId, presetType) { mutableStateOf<String?>(null) }
+    // HDHomeRun type pointed at Dispatcharr's /hdhr emulation (from a LAN scan or the probe run on Save).
+    var hdhrLooksLikeDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
+    var hdhrSaveProbeDone by remember(existingId, presetType) { mutableStateOf(false) }
     var sharedConnectionAccount by remember(existingId, presetType) {
         mutableStateOf(initialDraft?.sharedConnectionAccount ?: existingSecrets.sharedConnectionAccount)
     }
@@ -382,6 +439,11 @@ fun SourceEditorDialog(
             hdhomerunHost = hdhomerunHost,
             manualExpiryDate = manualExpiryDate,
             catchupOffset = catchupOffset,
+            dispatcharrUrl = dispatcharrUrl,
+            dispatcharrProfile = dispatcharrProfile,
+            dispatcharrUser = dispatcharrUser,
+            dispatcharrPass = dispatcharrPass,
+            dispatcharrAutoConnections = dispatcharrAutoConnections,
         )
         SideEffect {
             onDraftChanged(currentDraft)
@@ -403,6 +465,10 @@ fun SourceEditorDialog(
             xtreamUser.isNotBlank() ||
             xtreamPass.isNotBlank() ||
             hdhomerunHost.isNotBlank() ||
+            dispatcharrUrl.isNotBlank() ||
+            dispatcharrProfile.isNotBlank() ||
+            dispatcharrUser.isNotBlank() ||
+            dispatcharrPass.isNotBlank() ||
             manualExpiryDate.isNotBlank() ||
             sharedConnectionAccount.isNotBlank() ||
             userAgent.isNotBlank() ||
@@ -429,9 +495,14 @@ fun SourceEditorDialog(
             portalPassword != existingSecrets.portalPassword ||
             xtreamBase != existingSecrets.xtreamBaseUrl ||
             xtreamBackup != existingSecrets.xtreamBackupBaseUrl ||
-            xtreamUser != existingSecrets.xtreamUsername ||
-            xtreamPass != existingSecrets.xtreamPassword ||
+            xtreamUser != existingXtreamUser ||
+            xtreamPass != existingXtreamPass ||
             hdhomerunHost != existingSecrets.hdhomerunHost ||
+            dispatcharrUrl != existingSecrets.dispatcharrUrl ||
+            dispatcharrProfile != existingSecrets.dispatcharrProfile ||
+            dispatcharrUser != existingDispatcharrUser ||
+            dispatcharrPass != existingDispatcharrPass ||
+            dispatcharrAutoConnections != existingDispatcharrAuto ||
             manualExpiryDate.trim() != initialManualExpiryDate ||
             sharedConnectionAccount != existingSecrets.sharedConnectionAccount
     }
@@ -468,8 +539,8 @@ fun SourceEditorDialog(
         SourceFormLayout(
             sideActions = sideActions,
             modifier = Modifier.widthIn(max = 680.dp).fillMaxWidth().heightIn(max = 900.dp).fillMaxHeight()
-                .clip(SourceDialogShape).background(PlexCardSurface)
-                .border(1.dp, PlexBorderSubtle, SourceDialogShape)
+                .clip(SourceDialogShape).background(DialbirdCardSurface)
+                .border(1.dp, DialbirdBorderSubtle, SourceDialogShape)
                 .padding(horizontal = if (compactHeight) 12.dp else 18.dp, vertical = if (compactHeight) 4.dp else 12.dp),
         ) {
             Column(
@@ -478,7 +549,7 @@ fun SourceEditorDialog(
             ) {
                 Text(
                     text = if (existing == null) stringResource(R.string.source_editor_add_title) else stringResource(R.string.source_editor_edit_title, existing.name),
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.semantics { heading() },
@@ -497,7 +568,7 @@ fun SourceEditorDialog(
                 ) {
                     SOURCE_EDITOR_TYPES.forEach { st ->
                         val lbl = stringResource(DialbirdStringMappers.sourceTypeLabelRes(st))
-                        PlexActionPill(
+                        DialbirdActionPill(
                             lbl,
                             selected = sourceType == st,
                             selectable = true,
@@ -571,7 +642,7 @@ fun SourceEditorDialog(
                             modifier = Modifier.fillMaxWidth(fieldWidth).followEditorFocus(viewportWidth, viewportHeight),
                         )
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (showXtreamPass) R.string.source_hide_password else R.string.source_show_password),
                         selected = showXtreamPass,
                     ) { showXtreamPass = !showXtreamPass }
@@ -611,7 +682,7 @@ fun SourceEditorDialog(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         visualTransformation = if (showPortalPass) VisualTransformation.None else PasswordVisualTransformation(),
                         label = { Text(stringResource(R.string.source_field_portal_password)) }, colors = editorFieldColors())
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (showPortalPass) R.string.source_hide_portal_password else R.string.source_show_portal_password),
                         selected = showPortalPass,
                     ) { showPortalPass = !showPortalPass }
@@ -619,18 +690,196 @@ fun SourceEditorDialog(
                         modifier = field.focusProperties { down = smartClassifierFocus },
                         singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), forceLtr = true,
                         label = { Text(stringResource(R.string.source_field_xmltv_override)) }, colors = editorFieldColors())
+                } else if (sourceType == SourceType.DISPATCHARR) {
+                    val field = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight)
+                    Text(
+                        text = stringResource(R.string.source_dispatcharr_description),
+                        color = DialbirdTextMuted,
+                        fontSize = 13.sp,
+                    )
+                    SourceTextField(
+                        value = dispatcharrUrl,
+                        onValueChange = {
+                            dispatcharrUrl = it
+                            dispatcharrTestMessage = null
+                            validationError = null
+                        },
+                        label = { Text(stringResource(R.string.source_dispatcharr_url_label)) },
+                        placeholder = {
+                            Text(stringResource(R.string.source_dispatcharr_url_placeholder), color = DialbirdTextSubtle, fontSize = 12.sp)
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        singleLine = true,
+                        forceLtr = true,
+                        colors = editorFieldColors(),
+                        modifier = field,
+                    )
+                    SourceTextField(
+                        value = dispatcharrProfile,
+                        onValueChange = {
+                            dispatcharrProfile = it
+                            dispatcharrTestMessage = null
+                        },
+                        label = { Text(stringResource(R.string.source_dispatcharr_profile_label)) },
+                        supportingText = { Text(stringResource(R.string.source_dispatcharr_profile_hint)) },
+                        singleLine = true,
+                        colors = editorFieldColors(),
+                        modifier = field,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SourceTextField(
+                            value = dispatcharrUser,
+                            onValueChange = {
+                                dispatcharrUser = it
+                                dispatcharrTestMessage = null
+                                validationError = null
+                            },
+                            label = { Text(stringResource(R.string.source_dispatcharr_xc_user_label)) },
+                            singleLine = true,
+                            forceLtr = true,
+                            colors = editorFieldColors(),
+                            modifier = Modifier.fillMaxWidth(fieldWidth).followEditorFocus(viewportWidth, viewportHeight),
+                        )
+                        SourceTextField(
+                            value = dispatcharrPass,
+                            onValueChange = {
+                                dispatcharrPass = it
+                                dispatcharrTestMessage = null
+                                validationError = null
+                            },
+                            label = { Text(stringResource(R.string.source_dispatcharr_xc_pass_label)) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            singleLine = true,
+                            forceLtr = true,
+                            visualTransformation = if (showDispatcharrPass) VisualTransformation.None else PasswordVisualTransformation(),
+                            colors = editorFieldColors(),
+                            modifier = Modifier.fillMaxWidth(fieldWidth).followEditorFocus(viewportWidth, viewportHeight),
+                        )
+                    }
+                    Text(stringResource(R.string.source_dispatcharr_xc_hint), color = DialbirdTextSubtle, fontSize = 12.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        DialbirdActionPill(
+                            label = stringResource(if (showDispatcharrPass) R.string.source_hide_password else R.string.source_show_password),
+                            selected = showDispatcharrPass,
+                        ) { showDispatcharrPass = !showDispatcharrPass }
+                        if (onTestDispatcharr != null) {
+                            DialbirdActionPill(
+                                label = stringResource(if (testingDispatcharr) R.string.source_dispatcharr_testing else R.string.source_dispatcharr_test),
+                                selected = true,
+                                accentTint = DialbirdGold,
+                                enabled = !testingDispatcharr && !saving,
+                            ) {
+                                val loc = AppLocaleContext.wrap(context)
+                                val inputError = DispatcharrEditorValidation.validate(
+                            dispatcharrUrl,
+                            dispatcharrUser,
+                            dispatcharrPass,
+                            strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
+                        )
+                                if (inputError != null) {
+                                    dispatcharrTestOk = false
+                                    dispatcharrTestMessage = loc.getString(inputError)
+                                    return@DialbirdActionPill
+                                }
+                                testingDispatcharr = true
+                                dispatcharrTestMessage = null
+                                val url = dispatcharrUrl
+                                val profile = dispatcharrProfile
+                                val user = dispatcharrUser
+                                val pass = dispatcharrPass
+                                editorScope.launch {
+                                    val result = try {
+                                        onTestDispatcharr(url, profile, user, pass)
+                                    } catch (c: kotlinx.coroutines.CancellationException) {
+                                        throw c
+                                    } catch (_: Exception) {
+                                        DispatcharrProbeResult(ok = false, error = com.dialbird.app.data.ingest.DispatcharrProbeError.UNREACHABLE)
+                                    }
+                                    testingDispatcharr = false
+                                    dispatcharrTestOk = result.ok
+                                    dispatcharrTestMessage = if (result.ok) {
+                                        val version = result.version.ifBlank { "?" }
+                                        val tuners = result.tunerCount
+                                        if (tuners != null) {
+                                            loc.getString(R.string.source_dispatcharr_test_ok, version, tuners, result.channelCount)
+                                        } else {
+                                            loc.getString(R.string.source_dispatcharr_test_ok_no_tuners, version, result.channelCount)
+                                        }
+                                    } else {
+                                        loc.getString(DispatcharrEditorValidation.probeErrorRes(result.error))
+                                    }
+                                    if (result.ok && existing == null && !nameEditedByUser && result.friendlyName.isNotBlank()) {
+                                        name = result.friendlyName.trim().take(80)
+                                    }
+                                }
+                            }
+                        }
+                        if (onDiscoverDispatcharr != null) {
+                            DialbirdActionPill(
+                                label = stringResource(if (findingDispatcharr) R.string.source_dispatcharr_finding else R.string.source_dispatcharr_find),
+                                enabled = !findingDispatcharr,
+                            ) {
+                                findingDispatcharr = true
+                                dispatcharrFindNotice = null
+                                editorScope.launch {
+                                    val found = try {
+                                        onDiscoverDispatcharr()
+                                    } catch (c: kotlinx.coroutines.CancellationException) {
+                                        throw c
+                                    } catch (_: Exception) {
+                                        emptyList()
+                                    }
+                                    discoveredDispatcharr = found
+                                    findingDispatcharr = false
+                                    if (found.isEmpty()) {
+                                        dispatcharrFindNotice = AppLocaleContext.wrap(context).getString(R.string.source_dispatcharr_none_found)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (discoveredDispatcharr.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            discoveredDispatcharr.forEach { server ->
+                                val version = server.version.takeIf { it.isNotBlank() }?.let { " (v$it)" }.orEmpty()
+                                val pillLabel = "${server.friendlyName.ifBlank { "Dispatcharr" }} · " +
+                                    "${DispatcharrEditorValidation.displayAuthority(server.baseUrl)}$version"
+                                DialbirdActionPill(
+                                    label = pillLabel,
+                                    selected = DispatcharrUrls.normalizeBaseUrl(dispatcharrUrl)?.baseUrl == server.baseUrl,
+                                    accentTint = DialbirdGold,
+                                ) {
+                                    dispatcharrUrl = server.baseUrl
+                                    dispatcharrTestMessage = null
+                                    validationError = null
+                                }
+                            }
+                        }
+                    }
+                    dispatcharrFindNotice?.let { note ->
+                        Text(note, color = DialbirdTextMuted, fontSize = 12.sp)
+                    }
+                    dispatcharrTestMessage?.let { msg ->
+                        Text(
+                            msg,
+                            color = if (dispatcharrTestOk) DialbirdLiveGreen else DialbirdRose,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
                 } else if (sourceType == SourceType.HDHOMERUN) {
                     Text(
                         text = stringResource(R.string.source_hdhr_description),
-                        color = PlexTextMuted,
+                        color = DialbirdTextMuted,
                         fontSize = 13.sp,
                     )
                     if (onDiscoverHdHomeRun != null) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(if (scanningHdhr) R.string.source_hdhr_scanning else R.string.source_hdhr_scan_lan),
                                 selected = true,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 enabled = !scanningHdhr,
                             ) {
                                 scanningHdhr = true
@@ -650,33 +899,69 @@ fun SourceEditorDialog(
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             discoveredTuners.forEach { tuner ->
                                 val pillLabel = "${tuner.friendlyName} · ${tuner.host} (${tuner.tunerCount}x)"
-                                PlexActionPill(
+                                val tunerBase = tuner.baseUrl
+                                    .takeIf { tuner.looksLikeDispatcharr && it.isNotBlank() }
+                                    ?.let { HdHomeRunClient.normalizeBase(it) }
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?: tuner.host
+                                DialbirdActionPill(
                                     label = pillLabel,
-                                    selected = hdhomerunHost.trim().equals(tuner.host, ignoreCase = true),
-                                    accentTint = PlexGold,
+                                    selected = hdhomerunHost.trim().equals(tunerBase, ignoreCase = true),
+                                    accentTint = DialbirdGold,
                                 ) {
-                                    hdhomerunHost = tuner.host
+                                    hdhomerunHost = tunerBase
                                     if (!nameEditedByUser) name = tuner.friendlyName
                                     maxConnections = tuner.tunerCount.coerceIn(1, 5)
+                                    hdhrLooksLikeDispatcharr = tuner.looksLikeDispatcharr
+                                    hdhrSaveProbeDone = false
                                     validationError = null
                                 }
                             }
                         }
                     }
                     hdhrScanNotice?.let { note ->
-                        Text(note, color = PlexTextMuted, fontSize = 12.sp)
+                        Text(note, color = DialbirdTextMuted, fontSize = 12.sp)
                     }
                     SourceTextField(
                         value = hdhomerunHost,
-                        onValueChange = { hdhomerunHost = it; validationError = null },
+                        onValueChange = {
+                            hdhomerunHost = it
+                            hdhrLooksLikeDispatcharr = false
+                            hdhrSaveProbeDone = false
+                            validationError = null
+                        },
                         label = { Text(stringResource(R.string.source_hdhr_host_label)) },
-                        placeholder = { Text(stringResource(R.string.source_hdhr_host_placeholder), color = PlexTextSubtle, fontSize = 12.sp) },
+                        placeholder = { Text(stringResource(R.string.source_hdhr_host_placeholder), color = DialbirdTextSubtle, fontSize = 12.sp) },
+                        supportingText = { Text(stringResource(R.string.source_hdhr_base_hint)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         singleLine = true,
                         forceLtr = true,
                         colors = editorFieldColors(),
                         modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
                     )
+                    if (hdhrLooksLikeDispatcharr) {
+                        Text(
+                            stringResource(R.string.source_hdhr_dispatcharr_hint),
+                            color = DialbirdAccentText,
+                            fontSize = 13.sp,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        DialbirdActionPill(
+                            label = stringResource(R.string.source_hdhr_use_dispatcharr),
+                            selected = true,
+                            accentTint = DialbirdGold,
+                        ) {
+                            val base = DispatcharrEditorValidation.baseUrlFromHdhrBase(HdHomeRunClient.normalizeBase(hdhomerunHost))
+                            sourceType = SourceType.DISPATCHARR
+                            if (base.isNotEmpty()) dispatcharrUrl = base
+                            dispatcharrAutoConnections = true
+                            dispatcharrTestMessage = null
+                            if (existing == null && !nameEditedByUser) {
+                                name = defaultSourceName(context, SourceType.DISPATCHARR)
+                            }
+                            validationError = null
+                        }
+                    }
                     SourceTextField(
                         value = xmltvUrl,
                         onValueChange = { xmltvUrl = it },
@@ -692,13 +977,13 @@ fun SourceEditorDialog(
                     )
                 } else {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PlexActionPill(stringResource(R.string.source_paste_url), focusRequester = pasteUrlFocus) {
+                        DialbirdActionPill(stringResource(R.string.source_paste_url), focusRequester = pasteUrlFocus) {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             val pasted = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
                             if (pasted.isNullOrBlank()) validationError = AppLocaleContext.wrap(context).getString(R.string.source_err_copy_url_first)
                             else { playlistUrl = pasted; validationError = null }
                         }
-                        PlexActionPill(stringResource(R.string.source_open_playlist_file)) {
+                        DialbirdActionPill(stringResource(R.string.source_open_playlist_file)) {
                             try {
                                 documentPicker.launch(arrayOf("*/*"))
                             } catch (_: android.content.ActivityNotFoundException) {
@@ -732,65 +1017,99 @@ fun SourceEditorDialog(
 
                 }
 
-                SourceFormSection {
-                    Text(stringResource(R.string.source_channel_organization), color = PlexWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    FlowRow(
-                        modifier = Modifier.selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        PlexActionPill(
-                            stringResource(R.string.source_mode_smart_classifier),
-                            selected = classificationMode == ClassificationMode.RAW_PROVIDER_SMART_FILTER,
-                            selectable = true,
-                            focusRequester = smartClassifierFocus,
-                        ) { classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER }
-                        PlexActionPill(
-                            stringResource(R.string.source_keep_playlist_groups),
-                            selected = classificationMode == ClassificationMode.CURATED_PASSTHROUGH,
-                            selectable = true,
+                if (sourceType == SourceType.DISPATCHARR) {
+                    SourceFormSection {
+                        Text(stringResource(R.string.source_dispatcharr_connections_label), color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        FlowRow(
+                            modifier = Modifier.selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            classificationMode = ClassificationMode.CURATED_PASSTHROUGH
+                            val knownTuners = existing?.providerConnectionLimit
+                                ?.takeIf { existingIsDispatcharr && it > 0 }
+                            DialbirdActionPill(
+                                if (knownTuners != null) {
+                                    stringResource(R.string.source_dispatcharr_connections_auto_n, knownTuners)
+                                } else {
+                                    stringResource(R.string.source_dispatcharr_connections_auto)
+                                },
+                                selected = dispatcharrAutoConnections,
+                                selectable = true,
+                            ) { dispatcharrAutoConnections = true }
+                            (1..5).forEach { c ->
+                                DialbirdActionPill(
+                                    stringResource(R.string.source_streams_count_short, c),
+                                    selected = !dispatcharrAutoConnections && maxConnections == c,
+                                    selectable = true,
+                                ) {
+                                    dispatcharrAutoConnections = false
+                                    maxConnections = c
+                                }
+                            }
                         }
+                        Text(stringResource(R.string.source_dispatcharr_managed_note), color = DialbirdTextMuted, fontSize = 12.sp)
                     }
-                    if (classificationMode == ClassificationMode.RAW_PROVIDER_SMART_FILTER) {
+                } else {
+                    SourceFormSection {
+                        Text(stringResource(R.string.source_channel_organization), color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        FlowRow(
+                            modifier = Modifier.selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            DialbirdActionPill(
+                                stringResource(R.string.source_mode_smart_classifier),
+                                selected = classificationMode == ClassificationMode.RAW_PROVIDER_SMART_FILTER,
+                                selectable = true,
+                                focusRequester = smartClassifierFocus,
+                            ) { classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER }
+                            DialbirdActionPill(
+                                stringResource(R.string.source_keep_playlist_groups),
+                                selected = classificationMode == ClassificationMode.CURATED_PASSTHROUGH,
+                                selectable = true,
+                            ) {
+                                classificationMode = ClassificationMode.CURATED_PASSTHROUGH
+                            }
+                        }
+                        if (classificationMode == ClassificationMode.RAW_PROVIDER_SMART_FILTER) {
+                            SettingToggleRow(
+                                title = stringResource(R.string.source_other_groups_title),
+                                subtitle = stringResource(R.string.source_other_groups_sub),
+                                checked = includeUnmatched,
+                                handleTvConfirmKey = true,
+                                onCheckedChange = { includeUnmatched = it },
+                            )
+                        }
                         SettingToggleRow(
-                            title = stringResource(R.string.source_other_groups_title),
-                            subtitle = stringResource(R.string.source_other_groups_sub),
-                            checked = includeUnmatched,
+                            title = stringResource(R.string.source_sports_replays_title),
+                            subtitle = stringResource(
+                                if (sourceType != SourceType.M3U_PLAYLIST) R.string.source_sports_replays_provider_sub
+                                else R.string.source_sports_replays_m3u_sub
+                            ),
+                            checked = includeSportsVod,
                             handleTvConfirmKey = true,
-                            onCheckedChange = { includeUnmatched = it },
+                            onCheckedChange = { includeSportsVod = it },
                         )
                     }
-                    SettingToggleRow(
-                        title = stringResource(R.string.source_sports_replays_title),
-                        subtitle = stringResource(
-                            if (sourceType != SourceType.M3U_PLAYLIST) R.string.source_sports_replays_provider_sub
-                            else R.string.source_sports_replays_m3u_sub
-                        ),
-                        checked = includeSportsVod,
-                        handleTvConfirmKey = true,
-                        onCheckedChange = { includeSportsVod = it },
-                    )
-                }
 
-                SourceFormSection {
-                    Text(stringResource(R.string.source_max_streams_title), color = PlexWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    FlowRow(
-                        modifier = Modifier.selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        (1..5).forEach { c ->
-                            PlexActionPill(
-                                stringResource(R.string.source_streams_count_short, c),
-                                selected = maxConnections == c,
-                                selectable = true,
-                            ) { maxConnections = c }
+                    SourceFormSection {
+                        Text(stringResource(R.string.source_max_streams_title), color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        FlowRow(
+                            modifier = Modifier.selectableGroup(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            (1..5).forEach { c ->
+                                DialbirdActionPill(
+                                    stringResource(R.string.source_streams_count_short, c),
+                                    selected = maxConnections == c,
+                                    selectable = true,
+                                ) { maxConnections = c }
+                            }
                         }
-                    }
-                    if (maxConnections >= 5) {
-                        Text(stringResource(R.string.source_max_streams_5x_note), color = PlexTextMuted, fontSize = 12.sp)
+                        if (maxConnections >= 5) {
+                            Text(stringResource(R.string.source_max_streams_5x_note), color = DialbirdTextMuted, fontSize = 12.sp)
+                        }
                     }
                 }
 
@@ -810,21 +1129,25 @@ fun SourceEditorDialog(
                     viewportHeight = viewportHeight,
                 )
 
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (showAdvanced) R.string.source_hide_advanced else R.string.source_show_advanced),
                     modifier = if (!showAdvanced) Modifier.focusProperties { down = saveActionFocus } else Modifier,
                 ) { showAdvanced = !showAdvanced }
                 if (showAdvanced) {
                     val isSingleColumn = fieldWidth >= 0.99f
+                    val hasCatchupOffset = sourceHasCatchupOffset(sourceType)
                     SourceFormSection {
-                        Text(stringResource(R.string.source_priority_title), color = PlexWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        FlowRow(
-                            modifier = Modifier.selectableGroup(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            SOURCE_PRIORITY_OPTIONS.forEach { p ->
-                                PlexActionPill("$p", selected = priority == p, selectable = true) { priority = p }
+                        // Dispatcharr rows never merge with other sources (unique canonical keys), so priority is moot.
+                        if (sourceType != SourceType.DISPATCHARR) {
+                            Text(stringResource(R.string.source_priority_title), color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            FlowRow(
+                                modifier = Modifier.selectableGroup(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                SOURCE_PRIORITY_OPTIONS.forEach { p ->
+                                    DialbirdActionPill("$p", selected = priority == p, selectable = true) { priority = p }
+                                }
                             }
                         }
                         SourceTextField(
@@ -872,7 +1195,7 @@ fun SourceEditorDialog(
                                         .focusProperties { down = showAuthHeaderFocus },
                                 )
                             }
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(if (showAuthHeaderVal) R.string.source_hide_header_value else R.string.source_show_header_value),
                                 selected = showAuthHeaderVal,
                                 focusRequester = showAuthHeaderFocus,
@@ -895,7 +1218,7 @@ fun SourceEditorDialog(
                                     .focusProperties {
                                         down = when {
                                             isSingleColumn -> epgOffsetFocus
-                                            sourceType != SourceType.HDHOMERUN -> catchupOffsetFocus
+                                            hasCatchupOffset -> catchupOffsetFocus
                                             else -> saveActionFocus
                                         }
                                     },
@@ -913,15 +1236,15 @@ fun SourceEditorDialog(
                                     .focusRequester(epgOffsetFocus)
                                     .followEditorFocus(viewportWidth, viewportHeight)
                                     .focusProperties {
-                                        down = if (sourceType != SourceType.HDHOMERUN) catchupOffsetFocus else saveActionFocus
+                                        down = if (hasCatchupOffset) catchupOffsetFocus else saveActionFocus
                                     },
                             )
-                            if (sourceType != SourceType.HDHOMERUN) {
+                            if (hasCatchupOffset) {
                                 SourceTextField(
                                     value = catchupOffset,
                                     onValueChange = { catchupOffset = it },
                                     label = { Text(stringResource(R.string.source_catchup_offset_label)) },
-                                    placeholder = { Text("0", color = PlexTextSubtle, fontSize = 12.sp) },
+                                    placeholder = { Text("0", color = DialbirdTextSubtle, fontSize = 12.sp) },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                     singleLine = true,
                                     forceLtr = true,
@@ -934,7 +1257,7 @@ fun SourceEditorDialog(
                                 )
                                 Text(
                                     text = stringResource(R.string.source_catchup_offset_hint),
-                                    color = PlexTextSubtle,
+                                    color = DialbirdTextSubtle,
                                     fontSize = 11.sp,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
@@ -945,7 +1268,7 @@ fun SourceEditorDialog(
             }
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (!sideActions) {
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 }
                 val hasCleartextHttp = when (sourceType) {
                     SourceType.M3U_PLAYLIST -> playlistUrl.trim().startsWith("http://", ignoreCase = true) ||
@@ -954,6 +1277,8 @@ fun SourceEditorDialog(
                         xtreamBackup.trim().startsWith("http://", ignoreCase = true) ||
                         xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                     SourceType.STALKER, SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
+                    // Plain http to a LAN Dispatcharr is the normal setup; only public cleartext warns.
+                    SourceType.DISPATCHARR -> DispatcharrEditorValidation.shouldWarnCleartext(dispatcharrUrl, dispatcharrUser, dispatcharrPass)
                 }
                 // UI-P0-02 & UI-P1-19: Keep validation error & HTTP warning scrollable inside weight(1f, fill = false)
                 // so pinned Save/Cancel actions and form fields are never crushed to 0dp on short landscape IME windows.
@@ -968,7 +1293,7 @@ fun SourceEditorDialog(
                         if (hasCleartextHttp) {
                             Text(
                                 stringResource(R.string.source_http_warning),
-                                color = PlexAccentText,
+                                color = DialbirdAccentText,
                                 fontSize = if (sideActions) 11.sp else 13.sp,
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
@@ -976,11 +1301,219 @@ fun SourceEditorDialog(
                         validationError?.let { err ->
                             Text(
                                 err,
-                                color = PlexRose,
+                                color = DialbirdRose,
                                 fontSize = if (sideActions) 11.sp else 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             )
+                        }
+                    }
+                }
+                fun attemptSave() {
+                    if (saving) return
+                    if (finishTyping) { keyboard?.hide(); return }
+                    val loc = AppLocaleContext.wrap(context)
+                    val trimmedName = name.trim()
+                    if (trimmedName.isEmpty()) {
+                        validationError = loc.getString(R.string.source_err_enter_name)
+                        return
+                    }
+                    if (sourceType == SourceType.XTREAM) {
+                        val base = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBase)
+                        if (!StreamUrlResolver.isSafeHttpUrl(base) || xtreamUser.isBlank() || xtreamPass.isBlank()) {
+                            validationError = loc.getString(R.string.source_err_xtream_fields)
+                            return
+                        }
+                        val backupNorm = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBackup)
+                        if (xtreamBackup.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(backupNorm)) {
+                            validationError = loc.getString(R.string.source_err_xtream_backup)
+                            return
+                        }
+                        if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
+                            validationError = loc.getString(R.string.source_err_xmltv_http)
+                            return
+                        }
+                    } else if (sourceType == SourceType.STALKER) {
+                        if (runCatching { StalkerPortal.endpoints(portalUrl) }.isFailure || !StalkerPortal.validMac(portalMac.trim())) {
+                            validationError = loc.getString(R.string.source_err_stalker_fields)
+                            return
+                        }
+                        if (portalUser.isBlank() != portalPassword.isBlank() ||
+                            (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim()))
+                        ) {
+                            validationError = loc.getString(R.string.source_err_stalker_optional)
+                            return
+                        }
+                    } else if (sourceType == SourceType.HDHOMERUN) {
+                        val cleanHdhr = HdHomeRunClient.normalizeBase(hdhomerunHost)
+                        if (cleanHdhr.isEmpty() || !HdHomeRunClient.isValidLanBase(cleanHdhr)) {
+                            validationError = loc.getString(R.string.source_hdhr_err_lan_host)
+                            return
+                        }
+                        if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
+                            validationError = loc.getString(R.string.source_err_xmltv_http)
+                            return
+                        }
+                        // Plex-style "host:9191/hdhr" pointing at Dispatcharr: offer the native Dispatcharr type once
+                        // (its own names, groups, logos and guide), then let a second Save keep HDHomeRun.
+                        val probe = onProbeHdHomeRun
+                        // Skipped for an unchanged address and for a plain "host" (a real tuner on port 80 at the
+                        // root is never Dispatcharr), so editing a SiliconDust tuner never waits on a probe.
+                        if (probe != null && !hdhrSaveProbeDone && !hdhrLooksLikeDispatcharr &&
+                            DispatcharrEditorValidation.shouldProbeHdhrOnSave(cleanHdhr, existingHdhrBase)
+                        ) {
+                            hdhrSaveProbeDone = true
+                            saving = true
+                            editorScope.launch {
+                                val info = try {
+                                    probe(cleanHdhr)
+                                } catch (c: kotlinx.coroutines.CancellationException) {
+                                    throw c
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                saving = false
+                                if (info != null && DispatcharrUrls.looksLikeDispatcharr(info.friendlyName)) {
+                                    hdhrLooksLikeDispatcharr = true
+                                    // Shown next to Save as well; pressing Save again keeps the HDHomeRun type.
+                                    validationError = loc.getString(R.string.source_hdhr_dispatcharr_hint)
+                                } else {
+                                    attemptSave()
+                                }
+                            }
+                            return
+                        }
+                    } else if (sourceType == SourceType.DISPATCHARR) {
+                        val dspError = DispatcharrEditorValidation.validate(
+                            dispatcharrUrl,
+                            dispatcharrUser,
+                            dispatcharrPass,
+                            strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
+                        )
+                        if (dspError != null) {
+                            validationError = loc.getString(dspError)
+                            return
+                        }
+                    } else {
+                        val localDocument = selectedDocument?.toString() == playlistUrl.trim() || context.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri.toString() == playlistUrl.trim() }
+                        if (!localDocument && !StreamUrlResolver.isSafeHttpUrl(playlistUrl.trim())) {
+                            validationError = loc.getString(R.string.source_err_m3u_url)
+                            return
+                        }
+                        if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
+                            validationError = loc.getString(R.string.source_err_xmltv_http)
+                            return
+                        }
+                        val sanitizedHeaderVal = StreamUrlResolver.sanitizeHeaderValue(authHeaderValue)
+                        if (authHeaderValue.isNotBlank() && sanitizedHeaderVal.isEmpty()) {
+                            validationError = loc.getString(R.string.source_err_header_value)
+                            return
+                        }
+                        if (authHeaderName.isNotBlank() && !StreamUrlResolver.isValidCustomHeaderName(authHeaderName.trim())) {
+                            validationError = loc.getString(R.string.source_err_header_name)
+                            return
+                        }
+                    }
+                    val trimmedOffset = epgOffset.trim()
+                    val parsedOffset = if (trimmedOffset.isEmpty()) 0 else trimmedOffset.toIntOrNull()
+                    if (parsedOffset == null || parsedOffset !in -720..720) {
+                        validationError = loc.getString(R.string.source_err_epg_offset)
+                        return
+                    }
+                    val clampedOffset = parsedOffset
+                    val trimmedCatchupOffset = catchupOffset.trim()
+                    val parsedCatchupOffset = if (!sourceHasCatchupOffset(sourceType) || trimmedCatchupOffset.isEmpty()) {
+                        0
+                    } else {
+                        trimmedCatchupOffset.toIntOrNull()
+                    }
+                    if (parsedCatchupOffset == null || parsedCatchupOffset !in -720..720) {
+                        validationError = loc.getString(R.string.source_err_catchup_offset)
+                        return
+                    }
+                    val clampedCatchupOffset = parsedCatchupOffset
+                    val trimmedExpiry = manualExpiryDate.trim()
+                    val parsedManualExpiry: Long? = if (trimmedExpiry.isEmpty()) {
+                        null
+                    } else {
+                        SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiry, activeZoneId)
+                            ?: run {
+                                validationError = loc.getString(R.string.source_err_expiry_date)
+                                return
+                            }
+                    }
+                    if (sourceType == SourceType.M3U_PLAYLIST && selectedDocument?.toString() == playlistUrl.trim()) {
+                        val uri = selectedDocument ?: return
+                        if (runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }.isFailure) {
+                            validationError = loc.getString(R.string.source_err_doc_permission)
+                            return
+                        }
+                    }
+                    val id = existing?.id ?: "src_${UUID.randomUUID().toString().take(8)}"
+                    val isDispatcharr = sourceType == SourceType.DISPATCHARR
+                    val dispatcharrOverride = DispatcharrEditorValidation.connectionsOverride(dispatcharrAutoConnections, maxConnections)
+                    // Dispatcharr is the source of truth: passthrough mapping, no smart filters, no group filter.
+                    val entity = PlaylistSourceEntity(
+                        id = id,
+                        name = trimmedName,
+                        sourceType = sourceType.name,
+                        classificationMode = if (isDispatcharr) ClassificationMode.CURATED_PASSTHROUGH.name else classificationMode.name,
+                        priority = if (isDispatcharr) 0 else priority,
+                        maxConnections = if (isDispatcharr) {
+                            dispatcharrOverride ?: com.dialbird.app.data.ingest.DispatcharrConnectionBudget.UNKNOWN_DEFAULT
+                        } else {
+                            maxConnections
+                        },
+                        includeUnmatchedGroups = if (isDispatcharr) true else includeUnmatched,
+                        includeSportsReplayVod = if (isDispatcharr) false else includeSportsVod,
+                        userAgent = userAgent.trim(),
+                        epgOffsetMinutes = clampedOffset,
+                        enabled = existing?.enabled ?: true,
+                        includedGroupsJson = if (isDispatcharr) null else existing?.includedGroupsJson,
+                        manualExpiryEpochSec = parsedManualExpiry,
+                    )
+                    val cleanHdhrSave = HdHomeRunClient.normalizeBase(hdhomerunHost)
+                    val dispatcharrSecrets = if (isDispatcharr) {
+                        DispatcharrEditorValidation.buildSecrets(
+                            url = dispatcharrUrl,
+                            profile = dispatcharrProfile,
+                            user = dispatcharrUser,
+                            pass = dispatcharrPass,
+                            autoConnections = dispatcharrAutoConnections,
+                            selectedConnections = maxConnections,
+                            sharedConnectionAccount = sharedConnectionAccount,
+                        ) ?: run {
+                            validationError = loc.getString(R.string.source_dispatcharr_err_url)
+                            return
+                        }
+                    } else {
+                        null
+                    }
+                    val secrets = dispatcharrSecrets ?: SourceSecrets(
+                        portalUrl = portalUrl.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalMac = portalMac.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalUser = portalUser.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        portalPassword = portalPassword.takeIf { sourceType == SourceType.STALKER }.orEmpty(),
+                        sharedConnectionAccount = sharedConnectionAccount.trim(),
+                        configuredMaxConnections = maxConnections,
+                        playlistUrl = playlistUrl.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                        epgUrl = xmltvUrl.trim(),
+                        xtreamBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBase).takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
+                        xtreamBackupBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBackup).takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
+                        xtreamUsername = xtreamUser.trim().takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
+                        xtreamPassword = xtreamPass.takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
+                        exportHeaderName = authHeaderName.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                        exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(authHeaderValue).takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                        hdhomerunHost = cleanHdhrSave.takeIf { sourceType == SourceType.HDHOMERUN }.orEmpty(),
+                    )
+                    saving = true
+                    onSave(entity, secrets) { success ->
+                        saving = false
+                        if (success) {
+                            onCatchupOffsetSaved(entity.id, clampedCatchupOffset)
+                            onDismiss()
+                        } else {
+                            validationError = loc.getString(R.string.source_err_save_failed)
                         }
                     }
                 }
@@ -989,8 +1522,8 @@ fun SourceEditorDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    PlexActionPill(stringResource(R.string.common_cancel), enabled = !saving, onClick = requestClose)
-                    PlexActionPill(
+                    DialbirdActionPill(stringResource(R.string.common_cancel), enabled = !saving, onClick = requestClose)
+                    DialbirdActionPill(
                         label = stringResource(
                             when {
                                 saving -> R.string.source_saving
@@ -1000,154 +1533,10 @@ fun SourceEditorDialog(
                             }
                         ),
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         enabled = !saving,
                         focusRequester = saveActionFocus,
-                    ) {
-                        if (saving) return@PlexActionPill
-                        if (finishTyping) { keyboard?.hide(); return@PlexActionPill }
-                        val loc = AppLocaleContext.wrap(context)
-                        val trimmedName = name.trim()
-                        if (trimmedName.isEmpty()) {
-                            validationError = loc.getString(R.string.source_err_enter_name)
-                            return@PlexActionPill
-                        }
-                        if (sourceType == SourceType.XTREAM) {
-                            val base = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBase)
-                            if (!StreamUrlResolver.isSafeHttpUrl(base) || xtreamUser.isBlank() || xtreamPass.isBlank()) {
-                                validationError = loc.getString(R.string.source_err_xtream_fields)
-                                return@PlexActionPill
-                            }
-                            val backupNorm = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBackup)
-                            if (xtreamBackup.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(backupNorm)) {
-                                validationError = loc.getString(R.string.source_err_xtream_backup)
-                                return@PlexActionPill
-                            }
-                            if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
-                                validationError = loc.getString(R.string.source_err_xmltv_http)
-                                return@PlexActionPill
-                            }
-                        } else if (sourceType == SourceType.STALKER) {
-                            if (runCatching { StalkerPortal.endpoints(portalUrl) }.isFailure || !StalkerPortal.validMac(portalMac.trim())) {
-                                validationError = loc.getString(R.string.source_err_stalker_fields)
-                                return@PlexActionPill
-                            }
-                            if (portalUser.isBlank() != portalPassword.isBlank() ||
-                                (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim()))
-                            ) {
-                                validationError = loc.getString(R.string.source_err_stalker_optional)
-                                return@PlexActionPill
-                            }
-                        } else if (sourceType == SourceType.HDHOMERUN) {
-                            val cleanHdhr = com.dialbird.app.data.ingest.HdHomeRunClient.normalizeHost(hdhomerunHost)
-                            if (cleanHdhr.isEmpty() || !com.dialbird.app.data.ingest.HdHomeRunClient.isValidLanHost(cleanHdhr)) {
-                                validationError = loc.getString(R.string.source_hdhr_err_lan_host)
-                                return@PlexActionPill
-                            }
-                            if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
-                                validationError = loc.getString(R.string.source_err_xmltv_http)
-                                return@PlexActionPill
-                            }
-                        } else {
-                            val localDocument = selectedDocument?.toString() == playlistUrl.trim() || context.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri.toString() == playlistUrl.trim() }
-                            if (!localDocument && !StreamUrlResolver.isSafeHttpUrl(playlistUrl.trim())) {
-                                validationError = loc.getString(R.string.source_err_m3u_url)
-                                return@PlexActionPill
-                            }
-                            if (xmltvUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(xmltvUrl.trim())) {
-                                validationError = loc.getString(R.string.source_err_xmltv_http)
-                                return@PlexActionPill
-                            }
-                            val sanitizedHeaderVal = StreamUrlResolver.sanitizeHeaderValue(authHeaderValue)
-                            if (authHeaderValue.isNotBlank() && sanitizedHeaderVal.isEmpty()) {
-                                validationError = loc.getString(R.string.source_err_header_value)
-                                return@PlexActionPill
-                            }
-                            if (authHeaderName.isNotBlank() && !StreamUrlResolver.isValidCustomHeaderName(authHeaderName.trim())) {
-                                validationError = loc.getString(R.string.source_err_header_name)
-                                return@PlexActionPill
-                            }
-                        }
-                        val trimmedOffset = epgOffset.trim()
-                        val parsedOffset = if (trimmedOffset.isEmpty()) 0 else trimmedOffset.toIntOrNull()
-                        if (parsedOffset == null || parsedOffset !in -720..720) {
-                            validationError = loc.getString(R.string.source_err_epg_offset)
-                            return@PlexActionPill
-                        }
-                        val clampedOffset = parsedOffset
-                        val trimmedCatchupOffset = catchupOffset.trim()
-                        val parsedCatchupOffset = if (sourceType == SourceType.HDHOMERUN || trimmedCatchupOffset.isEmpty()) {
-                            0
-                        } else {
-                            trimmedCatchupOffset.toIntOrNull()
-                        }
-                        if (parsedCatchupOffset == null || parsedCatchupOffset !in -720..720) {
-                            validationError = loc.getString(R.string.source_err_catchup_offset)
-                            return@PlexActionPill
-                        }
-                        val clampedCatchupOffset = parsedCatchupOffset
-                        val trimmedExpiry = manualExpiryDate.trim()
-                        val parsedManualExpiry: Long? = if (trimmedExpiry.isEmpty()) {
-                            null
-                        } else {
-                            SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiry, activeZoneId)
-                                ?: run {
-                                    validationError = loc.getString(R.string.source_err_expiry_date)
-                                    return@PlexActionPill
-                                }
-                        }
-                        if (sourceType == SourceType.M3U_PLAYLIST && selectedDocument?.toString() == playlistUrl.trim()) {
-                            val uri = selectedDocument ?: return@PlexActionPill
-                            if (runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }.isFailure) {
-                                validationError = loc.getString(R.string.source_err_doc_permission)
-                                return@PlexActionPill
-                            }
-                        }
-                        val id = existing?.id ?: "src_${UUID.randomUUID().toString().take(8)}"
-                        val entity = PlaylistSourceEntity(
-                            id = id,
-                            name = trimmedName,
-                            sourceType = sourceType.name,
-                            classificationMode = classificationMode.name,
-                            priority = priority,
-                            maxConnections = maxConnections,
-                            includeUnmatchedGroups = includeUnmatched,
-                            includeSportsReplayVod = includeSportsVod,
-                            userAgent = userAgent.trim(),
-                            epgOffsetMinutes = clampedOffset,
-                            enabled = existing?.enabled ?: true,
-                            includedGroupsJson = existing?.includedGroupsJson,
-                            manualExpiryEpochSec = parsedManualExpiry,
-                        )
-                        val cleanHdhrSave = com.dialbird.app.data.ingest.HdHomeRunClient.normalizeHost(hdhomerunHost)
-                        val secrets = SourceSecrets(
-                            portalUrl = portalUrl.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
-                            portalMac = portalMac.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
-                            portalUser = portalUser.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
-                            portalPassword = portalPassword.takeIf { sourceType == SourceType.STALKER }.orEmpty(),
-                            sharedConnectionAccount = sharedConnectionAccount.trim(),
-                            configuredMaxConnections = maxConnections,
-                            playlistUrl = playlistUrl.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                            epgUrl = xmltvUrl.trim(),
-                            xtreamBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBase).takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
-                            xtreamBackupBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBackup).takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
-                            xtreamUsername = xtreamUser.trim().takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
-                            xtreamPassword = xtreamPass.takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
-                            exportHeaderName = authHeaderName.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                            exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(authHeaderValue).takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                            hdhomerunHost = cleanHdhrSave.takeIf { sourceType == SourceType.HDHOMERUN }.orEmpty(),
-                        )
-                        saving = true
-                        onSave(entity, secrets) { success ->
-                            saving = false
-                            if (success) {
-                                onCatchupOffsetSaved(entity.id, clampedCatchupOffset)
-                                onDismiss()
-                            } else {
-                                validationError = loc.getString(R.string.source_err_save_failed)
-                            }
-                        }
-                    }
+                    ) { attemptSave() }
                 }
             }
         }
@@ -1213,7 +1602,7 @@ private fun SourceExpirySection(
     val palette = LocalDialbirdColors.current
     val minuteClockSec = LocalMinuteClockEpoch.current / 1000L
     SourceFormSection {
-        Text(stringResource(R.string.source_expiry_section_title), color = PlexWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(stringResource(R.string.source_expiry_section_title), color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         val providerExpirySec = existing?.accountExpiryEpochSec?.takeIf { it > 0L && sourceType == SourceType.XTREAM }
         if (providerExpirySec != null) {
             val providerFormatted = remember(providerExpirySec, activeZoneId, activeLocale) {
@@ -1229,7 +1618,7 @@ private fun SourceExpirySection(
                     else R.string.source_expiry_provider_override_note,
                     providerFormatted,
                 ),
-                color = PlexTextSubtle,
+                color = DialbirdTextSubtle,
                 fontSize = 12.sp,
             )
         }
@@ -1243,12 +1632,12 @@ private fun SourceExpirySection(
             value = manualExpiryDate,
             onValueChange = onManualExpiryDateChange,
             label = { Text(stringResource(R.string.source_expiry_date_label)) },
-            placeholder = { Text(stringResource(R.string.source_expiry_date_placeholder), color = PlexTextSubtle, fontSize = 13.sp) },
+            placeholder = { Text(stringResource(R.string.source_expiry_date_placeholder), color = DialbirdTextSubtle, fontSize = 13.sp) },
             isError = expiryInvalid,
             supportingText = {
                 when {
                     trimmedExpiryPreview.isEmpty() -> {
-                        Text(stringResource(R.string.source_expiry_date_hint), color = PlexTextSubtle, fontSize = 12.sp)
+                        Text(stringResource(R.string.source_expiry_date_hint), color = DialbirdTextSubtle, fontSize = 12.sp)
                     }
                     parsedExpiryPreview != null -> {
                         val previewStatus = SourceExpiryPolicy.classify(parsedExpiryPreview, nowEpochSec = minuteClockSec)
@@ -1258,9 +1647,9 @@ private fun SourceExpirySection(
                             locale = activeLocale,
                         )
                         val previewColor = when (previewStatus) {
-                            SourceExpiryStatus.EXPIRED -> PlexRose
+                            SourceExpiryStatus.EXPIRED -> DialbirdRose
                             SourceExpiryStatus.EXPIRING_SOON -> palette.warning
-                            else -> PlexLiveGreen
+                            else -> DialbirdLiveGreen
                         }
                         val previewRes = when (previewStatus) {
                             SourceExpiryStatus.EXPIRED -> R.string.source_expiry_expired
@@ -1270,7 +1659,7 @@ private fun SourceExpirySection(
                         Text(stringResource(previewRes, formattedPreview), color = previewColor, fontSize = 12.sp)
                     }
                     else -> {
-                        Text(stringResource(R.string.source_err_expiry_date), color = PlexRose, fontSize = 12.sp)
+                        Text(stringResource(R.string.source_err_expiry_date), color = DialbirdRose, fontSize = 12.sp)
                     }
                 }
             },
@@ -1292,28 +1681,28 @@ private fun SourceExpirySection(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (!isTvEditor) {
-                PlexActionPill(stringResource(R.string.source_expiry_pick_date), onClick = onOpenDatePicker)
+                DialbirdActionPill(stringResource(R.string.source_expiry_pick_date), onClick = onOpenDatePicker)
             }
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.source_expiry_preset_30d),
                 selected = trimmedExpiryPreview == preset30d,
             ) { onManualExpiryDateChange(preset30d) }
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.source_expiry_preset_90d),
                 selected = trimmedExpiryPreview == preset90d,
             ) { onManualExpiryDateChange(preset90d) }
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.source_expiry_preset_6m),
                 selected = trimmedExpiryPreview == preset6m,
             ) { onManualExpiryDateChange(preset6m) }
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.source_expiry_preset_1y),
                 selected = trimmedExpiryPreview == preset1y,
             ) { onManualExpiryDateChange(preset1y) }
             if (manualExpiryDate.isNotBlank()) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_clear),
-                    accentTint = PlexRose,
+                    accentTint = DialbirdRose,
                 ) { onManualExpiryDateChange("") }
             }
         }
@@ -1414,33 +1803,33 @@ fun LanSetupModal(
         }
         Column(
             Modifier.widthIn(max = if (shortWide) 720.dp else 520.dp).fillMaxWidth()
-                .clip(SourceDialogShape).background(PlexCardSurface)
-                .border(1.dp, PlexBorderSubtle, SourceDialogShape)
+                .clip(SourceDialogShape).background(DialbirdCardSurface)
+                .border(1.dp, DialbirdBorderSubtle, SourceDialogShape)
                 .padding(if (shortWide) 12.dp else 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
                 stringResource(if (lanSetup.isCloneShareMode) R.string.tv_clone_share_title else R.string.source_lan_title),
-                color = PlexWhite,
+                color = DialbirdWhite,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.semantics { heading() },
             )
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             // Recessed PIN + SAS verification card for instant 10-foot TV legibility
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(SourceInsetShape)
-                    .background(PlexObsidian)
-                    .border(1.dp, PlexAccentText.copy(alpha = 0.55f), SourceInsetShape)
+                    .background(DialbirdObsidian)
+                    .border(1.dp, DialbirdAccentText.copy(alpha = 0.55f), SourceInsetShape)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                // UI-P1-09: Use PlexAccentText (WCAG AAA) instead of surface-fill PlexGold for text.
+                // UI-P1-09: Use DialbirdAccentText (WCAG AAA) instead of surface-fill DialbirdGold for text.
                 Text(
                     stringResource(R.string.source_lan_pin, LocaleFormatters.bidiWrap(lanSetup.pin, isRtl)),
-                    color = PlexAccentText,
+                    color = DialbirdAccentText,
                     style = TabularTextStyle,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
@@ -1449,7 +1838,7 @@ fun LanSetupModal(
                 if (lanSetup.isCloneShareMode && sasCode.isNotEmpty()) {
                     Text(
                         stringResource(R.string.tv_clone_sas_code_label, LocaleFormatters.bidiWrap(sasCode, isRtl)),
-                        color = PlexLiveGreen,
+                        color = DialbirdLiveGreen,
                         style = TabularTextStyle,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
@@ -1464,7 +1853,7 @@ fun LanSetupModal(
                         modifier = Modifier
                             .clip(SourceQrFrameShape)
                             .background(Color.White)
-                            .border(1.dp, PlexCardDivider, SourceQrFrameShape)
+                            .border(1.dp, DialbirdCardDivider, SourceQrFrameShape)
                             .padding(10.dp),
                     ) {
                         Image(
@@ -1478,14 +1867,14 @@ fun LanSetupModal(
             val verification: @Composable () -> Unit = {
                 Text(
                     LocaleFormatters.bidiWrap(lanSetup.url, isRtl),
-                    color = PlexAccentText,
+                    color = DialbirdAccentText,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                 )
                 if (!lanSetup.isCloneShareMode && lanSetup.url.isNotBlank()) {
                     Text(
                         stringResource(R.string.source_lan_editor_hint, LocaleFormatters.bidiWrap("${lanSetup.url}/editor", isRtl)),
-                        color = PlexLiveGreen,
+                        color = DialbirdLiveGreen,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                     )
@@ -1498,11 +1887,11 @@ fun LanSetupModal(
                             else -> R.string.source_lan_instructions
                         }
                     ),
-                    color = PlexTextMuted, fontSize = 13.sp,
+                    color = DialbirdTextMuted, fontSize = 13.sp,
                 )
                 Text(
                     LocaleFormatters.bidiWrap(lanSetup.certificateFingerprint, isRtl),
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                 )
@@ -1521,8 +1910,8 @@ fun LanSetupModal(
                     verification()
                 }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
-            PlexActionPill(
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
+            DialbirdActionPill(
                 stringResource(R.string.source_lan_done_stop),
                 selected = true,
                 focusRequester = doneFocus,
@@ -1541,6 +1930,7 @@ private fun defaultSourceName(context: Context, type: SourceType): String {
         SourceType.XTREAM -> R.string.source_default_name_xtream
         SourceType.M3U_PLAYLIST -> R.string.source_default_name_m3u
         SourceType.HDHOMERUN -> R.string.source_default_name_hdhomerun
+        SourceType.DISPATCHARR -> R.string.source_default_name_dispatcharr
     }
     return AppLocaleContext.wrap(context).getString(resId)
 }
@@ -1593,11 +1983,11 @@ fun SourceGroupFilterDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(stringResource(R.string.common_cancel), onClick = onDismiss)
-                PlexActionPill(
+                DialbirdActionPill(stringResource(R.string.common_cancel), onClick = onDismiss)
+                DialbirdActionPill(
                     label = stringResource(R.string.source_groups_save_sync),
                     selected = true,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     enabled = !loading,
                 ) {
                     val chosenDisplay = selectedKeys.mapNotNull { displayByKey[it] ?: it }
@@ -1617,7 +2007,7 @@ fun SourceGroupFilterDialog(
                     selectedKeys.size,
                 )
             },
-            color = PlexTextMuted,
+            color = DialbirdTextMuted,
             fontSize = 13.sp,
         )
         ClubhouseTextField(
@@ -1628,27 +2018,27 @@ fun SourceGroupFilterDialog(
             modifier = Modifier.fillMaxWidth(),
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.source_groups_import_all),
                 selected = selectedKeys.isEmpty(),
-                accentTint = PlexGold,
+                accentTint = DialbirdGold,
                 focusRequester = importAllFocus,
             ) { selectedKeys = emptySet() }
             if (filtered.isNotEmpty()) {
-                PlexActionPill(stringResource(R.string.source_groups_select_visible)) {
+                DialbirdActionPill(stringResource(R.string.source_groups_select_visible)) {
                     selectedKeys = selectedKeys + filtered.map { SourceGroupFilter.normalizeKey(it.groupName) }
                 }
             }
         }
         when {
-            loading -> Text(stringResource(R.string.source_groups_loading), color = PlexTextMuted, fontSize = 13.sp)
+            loading -> Text(stringResource(R.string.source_groups_loading), color = DialbirdTextMuted, fontSize = 13.sp)
             loadError != null -> Text(
                 loadError.orEmpty(),
-                color = PlexRose,
+                color = DialbirdRose,
                 fontSize = 13.sp,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
-            filtered.isEmpty() -> Text(stringResource(R.string.source_groups_empty), color = PlexTextMuted, fontSize = 13.sp)
+            filtered.isEmpty() -> Text(stringResource(R.string.source_groups_empty), color = DialbirdTextMuted, fontSize = 13.sp)
             else -> {
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 320.dp),
@@ -1657,12 +2047,12 @@ fun SourceGroupFilterDialog(
                     items(filtered, key = { it.groupName }, contentType = { "source_group" }) { g ->
                         val key = SourceGroupFilter.normalizeKey(g.groupName)
                         val isSelected = key in selectedKeys
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = "${g.groupName} (${g.channelCount})",
                             selected = isSelected,
                             selectable = true,
                             role = Role.Checkbox,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             selectedKeys = if (isSelected) selectedKeys - key else selectedKeys + key
@@ -1694,6 +2084,8 @@ fun TvCloneImportDialog(
     var fingerprint by remember { mutableStateOf("") }
     var probedCertHex by remember { mutableStateOf<String?>(null) }
     var sasConfirmed by remember { mutableStateOf(false) }
+    var sasEntry by remember { mutableStateOf("") }
+    var sasEntryError by remember { mutableStateOf<String?>(null) }
     var showManualFingerprint by remember { mutableStateOf(onProbeFingerprint == null) }
     var pin by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf<String?>(null) }
@@ -1706,16 +2098,53 @@ fun TvCloneImportDialog(
         probing = true
         probedCertHex = null
         sasConfirmed = false
+        sasEntry = ""
+        sasEntryError = null
         fingerprint = ""
         errorText = null
         scope.launch {
             val res = runCatching { probe(targetHost.trim(), targetPort) }
             probing = false
+            // Drop a late result if the user switched to another endpoint while the probe was running.
+            if (host.trim() != targetHost.trim() || (port.toIntOrNull() ?: LanOnboardingServer.DEFAULT_PORT) != targetPort) {
+                return@launch
+            }
             res.onSuccess { certHex ->
                 probedCertHex = certHex
             }.onFailure { err ->
                 errorText = err.message?.takeIf { it.isNotBlank() }
                     ?: AppLocaleContext.wrap(ctx).getString(R.string.tv_clone_err_failed)
+            }
+        }
+    }
+
+    // Any endpoint change invalidates the probed certificate and a fingerprint pinned from it.
+    fun clearProbedVerification() {
+        if (sasConfirmed) fingerprint = ""
+        probedCertHex = null
+        sasConfirmed = false
+        sasEntry = ""
+        sasEntryError = null
+    }
+
+    // The user must TYPE the Security Code shown on the sharing TV; it is pinned only on a match.
+    fun verifyTypedSasCode(certHex: String) {
+        val loc = AppLocaleContext.wrap(ctx)
+        when (LanTvCloneClient.checkTypedVerificationCode(certHex, sasEntry)) {
+            SasEntryResult.MATCH -> {
+                sasConfirmed = true
+                fingerprint = certHex
+                sasEntryError = null
+                errorText = null
+            }
+            SasEntryResult.TOO_SHORT -> {
+                sasConfirmed = false
+                sasEntryError = loc.getString(R.string.tv_clone_sas_err_short, LanTvCloneClient.MIN_SAS_ENTRY_CHARS)
+            }
+            SasEntryResult.INVALID, SasEntryResult.MISMATCH -> {
+                sasConfirmed = false
+                fingerprint = ""
+                sasEntryError = loc.getString(R.string.tv_clone_sas_err_mismatch)
             }
         }
     }
@@ -1747,14 +2176,21 @@ fun TvCloneImportDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(stringResource(R.string.common_cancel), enabled = !pulling, onClick = onDismiss)
-                PlexActionPill(
+                DialbirdActionPill(stringResource(R.string.common_cancel), enabled = !pulling, onClick = onDismiss)
+                DialbirdActionPill(
                     label = stringResource(if (pulling) R.string.tv_clone_importing else R.string.tv_clone_import_confirm),
                     selected = true,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     enabled = !pulling,
                 ) {
                     val parsedPort = port.toIntOrNull() ?: LanOnboardingServer.DEFAULT_PORT
+                    // Never release the PIN until a fingerprint is pinned from a typed, matching
+                    // Security Code (or a manually transcribed fingerprint).
+                    if (!LanTvCloneClient.isPinReleaseAllowed(fingerprint)) {
+                        statusText = null
+                        errorText = AppLocaleContext.wrap(ctx).getString(R.string.tv_clone_sas_required)
+                        return@DialbirdActionPill
+                    }
                     pulling = true
                     errorText = null
                     statusText = null
@@ -1783,12 +2219,12 @@ fun TvCloneImportDialog(
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(stringResource(R.string.tv_clone_import_body), color = PlexTextMuted, fontSize = 13.sp)
+            Text(stringResource(R.string.tv_clone_import_body), color = DialbirdTextMuted, fontSize = 13.sp)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (scanning) R.string.tv_clone_scanning else R.string.tv_clone_scan_lan),
                     selected = discovered.isEmpty(),
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     enabled = !scanning && !pulling,
                     focusRequester = scanBtnFocus,
                 ) {
@@ -1800,10 +2236,10 @@ fun TvCloneImportDialog(
                     }
                 }
                 if (onProbeFingerprint != null && host.isNotBlank()) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (probing) R.string.tv_clone_verifying else R.string.tv_clone_verify_btn),
                         selected = probedCertHex == null && !probing,
-                        accentTint = PlexLiveGreen,
+                        accentTint = DialbirdLiveGreen,
                         enabled = !probing && !pulling,
                     ) {
                         val parsedPort = port.toIntOrNull() ?: LanOnboardingServer.DEFAULT_PORT
@@ -1815,10 +2251,10 @@ fun TvCloneImportDialog(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     discovered.forEach { tv ->
                         val endpoint = LocaleFormatters.bidiWrap("${tv.hostIp}:${tv.port}", isRtl)
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = "${tv.deviceLabel} · $endpoint",
                             selected = host == tv.hostIp && port == tv.port.toString(),
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                         ) {
                             host = tv.hostIp
                             port = tv.port.toString()
@@ -1830,51 +2266,67 @@ fun TvCloneImportDialog(
                     }
                 }
             }
-            // UI-P1-14: Visual SAS + 128-bit cert confirmation eliminates manual 32-char hex typing on TV.
+            // UI-P1-14 / P0-LAN-SAS: The probed (unauthenticated) certificate's Security Code is NEVER shown
+            // here. The user must type the code displayed on the sharing TV; we pin only on a match, so a
+            // LAN impostor answering discovery cannot get its own certificate confirmed with one tap.
             probedCertHex?.let { certHex ->
-                val sasCode = remember(certHex) { LanTvCloneClient.formatVisualVerificationCode(certHex) }
-                val fp128 = remember(certHex) { LanTvCloneClient.formatFingerprintPrefix128(certHex) }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(SourceInsetShape)
-                        .background(if (sasConfirmed) PlexLiveGreen.copy(alpha = 0.12f) else com.dialbird.app.ui.theme.PlexCardSurfaceFocused)
-                        .border(1.dp, if (sasConfirmed) PlexLiveGreen else PlexBorderSubtle, SourceInsetShape)
+                        .background(if (sasConfirmed) DialbirdLiveGreen.copy(alpha = 0.12f) else com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused)
+                        .border(1.dp, if (sasConfirmed) DialbirdLiveGreen else DialbirdBorderSubtle, SourceInsetShape)
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        stringResource(R.string.tv_clone_sas_verify_prompt),
-                        color = PlexTextMuted,
+                        stringResource(R.string.tv_clone_sas_verify_prompt, LanTvCloneClient.MIN_SAS_ENTRY_CHARS),
+                        color = DialbirdTextMuted,
                         fontSize = 12.sp,
-                    )
-                    Text(
-                        stringResource(R.string.tv_clone_sas_code_label, LocaleFormatters.bidiWrap(sasCode, isRtl)),
-                        color = if (sasConfirmed) PlexLiveGreen else PlexAccentText,
-                        style = TabularTextStyle,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
                     )
                     Text(
                         LocaleFormatters.bidiWrap("${host.trim()}:${port.trim()}", isRtl),
-                        color = PlexTextMuted,
+                        color = DialbirdTextMuted,
                         style = TabularTextStyle,
                         fontSize = 12.sp,
                     )
-                    Text(
-                        LocaleFormatters.bidiWrap(fp128, isRtl),
-                        color = PlexTextSubtle,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
+                    ClubhouseTextField(
+                        value = sasEntry,
+                        onValueChange = {
+                            if (it.length <= 32) {
+                                sasEntry = it
+                                if (sasConfirmed) {
+                                    sasConfirmed = false
+                                    fingerprint = ""
+                                }
+                                sasEntryError = null
+                                errorText = null
+                            }
+                        },
+                        label = { Text(stringResource(R.string.tv_clone_sas_entry_label)) },
+                        placeholder = { Text("XXXX-XXXX") },
+                        singleLine = true,
+                        forceLtr = true,
+                        enabled = !pulling,
+                        isError = sasEntryError != null,
+                        errorMessage = sasEntryError,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Characters,
+                            keyboardType = KeyboardType.Ascii,
+                            imeAction = ImeAction.Done,
+                        ),
+                        // Keep ClubhouseTextField's default Done handling (it exits TV edit mode and hides the
+                        // IME); a custom KeyboardActions would replace it and leave the D-pad trapped in the field.
+                        // The user confirms with the "Check Code" pill below.
+                        modifier = Modifier.fillMaxWidth(),
                     )
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (sasConfirmed) R.string.tv_clone_sas_confirmed else R.string.tv_clone_confirm_sas),
                         selected = sasConfirmed,
-                        accentTint = PlexLiveGreen,
+                        accentTint = DialbirdLiveGreen,
+                        enabled = !pulling && sasEntry.isNotBlank(),
                     ) {
-                        sasConfirmed = true
-                        fingerprint = certHex
-                        errorText = null
+                        verifyTypedSasCode(certHex)
                     }
                 }
             }
@@ -1884,8 +2336,7 @@ fun TvCloneImportDialog(
                     value = host,
                     onValueChange = {
                         host = it
-                        probedCertHex = null
-                        sasConfirmed = false
+                        clearProbedVerification()
                         errorText = null
                     },
                     label = { Text(stringResource(R.string.tv_clone_host_label)) },
@@ -1900,8 +2351,7 @@ fun TvCloneImportDialog(
                     onValueChange = {
                         if (it.length <= 5 && it.all(Char::isDigit)) {
                             port = it
-                            probedCertHex = null
-                            sasConfirmed = false
+                            clearProbedVerification()
                         }
                     },
                     label = { Text(stringResource(R.string.tv_clone_port_label)) },
@@ -1919,8 +2369,7 @@ fun TvCloneImportDialog(
                         value = host,
                         onValueChange = {
                             host = it
-                            probedCertHex = null
-                            sasConfirmed = false
+                            clearProbedVerification()
                             errorText = null
                         },
                         label = { Text(stringResource(R.string.tv_clone_host_label)) },
@@ -1935,8 +2384,7 @@ fun TvCloneImportDialog(
                         onValueChange = {
                             if (it.length <= 5 && it.all(Char::isDigit)) {
                                 port = it
-                                probedCertHex = null
-                                sasConfirmed = false
+                                clearProbedVerification()
                             }
                         },
                         label = { Text(stringResource(R.string.tv_clone_port_label)) },
@@ -1948,7 +2396,7 @@ fun TvCloneImportDialog(
                 }
             }
             if (onProbeFingerprint != null) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (showManualFingerprint) R.string.tv_clone_hide_manual_fp else R.string.tv_clone_manual_fp_toggle),
                     selected = showManualFingerprint,
                 ) { showManualFingerprint = !showManualFingerprint }
@@ -1981,7 +2429,7 @@ fun TvCloneImportDialog(
             statusText?.let {
                 Text(
                     it,
-                    color = PlexLiveGreen,
+                    color = DialbirdLiveGreen,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -1990,7 +2438,7 @@ fun TvCloneImportDialog(
             errorText?.let {
                 Text(
                     it,
-                    color = PlexRose,
+                    color = DialbirdRose,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },

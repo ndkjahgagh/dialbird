@@ -26,6 +26,8 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.recording.Recording
@@ -306,7 +308,7 @@ object TvHomeChannelPublisher {
     internal fun computeExpiredProviderIds(
         expiryByProviderId: Map<String, Long>,
         nowMs: Long = System.currentTimeMillis(),
-    ): Set<String> = expiryByProviderId.filterValues { it <= nowMs }.keys
+    ): Set<String> = TvHomeLiveExpiryPolicy.expiredIds(expiryByProviderId, nowMs)
 
     suspend fun pruneExpiredLivePrograms(
         context: Context,
@@ -317,15 +319,14 @@ object TvHomeChannelPublisher {
         syncMutex.withLock {
             runCatching {
                 val stored = readStoredLiveExpiries(appContext)
-                if (stored.isEmpty()) {
-                    scheduleNextExpiryAlarm(appContext, emptyMap())
+                val plan = TvHomeLiveExpiryPolicy.plan(stored, nowMs)
+                if (plan.expired.isEmpty()) {
+                    // Nothing past due: (re-)arm the alarm for the earliest pending expiry (or cancel
+                    // it when the map is empty). This also restores alarms lost across a reboot.
+                    scheduleNextExpiryAlarm(appContext, plan.remaining, nowMs)
                     return@runCatching 0
                 }
-                val expired = computeExpiredProviderIds(stored, nowMs)
-                if (expired.isEmpty()) {
-                    scheduleNextExpiryAlarm(appContext, stored)
-                    return@runCatching 0
-                }
+                val expired = plan.expired
                 var deleted = 0
                 val channelId = findExistingChannelId(appContext.contentResolver)
                 if (channelId != null) {
@@ -341,9 +342,8 @@ object TvHomeChannelPublisher {
                         }
                     }
                 }
-                val remaining = stored.filterKeys { it !in expired }
                 if (deleted > 0) lastHomeHash = ""
-                persistAndScheduleLiveExpiries(appContext, remaining)
+                persistAndScheduleLiveExpiries(appContext, plan.remaining, nowMs)
                 deleted
             }.getOrDefault(0)
         }
@@ -357,7 +357,11 @@ object TvHomeChannelPublisher {
         return runCatching { expiryJson.decodeFromString<Map<String, Long>>(raw) }.getOrDefault(emptyMap())
     }
 
-    private fun persistAndScheduleLiveExpiries(context: Context, expiries: Map<String, Long>) {
+    private fun persistAndScheduleLiveExpiries(
+        context: Context,
+        expiries: Map<String, Long>,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (expiries.isEmpty()) {
             prefs.edit().remove(PREF_TV_HOME_LIVE_EXPIRY_MAP).apply()
@@ -371,17 +375,21 @@ object TvHomeChannelPublisher {
             )
             prefs.edit().putString(PREF_TV_HOME_LIVE_EXPIRY_MAP, encoded).apply()
         }
-        scheduleNextExpiryAlarm(context, expiries)
+        scheduleNextExpiryAlarm(context, expiries, nowMs)
     }
 
-    private fun scheduleNextExpiryAlarm(context: Context, expiries: Map<String, Long>) {
+    private fun scheduleNextExpiryAlarm(
+        context: Context,
+        expiries: Map<String, Long>,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val intent = Intent(context, TvHomeLiveExpiryReceiver::class.java).apply {
             action = TvHomeLiveExpiryReceiver.ACTION_PRUNE_EXPIRED_LIVE
         }
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val nextAt = expiries.values.minOrNull()
-        if (nextAt == null) {
+        val triggerAt = TvHomeLiveExpiryPolicy.nextTriggerAt(expiries, nowMs)
+        if (triggerAt == null) {
             PendingIntent.getBroadcast(
                 context,
                 LIVE_EXPIRY_REQUEST_CODE,
@@ -393,7 +401,6 @@ object TvHomeChannelPublisher {
             }
             return
         }
-        val triggerAt = maxOf(nextAt, System.currentTimeMillis() + 60_000L)
         val pi = PendingIntent.getBroadcast(context, LIVE_EXPIRY_REQUEST_CODE, intent, piFlags)
         runCatching { am.setAndAllowWhileIdle(AlarmManager.RTC, triggerAt, pi) }
     }
@@ -680,28 +687,207 @@ object TvHomeChannelPublisher {
             defaultAllowPrivateLan = false,
             blockHttpsToHttpDowngrade = false,
         ).newBuilder()
+            // LAN-pinned poster requests (tagged with a LanArtworkOriginPolicy.Pin) may only touch a
+            // private-LAN socket on their own configured source origin; untagged requests are unaffected.
+            .addNetworkInterceptor(LanArtworkOriginPolicy.hopGuardNetworkInterceptor())
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .callTimeout(12, TimeUnit.SECONDS)
             .build()
     }
 
-    private fun preCheckPosterSyntaxAndDigest(rawUrl: String?): Pair<String, String>? {
-        val clean = StreamUrlResolver.sanitizePublicLogoUrl(rawUrl)
+    // Per-install HMAC key for poster file names. Lives in its own app-private prefs file;
+    // sharedprefs are excluded from cloud backup and device transfer (data_extraction_rules.xml,
+    // allowBackup=false), so the key never leaves this install.
+    private const val POSTER_SECRET_PREFS_NAME = "dialbird_tvhome_private"
+    private const val PREF_POSTER_NAME_SECRET = "tv_poster_name_hmac_key"
+    @Volatile private var posterNameSecret: ByteArray? = null
+    private val posterSecretLock = Any()
+
+    /**
+     * Ensures the per-install poster naming key exists. When it is created (first run after upgrading
+     * from unsalted sha256 poster names, or after the key was lost) every cached poster is purged,
+     * so stale guessable names stop resolving, and the home-row hash is reset so the next sync
+     * republishes all preview programs with new provider URIs. Safe to call repeatedly.
+     */
+    internal fun ensurePosterNamingMigrated(context: Context): Boolean {
+        val appContext = context.applicationContext
+        if (posterNameSecret != null) return false
+        val hadKey = TvPosterFileNaming.decodeSecret(
+            appContext.getSharedPreferences(POSTER_SECRET_PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(PREF_POSTER_NAME_SECRET, null),
+        ) != null
+        return posterNamingSecret(appContext) != null && !hadKey
+    }
+
+    /**
+     * Re-points the poster art of already-published channel cards (`ch:<channelId>`) at freshly
+     * keyed poster files. Used after [ensurePosterNamingMigrated] generated a new key from a
+     * background broadcast, so the home row does not keep stale URIs (served as the fallback
+     * banner) until the UI next syncs. Live event cards keep their URI until the next full sync.
+     */
+    suspend fun refreshPublishedPosterArt(
+        context: Context,
+        allEnabledChannels: List<ChannelEntity>,
+    ): Int = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        if (!isTvHomeSupported(appContext)) return@withContext 0
+        runCatching {
+            val resolver = appContext.contentResolver
+            val channelId = findExistingChannelId(resolver) ?: return@runCatching 0
+            val byId = allEnabledChannels.associateBy { it.channelId }
+            val logoByProviderId = queryPreviewProgramsForChannel(resolver, channelId).keys
+                .filter { it.startsWith("ch:") }
+                .associateWith { byId[it.removePrefix("ch:")]?.logoUrl }
+            if (logoByProviderId.isEmpty()) return@runCatching 0
+            val fallback = defaultBannerUri(appContext)
+            val preResolved = preResolvePosterUris(appContext, logoByProviderId.values.toList(), fallback)
+            syncMutex.withLock {
+                var updated = 0
+                val existing = queryPreviewProgramsForChannel(resolver, channelId)
+                for ((providerId, logoUrl) in logoByProviderId) {
+                    ensureActive()
+                    val rowId = existing[providerId]?.firstOrNull() ?: continue
+                    val posterUri = resolveCachedPosterUri(
+                        context = appContext,
+                        rawUrl = logoUrl,
+                        fallback = fallback,
+                        preResolved = preResolved,
+                        cacheOnly = true,
+                    )
+                    val values = ContentValues().apply {
+                        put(TvContractCompat.PreviewPrograms.COLUMN_POSTER_ART_URI, posterUri.toString())
+                    }
+                    updated += resolver.update(TvContractCompat.buildPreviewProgramUri(rowId), values, null, null)
+                }
+                lastHomeHash = ""
+                updated
+            }
+        }.getOrDefault(0)
+    }
+
+    private fun posterNamingSecret(context: Context): ByteArray? {
+        posterNameSecret?.let { return it }
+        return synchronized(posterSecretLock) {
+            posterNameSecret?.let { return@synchronized it }
+            val prefs = context.getSharedPreferences(POSTER_SECRET_PREFS_NAME, Context.MODE_PRIVATE)
+            TvPosterFileNaming.decodeSecret(prefs.getString(PREF_POSTER_NAME_SECRET, null))?.let { stored ->
+                posterNameSecret = stored
+                return@synchronized stored
+            }
+            val fresh = TvPosterFileNaming.newSecret()
+            // Purge before persisting the key: if the purge is interrupted, the key is still absent
+            // and the purge is retried on the next call.
+            purgeCachedPosterFiles(context)
+            if (!prefs.edit().putString(PREF_POSTER_NAME_SECRET, TvPosterFileNaming.encodeSecret(fresh)).commit()) {
+                return@synchronized null
+            }
+            posterNameSecret = fresh
+            lastHomeHash = ""
+            fresh
+        }
+    }
+
+    private fun purgeCachedPosterFiles(context: Context) {
+        val cacheDir = TvPosterContentProvider.posterCacheDir(context)
+        val names = cacheDir.list()?.toList().orEmpty()
+        for (name in TvPosterFileNaming.namesToPurgeOnRekey(names)) {
+            val f = File(cacheDir, name)
+            if (f.isFile) runCatching { f.delete() }
+        }
+    }
+
+    /**
+     * An admitted poster URL: the sanitized URL, its keyed poster file name (`<hmac-hex>.webp`) and,
+     * for artwork served by a configured private-LAN source (e.g. a LAN Dispatcharr's
+     * `/api/channels/logos/<id>/cache/`), the source origin the download is pinned to.
+     */
+    private data class PosterCandidate(
+        val clean: String,
+        val fileName: String,
+        val lanPin: LanArtworkOriginPolicy.Pin?,
+    )
+
+    /**
+     * Pure admission decision for a poster URL. Returns the sanitized URL plus the LAN origin pin when
+     * the artwork lives on a configured private-LAN source origin (host + port key, see
+     * [LanArtworkOriginPolicy.pinnedLanOriginFor]); public artwork is returned with a `null` pin.
+     * Any other private-LAN URL, credential-bearing URL or URL with a [SENSITIVE_QUERY_KEYS] query key
+     * is rejected (`null`).
+     *
+     * The LAN registry ([LanArtworkOriginPolicy.configuredLanOrigins]) is hydrated from the configured
+     * source secrets. In a cold background process (e.g. the TV-home broadcast receiver running before
+     * secrets are loaded) it can be empty: LAN logos are then rejected here and the card falls back to
+     * the default poster until the next sync with hydrated secrets. That is intentional (fail closed).
+     */
+    internal fun posterUrlAdmission(
+        rawUrl: String?,
+        configured: Set<LanArtworkOriginPolicy.Pin>,
+    ): Pair<String, LanArtworkOriginPolicy.Pin?>? {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val rawParsed = trimmed.toHttpUrlOrNull()
+        val lanPin = rawParsed
+            ?.takeIf { StreamUrlResolver.isPrivateLanHostString(it.host) }
+            ?.let { LanArtworkOriginPolicy.pinnedLanOriginFor(it.host, it.port, configured) }
+        val clean = if (lanPin != null) {
+            StreamUrlResolver.sanitizeSourceScopedLogoUrl(trimmed, lanPin)
+        } else {
+            StreamUrlResolver.sanitizePublicLogoUrl(trimmed)
+        }
         if (clean.isEmpty()) return null
         val httpUrl = clean.toHttpUrlOrNull() ?: return null
         val host = httpUrl.host.trim()
-        if (host.isEmpty() || StreamUrlResolver.isPrivateLanHostString(host)) return null
+        if (host.isEmpty()) return null
+        if (lanPin == null) {
+            if (StreamUrlResolver.isPrivateLanHostString(host)) return null
+        } else if (LanArtworkOriginPolicy.pinOf(host, httpUrl.port) != lanPin) {
+            return null
+        }
         val hasSensitiveParam = (0 until httpUrl.querySize).any { idx ->
             httpUrl.queryParameterName(idx).lowercase(Locale.ROOT) in SENSITIVE_QUERY_KEYS
         }
         if (hasSensitiveParam) return null
-        val digestHex = runCatching {
-            MessageDigest.getInstance("SHA-256")
-                .digest(clean.toByteArray(Charsets.UTF_8))
-                .joinToString("") { String.format(Locale.US, "%02x", it) }
-        }.getOrNull() ?: return null
-        return clean to digestHex
+        return clean to lanPin
+    }
+
+    private fun preCheckPosterSyntaxAndFileName(context: Context, rawUrl: String?): PosterCandidate? {
+        val (clean, lanPin) = posterUrlAdmission(rawUrl, LanArtworkOriginPolicy.configuredLanOrigins()) ?: return null
+        val secret = runCatching { posterNamingSecret(context) }.getOrNull() ?: return null
+        val fileName = runCatching { TvPosterFileNaming.fileNameFor(secret, clean) }.getOrNull() ?: return null
+        return PosterCandidate(clean, fileName, lanPin)
+    }
+
+    /**
+     * Validates the download target of an admitted poster. Public artwork goes through [safePosterUri]
+     * (DNS-checked, public-only). LAN-pinned artwork is not DNS-checked here: the request is tagged
+     * LAN-only and pinned to its origin, and the guarded client plus the hop guard enforce that at
+     * connect time. Returns `null` when the poster must not be fetched.
+     */
+    private fun posterDownloadUrl(candidate: PosterCandidate, fallback: Uri): String? {
+        if (candidate.lanPin != null) return candidate.clean
+        val validated = safePosterUri(candidate.clean, fallback)
+        return if (validated == fallback) null else validated.toString()
+    }
+
+    private fun buildPosterRequest(urlStr: String, lanPin: LanArtworkOriginPolicy.Pin?): Request {
+        val builder = Request.Builder()
+            .url(urlStr)
+            .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+        if (lanPin != null) {
+            val host = urlStr.toHttpUrlOrNull()?.host.orEmpty()
+            builder.tag(
+                IptvHttpClient.OriginZonePolicy::class.java,
+                IptvHttpClient.OriginZonePolicy(allowPrivateLan = true, lanOnly = true, rootOriginHost = host),
+            )
+            builder.tag(LanArtworkOriginPolicy.Pin::class.java, lanPin)
+        } else {
+            builder.tag(
+                IptvHttpClient.OriginZonePolicy::class.java,
+                IptvHttpClient.OriginZonePolicy(allowPrivateLan = false),
+            )
+        }
+        return builder.build()
     }
 
     private fun isNegativeCachedPoster(cleanUrl: String, nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -719,16 +905,12 @@ object TvHomeChannelPublisher {
         failedPosterUrls[cleanUrl] = nowMs
     }
 
-    private suspend fun fetchPosterBytesCancellable(urlStr: String): ByteArray? =
+    private suspend fun fetchPosterBytesCancellable(
+        urlStr: String,
+        lanPin: LanArtworkOriginPolicy.Pin?,
+    ): ByteArray? =
         suspendCancellableCoroutine { cont ->
-            val req = Request.Builder()
-                .url(urlStr)
-                .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
-                .tag(
-                    com.dialbird.app.data.ingest.IptvHttpClient.OriginZonePolicy::class.java,
-                    com.dialbird.app.data.ingest.IptvHttpClient.OriginZonePolicy(allowPrivateLan = false),
-                )
-                .build()
+            val req = buildPosterRequest(urlStr, lanPin)
             val call = posterHttpClient.newCall(req)
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -758,12 +940,12 @@ object TvHomeChannelPublisher {
         val cacheDir = TvPosterContentProvider.posterCacheDir(context)
         if (!cacheDir.exists()) cacheDir.mkdirs()
         val nowMs = System.currentTimeMillis()
-        val missing = LinkedHashMap<String, String>()
+        val missing = LinkedHashMap<String, PosterCandidate>()
         val result = HashMap<String, Uri>()
         for (raw in rawUrls) {
-            val (clean, digestHex) = preCheckPosterSyntaxAndDigest(raw) ?: continue
+            val candidate = preCheckPosterSyntaxAndFileName(context, raw) ?: continue
+            val (clean, fileName) = candidate
             if (clean in result || clean in missing) continue
-            val fileName = "$digestHex.webp"
             val target = File(cacheDir, fileName)
             if (target.isFile && target.length() > 0L) {
                 runCatching { target.setLastModified(nowMs) }
@@ -774,20 +956,20 @@ object TvHomeChannelPublisher {
                 result[clean] = fallback
                 continue
             }
-            missing[clean] = fileName
+            missing[clean] = candidate
         }
         if (missing.isEmpty()) return result
         withTimeoutOrNull(15_000L) {
             coroutineScope {
                 missing.entries.chunked(4).forEach { batch ->
-                    batch.map { (clean, _) ->
+                    batch.map { (clean, candidate) ->
                         async {
-                            val validated = safePosterUri(clean, fallback)
-                            if (validated == fallback) {
+                            val downloadUrl = posterDownloadUrl(candidate, fallback)
+                            if (downloadUrl == null) {
                                 recordPosterFailure(clean)
                                 return@async clean to fallback
                             }
-                            val bytes = fetchPosterBytesCancellable(validated.toString())
+                            val bytes = fetchPosterBytesCancellable(downloadUrl, candidate.lanPin)
                             if (bytes == null || bytes.isEmpty()) {
                                 recordPosterFailure(clean)
                                 return@async clean to fallback
@@ -797,7 +979,7 @@ object TvHomeChannelPublisher {
                                 rawUrl = clean,
                                 fallback = fallback,
                                 preDownloadedBytes = bytes,
-                                preValidatedUrl = validated.toString(),
+                                preValidatedUrl = downloadUrl,
                             )
                             if (resolved == fallback) recordPosterFailure(clean)
                             clean to resolved
@@ -810,9 +992,11 @@ object TvHomeChannelPublisher {
     }
 
     /**
-     * Fetches remote poster art strictly through Dialbird's public-only guarded OkHttp client,
+     * Fetches remote poster art strictly through Dialbird's guarded OkHttp client (public-only, except
+     * artwork pinned to a configured private-LAN source origin, see [posterUrlAdmission]),
      * decodes and re-encodes to bounded WebP in app cache, and returns a local read-only
-     * TvPosterContentProvider URI so the Android TV launcher never makes remote HTTP requests.
+     * TvPosterContentProvider URI so the Android TV launcher never makes remote HTTP requests
+     * (and never learns a LAN URL).
      */
     private fun resolveCachedPosterUri(
         context: Context,
@@ -823,9 +1007,9 @@ object TvHomeChannelPublisher {
         preDownloadedBytes: ByteArray? = null,
         preValidatedUrl: String? = null,
     ): Uri {
-        val (clean, digestHex) = preCheckPosterSyntaxAndDigest(rawUrl) ?: return fallback
+        val candidate = preCheckPosterSyntaxAndFileName(context, rawUrl) ?: return fallback
+        val (clean, fileName) = candidate
         preResolved[clean]?.let { return it }
-        val fileName = "$digestHex.webp"
         val cacheDir = TvPosterContentProvider.posterCacheDir(context)
         if (!cacheDir.exists()) cacheDir.mkdirs()
         val target = File(cacheDir, fileName)
@@ -836,22 +1020,13 @@ object TvHomeChannelPublisher {
         if (isNegativeCachedPoster(clean)) return fallback
         if (cacheOnly && preDownloadedBytes == null) return fallback
         val urlStr = preValidatedUrl ?: run {
-            val validated = safePosterUri(clean, fallback)
-            if (validated == fallback) {
+            posterDownloadUrl(candidate, fallback) ?: run {
                 recordPosterFailure(clean)
                 return fallback
             }
-            validated.toString()
         }
         val bytes = preDownloadedBytes ?: runCatching {
-            val req = Request.Builder()
-                .url(urlStr)
-                .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
-                .tag(
-                    com.dialbird.app.data.ingest.IptvHttpClient.OriginZonePolicy::class.java,
-                    com.dialbird.app.data.ingest.IptvHttpClient.OriginZonePolicy(allowPrivateLan = false),
-                )
-                .build()
+            val req = buildPosterRequest(urlStr, candidate.lanPin)
             posterHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val src = resp.body?.source() ?: return@use null
@@ -944,6 +1119,11 @@ object TvHomeChannelPublisher {
         }
     }
 
+    /**
+     * Public-only validation of a poster URL (DNS-checked). Deliberately never admits a private-LAN
+     * URL, even a configured source origin: anything returned here may be handed to another process,
+     * and LAN artwork must only ever reach the launcher as a TvPosterContentProvider `content://` URI.
+     */
     internal fun safePosterUri(
         rawUrl: String?,
         fallback: Uri,

@@ -564,7 +564,7 @@ class JellyfinClient(
     }
 
     companion object {
-        const val CLIENT_VERSION = "3.0.3"
+        const val CLIENT_VERSION = "3.1.0"
         private const val MAX_CACHED_ITEMS = 200
         private const val MAX_JSON_BYTES = 16L * 1024L * 1024L
         private const val AUTO_DIRECT_PLAY_CAP_BPS = 120_000_000

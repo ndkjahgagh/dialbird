@@ -43,8 +43,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 29
         targetSdk = 36
-        versionCode = 303
-        versionName = "3.0.3"
+        versionCode = 310
+        versionName = "3.1.0"
 
         if (!enableAbiSplits) {
             ndk {
@@ -169,6 +169,14 @@ android {
     }
 }
 
+composeCompiler {
+    // State slicing (A2): treat read-only collections and a few immutable third-party value types
+    // as stable so screens taking UI-state sub-objects can skip. See compose_stability.conf for
+    // the immutability contract. Kotlin 2.0.21 only has the singular property; after a 2.1+
+    // upgrade this becomes stabilityConfigurationFiles.add(...).
+    stabilityConfigurationFile = layout.projectDirectory.file("compose_stability.conf")
+}
+
 dependencies {
     constraints {
         implementation("org.bouncycastle:bcprov-jdk18on:1.80") {
@@ -223,6 +231,8 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation(libs.junit)
     testImplementation(libs.androidx.room.testing)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.androidx.arch.core.testing)
 }
 
 val verifyReleaseBuildConfig = tasks.register("verifyReleaseBuildConfig") {
@@ -242,8 +252,25 @@ val verifyReleaseBuildConfig = tasks.register("verifyReleaseBuildConfig") {
     }
 }
 
+// The keystore gate guards only the tasks that package or sign a shippable release artifact
+// (APK/AAB, including per-ABI splits and universal APKs built from the bundle). Non-shipping
+// release tasks such as lintRelease, testReleaseUnitTest and R8 (minifyReleaseWithR8) must run
+// for contributors and CI without access to the private upload keystore.
+val releaseShippingTaskNames = setOf(
+    "assembleRelease",
+    "bundleRelease",
+    "packageRelease",
+    "packageReleaseBundle",
+    "packageReleaseUniversalApk",
+    "signReleaseBundle",
+    "validateSigningRelease",
+)
+fun isReleaseShippingTask(taskName: String): Boolean =
+    taskName in releaseShippingTaskNames ||
+        (taskName.startsWith("sign") && taskName.contains("Release"))
+
 tasks.configureEach {
-    if (name in setOf("generateReleaseBuildConfig", "assembleRelease", "bundleRelease", "packageRelease")) {
+    if (isReleaseShippingTask(name)) {
         dependsOn(verifyReleaseBuildConfig)
     }
 }

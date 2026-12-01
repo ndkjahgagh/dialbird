@@ -276,7 +276,7 @@
 
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">启动外部播放器？</string>
-    <string name="guide_ext_warning_body">使用外部播放器打开此视频流会将解析后的流媒体地址和请求头（可能包含服务商凭据或访问令牌）传递给该应用。</string>
+    <string name="guide_ext_warning_body">您选择的应用将收到此视频流的完整地址，对于大多数 IPTV 服务商，该地址包含您的服务商用户名和密码，以及可能含有访问令牌的请求头。请仅在信任该播放器时继续。此提示仅显示一次。</string>
     <string name="guide_ctx_remove_favorite">★ 取消收藏</string>
     <string name="guide_ctx_add_favorite">☆ 添加到收藏</string>
     <string name="guide_ctx_open_external">使用外部播放器打开</string>
@@ -702,7 +702,7 @@
     <string name="settings_rerun_wizard">重新运行设置向导</string>
     <string name="settings_backup_restore_btn">备份 / 恢复</string>
     <string name="settings_help_title">帮助</string>
-    <string name="settings_help_subtitle">反馈问题或查看隐私政策。</string>
+    <string name="settings_help_subtitle">反馈问题、查看隐私政策或开源许可。</string>
     <string name="settings_playback_title">播放、AFR 与缓冲</string>
     <string name="settings_playback_subtitle">精准刷新率匹配、硬解/软解切换、自适应码率策略及直播防抖动缓冲。</string>
     <string name="settings_afr_title">自动帧率 (AFR)</string>
@@ -828,6 +828,13 @@
 
     <!-- Settings: Privacy Policy -->
     <string name="settings_privacy_title">Dialbird 隐私政策</string>
+    <string name="settings_licenses_title">开源许可</string>
+    <string name="settings_licenses_intro">Dialbird 使用了以下开源软件，各组件均依其各自的许可证使用。</string>
+    <string name="settings_licenses_view_text">查看许可证全文：</string>
+    <string name="settings_licenses_notices">第三方声明</string>
+    <string name="settings_licenses_loading">正在加载…</string>
+    <string name="settings_licenses_unavailable">无法加载许可证文本。</string>
+    <string name="settings_licenses_scroll_hint">使用上/下键滚动，按返回键回到列表。</string>
     <string name="settings_privacy_effective">生效日期：2026 年 11 月 25 日</string>
     <string name="settings_privacy_h1">存储在您设备上的数据</string>
     <string name="settings_privacy_b1">Dialbird 会在您的设备上存储您添加的播放源、频道和节目单信息、关注的球队和频道、提醒、最近观看的频道以及播放偏好设置。录制文件、预约计划、家长控制规则以及加盐 PIN 校验值均保留在此设备上。您可在“录制”页面删除单个录制文件。服务商凭据和私有流信息仅用于连接您选择的服务。本应用无需注册 Dialbird 账号。</string>
@@ -1151,6 +1158,7 @@
     <string name="err_external_invalid_stream">无法在外部播放器中打开此流地址。</string>
     <string name="err_external_insecure_creds">若要在其他播放器中打开含凭据的视频流，请使用 HTTPS 播放源。</string>
     <string name="err_external_unavailable">没有可用的兼容外部视频播放器。</string>
+    <string name="err_external_disclosure_required">请先确认外部播放器提示，然后再在其他应用中打开此视频流。</string>
     <string name="err_sleep_timer_cleared">已清除睡眠定时</string>
     <string name="err_sleep_timer_set">已设置睡眠定时：%1$d 分钟</string>
     <string name="err_sleep_timer_finished">睡眠定时结束 — 正在停止播放</string>
@@ -1323,14 +1331,14 @@
     <string name="source_groups_select_visible">全选可见项</string>
     <string name="source_hdhr_description">连接局域网 Wi-Fi 或以太网上的 Silicondust HDHomeRun 网络 OTA 调谐器。DRM 加密频道会自动跳过。</string>
     <string name="source_hdhr_err_lan_host">请输入有效的 HDHomeRun 局域网 IP 地址或本地主机名。</string>
-    <string name="source_hdhr_host_label">HDHomeRun 局域网 IP / 主机（例如 192.168.1.40）</string>
+    <string name="source_hdhr_host_label">HDHomeRun 地址（例如 192.168.1.40 或 192.168.1.50:9191/hdhr）</string>
     <string name="source_hdhr_none_found">局域网内未发现 HDHomeRun 调谐器响应。请手动输入其局域网 IP。</string>
     <string name="source_hdhr_scan_lan">扫描局域网</string>
     <string name="source_hdhr_scanning">正在扫描局域网…</string>
     <string name="source_type_hdhomerun">HDHomeRun OTA</string>
     <string name="tv_clone_fp_label">证书指纹（前 32 位以上十六进制字符）</string>
     <string name="tv_clone_host_label">源电视局域网 IP（例如 192.168.1.25）</string>
-    <string name="tv_clone_import_body">在已配置好的电视上，打开“设置 → 分享到另一台电视”。扫描局域网 Wi-Fi，或手动输入其局域网 IP、证书指纹与 6 位配对 PIN。</string>
+    <string name="tv_clone_import_body">在已配置好的电视上，打开“设置 → 分享到另一台电视”。扫描局域网 Wi-Fi 或输入其局域网 IP，输入该电视上显示的安全码，再输入其 6 位配对 PIN。只有安全码匹配后才会发送您的 PIN。</string>
     <string name="tv_clone_import_btn">从另一台电视导入</string>
     <string name="tv_clone_import_confirm">拉取并恢复</string>
     <string name="tv_clone_import_title">从另一台电视导入配置</string>
@@ -1341,8 +1349,8 @@
     <string name="tv_clone_scanning">正在扫描…</string>
     <string name="tv_clone_share_btn">分享到另一台电视</string>
     <string name="tv_clone_share_choose_body">通过证书固定的本地 HTTPS，将您的 Dialbird 布局、收藏、关注球队与设置直接复制到同一 Wi-Fi 下的另一台电视。</string>
-    <string name="tv_clone_share_instructions_creds">正在通过本地 HTTPS 分享含服务商凭据的完整配置。请在另一台电视上打开“设置 → 从另一台电视导入”，核对下方 SHA-256 指纹并输入 6 位 PIN。</string>
-    <string name="tv_clone_share_instructions_sanitized">正在通过本地 HTTPS 仅分享设置（不含服务商密码）。请在另一台电视上打开“设置 → 从另一台电视导入”，核对下方 SHA-256 指纹并输入 6 位 PIN。</string>
+    <string name="tv_clone_share_instructions_creds">正在通过本地 HTTPS 分享含服务商凭据的完整配置。请在另一台电视上打开“设置 → 从另一台电视导入”，扫描找到本电视（或输入其局域网 IP），输入上方显示的安全码，再输入 6 位 PIN。仅在选择手动输入时才需要下方的指纹。</string>
+    <string name="tv_clone_share_instructions_sanitized">正在通过本地 HTTPS 仅分享设置（不含服务商密码）。请在另一台电视上打开“设置 → 从另一台电视导入”，扫描找到本电视（或输入其局域网 IP），输入上方显示的安全码，再输入 6 位 PIN。仅在选择手动输入时才需要下方的指纹。</string>
     <string name="tv_clone_share_settings_only">仅分享设置（不含密码）</string>
     <string name="tv_clone_share_title">分享配置到另一台电视</string>
     <string name="tv_clone_share_with_creds">完整克隆（含凭据）</string>
@@ -1493,16 +1501,20 @@
     <string name="sports_espn_quarter_prefix">第</string>
     <string name="sports_espn_top">上半局</string>
     <string name="sports_sport_soccer">足球</string>
-    <string name="tv_clone_confirm_sas">与源电视一致</string>
+    <string name="tv_clone_confirm_sas">核对安全码</string>
     <string name="tv_clone_hide_manual_fp">隐藏手动指纹</string>
     <string name="tv_clone_host_placeholder">例如 192.168.1.50</string>
     <string name="tv_clone_manual_fp_toggle">手动输入指纹</string>
     <string name="tv_clone_sas_code_label">安全码：%1$s</string>
     <string name="tv_clone_sas_confirmed">安全码已验证</string>
-    <string name="tv_clone_sas_verify_prompt">克隆前请确认此安全码与共享电视上显示的一致：</string>
+    <string name="tv_clone_sas_verify_prompt">请输入共享电视上显示的安全码（至少前 %1$d 个字符）。只有安全码一致时才会发送 PIN。</string>
     <string name="tv_clone_share_creds_warning">将通过加密局域网 HTTPS 传输提供商用户名、密码和令牌。</string>
     <string name="tv_clone_verify_btn">验证电视安全码</string>
     <string name="tv_clone_verifying">正在验证…</string>
+    <string name="tv_clone_sas_entry_label">共享电视上的安全码</string>
+    <string name="tv_clone_sas_err_short">请至少输入安全码的 %1$d 个字符。</string>
+    <string name="tv_clone_sas_err_mismatch">安全码不一致。请核对共享电视上的安全码，并确认选择了正确的电视。PIN 未发送。</string>
+    <string name="tv_clone_sas_required">导入前请输入并核对共享电视的安全码（或手动输入其证书指纹）。PIN 尚未发送。</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
     <string name="recordings_err_device_limit">此设备最多可同时重叠 %1$d 个录制任务。</string>
     <string name="recordings_delete_blocked_active">请先停止正在进行的录制，然后再删除。</string>
@@ -1649,4 +1661,45 @@
     <string name="settings_lan_editor_btn">局域网网页播放列表与 EPG 编辑器</string>
     <string name="source_lan_editor_hint">播放列表与 EPG 编辑器：%1$s</string>
     <string name="settings_smb_saved_toast">已保存 SMB NAS 配置</string>
+    <!-- Dispatcharr -->
+    <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_default_name_dispatcharr">Dispatcharr</string>
+    <string name="onboarding_add_dispatcharr">添加 Dispatcharr</string>
+    <string name="source_dispatcharr_description">连接到你的 Dispatcharr 服务器。频道、编号、名称、分组、台标、节目指南和直播流故障切换都在 Dispatcharr 中管理，Dialbird 会自动跟随。</string>
+    <string name="source_dispatcharr_url_label">Dispatcharr 服务器 URL</string>
+    <string name="source_dispatcharr_url_placeholder">http://192.168.1.50:9191</string>
+    <string name="source_dispatcharr_profile_label">频道配置文件（可选）</string>
+    <string name="source_dispatcharr_profile_hint">留空表示全部频道，或输入 Dispatcharr 频道配置文件的名称。</string>
+    <string name="source_dispatcharr_xc_user_label">XC 用户名（可选）</string>
+    <string name="source_dispatcharr_xc_pass_label">XC 密码（可选）</string>
+    <string name="source_dispatcharr_xc_hint">仅当 Dispatcharr 要求用户账户时（例如远程访问）才需要。请同时填写或都不填。</string>
+    <string name="source_dispatcharr_test">测试连接</string>
+    <string name="source_dispatcharr_testing">正在测试…</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d 个调谐器 · %3$d 个频道</string>
+    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d 个频道</string>
+    <string name="source_dispatcharr_find">在网络中查找</string>
+    <string name="source_dispatcharr_finding">正在搜索…</string>
+    <string name="source_dispatcharr_none_found">未找到 Dispatcharr 服务器。请直接输入其地址。</string>
+    <string name="source_dispatcharr_err_url">请输入有效的 Dispatcharr 地址，例如 http://192.168.1.50:9191</string>
+    <string name="source_dispatcharr_err_unreachable">无法连接到 Dispatcharr 服务器。请检查地址并确认其正在运行。</string>
+    <string name="source_dispatcharr_err_not_dispatcharr">此地址看起来不是 Dispatcharr 服务器。</string>
+    <string name="source_dispatcharr_err_auth">Dispatcharr 需要有效的 XC 用户名和密码。</string>
+    <string name="source_dispatcharr_err_forbidden">Dispatcharr 拒绝访问。请检查其网络访问设置。</string>
+    <string name="source_dispatcharr_err_profile">在 Dispatcharr 中未找到该频道配置文件。</string>
+    <string name="source_dispatcharr_err_empty">Dispatcharr 未返回任何频道。</string>
+    <string name="source_dispatcharr_err_timeout">Dispatcharr 服务器响应时间过长。</string>
+    <string name="source_dispatcharr_err_https_required">已开启“带凭据的请求必须使用 HTTPS”。请使用 https:// 开头的 Dispatcharr 地址并填写 XC 凭据，或删除凭据。</string>
+    <string name="source_dispatcharr_err_lan_blocked">Dialbird 已阻止此地址，因为该名称解析到了私有网络地址。请改为输入服务器的局域网 IP，例如 http://192.168.1.50:9191。</string>
+    <string name="source_dispatcharr_err_creds_pair">请同时填写 XC 用户名和密码，或都留空。</string>
+    <string name="source_dispatcharr_connections_label">同时播放的流</string>
+    <string name="source_dispatcharr_connections_auto">自动（来自 Dispatcharr）</string>
+    <string name="source_dispatcharr_connections_auto_n">自动（来自 Dispatcharr 的 %1$d 个）</string>
+    <string name="source_dispatcharr_managed_note">由 Dispatcharr 管理</string>
+    <string name="source_hdhr_base_hint">允许包含端口和路径，例如 Dispatcharr 的 HDHomeRun 模拟地址 192.168.1.50:9191/hdhr。</string>
+    <string name="source_hdhr_dispatcharr_hint">此调谐器是 Dispatcharr 服务器。以 Dispatcharr 方式连接可保持名称、分组、台标和节目指南同步。</string>
+    <string name="source_hdhr_use_dispatcharr">使用 Dispatcharr</string>
+    <string name="err_sync_dispatcharr_url_invalid">Dispatcharr 服务器地址缺失或无效。请编辑该来源。</string>
+    <string name="err_sync_dispatcharr_auth">Dispatcharr 拒绝访问。请检查 XC 用户名和密码或其网络访问设置。</string>
+    <string name="err_sync_dispatcharr_profile">未找到该 Dispatcharr 频道配置文件。请检查其名称。</string>
+    <string name="err_backup_unsafe_dispatcharr_url">备份包含无效的 Dispatcharr 服务器地址。</string>
 </resources>

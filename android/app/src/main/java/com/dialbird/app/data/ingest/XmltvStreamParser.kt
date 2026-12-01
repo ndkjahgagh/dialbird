@@ -93,15 +93,21 @@ object XmltvStreamParser {
         var skipped = 0
         val offsetSec = epgOffsetMinutes.toLong() * 60L
 
-        val xmltvChannelAliasMap = HashMap<String, MutableList<String>>()
-        for (id in activeTvgIdsLower) {
-            xmltvChannelAliasMap[id] = mutableListOf(id)
+        val aliasIndex = XmltvChannelAliasIndex(activeTvgIdsLower, displayNameToTvgIdLower)
+        // Programmes whose channel id is not declared yet (interleaved / channels-after-programmes
+        // generators). Bounded so a feed full of orphan programmes cannot grow memory without limit.
+        val pendingProgrammes = PendingProgrammeBuffer()
+
+        fun emitProgramme(template: EpgProgramEntity, targets: List<String>) {
+            for (targetTvg in targets) {
+                batch.add(template.copy(tvgIdLower = targetTvg))
+                kept++
+                if (batch.size >= batchSize) {
+                    onBatch(ArrayList(batch))
+                    batch.clear()
+                }
+            }
         }
-        val declaredChannelIds = HashSet<String>()
-        val candidateAliasesByXmltvId = HashMap<String, MutableSet<String>>()
-        val claimantsByTarget = HashMap<String, MutableSet<String>>()
-        val fallbackOwnerByTarget = HashMap<String, String>()
-        var aliasesFinalized = false
 
         val handler = object : DefaultHandler() {
             var inChannelTag = false
@@ -111,6 +117,7 @@ object XmltvStreamParser {
 
             var inWantedProgram = false
             var curTargetTvgIds: List<String> = emptyList()
+            var curPendingChannelId = ""
             var curStartSec = 0L
             var curStopSec = 0L
             val curTitle = StringBuilder()
@@ -135,7 +142,7 @@ object XmltvStreamParser {
                 val tag = (qName ?: localName ?: "").lowercase(Locale.US)
                 if (tag == "channel") {
                     val chId = attributes?.getValue("id")?.trim()?.lowercase(Locale.US).orEmpty()
-                    if (chId.isNotEmpty()) declaredChannelIds.add(chId)
+                    if (chId.isNotEmpty()) aliasIndex.declareChannel(chId)
                     curChanIdLower = chId
                     inChannelTag = displayNameToTvgIdLower.isNotEmpty() && chId.isNotEmpty()
                     readingDisplayName = false
@@ -148,35 +155,21 @@ object XmltvStreamParser {
                     return
                 }
                 if (tag == "programme") {
-                    if (!aliasesFinalized) {
-                        aliasesFinalized = true
-                        for ((xmltvId, targets) in candidateAliasesByXmltvId) {
-                            for (target in targets) {
-                                if (target !in declaredChannelIds && claimantsByTarget[target]?.size == 1) {
-                                    val list = xmltvChannelAliasMap.getOrPut(xmltvId) { mutableListOf() }
-                                    if (target !in list) list.add(target)
-                                }
-                            }
-                        }
-                    }
+                    aliasIndex.finalizeAliases()
                     val chAttr = attributes?.getValue("channel")?.trim()?.lowercase(Locale.US).orEmpty()
-                    val targets = xmltvChannelAliasMap[chAttr] ?: run {
-                        if (chAttr.isNotEmpty() && chAttr !in declaredChannelIds) {
-                            val candTarget = displayNameToTvgIdLower[chAttr]
-                                ?: displayNameToTvgIdLower[SmartChannelMapper.normalizeSearchBlob(chAttr)]
-                            if (candTarget != null &&
-                                claimantsByTarget[candTarget].isNullOrEmpty() &&
-                                (fallbackOwnerByTarget.putIfAbsent(candTarget, chAttr)?.let { it == chAttr } != false)
-                            ) {
-                                listOf(candTarget)
-                            } else {
-                                null
-                            }
-                        } else {
-                            null
-                        }
+                    val targets = if (chAttr.isEmpty()) null else aliasIndex.targetsForProgramme(chAttr)
+                    // A channel id not declared yet may still be declared later in the file; hold the
+                    // programme (bounded) instead of dropping it, and resolve it when its <channel> ends.
+                    val pendingChannelId = if (
+                        targets.isNullOrEmpty() &&
+                        aliasIndex.mayResolveLater(chAttr) &&
+                        !pendingProgrammes.isFull()
+                    ) {
+                        chAttr
+                    } else {
+                        ""
                     }
-                    if (chAttr.isEmpty() || targets.isNullOrEmpty()) {
+                    if (chAttr.isEmpty() || (targets.isNullOrEmpty() && pendingChannelId.isEmpty())) {
                         inWantedProgram = false
                         skipped++
                         return
@@ -197,7 +190,8 @@ object XmltvStreamParser {
                         return
                     }
                     inWantedProgram = true
-                    curTargetTvgIds = targets
+                    curTargetTvgIds = targets.orEmpty()
+                    curPendingChannelId = pendingChannelId
                     curStartSec = startEff
                     curStopSec = stopEff
                     curTitle.setLength(0)
@@ -260,15 +254,19 @@ object XmltvStreamParser {
                 if (inChannelTag) {
                     if (tag == "display-name" && readingDisplayName) {
                         readingDisplayName = false
-                        val normDisp = SmartChannelMapper.normalizeSearchBlob(curChanDisplay.toString())
-                        val mappedId = displayNameToTvgIdLower[normDisp]
-                        if (mappedId != null && mappedId != curChanIdLower && curChanIdLower !in activeTvgIdsLower) {
-                            candidateAliasesByXmltvId.getOrPut(curChanIdLower) { LinkedHashSet() }.add(mappedId)
-                            claimantsByTarget.getOrPut(mappedId) { HashSet() }.add(curChanIdLower)
-                        }
+                        aliasIndex.addDisplayName(curChanIdLower, curChanDisplay.toString())
                     } else if (tag == "channel") {
                         inChannelTag = false
                         readingDisplayName = false
+                        val held = pendingProgrammes.drain(curChanIdLower)
+                        if (held != null) {
+                            val targets = aliasIndex.aliasTargets(curChanIdLower)
+                            if (targets.isNullOrEmpty()) {
+                                skipped += held.size
+                            } else {
+                                for (template in held) emitProgramme(template, targets)
+                            }
+                        }
                     }
                     return
                 }
@@ -281,33 +279,36 @@ object XmltvStreamParser {
                             val cat = SmartChannelMapper.sanitizeMetadataField(curCategory.toString()).take(128)
                             val normBlob = SmartChannelMapper.normalizeSearchBlob("$title $sub $desc")
                             val isMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn("$title $sub")
-                            for (targetTvg in curTargetTvgIds) {
-                                batch.add(
-                                    EpgProgramEntity(
-                                        sourceId = sourceId,
-                                        tvgIdLower = targetTvg,
-                                        startEpochSec = curStartSec,
-                                        endEpochSec = curStopSec,
-                                        title = title,
-                                        subtitle = sub,
-                                        description = desc,
-                                        category = cat,
-                                        isLive = curIsLive,
-                                        isNew = curIsNew,
-                                        iconUrl = curIconUrl,
-                                        normBlob = normBlob,
-                                        isSpecificMatchup = isMatchup,
-                                    ),
-                                )
-                                kept++
-                                if (batch.size >= batchSize) {
-                                    onBatch(ArrayList(batch))
-                                    batch.clear()
-                                }
+                            val template = EpgProgramEntity(
+                                sourceId = sourceId,
+                                tvgIdLower = curTargetTvgIds.firstOrNull().orEmpty(),
+                                startEpochSec = curStartSec,
+                                endEpochSec = curStopSec,
+                                title = title,
+                                subtitle = sub,
+                                description = desc,
+                                category = cat,
+                                isLive = curIsLive,
+                                isNew = curIsNew,
+                                iconUrl = curIconUrl,
+                                normBlob = normBlob,
+                                isSpecificMatchup = isMatchup,
+                            )
+                            if (curTargetTvgIds.isNotEmpty()) {
+                                emitProgramme(template, curTargetTvgIds)
+                            } else if (curPendingChannelId.isEmpty() ||
+                                !pendingProgrammes.add(curPendingChannelId, template)
+                            ) {
+                                skipped++
                             }
+                        } else if (curTargetTvgIds.isEmpty()) {
+                            // An unresolved programme (held candidate) was always counted skipped
+                            // before buffering existed; keep that even when it has no title.
+                            skipped++
                         }
                     }
                     inWantedProgram = false
+                    curPendingChannelId = ""
                     activeField = null
                     activeTag = ""
                     return
@@ -331,6 +332,8 @@ object XmltvStreamParser {
         SanitizingXmlReader(BufferedReader(InputStreamReader(peekable, resolvedCharset), 32_768)).use { reader ->
             xmlReader.parse(InputSource(reader))
         }
+        // Programmes whose channel was never declared (or never resolved) stay unmatched.
+        skipped += pendingProgrammes.clearAndCount()
         if (batch.isNotEmpty()) {
             onBatch(ArrayList(batch))
             batch.clear()
@@ -749,4 +752,171 @@ object XmltvStreamParser {
             private val HEX_ENTITY_RE = Regex("""^#x([0-9A-Fa-f]+);""")
         }
     }
+}
+
+/**
+ * Incremental XMLTV channel-id -> playlist tvg-id alias resolution.
+ *
+ * XMLTV ids that are not playlist tvg-ids can still be matched through their `<display-name>`
+ * (via [displayNameToTvgIdLower]). An alias X -> T is only granted when it is unambiguous:
+ * exactly one XMLTV channel claims T, T itself is not a declared XMLTV channel id (the real
+ * channel then carries the data), and no programme already owns T through the name fallback.
+ *
+ * Aliases collected before the first `<programme>` are granted in bulk by [finalizeAliases]
+ * (the spec-compliant channels-first layout). Channels declared after that point are resolved
+ * incrementally as they appear, so generators that interleave `<channel>` and `<programme>`
+ * blocks (or append channels at the end) keep their aliases. When a later channel makes an
+ * existing alias invalid (a second claimant for T, or T itself declared as a channel), the
+ * alias is revoked for all following programmes, matching what the channels-first layout would
+ * have decided; programmes already streamed out are not recalled.
+ */
+internal class XmltvChannelAliasIndex(
+    private val activeTvgIdsLower: Set<String>,
+    private val displayNameToTvgIdLower: Map<String, String>,
+) {
+    private val aliasMap = HashMap<String, MutableList<String>>()
+    private val declaredChannelIds = HashSet<String>()
+    private val candidateAliasesByXmltvId = HashMap<String, MutableSet<String>>()
+    private val claimantsByTarget = HashMap<String, MutableSet<String>>()
+    private val fallbackOwnerByTarget = HashMap<String, String>()
+
+    var isFinalized: Boolean = false
+        private set
+
+    init {
+        for (id in activeTvgIdsLower) {
+            aliasMap[id] = mutableListOf(id)
+        }
+    }
+
+    /** Records a `<channel id>`; after finalization a newly declared id revokes aliases that pointed at it. */
+    fun declareChannel(idLower: String) {
+        if (idLower.isEmpty()) return
+        if (declaredChannelIds.add(idLower) && isFinalized) {
+            revokeTarget(idLower)
+        }
+    }
+
+    /** Records one `<display-name>` of channel [channelIdLower]; resolves it immediately once finalized. */
+    fun addDisplayName(channelIdLower: String, displayName: String) {
+        if (channelIdLower.isEmpty() || displayNameToTvgIdLower.isEmpty()) return
+        val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
+        val mappedId = displayNameToTvgIdLower[normDisp] ?: return
+        if (mappedId == channelIdLower || channelIdLower in activeTvgIdsLower) return
+        candidateAliasesByXmltvId.getOrPut(channelIdLower) { LinkedHashSet() }.add(mappedId)
+        val claimants = claimantsByTarget.getOrPut(mappedId) { HashSet() }
+        claimants.add(channelIdLower)
+        if (!isFinalized) return
+        if (claimants.size > 1) {
+            // Ambiguous display name: same outcome as channels-first (no alias for anyone).
+            revokeTarget(mappedId)
+            return
+        }
+        val fallbackOwner = fallbackOwnerByTarget[mappedId]
+        if (mappedId !in declaredChannelIds && (fallbackOwner == null || fallbackOwner == channelIdLower)) {
+            grant(channelIdLower, mappedId)
+        }
+    }
+
+    /** Grants every unambiguous alias collected so far. Idempotent; called at the first `<programme>`. */
+    fun finalizeAliases() {
+        if (isFinalized) return
+        isFinalized = true
+        for ((xmltvId, targets) in candidateAliasesByXmltvId) {
+            for (target in targets) {
+                if (target !in declaredChannelIds && claimantsByTarget[target]?.size == 1) {
+                    grant(xmltvId, target)
+                }
+            }
+        }
+    }
+
+    /** Alias targets granted for a declared XMLTV id (or the id itself when it is a playlist tvg-id). */
+    fun aliasTargets(xmltvIdLower: String): List<String>? = aliasMap[xmltvIdLower]?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Targets for a programme's `channel` attribute: a granted alias, else (for undeclared ids)
+     * a programme that references its channel by display name, owned by the first such id.
+     */
+    fun targetsForProgramme(chAttrLower: String): List<String>? {
+        aliasTargets(chAttrLower)?.let { return it }
+        if (chAttrLower.isEmpty() || chAttrLower in declaredChannelIds) return null
+        val candTarget = displayNameToTvgIdLower[chAttrLower]
+            ?: displayNameToTvgIdLower[SmartChannelMapper.normalizeSearchBlob(chAttrLower)]
+            ?: return null
+        val owner = fallbackOwnerByTarget[candTarget]
+        if (owner == chAttrLower) return listOf(candTarget)
+        if (owner == null && claimantsByTarget[candTarget].isNullOrEmpty()) {
+            fallbackOwnerByTarget[candTarget] = chAttrLower
+            return listOf(candTarget)
+        }
+        return null
+    }
+
+    /** True when an unresolved programme channel id could still gain an alias from a later `<channel>`. */
+    fun mayResolveLater(chAttrLower: String): Boolean =
+        chAttrLower.isNotEmpty() &&
+            displayNameToTvgIdLower.isNotEmpty() &&
+            chAttrLower !in declaredChannelIds &&
+            chAttrLower !in activeTvgIdsLower
+
+    private fun grant(xmltvId: String, target: String) {
+        val list = aliasMap.getOrPut(xmltvId) { mutableListOf() }
+        if (target !in list) list.add(target)
+    }
+
+    private fun revokeTarget(target: String) {
+        val claimants = claimantsByTarget[target] ?: return
+        for (claimant in claimants) {
+            // Claimants are never playlist tvg-ids themselves, so this never touches a self mapping.
+            aliasMap[claimant]?.remove(target)
+        }
+    }
+}
+
+/**
+ * Bounded holding area for in-window programmes whose `channel` id has not been declared yet.
+ * Limits both the entry count and the retained text so a feed with many orphan programmes keeps
+ * the parser's constant-memory profile.
+ */
+internal class PendingProgrammeBuffer(
+    private val maxEntries: Int = 2_000,
+    private val maxChars: Int = 2_000_000,
+) {
+    private val byChannel = HashMap<String, MutableList<EpgProgramEntity>>()
+    private var entries = 0
+    private var chars = 0
+
+    fun isFull(): Boolean = entries >= maxEntries || chars >= maxChars
+
+    /** Holds [template] for [channelIdLower]; returns false (caller counts it skipped) when full. */
+    fun add(channelIdLower: String, template: EpgProgramEntity): Boolean {
+        val size = weight(template)
+        if (entries + 1 > maxEntries || chars + size > maxChars) return false
+        byChannel.getOrPut(channelIdLower) { ArrayList() }.add(template)
+        entries++
+        chars += size
+        return true
+    }
+
+    /** Removes and returns everything held for [channelIdLower], or null when nothing is held. */
+    fun drain(channelIdLower: String): List<EpgProgramEntity>? {
+        val held = byChannel.remove(channelIdLower) ?: return null
+        entries -= held.size
+        for (p in held) chars -= weight(p)
+        return held
+    }
+
+    /** Drops everything still held and returns how many programmes were dropped. */
+    fun clearAndCount(): Int {
+        val n = entries
+        byChannel.clear()
+        entries = 0
+        chars = 0
+        return n
+    }
+
+    private fun weight(p: EpgProgramEntity): Int =
+        p.title.length + p.subtitle.length + p.description.length + p.category.length +
+            p.iconUrl.length + p.normBlob.length
 }

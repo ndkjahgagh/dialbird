@@ -718,6 +718,9 @@ interface RecordingDao {
     @Query("SELECT * FROM recordings ORDER BY startMs DESC") fun observe(): Flow<List<Recording>>
     @Query("SELECT * FROM recordings ORDER BY startMs DESC") suspend fun getAll(): List<Recording>
     @Query("SELECT * FROM recordings WHERE id=:id") suspend fun find(id: String): Recording?
+    /** The row occupying the unique (channelId, startMs) slot, if any. */
+    @Query("SELECT * FROM recordings WHERE channelId=:channelId AND startMs=:startMs LIMIT 1")
+    suspend fun findBySlot(channelId: String, startMs: Long): Recording?
     @Query("SELECT * FROM recordings WHERE status IN ('Scheduled','Recording') AND sourceId != 'nas_shared'") suspend fun pending(): List<Recording>
     @Query("SELECT * FROM recordings WHERE status = 'Deleting'") suspend fun deleting(): List<Recording>
     @Insert suspend fun insert(record: Recording)

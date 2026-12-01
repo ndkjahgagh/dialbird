@@ -1,4 +1,3 @@
--optimizationpasses 5
 -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 -renamesourcefileattribute SourceFile
 
@@ -30,12 +29,18 @@
 -keep class com.dialbird.app.cast.DialbirdCastOptionsProvider { *; }
 -keep class * implements com.google.android.gms.cast.framework.OptionsProvider { *; }
 
-# Media3 ExoPlayer & Jellyfin FFmpeg JNI / reflection entry points
--keep class androidx.media3.decoder.** { *; }
--keep class androidx.media3.exoplayer.audio.** { *; }
+# Media3 ExoPlayer & Jellyfin FFmpeg JNI / reflection entry points.
+# media3-exoplayer ships consumer rules for the reflective extension-renderer constructors
+# (FfmpegAudioRenderer etc.) and the Jellyfin FFmpeg AAR ships rules for its JNI callback
+# (FfmpegAudioDecoder.growOutputBuffer). The app additionally probes
+# Class.forName("androidx.media3.decoder.ffmpeg.FfmpegLibrary") (IptvPlayerPool) and the JNI
+# library binds Java_androidx_media3_decoder_ffmpeg_* symbols, so that small package is kept
+# intact (the Jellyfin AAR uses the androidx.media3.decoder.ffmpeg package, not org.jellyfin.*).
+# The former blanket keeps on androidx.media3.decoder.** and androidx.media3.exoplayer.audio.**
+# were unnecessary: the app references those classes directly, without reflection.
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
+-keep,includedescriptorclasses class androidx.media3.decoder.SimpleDecoderOutputBuffer { *; }
 -dontwarn androidx.media3.**
--keep class org.jellyfin.media3.ffmpeg.** { *; }
--dontwarn org.jellyfin.media3.ffmpeg.**
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
@@ -50,17 +55,24 @@
 -dontwarn org.openjsse.**
 -keepnames class com.google.crypto.tink.shaded.protobuf.InvalidProtocolBufferException
 
-# SMBJ pure-Java SMB2/SMB3 NAS client & BouncyCastle JCA providers
--keep class com.hierynomus.smbj.** { *; }
--keep class com.hierynomus.mssmb2.** { *; }
--keep class com.hierynomus.msdtyp.** { *; }
--keep class com.hierynomus.msdfsc.** { *; }
--keep class com.hierynomus.msfscc.** { *; }
--keep class com.hierynomus.ntlm.** { *; }
--keep class com.hierynomus.protocol.** { *; }
--keep class com.hierynomus.security.** { *; }
--keep class com.hierynomus.spnego.** { *; }
--keep class com.hierynomus.asn1.** { *; }
+# SMBJ pure-Java SMB2/SMB3 NAS client.
+# smbj 0.13.0 + asn-one were audited for reflection; the only reflective entry points are:
+#  - SmbConfig.getDefaultAuthenticators(): Class.forName("...SpnegoAuthenticator$Factory").newInstance()
+#    (taken only on non-Android JVMs; kept so the lookup cannot break if detection changes);
+#  - EnumWithValue.EnumUtils: Class.getEnumConstants() on SMB flag/status enums (needs values());
+#  - SMBEventBus (MBassador): @net.engio.mbassy.listener.Handler methods discovered reflectively.
+# SMBJ's default BCSecurityProvider calls the BouncyCastle lightweight API directly (no JCA
+# provider lookup by class-name strings), so BouncyCastle needs no keep rules.
+-keep class com.hierynomus.smbj.auth.SpnegoAuthenticator$Factory { <init>(); }
+-keepclassmembers enum com.hierynomus.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+-keepclassmembers class com.hierynomus.** {
+    @net.engio.mbassy.listener.Handler <methods>;
+}
+# MBassador builds handler invocations, filters and subscriptions via reflection throughout;
+# it is a small library, so it is kept whole rather than enumerating its internals.
 -keep class net.engio.mbassy.** { *; }
 -dontwarn com.hierynomus.**
 -dontwarn net.engio.mbassy.**

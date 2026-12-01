@@ -90,20 +90,20 @@ import com.dialbird.app.ui.theme.ChannelContextMenuDialog
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexBorderSubtle
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexMetadataTag
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
-import com.dialbird.app.ui.theme.PlexDoubleRingCard
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexInfoCard
-import com.dialbird.app.ui.theme.PlexObsidian
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInfoCard
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.dialbirdSwitchColors
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
@@ -189,7 +189,7 @@ fun FavoritesScreen(
             if (recentChannels.isNotEmpty()) {
                 Text(
                     stringResource(R.string.browse_recently_watched),
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.semantics { heading() },
@@ -204,7 +204,7 @@ fun FavoritesScreen(
                             derivedStateOf { EpgSelectionPolicy.selectCurrentAndNext(recProgs, nowSecState.value).first }
                         }
                         val recSub = recNowProg?.title?.takeIf { it.isNotBlank() } ?: DialbirdStringMappers.localizedBucketLabel(ch.bucket)
-                        PlexDoubleRingCard(
+                        DialbirdDoubleRingCard(
                             onLongClick = { contextChannel = ch },
                             onClick = { viewModel.openChannelInSinglePlayer(ch) },
                         ) {
@@ -230,8 +230,8 @@ fun FavoritesScreen(
                             ) {
                                 ChannelBadgeOrLogo(channel = ch, size = 32.dp)
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(ch.title, color = PlexWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(recSub, color = PlexTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(ch.title, color = DialbirdWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(recSub, color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -246,7 +246,7 @@ fun FavoritesScreen(
             ) {
                 Text(
                     text = stringResource(R.string.browse_saved_channels_count, favoriteChannels.size),
-                    color = com.dialbird.app.ui.theme.PlexAccentText,
+                    color = com.dialbird.app.ui.theme.DialbirdAccentText,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.align(Alignment.CenterVertically).semantics { heading() },
@@ -257,16 +257,16 @@ fun FavoritesScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (favoriteChannels.size > 1) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(if (reorderMode) R.string.common_done else R.string.browse_reorder),
                             selected = reorderMode,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             onClick = { reorderMode = !reorderMode },
                         )
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.browse_channels_btn),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = searchBtnFocusRequester,
                         onClick = { viewModel.selectSection(NavSection.ALL_CHANNELS) },
                     )
@@ -280,7 +280,7 @@ fun FavoritesScreen(
                     }
                 }
             } else if (favoriteChannels.isEmpty()) {
-                PlexInfoCard(
+                DialbirdInfoCard(
                     title = stringResource(R.string.guide_no_favorites_title),
                     body = stringResource(R.string.browse_no_favorites_body),
                     actionLabel = stringResource(R.string.common_browse_tv_guide),
@@ -308,13 +308,13 @@ fun FavoritesScreen(
                                         .width(28.dp)
                                         .height(28.dp)
                                         .clip(BrowseDialogRowShape)
-                                        .background(PlexCardSurface)
-                                        .border(1.dp, PlexBorderSubtle, BrowseDialogRowShape),
+                                        .background(DialbirdCardSurface)
+                                        .border(1.dp, DialbirdBorderSubtle, BrowseDialogRowShape),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
                                         text = "${idx + 1}",
-                                        color = com.dialbird.app.ui.theme.PlexAccentText,
+                                        color = com.dialbird.app.ui.theme.DialbirdAccentText,
                                         style = TabularTextStyle,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
@@ -351,8 +351,8 @@ fun FavoritesScreen(
                                 val upReq = if (focusDir != null && ((focusDir < 0 && canUp) || (focusDir > 0 && !canDown && canUp))) reorderFocusRequester else null
                                 val downReq = if (focusDir != null && ((focusDir > 0 && canDown) || (focusDir < 0 && !canUp && canDown))) reorderFocusRequester else null
                                 val moveButtons: @Composable () -> Unit = {
-                                    // UI-P1-05: Pass contentDescription to PlexActionPill so TalkBack doesn't double-read "Upwards arrow".
-                                    PlexActionPill(
+                                    // UI-P1-05: Pass contentDescription to DialbirdActionPill so TalkBack doesn't double-read "Upwards arrow".
+                                    DialbirdActionPill(
                                         label = "↑",
                                         enabled = canUp,
                                         focusRequester = upReq,
@@ -362,7 +362,7 @@ fun FavoritesScreen(
                                         reorderFocusTarget = ch.channelId to -1
                                         viewModel.moveFavoriteOrder(ch.channelId, -1)
                                     }
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = "↓",
                                         enabled = canDown,
                                         focusRequester = downReq,
@@ -556,15 +556,15 @@ fun AllChannelsScreen(
                 )
                 // UI-P1-18: Provide one-tap / one-OK Clear button for search query (critical on TV remotes).
                 if (state.directorySearchQuery.isNotBlank()) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_clear),
                         onClick = { viewModel.setDirectorySearchQuery("") },
                     )
                 }
                 if (isVoiceAvailable && launchVoice != null) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_voice),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         contentDescription = voiceSearchChannelsDesc,
                         onClick = {
                             launchVoice(voiceSearchChannelsPrompt) { spoken ->
@@ -573,17 +573,17 @@ fun AllChannelsScreen(
                         },
                     )
                 }
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.browse_favorites_only),
                     selected = state.directoryFavoritesOnly,
                     selectable = true,
                     role = Role.Checkbox,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     focusRequester = filterPillFocusRequester,
                     onClick = { viewModel.setDirectoryFavoritesOnly(!state.directoryFavoritesOnly) },
                 )
                 if (!state.parent.restricted) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = if (state.hiddenGroups.isEmpty()) stringResource(R.string.browse_groups) else stringResource(R.string.browse_groups_hidden_count, state.hiddenGroups.size),
                         selected = showGroupsDialog,
                         focusRequester = groupsBtnFocus,
@@ -596,7 +596,7 @@ fun AllChannelsScreen(
                 if (state.directorySearchQuery.isNotBlank() || state.directoryFavoritesOnly) {
                     Text(
                         text = stringResource(R.string.guide_all_count, filtered.size),
-                        color = PlexTextMuted,
+                        color = DialbirdTextMuted,
                         style = TabularTextStyle,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -609,7 +609,7 @@ fun AllChannelsScreen(
             if (state.directorySearchQuery.isNotBlank() && state.epgSearchResults.isNotEmpty()) {
                 Text(
                     text = stringResource(R.string.browse_matching_shows),
-                    color = com.dialbird.app.ui.theme.PlexAccentText,
+                    color = com.dialbird.app.ui.theme.DialbirdAccentText,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.semantics { heading() },
@@ -623,7 +623,7 @@ fun AllChannelsScreen(
                         val isPastCatchup = hit.program.endEpochSec <= curNowSec &&
                             StreamUrlResolver.isCatchupAvailable(hit.channel, hit.program, curNowSec)
                         val isFuture = hit.program.startEpochSec > curNowSec
-                        PlexDoubleRingCard(
+                        DialbirdDoubleRingCard(
                             onClick = {
                                 when {
                                     isFuture -> selectedEpgHit = hit.channel to hit.program
@@ -648,7 +648,7 @@ fun AllChannelsScreen(
                                     ) {
                                         Text(
                                             text = hit.program.title,
-                                            color = PlexWhite,
+                                            color = DialbirdWhite,
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
@@ -656,14 +656,14 @@ fun AllChannelsScreen(
                                             modifier = Modifier.weight(1f, fill = false),
                                         )
                                         when {
-                                            isPastCatchup -> PlexMetadataTag(stringResource(R.string.common_catchup), com.dialbird.app.ui.theme.PlexAccentText)
-                                            isFuture -> PlexMetadataTag(stringResource(R.string.common_upcoming), PlexTextMuted)
-                                            else -> PlexMetadataTag(stringResource(R.string.common_live), PlexLiveGreen)
+                                            isPastCatchup -> DialbirdMetadataTag(stringResource(R.string.common_catchup), com.dialbird.app.ui.theme.DialbirdAccentText)
+                                            isFuture -> DialbirdMetadataTag(stringResource(R.string.common_upcoming), DialbirdTextMuted)
+                                            else -> DialbirdMetadataTag(stringResource(R.string.common_live), DialbirdLiveGreen)
                                         }
                                     }
                                     Text(
                                         text = "${hit.channel.title} · ${formatEpochClock(hit.program.startEpochSec, activeTimeZone, state.use24HourTime, activeLocale)}",
-                                        color = PlexTextMuted,
+                                        color = DialbirdTextMuted,
                                         style = TabularTextStyle,
                                         fontSize = 11.sp,
                                         maxLines = 1,
@@ -684,7 +684,7 @@ fun AllChannelsScreen(
                 }
             } else if (filtered.isEmpty() && state.epgSearchResults.isEmpty()) {
                 val hasFilter = state.directorySearchQuery.isNotBlank() || state.directoryFavoritesOnly
-                PlexInfoCard(
+                DialbirdInfoCard(
                     title = stringResource(
                         when {
                             hasFilter -> R.string.browse_no_matching_channels
@@ -908,12 +908,12 @@ fun AllChannelsScreen(
             headerAction = {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (activeReorderGroup != null) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.common_back),
                             focusRequester = backFocus,
                         ) { reorderGroupName = null }
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_done),
                         focusRequester = doneFocus,
                         onClick = {
@@ -938,7 +938,7 @@ fun AllChannelsScreen(
                     }
                 }
                 if (groupChannels.isEmpty()) {
-                    Text(stringResource(R.string.browse_no_visible_in_group), color = PlexTextMuted, fontSize = 13.sp)
+                    Text(stringResource(R.string.browse_no_visible_in_group), color = DialbirdTextMuted, fontSize = 13.sp)
                 } else {
                     LazyColumn(
                         modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
@@ -956,8 +956,8 @@ fun AllChannelsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(BrowseDialogRowShape)
-                                    .background(PlexObsidian)
-                                    .border(1.dp, PlexCardDivider, BrowseDialogRowShape)
+                                    .background(DialbirdObsidian)
+                                    .border(1.dp, DialbirdCardDivider, BrowseDialogRowShape)
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -968,14 +968,14 @@ fun AllChannelsScreen(
                                         ch.channelNumber?.let { append("#$it ") }
                                         append(ch.title)
                                     },
-                                    color = PlexWhite,
+                                    color = DialbirdWhite,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = "↑",
                                     enabled = canUp,
                                     focusRequester = upReq,
@@ -985,7 +985,7 @@ fun AllChannelsScreen(
                                     dialogReorderTarget = ch.channelId to -1
                                     viewModel.moveChannelOrder(ch.channelId, -1)
                                 }
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = "↓",
                                     enabled = canDown,
                                     focusRequester = downReq,
@@ -1026,15 +1026,15 @@ fun AllChannelsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(BrowseDialogRowShape)
-                                .background(PlexObsidian)
-                                .border(1.dp, PlexCardDivider, BrowseDialogRowShape)
+                                .background(DialbirdObsidian)
+                                .border(1.dp, DialbirdCardDivider, BrowseDialogRowShape)
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 text = grpLabel,
-                                color = PlexWhite,
+                                color = DialbirdWhite,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.weight(1f),
@@ -1043,7 +1043,7 @@ fun AllChannelsScreen(
                             )
                             if (!isHidden) {
                                 if (groupCount > 1) {
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = stringResource(R.string.browse_order),
                                         focusRequester = groupFocusRestore.rememberRequester("grp_$grp"),
                                         contentDescription = reorderDesc,
@@ -1058,11 +1058,11 @@ fun AllChannelsScreen(
                                 val fDir = dialogReorderTarget?.takeIf { it.first == grp }?.second
                                 val upReq = if (fDir != null && ((fDir < 0 && canUp) || (fDir > 0 && !canDown && canUp))) dialogReorderFocus else null
                                 val downReq = if (fDir != null && ((fDir > 0 && canDown) || (fDir < 0 && !canUp && canDown))) dialogReorderFocus else null
-                                PlexActionPill("↑", enabled = canUp, focusRequester = upReq, maxLines = 1, contentDescription = moveUpDesc) {
+                                DialbirdActionPill("↑", enabled = canUp, focusRequester = upReq, maxLines = 1, contentDescription = moveUpDesc) {
                                     dialogReorderTarget = grp to -1
                                     viewModel.moveGroupOrder(grp, -1)
                                 }
-                                PlexActionPill("↓", enabled = canDown, focusRequester = downReq, maxLines = 1, contentDescription = moveDownDesc) {
+                                DialbirdActionPill("↓", enabled = canDown, focusRequester = downReq, maxLines = 1, contentDescription = moveDownDesc) {
                                     dialogReorderTarget = grp to 1
                                     viewModel.moveGroupOrder(grp, 1)
                                 }

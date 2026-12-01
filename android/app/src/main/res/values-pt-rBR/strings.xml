@@ -299,7 +299,7 @@
 
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">Abrir player externo?</string>
-    <string name="guide_ext_warning_body">Abrir este stream em um player externo envia a URL resolvida do stream e os cabeçalhos de solicitação (que podem incluir credenciais do provedor ou tokens de acesso) para esse aplicativo.</string>
+    <string name="guide_ext_warning_body">O aplicativo escolhido receberá o endereço completo deste stream, que na maioria dos provedores de IPTV inclui seu usuário e senha do provedor, além de cabeçalhos de solicitação que podem conter tokens de acesso. Continue apenas com um player de confiança. Este aviso é exibido só uma vez.</string>
     <string name="guide_ctx_remove_favorite">★ Remover dos favoritos</string>
     <string name="guide_ctx_add_favorite">☆ Adicionar aos favoritos</string>
     <string name="guide_ctx_open_external">Abrir em player externo</string>
@@ -725,7 +725,7 @@
     <string name="settings_rerun_wizard">Executar assistente novamente</string>
     <string name="settings_backup_restore_btn">Backup / Restaurar</string>
     <string name="settings_help_title">Ajuda</string>
-    <string name="settings_help_subtitle">Relate um problema ou leia a política de privacidade.</string>
+    <string name="settings_help_subtitle">Relate um problema, leia a política de privacidade ou veja as licenças de código aberto.</string>
     <string name="settings_playback_title">Reprodução, AFR e buffer</string>
     <string name="settings_playback_subtitle">Ajuste real de taxa de atualização, decodificação por hardware/software, taxa de bits adaptativa e buffer ao vivo.</string>
     <string name="settings_afr_title">Taxa de quadros automática (AFR)</string>
@@ -851,6 +851,13 @@
 
     <!-- Settings: Privacy Policy -->
     <string name="settings_privacy_title">Política de privacidade do Dialbird</string>
+    <string name="settings_licenses_title">Licenças de código aberto</string>
+    <string name="settings_licenses_intro">O Dialbird usa os softwares de código aberto abaixo. Cada componente é usado sob sua própria licença.</string>
+    <string name="settings_licenses_view_text">Ver os textos completos das licenças:</string>
+    <string name="settings_licenses_notices">Avisos de terceiros</string>
+    <string name="settings_licenses_loading">Carregando…</string>
+    <string name="settings_licenses_unavailable">Texto da licença indisponível.</string>
+    <string name="settings_licenses_scroll_hint">Use Cima/Baixo para rolar. Pressione Voltar para retornar à lista.</string>
     <string name="settings_privacy_effective">Em vigor desde 25 de novembro de 2026</string>
     <string name="settings_privacy_h1">Dados armazenados no seu dispositivo</string>
     <string name="settings_privacy_b1">O Dialbird armazena no seu dispositivo as fontes adicionadas, informações de canais e guia, times e canais favoritos, lembretes, canais recentes e preferências de reprodução. Arquivos de gravação, agendamentos, regras de controle parental e um verificador de PIN com salt permanecem neste dispositivo. Exclua gravações individuais em Gravações. Credenciais do provedor e detalhes privados de stream são usados para conectar aos serviços escolhidos. O aplicativo não exige conta do Dialbird.</string>
@@ -1174,6 +1181,7 @@
     <string name="err_external_invalid_stream">Esta URL de stream não pode ser aberta em um player externo.</string>
     <string name="err_external_insecure_creds">Use uma fonte HTTPS para abrir um stream com credenciais em outro player.</string>
     <string name="err_external_unavailable">Nenhum player de vídeo externo compatível está disponível.</string>
+    <string name="err_external_disclosure_required">Confirme o aviso do player externo antes de abrir este stream em outro aplicativo.</string>
     <string name="err_sleep_timer_cleared">Temporizador cancelado</string>
     <string name="err_sleep_timer_set">Temporizador definido para %1$d min</string>
     <string name="err_sleep_timer_finished">Temporizador encerrado — parando reprodução</string>
@@ -1346,14 +1354,14 @@
     <string name="source_groups_select_visible">Selecionar visíveis</string>
     <string name="source_hdhr_description">Conecte um sintonizador OTA em rede Silicondust HDHomeRun no seu Wi-Fi ou Ethernet local. Canais bloqueados por DRM são ignorados automaticamente.</string>
     <string name="source_hdhr_err_lan_host">Informe um endereço IP ou nome de host de rede local válido para o seu HDHomeRun.</string>
-    <string name="source_hdhr_host_label">IP / Host LAN do HDHomeRun (ex.: 192.168.1.40)</string>
+    <string name="source_hdhr_host_label">Endereço do HDHomeRun (ex.: 192.168.1.40 ou 192.168.1.50:9191/hdhr)</string>
     <string name="source_hdhr_none_found">Nenhum sintonizador HDHomeRun respondeu na sua rede local. Informe o IP local manualmente.</string>
     <string name="source_hdhr_scan_lan">Buscar na rede local</string>
     <string name="source_hdhr_scanning">Buscando na rede…</string>
     <string name="source_type_hdhomerun">HDHomeRun OTA</string>
     <string name="tv_clone_fp_label">Impressão digital do certificado (primeiros 32+ hex)</string>
     <string name="tv_clone_host_label">IP local da TV de origem (ex.: 192.168.1.25)</string>
-    <string name="tv_clone_import_body">Na TV já configurada, abra Configurações → Compartilhar com outra TV. Busque no Wi-Fi local ou informe o IP local, a impressão digital do certificado e o PIN de 6 dígitos.</string>
+    <string name="tv_clone_import_body">Na TV já configurada, abra Configurações → Compartilhar com outra TV. Busque no Wi-Fi local ou informe o IP local, digite o código de segurança mostrado nessa TV e depois o PIN de 6 dígitos. Seu PIN só é enviado depois que o código confere.</string>
     <string name="tv_clone_import_btn">Importar de outra TV</string>
     <string name="tv_clone_import_confirm">Importar e restaurar</string>
     <string name="tv_clone_import_title">Importar configuração de outra TV</string>
@@ -1364,8 +1372,8 @@
     <string name="tv_clone_scanning">Buscando…</string>
     <string name="tv_clone_share_btn">Compartilhar com outra TV</string>
     <string name="tv_clone_share_choose_body">Copie seu layout do Dialbird, favoritos, times e ajustes diretamente para outra TV no mesmo Wi-Fi via HTTPS local verificado.</string>
-    <string name="tv_clone_share_instructions_creds">Compartilhando configuração completa com credenciais do provedor por HTTPS local. Na segunda TV, abra Configurações → Importar de outra TV, confira a impressão digital SHA-256 abaixo e digite o PIN de 6 dígitos.</string>
-    <string name="tv_clone_share_instructions_sanitized">Compartilhando apenas ajustes (sem senhas de provedores) por HTTPS local. Na segunda TV, abra Configurações → Importar de outra TV, confira a impressão digital SHA-256 abaixo e digite o PIN de 6 dígitos.</string>
+    <string name="tv_clone_share_instructions_creds">Compartilhando configuração completa com credenciais do provedor por HTTPS local. Na segunda TV, abra Configurações → Importar de outra TV, busque esta TV (ou informe o IP local), digite o código de segurança mostrado acima e depois o PIN de 6 dígitos. A impressão digital abaixo só é necessária se você optar por inseri-la manualmente.</string>
+    <string name="tv_clone_share_instructions_sanitized">Compartilhando apenas ajustes (sem senhas de provedores) por HTTPS local. Na segunda TV, abra Configurações → Importar de outra TV, busque esta TV (ou informe o IP local), digite o código de segurança mostrado acima e depois o PIN de 6 dígitos. A impressão digital abaixo só é necessária se você optar por inseri-la manualmente.</string>
     <string name="tv_clone_share_settings_only">Apenas ajustes (sem senhas)</string>
     <string name="tv_clone_share_title">Compartilhar configuração com outra TV</string>
     <string name="tv_clone_share_with_creds">Clonagem completa (com credenciais)</string>
@@ -1519,16 +1527,20 @@
     <string name="sports_espn_quarter_prefix">Q</string>
     <string name="sports_espn_top">Alta</string>
     <string name="sports_sport_soccer">Futebol</string>
-    <string name="tv_clone_confirm_sas">Confere com a TV de origem</string>
+    <string name="tv_clone_confirm_sas">Verificar código</string>
     <string name="tv_clone_hide_manual_fp">Ocultar impressão digital manual</string>
     <string name="tv_clone_host_placeholder">ex.: 192.168.1.50</string>
     <string name="tv_clone_manual_fp_toggle">Inserir impressão digital manualmente</string>
     <string name="tv_clone_sas_code_label">Código de segurança: %1$s</string>
     <string name="tv_clone_sas_confirmed">Código de segurança verificado</string>
-    <string name="tv_clone_sas_verify_prompt">Confirme que este código de segurança corresponde ao da TV de origem antes de clonar:</string>
+    <string name="tv_clone_sas_verify_prompt">Digite o código de segurança exibido na TV de origem (pelo menos os primeiros %1$d caracteres). Seu PIN só é enviado se ele corresponder.</string>
     <string name="tv_clone_share_creds_warning">Inclui usuários, senhas e tokens do provedor via HTTPS local criptografado.</string>
     <string name="tv_clone_verify_btn">Verificar código de segurança da TV</string>
     <string name="tv_clone_verifying">Verificando…</string>
+    <string name="tv_clone_sas_entry_label">Código de segurança da TV de origem</string>
+    <string name="tv_clone_sas_err_short">Digite pelo menos %1$d caracteres do código de segurança.</string>
+    <string name="tv_clone_sas_err_mismatch">O código de segurança não corresponde. Confira o código na TV de origem e verifique se escolheu a TV certa. Seu PIN não foi enviado.</string>
+    <string name="tv_clone_sas_required">Digite e verifique o código de segurança da TV de origem (ou insira a impressão digital manualmente) antes de importar. Seu PIN ainda não foi enviado.</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
     <string name="recordings_err_device_limit">Até %1$d gravações podem se sobrepor ao mesmo tempo neste dispositivo.</string>
     <string name="recordings_delete_blocked_active">Pare a gravação ativa antes de excluí-la.</string>
@@ -1677,4 +1689,45 @@
     <string name="settings_lan_editor_btn">Editor web LAN de listas e EPG</string>
     <string name="source_lan_editor_hint">Editor de listas e EPG: %1$s</string>
     <string name="settings_smb_saved_toast">Configuração do SMB NAS salva</string>
+    <!-- Dispatcharr -->
+    <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_default_name_dispatcharr">Dispatcharr</string>
+    <string name="onboarding_add_dispatcharr">Adicionar Dispatcharr</string>
+    <string name="source_dispatcharr_description">Conecte-se ao seu servidor Dispatcharr. Canais, números, nomes, grupos, logos, guia e failover de streams são gerenciados no Dispatcharr, e o Dialbird acompanha automaticamente.</string>
+    <string name="source_dispatcharr_url_label">URL do servidor Dispatcharr</string>
+    <string name="source_dispatcharr_url_placeholder">http://192.168.1.50:9191</string>
+    <string name="source_dispatcharr_profile_label">Perfil de canais (opcional)</string>
+    <string name="source_dispatcharr_profile_hint">Deixe em branco para todos os canais ou digite o nome de um perfil de canais do Dispatcharr.</string>
+    <string name="source_dispatcharr_xc_user_label">Usuário XC (opcional)</string>
+    <string name="source_dispatcharr_xc_pass_label">Senha XC (opcional)</string>
+    <string name="source_dispatcharr_xc_hint">Necessário apenas quando o Dispatcharr exige uma conta de usuário, por exemplo para acesso remoto. Preencha os dois ou nenhum.</string>
+    <string name="source_dispatcharr_test">Testar conexão</string>
+    <string name="source_dispatcharr_testing">Testando…</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d sintonizadores · %3$d canais</string>
+    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d canais</string>
+    <string name="source_dispatcharr_find">Procurar na rede</string>
+    <string name="source_dispatcharr_finding">Procurando…</string>
+    <string name="source_dispatcharr_none_found">Nenhum servidor Dispatcharr encontrado. Digite o endereço.</string>
+    <string name="source_dispatcharr_err_url">Digite um endereço válido do Dispatcharr, ex.: http://192.168.1.50:9191</string>
+    <string name="source_dispatcharr_err_unreachable">Não foi possível acessar o servidor Dispatcharr. Verifique o endereço e se ele está em execução.</string>
+    <string name="source_dispatcharr_err_not_dispatcharr">Este endereço não parece ser um servidor Dispatcharr.</string>
+    <string name="source_dispatcharr_err_auth">O Dispatcharr exige um usuário e uma senha XC válidos.</string>
+    <string name="source_dispatcharr_err_forbidden">O Dispatcharr recusou o acesso. Verifique as configurações de acesso à rede dele.</string>
+    <string name="source_dispatcharr_err_profile">Perfil de canais não encontrado no Dispatcharr.</string>
+    <string name="source_dispatcharr_err_empty">O Dispatcharr não retornou nenhum canal.</string>
+    <string name="source_dispatcharr_err_timeout">O servidor Dispatcharr demorou demais para responder.</string>
+    <string name="source_dispatcharr_err_https_required">A opção “Exigir HTTPS para solicitações com credenciais” está ativada. Use um endereço https:// do Dispatcharr com credenciais XC ou remova-as.</string>
+    <string name="source_dispatcharr_err_lan_blocked">O Dialbird bloqueou este endereço porque o nome aponta para um endereço de rede privada. Digite o IP local do servidor, por exemplo http://192.168.1.50:9191.</string>
+    <string name="source_dispatcharr_err_creds_pair">Preencha o usuário e a senha XC, ou deixe ambos em branco.</string>
+    <string name="source_dispatcharr_connections_label">Streams simultâneos</string>
+    <string name="source_dispatcharr_connections_auto">Automático (do Dispatcharr)</string>
+    <string name="source_dispatcharr_connections_auto_n">Automático (%1$d do Dispatcharr)</string>
+    <string name="source_dispatcharr_managed_note">Gerenciado pelo Dispatcharr</string>
+    <string name="source_hdhr_base_hint">Porta e caminho são permitidos, ex.: 192.168.1.50:9191/hdhr para a emulação HDHomeRun do Dispatcharr.</string>
+    <string name="source_hdhr_dispatcharr_hint">Este sintonizador é um servidor Dispatcharr. Conectar como Dispatcharr mantém nomes, grupos, logos e o guia sincronizados.</string>
+    <string name="source_hdhr_use_dispatcharr">Usar Dispatcharr</string>
+    <string name="err_sync_dispatcharr_url_invalid">O endereço do servidor Dispatcharr está ausente ou é inválido. Edite a fonte.</string>
+    <string name="err_sync_dispatcharr_auth">O Dispatcharr recusou o acesso. Verifique o usuário e a senha XC ou as configurações de acesso à rede dele.</string>
+    <string name="err_sync_dispatcharr_profile">O perfil de canais do Dispatcharr não foi encontrado. Verifique o nome.</string>
+    <string name="err_backup_unsafe_dispatcharr_url">O backup contém um endereço de servidor Dispatcharr inválido.</string>
 </resources>

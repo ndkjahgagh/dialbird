@@ -1,0 +1,795 @@
+package com.dialbird.app.vm
+
+import android.view.KeyEvent
+import androidx.fragment.app.FragmentActivity
+import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.MainUiState
+import com.dialbird.app.NavSection
+import com.dialbird.app.R
+import com.dialbird.app.cast.CastConnectionState
+import com.dialbird.app.cast.CastErrorReason
+import com.dialbird.app.cast.CastMediaPayload
+import com.dialbird.app.cast.CastPlaybackProgress
+import com.dialbird.app.cast.CastSessionUiState
+import com.dialbird.app.cast.CastTargetRef
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.SportsReplayEntity
+import com.dialbird.app.data.sync.PlaybackActivityGate
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.vm.core.CastDevice
+import com.dialbird.app.vm.core.CastPrefs
+import com.dialbird.app.vm.core.PlaybackHost
+import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodEpisodeItem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class CastSessionControllerTest {
+    private val dispatcher = StandardTestDispatcher()
+
+    @Before fun setUp() { Dispatchers.setMain(dispatcher) }
+    @After fun tearDown() {
+        Dispatchers.resetMain()
+        PlaybackActivityGate.resetForTests()
+    }
+
+    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
+        val flow = MutableStateFlow(initial)
+        override val value: MainUiState get() = flow.value
+        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
+    }
+
+    private class FakeDevice : CastDevice {
+        val stateFlow = MutableStateFlow(CastSessionUiState(isSupported = true))
+        val progressFlow = MutableStateFlow(CastPlaybackProgress())
+        override val state: StateFlow<CastSessionUiState> get() = stateFlow
+        override val progress: StateFlow<CastPlaybackProgress> get() = progressFlow
+        override var onSessionConnected: ((String, Boolean) -> Unit)? = null
+        override var onSessionDisconnected: ((Long, Long) -> Unit)? = null
+        override var onMediaError: ((CastErrorReason) -> Unit)? = null
+        override var onMediaEnded: (() -> Unit)? = null
+        override var onMediaCanceled: ((Long, Long) -> Unit)? = null
+        override var onRemoteMediaHydrated: ((CastTargetRef?) -> Unit)? = null
+
+        var remoteRef: CastTargetRef? = null
+        var remoteHash: String? = null
+        var idle = false
+        var awaitingHydration = false
+        var sessionId: String? = "sid-1"
+        var activeRemoteMedia = false
+        val calls = mutableListOf<String>()
+
+        fun connect() { stateFlow.value = stateFlow.value.copy(connectionState = CastConnectionState.CONNECTED) }
+
+        override fun currentRemoteTargetRef() = remoteRef
+        override fun currentRemoteContentHash() = remoteHash
+        override fun isRemoteMediaIdle() = idle
+        override fun isAwaitingResumeHydration() = awaitingHydration
+        override fun currentSessionId() = sessionId
+        override fun initializeIfAllowed(isTvDevice: Boolean) { calls += "init" }
+        override fun hasActiveRemoteMedia() = activeRemoteMedia
+        override fun load(payload: CastMediaPayload): Boolean { calls += "load"; return true }
+        override fun togglePlayPause() { calls += "toggle" }
+        override fun seekRelative(deltaMs: Long) { calls += "seekRel:$deltaMs" }
+        override fun seekTo(positionMs: Long) { calls += "seekTo:$positionMs" }
+        override fun setVolume(volume: Double) { calls += "vol:$volume" }
+        override fun adjustVolume(delta: Double) { calls += "adjVol:$delta" }
+        override fun toggleMute() { calls += "mute" }
+        override fun stopRemoteMedia() { calls += "stopRemote" }
+        override fun disconnect(stopCasting: Boolean, notifyDisconnected: Boolean) {
+            calls += "disconnect:$stopCasting:$notifyDisconnected"
+            stateFlow.value = stateFlow.value.copy(connectionState = CastConnectionState.DISCONNECTED)
+        }
+        override fun handleVolumeKeyEvent(event: KeyEvent): Boolean = true
+        override fun showRoutePicker(activity: FragmentActivity, isDarkPalette: Boolean) { calls += "picker" }
+        override fun release() { calls += "release" }
+    }
+
+    private class FakePrefs : CastPrefs {
+        var sid: String? = null
+        var json: String? = null
+        var ack = false
+        override fun lastCastSessionId() = sid
+        override fun lastCastRefJson() = json
+        override fun clearLastCastRef() { sid = null; json = null }
+        override fun putLastCastRef(json: String, sessionId: String) { this.json = json; sid = sessionId }
+        override fun isCastWarningAcknowledged() = ack
+        override fun acknowledgeCastWarning() { ack = true }
+    }
+
+    private class FakeHost : CastHost {
+        var foreground = true
+        val events = mutableListOf<String>()
+        val requested = mutableListOf<Pair<ActivePlaybackTarget, Long>>()
+        val executed = mutableListOf<Pair<ActivePlaybackTarget, Long>>()
+        val committed = mutableListOf<ActivePlaybackTarget>()
+        val progressCalls = mutableListOf<String>()
+        val jellyfinStops = mutableListOf<Pair<ActivePlaybackTarget?, Long?>>()
+        val sections = mutableListOf<NavSection>()
+        var slot0 = false
+        var activePlayback = false
+        var channels: Map<String, ChannelEntity> = emptyMap()
+        var replays: List<SportsReplayEntity> = emptyList()
+        var blockedChannelIds: Set<String> = emptySet()
+
+        override fun isHostForeground() = foreground
+        override fun stopGuidePreview() { events += "stopGuidePreview" }
+        override fun releaseMultiViewPlayers() { events += "releaseMultiView" }
+        override fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long) { requested += target to startPositionMs }
+        override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) { executed += target to startPositionMs }
+        override fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean) { committed += target }
+        override fun persistCastNonLiveProgress(markCompleted: Boolean, overridePosMs: Long?, overrideDurMs: Long?, includeJellyfin: Boolean) {
+            progressCalls += "$markCompleted:$overridePosMs:$overrideDurMs:$includeJellyfin"
+        }
+        override fun stopActiveJellyfinSessionIfNeeded(target: ActivePlaybackTarget?, posMs: Long?, isPaused: Boolean) {
+            jellyfinStops += target to posMs
+        }
+        override fun resumeSinglePlayerIfPaused() { events += "resume" }
+        override fun clearSleepTimer() { events += "clearSleep" }
+        override fun selectSection(section: NavSection) { sections += section }
+        override fun allowsChannelWithPrefs(channel: ChannelEntity, rules: ParentRules, channelPrefs: Map<String, ChannelPrefEntity>) =
+            channel.channelId !in blockedChannelIds
+        override fun updateScoreAlertPolling() { events += "scorePoll" }
+        override fun hasSlot0() = slot0
+        override fun hasActivePlayback() = activePlayback
+        override fun rawEnabledChannelsById() = channels
+        override fun enabledChannelsById() = channels
+        override fun rawReplays() = replays
+        override fun findResidentIptvVodMatch(st: MainUiState, itemId: String): Pair<VodCatalogItem, VodEpisodeItem?>? = null
+    }
+
+    private class FakePlayback(private val ui: FakeUi) : PlaybackHost {
+        override var activeTarget: ActivePlaybackTarget? = null
+        var closes = 0
+        var slot0Pos: Long? = null
+        override fun isSinglePlayerOpen() = ui.value.singlePlayer.isSinglePlayerOpen
+        override fun closeSinglePlayer() {
+            closes++
+            ui.update { it.copy(singlePlayer = ActivePlaybackState()) }
+        }
+        override fun openChannelInSinglePlayer(channel: ChannelEntity, gameId: String?) = Unit
+        override fun slot0PositionMs(): Long? = slot0Pos
+        override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) = Unit
+    }
+
+    private object FakeStrings : Strings {
+        override fun str(id: Int, vararg args: Any) = if (args.isEmpty()) "$id" else "$id:${args.joinToString(",")}"
+        override fun quantity(id: Int, count: Int, vararg args: Any) = "$id#$count"
+    }
+
+    private class Env(
+        val ui: FakeUi,
+        val host: FakeHost,
+        val playback: FakePlayback,
+        val device: FakeDevice,
+        val prefs: FakePrefs,
+        val toasts: ToastController,
+        val cast: CastSessionController,
+        val parent: CoroutineScope,
+    )
+
+    private fun TestScope.env(initial: MainUiState = MainUiState(), tv: Boolean = false): Env {
+        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+        val ui = FakeUi(initial.copy(isTvDevice = tv))
+        val host = FakeHost()
+        val playback = FakePlayback(ui)
+        val device = FakeDevice()
+        val prefs = FakePrefs()
+        val toasts = ToastController(parent, mainImmediate = dispatcher)
+        val cast = CastSessionController(
+            parent = parent,
+            ui = ui,
+            host = host,
+            playback = playback,
+            castController = device,
+            prefs = prefs,
+            toasts = toasts,
+            strings = FakeStrings,
+        )
+        return Env(ui, host, playback, device, prefs, toasts, cast, parent)
+    }
+
+    private fun channel(id: String = "c1", source: String = "s1") =
+        ChannelEntity(channelId = id, sourceId = source, streamRef = "ref-$id", title = "Title $id")
+
+    private fun live(ch: ChannelEntity = channel()) = ActivePlaybackTarget.LiveChannel(ch, emptyList(), 0, null, null)
+
+    private fun replay(id: String = "r1") = ActivePlaybackTarget.ReplayVod(
+        SportsReplayEntity(replayId = id, sourceId = "s1", categoryName = "Cat", title = "Replay", streamRef = "x"),
+        gameId = null,
+        originTeamKey = null,
+    )
+
+    private fun jellyfin(id: String = "j1") = ActivePlaybackTarget.JellyfinItemTarget(
+        item = JellyfinItem(id = id, name = "Movie", type = "Movie"),
+        plan = JellyfinPlaybackPlan(itemId = id, mediaSourceId = "", playSessionId = "", directPlayUrl = ""),
+    )
+
+    private val restricted = ParentRules(enabled = true, unlocked = false, lockReplays = true)
+
+    @Test
+    fun wiringCollectsStateIntoUiAndIsIdempotent() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        val first = e.device.onSessionConnected
+        e.cast.wireCastControllerIfNeeded()
+        assertSame(first, e.device.onSessionConnected)
+        runCurrent()
+        e.device.connect()
+        runCurrent()
+        assertTrue(e.ui.value.cast.isConnected)
+        assertTrue(PlaybackActivityGate.isPlaybackActiveNow())
+        e.device.stateFlow.value = CastSessionUiState()
+        runCurrent()
+        assertFalse(e.ui.value.cast.isConnected)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun sessionConnectedWithPendingTargetRequestsCastAndClearsPending() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        val pending = live()
+        e.cast.pendingCastTarget = pending
+        e.cast.pendingCastStartPosMs = 1234L
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", false)
+        assertEquals(listOf("stopGuidePreview", "releaseMultiView"), e.host.events)
+        assertTrue(e.ui.value.cast.isConnected)
+        assertEquals(listOf(pending to 1234L), e.host.requested)
+        assertNull(e.cast.pendingCastTarget)
+        assertEquals(0L, e.cast.pendingCastStartPosMs)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun sessionConnectedHandsOffOpenLocalTargetWithSlotPosition() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e.cast.wireCastControllerIfNeeded()
+        val rep = replay()
+        e.playback.activeTarget = rep
+        e.playback.slot0Pos = 5_000L
+        e.device.onSessionConnected!!.invoke("TV", false)
+        assertEquals(listOf<Pair<ActivePlaybackTarget, Long>>(rep to 5_000L), e.host.requested)
+
+        // A live target always starts at 0, and a non-positive slot position falls back to 0.
+        e.host.requested.clear()
+        val ch = live()
+        e.playback.activeTarget = ch
+        e.device.onSessionConnected!!.invoke("TV", false)
+        assertEquals(listOf<Pair<ActivePlaybackTarget, Long>>(ch to 0L), e.host.requested)
+        e.host.requested.clear()
+        e.playback.activeTarget = rep
+        e.playback.slot0Pos = 0L
+        e.device.onSessionConnected!!.invoke("TV", false)
+        assertEquals(listOf<Pair<ActivePlaybackTarget, Long>>(rep to 0L), e.host.requested)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun sessionConnectedWithNothingToCastToastsDeviceName() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        e.device.onSessionConnected!!.invoke("Living Room", false)
+        runCurrent()
+        assertEquals("${R.string.cast_connected_toast}:Living Room", e.toasts.state.value?.message)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun sessionConnectedUnderParentalLockCancelsAndClearsResumeRef() = runTest(dispatcher) {
+        val e = env(MainUiState(parent = restricted))
+        e.cast.wireCastControllerIfNeeded()
+        e.prefs.sid = "sid-1"; e.prefs.json = "{}"
+        e.cast.pendingCastTarget = live()
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", true)
+        assertNull(e.prefs.json)
+        assertNull(e.cast.pendingCastTarget)
+        assertTrue(e.device.calls.contains("disconnect:false:false"))
+        assertTrue(e.host.requested.isEmpty())
+        runCurrent()
+        assertEquals("${R.string.parental_access_required}", e.toasts.state.value?.message)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun resumeAwaitingHydrationWithPersistedRefWaits() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        e.cast.persistActiveCastRef(CastTargetRef(type = "live", channelId = "c1", sourceId = "s1"))
+        e.device.awaitingHydration = true
+        e.cast.pendingCastTarget = live()
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", true)
+        assertNull(e.cast.pendingCastTarget)
+        assertTrue(e.host.requested.isEmpty())
+        assertEquals("sid-1", e.prefs.sid)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun resumeWithIdleRemoteMediaClearsPersistedRef() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        e.cast.persistActiveCastRef(CastTargetRef(type = "live", channelId = "c1"))
+        e.device.activeRemoteMedia = true
+        e.device.idle = true
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", true)
+        assertNull(e.cast.activeCastTarget)
+        assertNull(e.prefs.json)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun resumeRehydratesLiveTargetAndCommitsWhenPlayerOpen() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e.cast.wireCastControllerIfNeeded()
+        val ch = channel()
+        e.host.channels = mapOf(ch.channelId to ch)
+        e.device.activeRemoteMedia = true
+        e.device.remoteRef = CastTargetRef(type = "live", channelId = ch.channelId, sourceId = ch.sourceId)
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", true)
+        assertEquals(live(ch), e.cast.activeCastTarget)
+        assertEquals(listOf<ActivePlaybackTarget>(live(ch)), e.host.committed)
+        assertEquals("sid-1", e.prefs.sid)
+        e.cast.onCleared()
+        assertTrue(e.device.calls.contains("release"))
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun hydrationWithMismatchedHashFallsBackToPersistedRefOrClears() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        val ch = channel()
+        e.host.channels = mapOf(ch.channelId to ch)
+        e.device.connect()
+        e.device.remoteHash = "hash-b"
+        // No matching ref at all: the unverified media clears the ref, no target.
+        e.device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "live", channelId = "c1", contentHash = "hash-a"))
+        assertNull(e.cast.activeCastTarget)
+        assertNull(e.prefs.json)
+        // A persisted ref for this session with the matching hash is used as the fallback.
+        e.cast.persistActiveCastRef(CastTargetRef(type = "live", channelId = "c1", contentHash = "hash-b"))
+        e.device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "live", channelId = "c1", contentHash = "hash-a"))
+        assertEquals(live(ch), e.cast.activeCastTarget)
+        e.cast.onCleared()
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun unresolvedRefIsDeferredUntilCatalogLoadsThenRehydrated() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        e.device.connect()
+        val ref = CastTargetRef(type = "live", channelId = "c1", sourceId = "s1")
+        e.device.onRemoteMediaHydrated!!.invoke(ref)
+        assertNull(e.cast.activeCastTarget)
+        assertEquals(ref, e.cast.pendingResumedCastRef)
+        val ch = channel()
+        e.host.channels = mapOf(ch.channelId to ch)
+        e.cast.rehydratePendingCastTargetIfNeeded()
+        assertNull(e.cast.pendingResumedCastRef)
+        assertEquals(live(ch), e.cast.activeCastTarget)
+        e.cast.onCleared()
+
+        // Disconnected: the pending ref is just dropped.
+        e.cast.pendingResumedCastRef = ref
+        e.device.stateFlow.value = CastSessionUiState()
+        e.cast.rehydratePendingCastTargetIfNeeded()
+        assertNull(e.cast.pendingResumedCastRef)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun restrictedRehydrationOfUnknownOrLockedRefDisconnects() = runTest(dispatcher) {
+        val e = env(MainUiState(parent = restricted, hasLoadedCatalog = true))
+        e.cast.wireCastControllerIfNeeded()
+        e.device.connect()
+        e.device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "live", channelId = "missing"))
+        assertTrue(e.device.calls.contains("disconnect:true:false"))
+
+        e.device.calls.clear()
+        e.device.connect()
+        e.device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "replay", replayId = "r1"))
+        assertTrue(e.device.calls.contains("disconnect:true:false"))
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun sessionDisconnectedClearsSessionAndClosesIdlePlayer() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true), showCastCredentialWarning = true))
+        e.cast.wireCastControllerIfNeeded()
+        val target = jellyfin()
+        e.cast.activeCastTarget = target
+        e.cast.pendingCastTarget = live()
+        e.cast.pendingCastStartPosMs = 9L
+        e.cast.pendingResumedCastRef = CastTargetRef(type = "live")
+        e.cast.persistActiveCastRef(CastTargetRef(type = "jellyfin", vodItemId = "j1"))
+        e.device.onSessionDisconnected!!.invoke(42_000L, 90_000L)
+        assertEquals(listOf("false:42000:90000:false"), e.host.progressCalls)
+        assertEquals(listOf<Pair<ActivePlaybackTarget?, Long?>>(target to 42_000L), e.host.jellyfinStops)
+        assertNull(e.cast.activeCastTarget)
+        assertNull(e.cast.pendingCastTarget)
+        assertEquals(0L, e.cast.pendingCastStartPosMs)
+        assertNull(e.cast.pendingResumedCastRef)
+        assertNull(e.prefs.json)
+        assertTrue(e.host.events.contains("clearSleep"))
+        assertFalse(e.ui.value.showCastCredentialWarning)
+        assertEquals(1, e.playback.closes)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun sessionDisconnectedWithoutCastTargetResumesLocalSlot() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e.cast.wireCastControllerIfNeeded()
+        e.host.slot0 = true
+        e.device.onSessionDisconnected!!.invoke(0L, 0L)
+        assertTrue(e.host.events.contains("resume"))
+        assertEquals(0, e.playback.closes)
+        assertEquals(listOf<Pair<ActivePlaybackTarget?, Long?>>(null to null), e.host.jellyfinStops)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun mediaErrorMapsReasonAndDropsTarget() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        e.cast.activeCastTarget = live()
+        e.device.progressFlow.value = CastPlaybackProgress(positionMs = 7L)
+        e.device.onMediaError!!.invoke(CastErrorReason.NETWORK_UNREACHABLE)
+        assertNull(e.cast.activeCastTarget)
+        assertEquals(listOf("false:null:null:false"), e.host.progressCalls)
+        runCurrent()
+        assertEquals("${R.string.cast_err_network}", e.toasts.state.value?.message)
+        e.device.onMediaError!!.invoke(CastErrorReason.NONE)
+        runCurrent()
+        assertEquals("${R.string.cast_err_load_failed}", e.toasts.state.value?.message)
+        assertEquals(1, e.host.progressCalls.size)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun mediaEndedMarksCompletedAndCanceledPersistsOverrides() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        val target = replay()
+        e.cast.activeCastTarget = target
+        e.device.progressFlow.value = CastPlaybackProgress(positionMs = 10L, durationMs = 100L)
+        e.device.onMediaEnded!!.invoke()
+        assertEquals(listOf("true:null:null:false"), e.host.progressCalls)
+        assertEquals(listOf<Pair<ActivePlaybackTarget?, Long?>>(target to 100L), e.host.jellyfinStops)
+        assertNull(e.cast.activeCastTarget)
+
+        e.host.progressCalls.clear()
+        e.device.onMediaCanceled!!.invoke(5L, 50L)
+        assertTrue(e.host.progressCalls.isEmpty())
+        e.cast.activeCastTarget = target
+        e.device.onMediaCanceled!!.invoke(5L, 50L)
+        assertEquals(listOf("false:5:50:false"), e.host.progressCalls)
+        assertNull(e.cast.activeCastTarget)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun persistedRefOnlyLoadsForTheSameSession() = runTest(dispatcher) {
+        val e = env()
+        val ref = CastTargetRef(type = "replay", sourceId = "s1", replayId = "r1", contentHash = "h")
+        e.cast.persistActiveCastRef(ref)
+        assertEquals("sid-1", e.prefs.sid)
+        assertTrue(e.prefs.json!!.contains("\"replayId\":\"r1\""))
+        e.cast.persistActiveCastRef(null)
+        assertNull(e.prefs.sid)
+        assertNull(e.prefs.json)
+        // A null session id is stored as "".
+        e.device.sessionId = null
+        e.cast.persistActiveCastRef(ref)
+        assertEquals("", e.prefs.sid)
+    }
+
+    @Test
+    fun confirmWarningGuardsThenAcknowledgesAndExecutes() = runTest(dispatcher) {
+        val e = env(MainUiState(showCastCredentialWarning = true))
+        val target = live()
+        e.cast.pendingCastTarget = target
+        e.cast.pendingCastStartPosMs = 77L
+
+        e.host.foreground = false
+        e.cast.confirmCastCredentialWarning()
+        assertSame(target, e.cast.pendingCastTarget)
+        e.host.foreground = true
+
+        e.device.connect()
+        e.cast.confirmCastCredentialWarning()
+        assertTrue(e.cast.hasAcknowledgedCastWarning())
+        assertNull(e.cast.pendingCastTarget)
+        assertFalse(e.ui.value.showCastCredentialWarning)
+        assertEquals(listOf<Pair<ActivePlaybackTarget, Long>>(target to 77L), e.host.executed)
+    }
+
+    @Test
+    fun confirmWarningUnderParentalLockOrDisallowedTargetCancels() = runTest(dispatcher) {
+        val e = env(MainUiState(parent = restricted))
+        e.cast.pendingCastTarget = live()
+        e.cast.confirmCastCredentialWarning()
+        assertNull(e.cast.pendingCastTarget)
+        runCurrent()
+        assertEquals("${R.string.parental_access_required}", e.toasts.state.value?.message)
+        assertFalse(e.cast.hasAcknowledgedCastWarning())
+
+        // Handoff allowed, but the pending target is blocked by the channel rules -> Settings.
+        val e2 = env()
+        e2.device.connect()
+        e2.host.blockedChannelIds = setOf("c1")
+        e2.cast.pendingCastTarget = live()
+        e2.cast.confirmCastCredentialWarning()
+        assertNull(e2.cast.pendingCastTarget)
+        assertEquals(listOf(NavSection.SETTINGS), e2.host.sections)
+        assertFalse(e2.cast.hasAcknowledgedCastWarning())
+        assertTrue(e2.host.executed.isEmpty())
+    }
+
+    @Test
+    fun cancelWarningDisconnectsPendingSessionAndResumesOrClosesLocal() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true), showCastCredentialWarning = true))
+        e.device.connect()
+        e.ui.update { it.copy(cast = e.device.state.value) }
+        e.cast.pendingCastTarget = live()
+        e.host.slot0 = true
+        e.cast.cancelCastCredentialWarning()
+        assertNull(e.cast.pendingCastTarget)
+        assertFalse(e.ui.value.showCastCredentialWarning)
+        assertEquals(listOf("disconnect:false:false"), e.device.calls)
+        assertFalse(e.ui.value.cast.isConnected)
+        assertTrue(e.host.events.contains("resume"))
+
+        val e2 = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e2.device.connect()
+        e2.cast.cancelCastCredentialWarning()
+        assertEquals(1, e2.playback.closes)
+
+        // With an active cast target the session is left alone.
+        val e3 = env()
+        e3.device.connect()
+        e3.cast.activeCastTarget = live()
+        e3.cast.cancelCastCredentialWarning()
+        assertTrue(e3.device.calls.isEmpty())
+    }
+
+    @Test
+    fun transportControlsOnlyActWhileConnected() = runTest(dispatcher) {
+        val e = env()
+        e.cast.toggleCastPlayPause()
+        e.cast.seekCastRelative(10L)
+        e.cast.seekCastTo(20L)
+        e.cast.adjustCastVolume(0.1)
+        e.cast.setCastVolume(0.5)
+        e.cast.toggleCastMute()
+        assertTrue(e.device.calls.isEmpty())
+        e.ui.update { it.copy(cast = CastSessionUiState(connectionState = CastConnectionState.CONNECTED)) }
+        e.cast.toggleCastPlayPause()
+        e.cast.seekCastRelative(10L)
+        e.cast.seekCastTo(20L)
+        e.cast.adjustCastVolume(0.1)
+        e.cast.setCastVolume(0.5)
+        e.cast.toggleCastMute()
+        assertEquals(listOf("toggle", "seekRel:10", "seekTo:20", "adjVol:0.1", "vol:0.5", "mute"), e.device.calls)
+    }
+
+    @Test
+    fun openRemotePlayerCommitsCastTargetOrMirrorsCastMetadata() = runTest(dispatcher) {
+        val connected = CastSessionUiState(
+            connectionState = CastConnectionState.CONNECTED,
+            activeTitle = "Remote",
+            activeSubtitle = "Sub",
+            isLive = false,
+        )
+        val e = env(MainUiState(cast = connected))
+        val target = replay()
+        e.cast.activeCastTarget = target
+        e.cast.openCastRemotePlayer()
+        assertEquals(listOf<ActivePlaybackTarget>(target), e.host.committed)
+        assertEquals(listOf("scorePoll"), e.host.events)
+
+        val e2 = env(MainUiState(cast = connected))
+        e2.cast.openCastRemotePlayer()
+        val sp = e2.ui.value.singlePlayer
+        assertTrue(sp.isSinglePlayerOpen)
+        assertEquals("Remote", sp.title)
+        assertEquals("Sub", sp.subtitle)
+        assertFalse(sp.isLiveStream)
+
+        // TV / not connected / already open: no-op.
+        val e3 = env(MainUiState(cast = connected), tv = true)
+        e3.cast.openCastRemotePlayer()
+        assertTrue(e3.host.events.isEmpty())
+    }
+
+    @Test
+    fun disconnectCastStopsEverythingAndSyncsState() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true), showCastCredentialWarning = true))
+        e.device.connect()
+        val target = live()
+        e.cast.activeCastTarget = target
+        e.cast.pendingCastTarget = replay()
+        e.cast.persistActiveCastRef(CastTargetRef(type = "live"))
+        e.device.progressFlow.value = CastPlaybackProgress(positionMs = 3_000L)
+        e.host.activePlayback = true
+        e.cast.disconnectCast()
+        assertNull(e.cast.activeCastTarget)
+        assertNull(e.cast.pendingCastTarget)
+        assertNull(e.prefs.json)
+        assertEquals(listOf("false:null:null:false"), e.host.progressCalls)
+        assertEquals(listOf<Pair<ActivePlaybackTarget?, Long?>>(target to 3_000L), e.host.jellyfinStops)
+        assertEquals(listOf("disconnect:true:false"), e.device.calls)
+        assertFalse(e.ui.value.cast.isConnected)
+        assertFalse(e.ui.value.showCastCredentialWarning)
+        assertEquals(listOf("clearSleep"), e.host.events)
+        assertEquals(0, e.playback.closes) // local playback still active
+    }
+
+    @Test
+    fun preemptionStopsRemoteMediaButKeepsSession() = runTest(dispatcher) {
+        val e = env()
+        e.device.connect()
+        e.cast.activeCastTarget = live()
+        e.cast.persistActiveCastRef(CastTargetRef(type = "live"))
+        e.cast.stopCastingForPreemption()
+        assertNull(e.cast.activeCastTarget)
+        assertNull(e.prefs.json)
+        assertEquals(listOf("stopRemote"), e.device.calls)
+        assertTrue(e.device.state.value.isConnected)
+        runCurrent()
+        assertEquals("${R.string.cast_paused_for_recording}", e.toasts.state.value?.message)
+    }
+
+    @Test
+    fun targetRulesMatrix() = runTest(dispatcher) {
+        val e = env()
+        val open = ParentRules()
+        assertTrue(e.cast.isTargetAllowedByRules(null, open))
+        assertFalse(e.cast.isTargetAllowedByRules(null, restricted))
+        assertTrue(e.cast.isTargetAllowedByRules(replay(), open))
+        assertFalse(e.cast.isTargetAllowedByRules(replay(), restricted))
+        assertFalse(e.cast.isTargetAllowedByRules(jellyfin(), restricted))
+        assertTrue(e.cast.isTargetAllowedByRules(live(), restricted))
+        e.host.blockedChannelIds = setOf("c1")
+        assertFalse(e.cast.isTargetAllowedByRules(live(), restricted))
+        assertFalse(e.cast.isTargetAllowedByRules(live(), open))
+        assertTrue(e.cast.isTargetAllowedByRules(live(channel("c2")), open))
+    }
+
+    @Test
+    fun stopIfMatchesCancelsPendingAndDisconnectsActive() = runTest(dispatcher) {
+        val e = env(MainUiState(showCastCredentialWarning = true))
+        e.cast.pendingCastTarget = jellyfin()
+        e.cast.stopCastPlaybackIfMatches { it is ActivePlaybackTarget.JellyfinItemTarget }
+        assertNull(e.cast.pendingCastTarget)
+        assertFalse(e.ui.value.showCastCredentialWarning)
+        assertTrue(e.device.calls.isEmpty())
+
+        e.device.connect()
+        e.cast.activeCastTarget = jellyfin()
+        e.cast.stopCastPlaybackIfMatches { it is ActivePlaybackTarget.LiveChannel }
+        assertTrue(e.cast.activeCastTarget != null)
+        e.cast.stopCastPlaybackIfMatches { it is ActivePlaybackTarget.JellyfinItemTarget }
+        assertNull(e.cast.activeCastTarget)
+        assertEquals(listOf("disconnect:true:false"), e.device.calls)
+    }
+
+    @Test
+    fun castAccountAndRefBuilding() = runTest(dispatcher) {
+        val e = env()
+        assertNull(e.cast.castAccountForTarget(null))
+        assertEquals("jellyfin", e.cast.castAccountForTarget(jellyfin()))
+        val ref = e.cast.buildCastTargetRef(live(channel("c9", "s9")))
+        assertEquals("live", ref.type)
+        assertEquals("c9", ref.channelId)
+        assertEquals("s9", ref.sourceId)
+        val jf = e.cast.buildCastTargetRef(jellyfin("abc"))
+        assertEquals("jellyfin", jf.type)
+        assertEquals("abc", jf.vodItemId)
+    }
+
+    // ---- Parental lock / unlock around the cast handoff ----
+
+    @Test
+    fun handoffIsRefusedWhileLockedKeepsLocalPlaybackAndIsAllowedAfterUnlock() = runTest(dispatcher) {
+        val locked = ParentRules(enabled = true, unlocked = false)
+        val e = env(MainUiState(parent = locked, singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e.cast.wireCastControllerIfNeeded()
+        val rep = replay()
+        e.playback.activeTarget = rep
+        e.playback.slot0Pos = 8_000L
+        e.host.slot0 = true
+
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", false)
+        assertTrue("nothing is cast while locked", e.host.requested.isEmpty())
+        assertTrue(e.device.calls.contains("disconnect:false:false"))
+        assertTrue("local playback resumes instead of closing", e.host.events.contains("resume"))
+        assertEquals(0, e.playback.closes)
+        runCurrent()
+        assertEquals("${R.string.parental_access_required}", e.toasts.state.value?.message)
+
+        // PIN unlock, then the user connects again: the open local item is handed off at its position.
+        e.ui.update { it.copy(parent = locked.copy(unlocked = true)) }
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", false)
+        assertEquals(listOf<Pair<ActivePlaybackTarget, Long>>(rep to 8_000L), e.host.requested)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun lockedHandoffWithAClosedLocalSlotClosesThePlayer() = runTest(dispatcher) {
+        val e = env(MainUiState(parent = ParentRules(enabled = true), singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e.cast.wireCastControllerIfNeeded()
+        e.playback.activeTarget = live()
+        e.host.slot0 = false
+        e.device.connect()
+        e.device.onSessionConnected!!.invoke("TV", false)
+        assertEquals(1, e.playback.closes)
+        assertFalse(e.ui.value.singlePlayer.isSinglePlayerOpen)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    // ---- Cast -> local round trip ----
+
+    @Test
+    fun disconnectAfterCastingKeepsAnAlreadyActiveLocalPlayerOpen() = runTest(dispatcher) {
+        val e = env(MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true)))
+        e.cast.wireCastControllerIfNeeded()
+        val rep = replay()
+        e.cast.activeCastTarget = rep
+        e.host.activePlayback = true // a cast-to-local handoff already started local playback
+        e.device.onSessionDisconnected!!.invoke(30_000L, 60_000L)
+        assertEquals(listOf("false:30000:60000:false"), e.host.progressCalls)
+        assertNull(e.cast.activeCastTarget)
+        assertEquals(0, e.playback.closes)
+        assertFalse("only a never-cast slot is resumed", e.host.events.contains("resume"))
+        assertTrue(e.ui.value.singlePlayer.isSinglePlayerOpen)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
+    fun disconnectWithNoPositionReportsNoJellyfinStopPosition() = runTest(dispatcher) {
+        val e = env()
+        e.cast.wireCastControllerIfNeeded()
+        val target = jellyfin()
+        e.cast.activeCastTarget = target
+        e.device.onSessionDisconnected!!.invoke(0L, 0L)
+        assertEquals(listOf<Pair<ActivePlaybackTarget?, Long?>>(target to null), e.host.jellyfinStops)
+        assertEquals(0, e.playback.closes) // no player open, nothing to close
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+}

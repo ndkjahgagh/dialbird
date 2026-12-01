@@ -66,6 +66,7 @@ import com.dialbird.app.ui.DialbirdRootApp
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMotionEnabled
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlin.math.abs
@@ -270,13 +271,14 @@ class MainActivity : AppCompatActivity() {
 
         setContent {
             val initialState = remember(viewModel) { viewModel.uiState.value }
+            val initialPlaybackActive = remember(viewModel) { viewModel.playbackActive.value }
             val activityFlagsFlow = remember(viewModel) {
-                viewModel.uiState
-                    .map { state ->
+                combine(viewModel.uiState, viewModel.playbackActive) { state, playbackActive -> state to playbackActive }
+                    .map { (state, playbackActive) ->
                         val isCasting = state.cast.isConnected
                         val playingVideo = (!isCasting && state.singlePlayer.isSinglePlayerOpen) ||
                             (state.activeSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty())
-                        val keepOn = (state.isVideoPlaying && !isCasting) || state.lanSetup.isActive
+                        val keepOn = (playbackActive && !isCasting) || state.lanSetup.isActive
                         ActivityUiFlags(
                             videoActive = playingVideo,
                             keepScreenOn = keepOn,
@@ -291,7 +293,7 @@ class MainActivity : AppCompatActivity() {
                 initial = ActivityUiFlags(
                     videoActive = (!initialState.cast.isConnected && initialState.singlePlayer.isSinglePlayerOpen) ||
                         (initialState.activeSection == NavSection.MULTI_VIEW && initialState.multiView.tileChannels.isNotEmpty()),
-                    keepScreenOn = (initialState.isVideoPlaying && !initialState.cast.isConnected) || initialState.lanSetup.isActive,
+                    keepScreenOn = (initialPlaybackActive && !initialState.cast.isConnected) || initialState.lanSetup.isActive,
                     isSingleOpen = initialState.singlePlayer.isSinglePlayerOpen,
                     isSinglePaused = initialState.singlePlayer.isPaused,
                     isCasting = initialState.cast.isConnectingOrConnected,
@@ -812,7 +814,7 @@ class MainActivity : AppCompatActivity() {
                 viewModel.canEnterPictureInPicture() &&
                     sp.isSinglePlayerOpen &&
                     !sp.isPaused &&
-                    viewModel.uiState.value.isVideoPlaying,
+                    viewModel.playbackActive.value,
             )
         }
         return builder.build()

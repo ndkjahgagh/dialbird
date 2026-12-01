@@ -34,8 +34,8 @@ import com.dialbird.app.jellyfin.JellyfinLibraryView
 import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import com.dialbird.app.ui.theme.PlexDoubleRingCard
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodDetailInfo
@@ -378,22 +378,22 @@ class OnDemandTvFocusTest {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(24.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             for (i in 1..3) {
-                                PlexDoubleRingCard(
+                                DialbirdDoubleRingCard(
                                     modifier = Modifier.width(120.dp),
                                     onClick = { clickedLabel = "Plain $i" },
                                 ) {
-                                    Text("Plain $i", color = PlexWhite, modifier = Modifier.padding(16.dp))
+                                    Text("Plain $i", color = DialbirdWhite, modifier = Modifier.padding(16.dp))
                                 }
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             for (i in 1..3) {
-                                PlexDoubleRingCard(
+                                DialbirdDoubleRingCard(
                                     modifier = Modifier.width(120.dp),
                                     onLongClick = {},
                                     onClick = { clickedLabel = "Long $i" },
                                 ) {
-                                    Text("Long $i", color = PlexWhite, modifier = Modifier.padding(16.dp))
+                                    Text("Long $i", color = DialbirdWhite, modifier = Modifier.padding(16.dp))
                                 }
                             }
                         }

@@ -299,7 +299,7 @@
 
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">बाहरी प्लेयर खोलें?</string>
-    <string name="guide_ext_warning_body">इस स्ट्रीम को किसी बाहरी प्लेयर में खोलने से रिज़ॉल्व किया गया स्ट्रीम URL और अनुरोध हेडर (जिसमें प्रदाता क्रेडेंशियल या एक्सेस टोकन हो सकते हैं) उस ऐप को भेजे जाते हैं।</string>
+    <string name="guide_ext_warning_body">आपके द्वारा चुने गए ऐप को इस स्ट्रीम का पूरा पता मिलेगा, जिसमें अधिकांश IPTV प्रदाताओं के लिए आपका प्रदाता उपयोगकर्ता नाम और पासवर्ड शामिल होता है, साथ ही अनुरोध हेडर भी जिनमें एक्सेस टोकन हो सकते हैं। केवल किसी भरोसेमंद प्लेयर के साथ ही जारी रखें। यह सूचना केवल एक बार दिखाई जाती है।</string>
     <string name="guide_ctx_remove_favorite">★ पसंदीदा से हटाएँ</string>
     <string name="guide_ctx_add_favorite">☆ पसंदीदा में जोड़ें</string>
     <string name="guide_ctx_open_external">बाहरी प्लेयर में खोलें</string>
@@ -725,7 +725,7 @@
     <string name="settings_rerun_wizard">सेटअप विज़ार्ड फिर से चलाएँ</string>
     <string name="settings_backup_restore_btn">बैकअप / रीस्टोर</string>
     <string name="settings_help_title">सहायता</string>
-    <string name="settings_help_subtitle">किसी समस्या की रिपोर्ट करें या गोपनीयता नीति पढ़ें।</string>
+    <string name="settings_help_subtitle">किसी समस्या की रिपोर्ट करें, गोपनीयता नीति पढ़ें या ओपन-सोर्स लाइसेंस देखें।</string>
     <string name="settings_playback_title">प्लेबैक, AFR और बफ़रिंग</string>
     <string name="settings_playback_subtitle">सटीक रीफ़्रेश-रेट मिलान, हार्डवेयर/सॉफ़्टवेयर डिकोड, अडैप्टिव बिटरेट नीति और लाइव जिटर बफ़रिंग।</string>
     <string name="settings_afr_title">ऑटो फ़्रेम रेट (AFR)</string>
@@ -851,6 +851,13 @@
 
     <!-- Settings: Privacy Policy -->
     <string name="settings_privacy_title">Dialbird गोपनीयता नीति</string>
+    <string name="settings_licenses_title">ओपन-सोर्स लाइसेंस</string>
+    <string name="settings_licenses_intro">Dialbird नीचे दिए गए ओपन-सोर्स सॉफ़्टवेयर से बना है। हर घटक अपने स्वयं के लाइसेंस के तहत उपयोग किया जाता है।</string>
+    <string name="settings_licenses_view_text">पूरे लाइसेंस टेक्स्ट देखें:</string>
+    <string name="settings_licenses_notices">तृतीय-पक्ष सूचनाएँ</string>
+    <string name="settings_licenses_loading">लोड हो रहा है…</string>
+    <string name="settings_licenses_unavailable">लाइसेंस टेक्स्ट उपलब्ध नहीं है।</string>
+    <string name="settings_licenses_scroll_hint">स्क्रॉल करने के लिए ऊपर/नीचे का उपयोग करें। सूची पर लौटने के लिए वापस दबाएँ।</string>
     <string name="settings_privacy_effective">प्रभावी तिथि: 25 नवंबर 2026</string>
     <string name="settings_privacy_h1">आपके डिवाइस पर सहेजा गया डेटा</string>
     <string name="settings_privacy_b1">Dialbird आपके द्वारा जोड़े गए स्रोत, चैनल और गाइड जानकारी, पसंदीदा टीमें और चैनल, रिमाइंडर, हाल के चैनल तथा प्लेबैक प्राथमिकताएँ आपके डिवाइस पर सहेजता है। रिकॉर्डिंग फ़ाइलें, शेड्यूल, पैरेंटल नियम और सॉल्टेड PIN सत्यापनकर्ता इसी डिवाइस पर रहते हैं। व्यक्तिगत रिकॉर्डिंग को रिकॉर्डिंग अनुभाग से हटाएँ। प्रदाता क्रेडेंशियल और निजी स्ट्रीम विवरण आपकी चुनी हुई सेवाओं से कनेक्ट करने के लिए उपयोग किए जाते हैं। इस ऐप के लिए Dialbird खाते की आवश्यकता नहीं है।</string>
@@ -1174,6 +1181,7 @@
     <string name="err_external_invalid_stream">यह स्ट्रीम URL बाहरी प्लेयर में नहीं खोला जा सकता।</string>
     <string name="err_external_insecure_creds">किसी अन्य प्लेयर में क्रेडेंशियल वाली स्ट्रीम खोलने के लिए HTTPS स्रोत उपयोग करें।</string>
     <string name="err_external_unavailable">कोई संगत बाहरी वीडियो प्लेयर उपलब्ध नहीं है।</string>
+    <string name="err_external_disclosure_required">इस स्ट्रीम को किसी अन्य ऐप में खोलने से पहले बाहरी प्लेयर सूचना की पुष्टि करें।</string>
     <string name="err_sleep_timer_cleared">स्लीप टाइमर साफ़ किया गया</string>
     <string name="err_sleep_timer_set">स्लीप टाइमर %1$d मिनट के लिए सेट किया गया</string>
     <string name="err_sleep_timer_finished">स्लीप टाइमर समाप्त — प्लेबैक बंद किया जा रहा है</string>
@@ -1346,14 +1354,14 @@
     <string name="source_groups_select_visible">दिखाई देने वाले चुनें</string>
     <string name="source_hdhr_description">अपने स्थानीय Wi-Fi या ईथरनेट पर Silicondust HDHomeRun नेटवर्क OTA ट्यूनर कनेक्ट करें। DRM-लॉक चैनल स्वतः छोड़ दिए जाते हैं।</string>
     <string name="source_hdhr_err_lan_host">अपने HDHomeRun ट्यूनर के लिए मान्य स्थानीय LAN IP पता या होस्टनाम दर्ज करें।</string>
-    <string name="source_hdhr_host_label">HDHomeRun LAN IP / होस्ट (जैसे 192.168.1.40)</string>
+    <string name="source_hdhr_host_label">HDHomeRun पता (जैसे 192.168.1.40 या 192.168.1.50:9191/hdhr)</string>
     <string name="source_hdhr_none_found">आपके स्थानीय नेटवर्क पर कोई HDHomeRun ट्यूनर नहीं मिला। ट्यूनर का LAN IP मैन्युअल रूप से दर्ज करें।</string>
     <string name="source_hdhr_scan_lan">LAN स्कैन करें</string>
     <string name="source_hdhr_scanning">LAN स्कैन हो रहा है…</string>
     <string name="source_type_hdhomerun">HDHomeRun OTA</string>
     <string name="tv_clone_fp_label">प्रमाणपत्र फ़िंगरप्रिंट (पहले 32+ हेक्स वर्ण)</string>
     <string name="tv_clone_host_label">स्रोत टीवी का LAN IP (जैसे 192.168.1.25)</string>
-    <string name="tv_clone_import_body">अपने कॉन्फ़िगर किए गए टीवी पर सेटिंग्स → दूसरे टीवी पर शेयर करें खोलें। अपना स्थानीय Wi-Fi स्कैन करें या उसका LAN IP, प्रमाणपत्र फ़िंगरप्रिंट और 6-अंकीय PIN दर्ज करें।</string>
+    <string name="tv_clone_import_body">अपने कॉन्फ़िगर किए गए टीवी पर सेटिंग्स → दूसरे टीवी पर शेयर करें खोलें। अपना स्थानीय Wi-Fi स्कैन करें या उसका LAN IP दर्ज करें, उस टीवी पर दिखाया गया सुरक्षा कोड टाइप करें, फिर उसका 6-अंकीय PIN दर्ज करें। कोड मेल खाने के बाद ही आपका PIN भेजा जाता है।</string>
     <string name="tv_clone_import_btn">दूसरे टीवी से इम्पोर्ट करें</string>
     <string name="tv_clone_import_confirm">प्राप्त करें और रीस्टोर करें</string>
     <string name="tv_clone_import_title">दूसरे टीवी से सेटअप इम्पोर्ट करें</string>
@@ -1364,8 +1372,8 @@
     <string name="tv_clone_scanning">स्कैन हो रहा है…</string>
     <string name="tv_clone_share_btn">दूसरे टीवी पर शेयर करें</string>
     <string name="tv_clone_share_choose_body">पिन किए गए स्थानीय HTTPS के माध्यम से अपने Dialbird लेआउट, पसंदीदा, टीमों और सेटिंग्स को उसी Wi-Fi पर दूसरे टीवी पर सीधे कॉपी करें।</string>
-    <string name="tv_clone_share_instructions_creds">स्थानीय HTTPS पर प्रदाता क्रेडेंशियल सहित पूर्ण सेटअप शेयर किया जा रहा है। अपने दूसरे टीवी पर सेटिंग्स → दूसरे टीवी से इम्पोर्ट करें खोलें, नीचे SHA-256 फ़िंगरप्रिंट सत्यापित करें और 6-अंकीय PIN दर्ज करें।</string>
-    <string name="tv_clone_share_instructions_sanitized">स्थानीय HTTPS पर केवल सेटिंग्स (प्रदाता पासवर्ड के बिना) शेयर की जा रही हैं। अपने दूसरे टीवी पर सेटिंग्स → दूसरे टीवी से इम्पोर्ट करें खोलें, नीचे SHA-256 फ़िंगरप्रिंट सत्यापित करें और 6-अंकीय PIN दर्ज करें।</string>
+    <string name="tv_clone_share_instructions_creds">स्थानीय HTTPS पर प्रदाता क्रेडेंशियल सहित पूर्ण सेटअप शेयर किया जा रहा है। अपने दूसरे टीवी पर सेटिंग्स → दूसरे टीवी से इम्पोर्ट करें खोलें, इस टीवी को स्कैन करें (या इसका LAN IP दर्ज करें), ऊपर दिखाया गया सुरक्षा कोड टाइप करें, फिर 6-अंकीय PIN दर्ज करें। नीचे दिया गया फ़िंगरप्रिंट केवल तभी चाहिए जब आप उसे मैन्युअल रूप से दर्ज करना चुनें।</string>
+    <string name="tv_clone_share_instructions_sanitized">स्थानीय HTTPS पर केवल सेटिंग्स (प्रदाता पासवर्ड के बिना) शेयर की जा रही हैं। अपने दूसरे टीवी पर सेटिंग्स → दूसरे टीवी से इम्पोर्ट करें खोलें, इस टीवी को स्कैन करें (या इसका LAN IP दर्ज करें), ऊपर दिखाया गया सुरक्षा कोड टाइप करें, फिर 6-अंकीय PIN दर्ज करें। नीचे दिया गया फ़िंगरप्रिंट केवल तभी चाहिए जब आप उसे मैन्युअल रूप से दर्ज करना चुनें।</string>
     <string name="tv_clone_share_settings_only">केवल सेटिंग्स (पासवर्ड नहीं)</string>
     <string name="tv_clone_share_title">दूसरे टीवी पर सेटअप शेयर करें</string>
     <string name="tv_clone_share_with_creds">पूर्ण क्लोन (क्रेडेंशियल सहित)</string>
@@ -1519,16 +1527,20 @@
     <string name="sports_espn_quarter_prefix">Q</string>
     <string name="sports_espn_top">शीर्ष</string>
     <string name="sports_sport_soccer">फ़ुटबॉल</string>
-    <string name="tv_clone_confirm_sas">स्रोत TV से मेल खाता है</string>
+    <string name="tv_clone_confirm_sas">कोड जांचें</string>
     <string name="tv_clone_hide_manual_fp">मैनुअल फ़िंगरप्रिंट छिपाएँ</string>
     <string name="tv_clone_host_placeholder">उदा. 192.168.1.50</string>
     <string name="tv_clone_manual_fp_toggle">फ़िंगरप्रिंट मैन्युअल रूप से दर्ज करें</string>
     <string name="tv_clone_sas_code_label">सुरक्षा कोड: %1$s</string>
     <string name="tv_clone_sas_confirmed">सुरक्षा कोड सत्यापित</string>
-    <string name="tv_clone_sas_verify_prompt">क्लोन करने से पहले पुष्टि करें कि यह सुरक्षा कोड साझा करने वाले TV से मेल खाता है:</string>
+    <string name="tv_clone_sas_verify_prompt">साझा करने वाले TV पर दिखाया गया सुरक्षा कोड टाइप करें (कम से कम पहले %1$d अक्षर)। आपका PIN केवल मेल खाने पर ही भेजा जाता है।</string>
     <string name="tv_clone_share_creds_warning">एन्क्रिप्टेड स्थानीय HTTPS पर प्रदाता उपयोगकर्ता नाम, पासवर्ड और टोकन शामिल हैं।</string>
     <string name="tv_clone_verify_btn">TV सुरक्षा कोड सत्यापित करें</string>
     <string name="tv_clone_verifying">सत्यापित हो रहा है…</string>
+    <string name="tv_clone_sas_entry_label">साझा करने वाले TV का सुरक्षा कोड</string>
+    <string name="tv_clone_sas_err_short">सुरक्षा कोड के कम से कम %1$d अक्षर दर्ज करें।</string>
+    <string name="tv_clone_sas_err_mismatch">सुरक्षा कोड मेल नहीं खाता। साझा करने वाले TV पर कोड जांचें और सुनिश्चित करें कि आपने सही TV चुना है। आपका PIN नहीं भेजा गया।</string>
+    <string name="tv_clone_sas_required">आयात करने से पहले साझा करने वाले TV का सुरक्षा कोड टाइप करके जांचें (या उसका फ़िंगरप्रिंट मैन्युअल रूप से दर्ज करें)। आपका PIN अभी तक नहीं भेजा गया है।</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
     <string name="recordings_err_device_limit">इस डिवाइस पर एक साथ अधिकतम %1$d रिकॉर्डिंग ओवरलैप हो सकती हैं।</string>
     <string name="recordings_delete_blocked_active">हटाने से पहले सक्रिय रिकॉर्डिंग को रोकें।</string>
@@ -1676,4 +1688,45 @@
     <string name="settings_lan_editor_btn">LAN वेब प्लेलिस्ट और EPG संपादक</string>
     <string name="source_lan_editor_hint">प्लेलिस्ट और EPG संपादक: %1$s</string>
     <string name="settings_smb_saved_toast">SMB NAS कॉन्फ़िगरेशन सहेजा गया</string>
+    <!-- Dispatcharr -->
+    <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_default_name_dispatcharr">Dispatcharr</string>
+    <string name="onboarding_add_dispatcharr">Dispatcharr जोड़ें</string>
+    <string name="source_dispatcharr_description">अपने Dispatcharr सर्वर से कनेक्ट करें। चैनल, नंबर, नाम, समूह, लोगो, गाइड और स्ट्रीम फ़ेलओवर Dispatcharr में प्रबंधित होते हैं, और Dialbird उसे अपने आप फ़ॉलो करता है।</string>
+    <string name="source_dispatcharr_url_label">Dispatcharr सर्वर URL</string>
+    <string name="source_dispatcharr_url_placeholder">http://192.168.1.50:9191</string>
+    <string name="source_dispatcharr_profile_label">चैनल प्रोफ़ाइल (वैकल्पिक)</string>
+    <string name="source_dispatcharr_profile_hint">सभी चैनलों के लिए खाली छोड़ें, या किसी Dispatcharr चैनल प्रोफ़ाइल का नाम दर्ज करें।</string>
+    <string name="source_dispatcharr_xc_user_label">XC उपयोगकर्ता नाम (वैकल्पिक)</string>
+    <string name="source_dispatcharr_xc_pass_label">XC पासवर्ड (वैकल्पिक)</string>
+    <string name="source_dispatcharr_xc_hint">केवल तब ज़रूरी है जब Dispatcharr उपयोगकर्ता खाता माँगे, जैसे रिमोट एक्सेस के लिए। दोनों दर्ज करें या कोई नहीं।</string>
+    <string name="source_dispatcharr_test">कनेक्शन जाँचें</string>
+    <string name="source_dispatcharr_testing">जाँच हो रही है…</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d ट्यूनर · %3$d चैनल</string>
+    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d चैनल</string>
+    <string name="source_dispatcharr_find">नेटवर्क पर खोजें</string>
+    <string name="source_dispatcharr_finding">खोज रहे हैं…</string>
+    <string name="source_dispatcharr_none_found">कोई Dispatcharr सर्वर नहीं मिला। इसके बजाय उसका पता दर्ज करें।</string>
+    <string name="source_dispatcharr_err_url">मान्य Dispatcharr पता दर्ज करें, जैसे http://192.168.1.50:9191</string>
+    <string name="source_dispatcharr_err_unreachable">Dispatcharr सर्वर तक नहीं पहुँच सके। पता जाँचें और देखें कि वह चल रहा है।</string>
+    <string name="source_dispatcharr_err_not_dispatcharr">यह पता Dispatcharr सर्वर जैसा नहीं लगता।</string>
+    <string name="source_dispatcharr_err_auth">Dispatcharr को मान्य XC उपयोगकर्ता नाम और पासवर्ड चाहिए।</string>
+    <string name="source_dispatcharr_err_forbidden">Dispatcharr ने एक्सेस अस्वीकार कर दिया। उसकी नेटवर्क एक्सेस सेटिंग्स जाँचें।</string>
+    <string name="source_dispatcharr_err_profile">Dispatcharr में चैनल प्रोफ़ाइल नहीं मिली।</string>
+    <string name="source_dispatcharr_err_empty">Dispatcharr ने कोई चैनल नहीं लौटाया।</string>
+    <string name="source_dispatcharr_err_timeout">Dispatcharr सर्वर ने जवाब देने में बहुत समय लिया।</string>
+    <string name="source_dispatcharr_err_https_required">“क्रेडेंशियल वाले अनुरोधों के लिए HTTPS ज़रूरी” चालू है। XC क्रेडेंशियल के साथ https:// वाला Dispatcharr पता इस्तेमाल करें, या उन्हें हटा दें।</string>
+    <string name="source_dispatcharr_err_lan_blocked">Dialbird ने इस पते को रोक दिया क्योंकि इसका नाम निजी नेटवर्क पते पर जाता है। इसके बजाय सर्वर का लोकल IP पता डालें, जैसे http://192.168.1.50:9191।</string>
+    <string name="source_dispatcharr_err_creds_pair">XC उपयोगकर्ता नाम और पासवर्ड दोनों दर्ज करें, या दोनों खाली छोड़ें।</string>
+    <string name="source_dispatcharr_connections_label">एक साथ स्ट्रीम</string>
+    <string name="source_dispatcharr_connections_auto">ऑटो (Dispatcharr से)</string>
+    <string name="source_dispatcharr_connections_auto_n">ऑटो (Dispatcharr से %1$d)</string>
+    <string name="source_dispatcharr_managed_note">Dispatcharr द्वारा प्रबंधित</string>
+    <string name="source_hdhr_base_hint">पोर्ट और पाथ की अनुमति है, जैसे Dispatcharr के HDHomeRun एमुलेशन के लिए 192.168.1.50:9191/hdhr।</string>
+    <string name="source_hdhr_dispatcharr_hint">यह ट्यूनर एक Dispatcharr सर्वर है। Dispatcharr के रूप में कनेक्ट करने से नाम, समूह, लोगो और गाइड सिंक रहते हैं।</string>
+    <string name="source_hdhr_use_dispatcharr">Dispatcharr का उपयोग करें</string>
+    <string name="err_sync_dispatcharr_url_invalid">Dispatcharr सर्वर का पता मौजूद नहीं है या अमान्य है। स्रोत संपादित करें।</string>
+    <string name="err_sync_dispatcharr_auth">Dispatcharr ने एक्सेस अस्वीकार कर दिया। XC उपयोगकर्ता नाम और पासवर्ड या उसकी नेटवर्क एक्सेस सेटिंग्स जाँचें।</string>
+    <string name="err_sync_dispatcharr_profile">Dispatcharr चैनल प्रोफ़ाइल नहीं मिली। उसका नाम जाँचें।</string>
+    <string name="err_backup_unsafe_dispatcharr_url">बैकअप में अमान्य Dispatcharr सर्वर पता है।</string>
 </resources>

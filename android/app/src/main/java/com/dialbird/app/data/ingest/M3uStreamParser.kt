@@ -121,6 +121,11 @@ object M3uStreamParser {
         maxEntries: Int = DEFAULT_MAX_ENTRIES,
         includeSportsReplayVod: Boolean = false,
         allowPrivateLan: Boolean = true,
+        logoSanitizer: (String?) -> String = StreamUrlResolver::sanitizePublicLogoUrl,
+        channelNumberParser: (String?) -> Int? = ::defaultChannelNumber,
+        acceptStreamUrl: ((String) -> Boolean)? = null,
+        rewriteStreamUrl: ((String) -> String)? = null,
+        detectVodEntries: Boolean = true,
         onCandidate: (MappedChannelCandidate) -> Unit,
     ): M3uStreamStats {
         fun isAllowedUrl(candidateUrl: String): Boolean =
@@ -218,7 +223,7 @@ object M3uStreamParser {
                 }
 
                 val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(trimmed)
-                val rawUrl = parsedPipe.cleanUrl
+                val rawUrl = parsedPipe.cleanUrl.let { u -> rewriteStreamUrl?.invoke(u) ?: u }
                 val rawGrp = attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pendingExtGrp
                 val tvgId = attrs["tvg-id"].orEmpty().trim()
                 val tvgName = attrs["tvg-name"].orEmpty().trim()
@@ -238,11 +243,14 @@ object M3uStreamParser {
                 pendingReferer = ""
 
                 if (!isAllowedUrl(rawUrl) || StreamUrlResolver.containsCredentialPlaceholder(rawUrl)) continue
+                if (acceptStreamUrl != null && !acceptStreamUrl(rawUrl)) continue
 
                 // Enforce Live TV vs Sports Replay scope BEFORE logo/header sanitization on discarded entries
                 val pathBeforeQuery = rawUrl.substringBefore('?')
-                val isVodMedia = finiteDuration || SportsReplayFilter.isExplicitReplayCategory(rawGrp) ||
-                    VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery)
+                // Curated managers (Dispatcharr) publish only live channels: never reclassify one of them as VOD
+                // (e.g. a group named "Sports Replay") and drop it.
+                val isVodMedia = detectVodEntries && (finiteDuration || SportsReplayFilter.isExplicitReplayCategory(rawGrp) ||
+                    VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery))
                 if (isVodMedia) {
                     if (includeSportsReplayVod &&
                         discoveredReplays.size < MAX_REPLAYS &&
@@ -281,12 +289,8 @@ object M3uStreamParser {
                     break
                 }
 
-                val logoUrl = StreamUrlResolver.sanitizePublicLogoUrl(rawLogo)
-                val chNum = rawChNo
-                    ?.trim()
-                    ?.takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
-                    ?.toIntOrNull()
-                    ?.takeIf { it >= 1 }
+                val logoUrl = logoSanitizer(rawLogo)
+                val chNum = channelNumberParser(rawChNo)
                 val catchupDays = (rawCatchupDays ?: "")
                     .trim()
                     .toIntOrNull()
@@ -340,6 +344,14 @@ object M3uStreamParser {
             insecureLiveEntries = insecureLiveEntries,
         )
     }
+
+    /** Default (digits-only, >= 1) `tvg-chno` / `channel-number` parser. */
+    internal fun defaultChannelNumber(raw: String?): Int? =
+        raw
+            ?.trim()
+            ?.takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
+            ?.toIntOrNull()
+            ?.takeIf { it >= 1 }
 
     private fun readBoundedLine(reader: Reader): String? {
         val sb = StringBuilder(256)

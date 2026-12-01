@@ -13,6 +13,7 @@ enum class SourceType {
     XTREAM,
     STALKER,
     HDHOMERUN,
+    DISPATCHARR,
     ;
 
     companion object {
@@ -21,6 +22,7 @@ enum class SourceType {
                 "XTREAM" -> XTREAM
                 "STALKER" -> STALKER
                 "HDHOMERUN" -> HDHOMERUN
+                "DISPATCHARR" -> DISPATCHARR
                 else -> M3U_PLAYLIST
             }
         }
@@ -147,6 +149,33 @@ data class EpgProgramEntity(
 ) {
     @field:Ignore
     private var displayOffsetSeconds = 0L
+
+    // equals() must include displayOffsetSeconds: providerStart/EndEpochSec (catch-up URLs, progress
+    // keys) depend on it, and compose_stability.conf marks this class stable, so Compose skips on
+    // equals(). The data-class equals would ignore this body var, so two copies with the same visible
+    // times but different offsets (for example id=0 rows rebuilt from StartupCatalogCache) would compare
+    // equal and a skipped composable could keep the stale provider times. The generated hashCode()
+    // stays valid: anything equal here is also equal on the constructor fields.
+    // EpgProgramEntityEqualityTest fails if a field is added without updating this list.
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EpgProgramEntity) return false
+        return id == other.id &&
+            displayOffsetSeconds == other.displayOffsetSeconds &&
+            startEpochSec == other.startEpochSec &&
+            endEpochSec == other.endEpochSec &&
+            isLive == other.isLive &&
+            isNew == other.isNew &&
+            isSpecificMatchup == other.isSpecificMatchup &&
+            sourceId == other.sourceId &&
+            tvgIdLower == other.tvgIdLower &&
+            title == other.title &&
+            subtitle == other.subtitle &&
+            description == other.description &&
+            category == other.category &&
+            iconUrl == other.iconUrl &&
+            normBlob == other.normBlob
+    }
 
     fun providerStartEpochSec(): Long = startEpochSec - displayOffsetSeconds
     fun providerEndEpochSec(): Long = endEpochSec - displayOffsetSeconds

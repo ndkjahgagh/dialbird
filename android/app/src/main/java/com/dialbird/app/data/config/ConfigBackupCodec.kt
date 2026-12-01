@@ -7,6 +7,7 @@ import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
@@ -249,7 +250,25 @@ typealias AppConfigBackup = DialbirdBackupPayload
 typealias BackupChannelPref = BackupChannelPrefEntry
 
 object ConfigBackupCodec {
-    const val CURRENT_SCHEMA_VERSION = 7
+    // v8 adds the DISPATCHARR sourceType and SourceSecrets.dispatcharrUrl/dispatcharrProfile.
+    // Bumped so older app versions (which accept only 1..7) reject a v8 backup instead of
+    // silently importing a DISPATCHARR source as an M3U playlist with no URL.
+    const val CURRENT_SCHEMA_VERSION = 8
+
+    /** Newest schema that carries no DISPATCHARR source; older app versions (1..7) still import these backups. */
+    const val PRE_DISPATCHARR_SCHEMA_VERSION = 7
+
+    /**
+     * Schema version written on export: 8 only when a DISPATCHARR source is included (so older apps reject it
+     * instead of importing it as an M3U with no URL); otherwise 7, so backups and TV-to-TV clones without
+     * Dispatcharr keep working with a TV still on the previous app version.
+     */
+    internal fun exportSchemaVersion(sourceTypes: Collection<String>): Int =
+        if (sourceTypes.any { SourceType.fromString(it) == SourceType.DISPATCHARR }) {
+            CURRENT_SCHEMA_VERSION
+        } else {
+            PRE_DISPATCHARR_SCHEMA_VERSION
+        }
     const val ENCRYPTED_ENVELOPE_VERSION = 6
     const val ENCRYPTED_FORMAT = "dialbird-encrypted-backup"
     const val PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256"
@@ -489,7 +508,7 @@ object ConfigBackupCodec {
         }
         val payload = DialbirdBackupPayload(
             app = "Dialbird",
-            schemaVersion = CURRENT_SCHEMA_VERSION,
+            schemaVersion = exportSchemaVersion(sources.map { it.sourceType }),
             exportedAtEpochSec = System.currentTimeMillis() / 1000L,
             includesCredentials = includeCredentials,
             sources = sources.map { s ->
@@ -626,7 +645,7 @@ object ConfigBackupCodec {
         val root = runCatching { json.parseToJsonElement(effectiveJson) as? JsonObject }.getOrNull()
             ?: throw BackupValidationException(BackupValidationError.INVALID_FORMAT, "Expected a Dialbird backup object")
         val version = (root["schemaVersion"] as? JsonPrimitive)?.intOrNull
-        if (version == null || version !in 1..CURRENT_SCHEMA_VERSION) {
+        if (version == null || !isAcceptedSchemaVersion(version)) {
             throw BackupValidationException(BackupValidationError.UNSUPPORTED_VERSION, "Unsupported or missing Dialbird backup version")
         }
         if (root["sources"] !is JsonArray || root["settings"] !is JsonObject ||
@@ -682,8 +701,10 @@ object ConfigBackupCodec {
         return payload
     }
 
+    internal fun isAcceptedSchemaVersion(v: Int): Boolean = v in 1..CURRENT_SCHEMA_VERSION
+
     private val sensitiveFieldRegex = Regex(
-        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|smbPassword|smbUsername|jellyfinAccessToken)"\s*:\s*("[^"]+"|\[[^\]]*"[^"]+")""",
+        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl)"\s*:\s*("[^"]+"|\[[^\]]*"[^"]+")""",
     )
     private val includesCredsRegex = Regex(""""includesCredentials"\s*:\s*true""")
 

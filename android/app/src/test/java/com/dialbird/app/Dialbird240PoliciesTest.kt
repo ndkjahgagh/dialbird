@@ -527,13 +527,14 @@ class Dialbird240PoliciesTest {
         assertEquals("PIN_LOCKED_COOLDOWN", stillLocked.errorCode)
         assertTrue(stillLocked.message.isNotBlank())
 
-        // Exhaust global 15 failed attempts across peers 2 & 3 -> PIN_LOCKED_SESSION
+        // 15 failures across peers no longer end the session (LAN DoS); each peer is only locked out.
         repeat(5) { server.verifyPinResult("192.168.1.51", "000000", "es") }
         repeat(4) { server.verifyPinResult("192.168.1.52", "000000", "fr") }
-        val sessionLocked = server.verifyPinResult("192.168.1.52", "000000", "fr")
-        assertFalse(sessionLocked.ok)
-        assertEquals(429, sessionLocked.httpStatus)
-        assertEquals("PIN_LOCKED_SESSION", sessionLocked.errorCode)
+        val peerLocked = server.verifyPinResult("192.168.1.52", "000000", "fr")
+        assertFalse(peerLocked.ok)
+        assertEquals(429, peerLocked.httpStatus)
+        assertEquals("PIN_LOCKED_COOLDOWN", peerLocked.errorCode)
+        assertFalse(peerLocked.shouldStopSession)
 
         // 7-language negotiation & RTL HTML rendering
         assertEquals(7, LanOnboardingServer.SUPPORTED_LANGUAGES.size)
@@ -700,7 +701,8 @@ class Dialbird240PoliciesTest {
 
         val decodedSanitized = ConfigBackupCodec.decodeJson(sanitizedJson)
         assertEquals("Dialbird", decodedSanitized.app)
-        assertEquals(ConfigBackupCodec.CURRENT_SCHEMA_VERSION, decodedSanitized.schemaVersion)
+        // No DISPATCHARR source: exported as v7 so older app versions can still import it.
+        assertEquals(ConfigBackupCodec.PRE_DISPATCHARR_SCHEMA_VERSION, decodedSanitized.schemaVersion)
         assertFalse(decodedSanitized.includesCredentials)
         assertEquals("ar", decodedSanitized.settings.appLanguageTag)
         assertEquals(customBindings, decodedSanitized.settings.remoteKeyBindings)

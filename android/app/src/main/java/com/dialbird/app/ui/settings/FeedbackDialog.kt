@@ -24,7 +24,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -33,21 +32,21 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.BuildConfig
 import com.dialbird.app.R
 import com.dialbird.app.ui.AdaptiveDialogScaffold
-import com.dialbird.app.ui.PlexCheckGlyph
+import com.dialbird.app.ui.DialbirdCheckGlyph
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.ClubhouseTextField
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexCardSurfaceFocused
-import com.dialbird.app.ui.theme.PlexDrawerBlack
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexInk
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexObsidian
-import com.dialbird.app.ui.theme.PlexRose
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexTextSubtle
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
+import com.dialbird.app.ui.theme.DialbirdDrawerBlack
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInk
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdTextSubtle
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -187,8 +186,7 @@ internal fun hasMeaningfulFeedback(raw: String): Boolean =
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FeedbackDialog(onDismiss: () -> Unit) {
-    val context = LocalContext.current
-    val feedbackEndpointUrl = remember(context) { context.getString(R.string.feedback_endpoint_url) }
+    val feedbackEndpointUrl = stringResource(R.string.feedback_endpoint_url)
     var message by rememberSaveable { mutableStateOf("") }
     var include by rememberSaveable { mutableStateOf(false) }
     val secretMatchers = remember { compileActiveSecretMatchers() }
@@ -218,11 +216,11 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    PlexActionPill(stringResource(R.string.common_cancel), enabled = !sending, onClick = onDismiss)
-                    PlexActionPill(
+                    DialbirdActionPill(stringResource(R.string.common_cancel), enabled = !sending, onClick = onDismiss)
+                    DialbirdActionPill(
                         label = stringResource(if (sending) R.string.feedback_sending else R.string.feedback_send),
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         enabled = !sending && meaningful,
                     ) {
                         val rawSnapshot = message
@@ -261,16 +259,16 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(FeedbackCardShape)
-                        .background(PlexLiveGreen.copy(alpha = 0.12f))
-                        .border(1.dp, PlexLiveGreen.copy(alpha = 0.55f), FeedbackCardShape)
+                        .background(DialbirdLiveGreen.copy(alpha = 0.12f))
+                        .border(1.dp, DialbirdLiveGreen.copy(alpha = 0.55f), FeedbackCardShape)
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PlexCheckGlyph(tint = PlexLiveGreen, size = 18.dp)
+                    DialbirdCheckGlyph(tint = DialbirdLiveGreen, size = 18.dp)
                     Text(
                         text = stringResource(R.string.feedback_case_reference, caseId),
-                        color = PlexWhite,
+                        color = DialbirdWhite,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                         style = TabularTextStyle,
@@ -290,13 +288,13 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                         ) {
                             Text(
                                 text = stringResource(if (meaningful) R.string.feedback_privacy_hint else R.string.feedback_min_length_hint),
-                                color = PlexTextSubtle,
+                                color = DialbirdTextSubtle,
                                 fontSize = 12.sp,
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
                                 text = "${message.length} / 2000",
-                                color = if (message.length >= 1900) PlexRose else PlexTextSubtle,
+                                color = if (message.length >= 1900) DialbirdRose else DialbirdTextSubtle,
                                 fontSize = 11.sp,
                                 style = TabularTextStyle,
                             )
@@ -313,13 +311,13 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(FeedbackBoxShape)
-                            .background(PlexObsidian)
-                            .border(1.dp, PlexCardDivider, FeedbackBoxShape)
+                            .background(DialbirdObsidian)
+                            .border(1.dp, DialbirdCardDivider, FeedbackBoxShape)
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                     ) {
                         Text(
                             text = stringResource(R.string.feedback_message_preview, clean),
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                             fontSize = 12.sp,
                         )
                     }
@@ -332,10 +330,10 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
                         .clip(FeedbackBoxShape)
-                        .background(if (diagFocused) PlexCardSurfaceFocused else PlexDrawerBlack)
+                        .background(if (diagFocused) DialbirdCardSurfaceFocused else DialbirdDrawerBlack)
                         .border(
                             width = if (diagFocused) 2.dp else 1.dp,
-                            color = if (diagFocused) ClubhouseFocus else PlexCardDivider,
+                            color = if (diagFocused) ClubhouseFocus else DialbirdCardDivider,
                             shape = FeedbackBoxShape,
                         )
                         .onFocusChanged { diagFocused = it.isFocused }
@@ -355,13 +353,13 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                         onCheckedChange = null,
                         enabled = !sending,
                         colors = CheckboxDefaults.colors(
-                            checkedColor = PlexGold,
-                            checkmarkColor = PlexInk,
-                            uncheckedColor = PlexTextMuted,
+                            checkedColor = DialbirdGold,
+                            checkmarkColor = DialbirdInk,
+                            uncheckedColor = DialbirdTextMuted,
                         ),
                     )
                     Spacer(Modifier.width(10.dp))
-                    Text(stringResource(R.string.feedback_include_diagnostics), color = PlexWhite, fontSize = 14.sp)
+                    Text(stringResource(R.string.feedback_include_diagnostics), color = DialbirdWhite, fontSize = 14.sp)
                 }
                 if (include) {
                     // Single outer scroll container (no nested verticalScroll!).
@@ -369,13 +367,13 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                         Modifier
                             .fillMaxWidth()
                             .clip(FeedbackBoxShape)
-                            .background(PlexObsidian)
-                            .border(1.dp, PlexCardDivider, FeedbackBoxShape)
+                            .background(DialbirdObsidian)
+                            .border(1.dp, DialbirdCardDivider, FeedbackBoxShape)
                             .padding(10.dp),
                     ) {
                         Text(
                             text = diagnostics,
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                         )
@@ -386,12 +384,12 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(FeedbackBoxShape)
-                            .background(PlexRose.copy(alpha = 0.12f))
-                            .border(1.dp, PlexRose.copy(alpha = 0.55f), FeedbackBoxShape)
+                            .background(DialbirdRose.copy(alpha = 0.12f))
+                            .border(1.dp, DialbirdRose.copy(alpha = 0.55f), FeedbackBoxShape)
                             .padding(horizontal = 12.dp, vertical = 10.dp)
                             .semantics { liveRegion = LiveRegionMode.Polite },
                     ) {
-                        Text(error, color = PlexRose, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text(error, color = DialbirdRose, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }

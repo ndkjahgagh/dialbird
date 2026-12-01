@@ -105,31 +105,31 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.heading
 import com.dialbird.app.ui.DialbirdConfirmDialog
-import com.dialbird.app.ui.PlexSpeakerGlyph
+import com.dialbird.app.ui.DialbirdSpeakerGlyph
 import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdShapeControl
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMotionEnabled
-import com.dialbird.app.ui.theme.PlexAccentText
-import com.dialbird.app.ui.theme.PlexCardSurfaceFocused
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.player.ClippedTileVideoSurface
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexBorderSubtle
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexDoubleRingCard
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexInfoCard
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexMetadataTag
-import com.dialbird.app.ui.theme.PlexObsidian
-import com.dialbird.app.ui.theme.PlexRose
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInfoCard
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.isConfirmKey
 import kotlinx.coroutines.Dispatchers
@@ -182,6 +182,8 @@ fun MultiViewScreen(
     val toolbarFocus = remember { FocusRequester() }
     var focusToolbar by remember { mutableStateOf(false) }
     val tileFocus = remember { List(4) { FocusRequester() } }
+    // State slicing P1: pool revision is its own flow, so slot churn no longer republishes MainUiState.
+    val playerPoolRevision by viewModel.playerPoolRevision.collectAsStateWithLifecycle()
     val emptyChooseFocus = remember { FocusRequester() }
     var restoreTileFocus by remember { mutableStateOf(false) }
     val mvFlags = remember {
@@ -279,7 +281,7 @@ fun MultiViewScreen(
     if (!budget.isMultiViewSupported) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Box(modifier = Modifier.widthIn(max = 620.dp)) {
-                PlexInfoCard(
+                DialbirdInfoCard(
                     title = stringResource(R.string.multiview_needs_two_title),
                     body = stringResource(
                         if (budget.deviceDecoderCap < 2) R.string.multiview_decoder_limit_body
@@ -319,7 +321,7 @@ fun MultiViewScreen(
             .fillMaxSize()
             .then(
                 when {
-                    mv.tileChannels.isEmpty() -> Modifier.background(PlexCardSurface)
+                    mv.tileChannels.isEmpty() -> Modifier.background(DialbirdCardSurface)
                     !state.isTvDevice -> Modifier.background(Color.Black)
                     else -> Modifier
                 },
@@ -346,7 +348,7 @@ fun MultiViewScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(PlexObsidian.copy(alpha = 0.72f))
+                            .background(DialbirdObsidian.copy(alpha = 0.72f))
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 10.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -357,13 +359,13 @@ fun MultiViewScreen(
                                 modifier = Modifier
                                     .selectableGroup()
                                     .clip(MvToolbarGroupShape)
-                                    .background(PlexCardSurface)
-                                    .border(1.dp, PlexCardDivider, MvToolbarGroupShape)
+                                    .background(DialbirdCardSurface)
+                                    .border(1.dp, DialbirdCardDivider, MvToolbarGroupShape)
                                     .padding(4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 budget.allowedLayouts.forEach { layoutKey ->
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = friendlyMultiViewLayoutLabel(layoutKey),
                                         selected = mv.layout == layoutKey,
                                         selectable = true,
@@ -374,10 +376,10 @@ fun MultiViewScreen(
                             }
                         }
                         if (visiblePresets.isNotEmpty()) {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.multiview_presets_count, visiblePresets.size),
                                 selected = showPresetsDialog,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 maxLines = 1,
                                 onClick = { showPresetsDialog = true },
                             )
@@ -394,7 +396,7 @@ fun MultiViewScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         val maxTiles = budget.maxTilesForLayout(mv.layout)
-                        PlexInfoCard(
+                        DialbirdInfoCard(
                             title = stringResource(R.string.multiview_watch_together_title),
                             body = pluralStringResource(R.plurals.multiview_choose_up_to_channels, maxTiles, maxTiles),
                             actionLabel = stringResource(R.string.multiview_choose_channels),
@@ -404,9 +406,9 @@ fun MultiViewScreen(
                             actionFocusRequester = emptyChooseFocus,
                         )
                         if (visiblePresets.isNotEmpty()) {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.multiview_load_saved_preset, visiblePresets.size),
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 onClick = { showPresetsDialog = true },
                             )
                         }
@@ -430,7 +432,7 @@ fun MultiViewScreen(
                             var touchesLeft by remember(i, mv.layout) { mutableStateOf(false) }
                             var touchesRight by remember(i, mv.layout) { mutableStateOf(false) }
                             var touchesBottom by remember(i, mv.layout) { mutableStateOf(false) }
-                            val slot = remember(state.playerPoolRevision, i) { viewModel.playerPool.getSlot(i) }
+                            val slot = remember(playerPoolRevision, i) { viewModel.playerPool.getSlot(i) }
                             val slotDar = slot?.displayAspectRatioState?.floatValue ?: (16f / 9f)
                             val overlayStartInset = if (isRtl) (if (touchesRight) tvSafeX else 0.dp) else (if (touchesLeft) tvSafeX else 0.dp)
                             val overlayEndInset = if (isRtl) (if (touchesLeft) tvSafeX else 0.dp) else (if (touchesRight) tvSafeX else 0.dp)
@@ -563,7 +565,7 @@ fun MultiViewScreen(
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
                                             budget.allowedLayouts.forEach { layoutKey ->
-                                                PlexActionPill(
+                                                DialbirdActionPill(
                                                     label = friendlyMultiViewLayoutLabel(layoutKey),
                                                     selected = mv.layout == layoutKey,
                                                     selectable = true,
@@ -582,32 +584,32 @@ fun MultiViewScreen(
                                                 .background(MvHudDivider),
                                         )
                                     }
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = stringResource(R.string.multiview_fullscreen),
-                                        accentTint = PlexLiveGreen,
+                                        accentTint = DialbirdLiveGreen,
                                         maxLines = 1,
                                         onClick = { viewModel.promoteMultiViewTileToFullscreen(mv.focusedTileIndex) },
                                     )
-                                    PlexActionPill(stringResource(R.string.multiview_autofill_sports), maxLines = 1) {
+                                    DialbirdActionPill(stringResource(R.string.multiview_autofill_sports), maxLines = 1) {
                                         bumpHudTimer()
                                         viewModel.autoFillMultiView()
                                     }
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = stringResource(R.string.multiview_choose_channels),
                                         focusRequester = toolbarFocus,
                                         selected = showChannelPicker,
-                                        accentTint = PlexGold,
+                                        accentTint = DialbirdGold,
                                         maxLines = 1,
                                         onClick = { showChannelPicker = !showChannelPicker },
                                     )
-                                    PlexActionPill(stringResource(R.string.multiview_replace_channel), maxLines = 1) {
+                                    DialbirdActionPill(stringResource(R.string.multiview_replace_channel), maxLines = 1) {
                                         swapTargetTileIndex = mv.focusedTileIndex
                                     }
                                     if (!state.parent.restricted || visiblePresets.isNotEmpty()) {
-                                        PlexActionPill(
+                                        DialbirdActionPill(
                                             label = if (visiblePresets.isEmpty()) stringResource(R.string.multiview_presets) else stringResource(R.string.multiview_presets_count, visiblePresets.size),
                                             selected = showPresetsDialog,
-                                            accentTint = PlexGold,
+                                            accentTint = DialbirdGold,
                                             maxLines = 1,
                                             onClick = {
                                                 bumpHudTimer()
@@ -615,11 +617,11 @@ fun MultiViewScreen(
                                             },
                                         )
                                     }
-                                    PlexActionPill(stringResource(R.string.multiview_stop), accentTint = PlexRose, maxLines = 1, onClick = viewModel::releaseMultiViewPlayers)
+                                    DialbirdActionPill(stringResource(R.string.multiview_stop), accentTint = DialbirdRose, maxLines = 1, onClick = viewModel::releaseMultiViewPlayers)
                                     val maxForLayout = budget.maxTilesForLayout(mv.layout)
-                                    PlexMetadataTag(
+                                    DialbirdMetadataTag(
                                         text = pluralStringResource(R.plurals.multiview_tiles_of_max, maxForLayout, mv.tileChannels.size, maxForLayout),
-                                        tint = PlexAccentText,
+                                        tint = DialbirdAccentText,
                                     )
                                 }
                                 if (toolbarScroll.canScrollBackward) {
@@ -749,9 +751,9 @@ private fun MultiViewGridTile(
     // UI-P2-02: Consistent ClubhouseFocus ring on focused Multi-View tiles with inner black contrast separator.
     val borderColor = when {
         dpadFocused -> ClubhouseFocus
-        isAudioPlaying -> PlexAccentText
+        isAudioPlaying -> DialbirdAccentText
         isFocusedTile -> Color(0x99FFFFFF)
-        else -> PlexBorderSubtle
+        else -> DialbirdBorderSubtle
     }
     val borderWidthDp = when {
         dpadFocused -> 3.dp
@@ -884,7 +886,7 @@ private fun MultiViewGridTile(
                     .padding(8.dp)
                     .clip(MvErrorCardShape)
                     .background(Color(0xEB0C1110))
-                    .border(1.dp, PlexRose, MvErrorCardShape)
+                    .border(1.dp, DialbirdRose, MvErrorCardShape)
                     .padding(10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -895,8 +897,8 @@ private fun MultiViewGridTile(
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    PlexActionPill(stringResource(R.string.common_retry), selected = true, accentTint = PlexGold, focusRequester = tileFocusRequester, onClick = onRetry)
-                    PlexActionPill(stringResource(R.string.multiview_swap), onClick = onSwap)
+                    DialbirdActionPill(stringResource(R.string.common_retry), selected = true, accentTint = DialbirdGold, focusRequester = tileFocusRequester, onClick = onRetry)
+                    DialbirdActionPill(stringResource(R.string.multiview_swap), onClick = onSwap)
                 }
             }
         }
@@ -909,9 +911,9 @@ private fun MultiViewGridTile(
                     .align(Alignment.TopEnd)
                     .padding(top = 8.dp, end = 8.dp + overlayEndInset),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.multiview_fullscreen),
-                    accentTint = PlexLiveGreen,
+                    accentTint = DialbirdLiveGreen,
                     contentDescription = openFullscreenDesc,
                     onClick = onPromoteFullscreen,
                 )
@@ -938,7 +940,7 @@ private fun MultiViewGridTile(
                     .background(if (pipActive) MvAudioBadgeFill else Color(0xAA0C1110))
                     .border(
                         1.dp,
-                        if (isAudioPlaying) PlexAccentText.copy(alpha = 0.78f) else Color(0x47A5B2AA),
+                        if (isAudioPlaying) DialbirdAccentText.copy(alpha = 0.78f) else Color(0x47A5B2AA),
                         MvIndexBadgeShape,
                     )
                     .padding(horizontal = 5.dp, vertical = 1.dp),
@@ -946,7 +948,7 @@ private fun MultiViewGridTile(
             ) {
                 Text(
                     text = "${tileIndex + 1}",
-                    color = if (isAudioPlaying) PlexAccentText else Color(0xFFD5DCD6),
+                    color = if (isAudioPlaying) DialbirdAccentText else Color(0xFFD5DCD6),
                     style = TabularTextStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -967,15 +969,15 @@ private fun MultiViewGridTile(
                     modifier = Modifier
                         .clip(MvAudioPillShape)
                         .background(MvAudioBadgeFill)
-                        .border(1.dp, PlexAccentText.copy(alpha = 0.78f), MvAudioPillShape)
+                        .border(1.dp, DialbirdAccentText.copy(alpha = 0.78f), MvAudioPillShape)
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PlexSpeakerGlyph(tint = PlexAccentText, size = 12.dp)
+                    DialbirdSpeakerGlyph(tint = DialbirdAccentText, size = 12.dp)
                     Text(
                         text = stringResource(R.string.multiview_audio_on),
-                        color = PlexAccentText,
+                        color = DialbirdAccentText,
                         fontSize = if (isTv) 12.sp else 11.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -1021,7 +1023,7 @@ private fun MultiViewPresetsDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         pluralStringResource(R.plurals.multiview_save_current_layout, currentChannelCount, currentLayoutLabel, currentChannelCount),
-                        color = PlexTextMuted,
+                        color = DialbirdTextMuted,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -1034,16 +1036,16 @@ private fun MultiViewPresetsDialog(
                             value = presetName,
                             onValueChange = { presetName = it },
                             label = { Text(stringResource(R.string.multiview_preset_name_label)) },
-                            placeholder = { Text(stringResource(R.string.multiview_preset_name_hint), color = PlexTextMuted, fontSize = 12.sp) },
+                            placeholder = { Text(stringResource(R.string.multiview_preset_name_hint), color = DialbirdTextMuted, fontSize = 12.sp) },
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
                         // UI-P1-18: Disable Save when presetName is blank.
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.common_save),
                             selected = presetName.isNotBlank(),
                             enabled = presetName.isNotBlank(),
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                         ) {
                             val trimmed = presetName.trim()
                             if (trimmed.isNotEmpty()) {
@@ -1058,7 +1060,7 @@ private fun MultiViewPresetsDialog(
             if (presets.isEmpty()) {
                 Text(
                     stringResource(R.string.multiview_presets_empty),
-                    color = PlexTextMuted,
+                    color = DialbirdTextMuted,
                     fontSize = 13.sp,
                 )
             } else {
@@ -1073,7 +1075,7 @@ private fun MultiViewPresetsDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            PlexDoubleRingCard(
+                            DialbirdDoubleRingCard(
                                 modifier = Modifier.weight(1f),
                                 onClick = { onLoadPreset(preset) },
                             ) {
@@ -1085,7 +1087,7 @@ private fun MultiViewPresetsDialog(
                                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                         Text(
                                             text = preset.name,
-                                            color = PlexWhite,
+                                            color = DialbirdWhite,
                                             fontSize = 14.sp,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
@@ -1093,19 +1095,19 @@ private fun MultiViewPresetsDialog(
                                         )
                                         Text(
                                             text = friendlyMultiViewLayoutLabel(preset.layoutMode),
-                                            color = PlexTextMuted,
+                                            color = DialbirdTextMuted,
                                             fontSize = 11.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    PlexMetadataTag(stringResource(R.string.multiview_load_tag), PlexLiveGreen)
+                                    DialbirdMetadataTag(stringResource(R.string.multiview_load_tag), DialbirdLiveGreen)
                                 }
                             }
                             if (canDeletePresets) {
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = stringResource(R.string.common_delete),
-                                    accentTint = PlexRose,
+                                    accentTint = DialbirdRose,
                                     contentDescription = deletePresetDesc,
                                     onClick = { pendingDeletePreset = preset },
                                 )
@@ -1172,7 +1174,7 @@ private fun MultiViewPickerOverlay(
         maxWidth = 580.dp,
         initialFocusRequester = cancelFocus,
         headerAction = {
-            PlexActionPill(stringResource(R.string.common_cancel), focusRequester = cancelFocus, onClick = onDismiss)
+            DialbirdActionPill(stringResource(R.string.common_cancel), focusRequester = cancelFocus, onClick = onDismiss)
         },
         footer = if (swapTileIndex == null) {
             {
@@ -1181,11 +1183,11 @@ private fun MultiViewPickerOverlay(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(stringResource(R.string.multiview_selected_of_max, picked.size, maxSelectable), color = PlexTextMuted, style = TabularTextStyle, fontSize = 13.sp)
-                    PlexActionPill(
+                    Text(stringResource(R.string.multiview_selected_of_max, picked.size, maxSelectable), color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
+                    DialbirdActionPill(
                         stringResource(R.string.common_watch),
                         enabled = picked.isNotEmpty(),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         onClick = { onLaunch(picked.toList()) },
                     )
                 }
@@ -1201,14 +1203,14 @@ private fun MultiViewPickerOverlay(
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
-        if (filtered.isEmpty()) Text(stringResource(R.string.browse_no_matching_channels), color = PlexTextMuted, fontSize = 14.sp)
+        if (filtered.isEmpty()) Text(stringResource(R.string.browse_no_matching_channels), color = DialbirdTextMuted, fontSize = 14.sp)
         LazyColumn(modifier = Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             items(filtered, key = { "mvp_${it.channelId}" }, contentType = { "mv_picker_ch" }) { ch ->
                 val isSelected = picked.any { it.channelId == ch.channelId }
                 val existingTileIdx = if (swapTileIndex != null) {
                     initialChannels.indexOfFirst { it.channelId == ch.channelId }.takeIf { it >= 0 && it != swapTileIndex }
                 } else null
-                PlexDoubleRingCard(
+                DialbirdDoubleRingCard(
                     onClick = {
                         if (swapTileIndex != null) {
                             if (existingTileIdx == null) onLaunch(listOf(ch))
@@ -1225,8 +1227,8 @@ private fun MultiViewPickerOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text(ch.title, color = PlexWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(DialbirdStringMappers.localizedBucketLabel(ch.bucket), color = PlexTextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(ch.title, color = DialbirdWhite, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(DialbirdStringMappers.localizedBucketLabel(ch.bucket), color = DialbirdTextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (swapTileIndex == null) {
                             val label = stringResource(
@@ -1236,9 +1238,9 @@ private fun MultiViewPickerOverlay(
                                     else -> R.string.common_add
                                 }
                             )
-                            PlexMetadataTag(label, if (isSelected) com.dialbird.app.ui.theme.PlexAccentText else PlexTextMuted)
+                            DialbirdMetadataTag(label, if (isSelected) com.dialbird.app.ui.theme.DialbirdAccentText else DialbirdTextMuted)
                         } else if (existingTileIdx != null) {
-                            PlexMetadataTag(stringResource(R.string.multiview_tile_number, existingTileIdx + 1), com.dialbird.app.ui.theme.PlexAccentText)
+                            DialbirdMetadataTag(stringResource(R.string.multiview_tile_number, existingTileIdx + 1), com.dialbird.app.ui.theme.DialbirdAccentText)
                         }
                     }
                 }

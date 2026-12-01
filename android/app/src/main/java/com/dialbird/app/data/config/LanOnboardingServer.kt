@@ -64,7 +64,17 @@ data class WebSourceSubmission(
     val userAgent: String = "",
     val hdhomerunHost: String = "",
     val manualExpiryDate: String = "",
+    // preset "dispatcharr": XC credentials (optional, both or neither) travel in xtreamUsername/xtreamPassword.
+    val dispatcharrUrl: String = "",
+    val dispatcharrProfile: String = "",
+    val autoConnections: Boolean = false,
 )
+
+/** Outcome of mapping a phone-form [WebSourceSubmission] to a source entity + secrets (pure, no I/O). */
+internal sealed class SourceSubmissionBuild {
+    data class Ok(val entity: PlaylistSourceEntity, val secrets: SourceSecrets) : SourceSubmissionBuild()
+    data class Rejected(val error: String) : SourceSubmissionBuild()
+}
 
 @Serializable
 data class WebJellyfinSubmission(
@@ -94,6 +104,170 @@ data class PinCheckResult(
 )
 
 /**
+ * Per-peer key for [LanPinAttemptLimiter]: the FULL remote address (IPv6 scope id dropped).
+ *
+ * IPv6 used to be keyed by its /64 prefix, but every SLAAC host on a home LAN shares that /64, so
+ * any IPv6 LAN host (a) shared the user's per-peer lockout and could lock the user's phone/PC out
+ * with 5 bad PINs, and (b) inherited the user's "authenticated" status and bypassed the global
+ * guess budget. Address rotation no longer buys extra guesses because unauthenticated guesses are
+ * capped by the limiter's global budget regardless of how many peer keys exist.
+ */
+internal fun lanPinPeerKey(remote: InetAddress?): String = when (remote) {
+    null -> "unknown"
+    is Inet6Address -> remote.address.joinToString("") { String.format(Locale.US, "%02x", it) }
+    else -> remote.hostAddress ?: "unknown"
+}
+
+/**
+ * Pure (clock-injected, not thread-safe: callers synchronize) brute-force limiter for the 6-digit
+ * LAN onboarding PIN.
+ *
+ * Goals: brute force stays infeasible within one session, while unauthenticated LAN hosts can no
+ * longer end a user's setup/clone session (previously 15 failures from ANY peer stopped it).
+ *
+ * Layers:
+ *  1. Per-peer lockout with escalating backoff: every [perPeerMaxFailures] wrong PINs lock that
+ *     peer for 60 s, then 120 s, 240 s, 480 s, capped at [maxPeerLockoutMs] (10 min).
+ *  2. Global token bucket shared by all NOT-yet-authenticated peers: [globalBurst] tokens, one
+ *     token refilled every [globalRefillIntervalMs]. Each wrong PIN costs one token. With no token
+ *     left the request is throttled (429) WITHOUT evaluating the PIN, so throttled requests give
+ *     an attacker no oracle and rotating spoofed IPs does not raise the guess rate. Correct PINs
+ *     cost nothing. Peers that already authenticated this session bypass the global bucket (they
+ *     stay subject to their own per-peer lockout) so an attacker draining the bucket cannot lock
+ *     out the user's own phone/PC.
+ *  3. Hard ceiling of [globalHardCeiling] total wrong PINs per session (backstop): afterwards the
+ *     PIN is treated as burned for unauthenticated peers. The session is only stopped when no
+ *     peer has authenticated yet; unauthenticated failures never end a session that has already
+ *     served an authenticated peer.
+ *
+ * Math (defaults, 10-minute session lifetime, PIN space 10^6):
+ *  - Unauthenticated wrong guesses that get evaluated, summed over ANY number of peers/IPs:
+ *    <= burst + lifetime / refill = 20 + 600 s / 3 s = 220.
+ *  - An attacker spoofing an already-authenticated peer key bypasses the bucket but is held by
+ *    that peer's escalating lockout: 5 guesses per window at t=0, 60, 180, 420 s -> <= 20 more
+ *    (25 with generous rounding) per authenticated peer.
+ *  - Success probability per session <= ~245 / 10^6 ~= 0.025 %.
+ *  - Expected brute-force time at the sustained global rate (1 guess / 3 s): 5*10^5 guesses
+ *    * 3 s ~= 1.5*10^6 s ~= 17 days, i.e. ~2,500 back-to-back sessions, each requiring the user
+ *    to restart QR setup on the TV (which also rotates the PIN) -- far beyond the 10-minute
+ *    session lifetime.
+ *  - The hard ceiling (1,000) cannot be reached within one session at these rates (max 220), so
+ *    it is pure defence in depth if the rates or lifetime are ever changed.
+ */
+internal class LanPinAttemptLimiter(
+    private val perPeerMaxFailures: Int = 5,
+    private val basePeerLockoutMs: Long = 60_000L,
+    private val maxPeerLockoutMs: Long = 10 * 60_000L,
+    private val globalBurst: Int = 20,
+    private val globalRefillIntervalMs: Long = 3_000L,
+    private val globalHardCeiling: Int = 1_000,
+    private val maxTrackedPeers: Int = 1_024,
+) {
+    enum class Kind {
+        /** PIN matched; the peer is now authenticated for this session. */
+        ACCEPTED,
+        /** Wrong PIN, no lockout yet. */
+        INVALID,
+        /** Wrong PIN that just triggered this peer's lockout. */
+        PEER_LOCKED_NOW,
+        /** Peer is in its lockout window; PIN not evaluated. */
+        PEER_LOCKED,
+        /** Global failure budget exhausted; PIN not evaluated. Throttle only, never stops the session. */
+        GLOBAL_THROTTLED,
+        /** Peer table is full of locked/tracked peers; PIN not evaluated. */
+        TOO_MANY_PEERS,
+        /** Session-wide hard ceiling of wrong PINs reached; PIN not evaluated for unauthenticated peers. */
+        PIN_BURNED,
+    }
+
+    data class Outcome(val kind: Kind, val stopSession: Boolean = false, val retryAfterMs: Long = 0L)
+
+    private class PeerState(var failedAttempts: Int = 0, var lockoutUntilMs: Long = 0L, var lockoutCount: Int = 0)
+
+    private val peers = HashMap<String, PeerState>()
+    private val authenticatedPeers = HashSet<String>()
+    private var tokens: Double = globalBurst.toDouble()
+    private var lastRefillMs: Long = Long.MIN_VALUE
+    var totalFailures: Int = 0
+        private set
+
+    val hasAuthenticatedPeer: Boolean get() = authenticatedPeers.isNotEmpty()
+
+    fun reset() {
+        peers.clear()
+        authenticatedPeers.clear()
+        tokens = globalBurst.toDouble()
+        lastRefillMs = Long.MIN_VALUE
+        totalFailures = 0
+    }
+
+    /**
+     * Decides whether [peerKey] may have its PIN checked at [nowMs] (monotonic ms) and records the
+     * result. [pinMatches] is only invoked when the attempt is allowed to be evaluated.
+     */
+    fun attempt(peerKey: String, nowMs: Long, pinMatches: () -> Boolean): Outcome {
+        refill(nowMs)
+        val authenticated = peerKey in authenticatedPeers
+        val existing = peers[peerKey]
+        if (existing != null && nowMs < existing.lockoutUntilMs) {
+            return Outcome(Kind.PEER_LOCKED, retryAfterMs = existing.lockoutUntilMs - nowMs)
+        }
+        if (!authenticated) {
+            if (totalFailures >= globalHardCeiling) {
+                return Outcome(Kind.PIN_BURNED, stopSession = !hasAuthenticatedPeer)
+            }
+            if (tokens < 1.0) {
+                val wait = ((1.0 - tokens) * globalRefillIntervalMs).toLong().coerceAtLeast(1L)
+                return Outcome(Kind.GLOBAL_THROTTLED, retryAfterMs = wait)
+            }
+            if (existing == null && peers.size >= maxTrackedPeers) {
+                peers.entries.removeIf { (key, s) ->
+                    key !in authenticatedPeers && s.lockoutUntilMs <= nowMs && s.failedAttempts == 0 && s.lockoutCount == 0
+                }
+                if (peers.size >= maxTrackedPeers) {
+                    peers.entries.removeIf { (key, s) -> key !in authenticatedPeers && s.lockoutUntilMs <= nowMs }
+                }
+                if (peers.size >= maxTrackedPeers) return Outcome(Kind.TOO_MANY_PEERS)
+            }
+        }
+        if (pinMatches()) {
+            authenticatedPeers += peerKey
+            peers[peerKey]?.failedAttempts = 0
+            return Outcome(Kind.ACCEPTED)
+        }
+        totalFailures++
+        if (!authenticated) tokens -= 1.0
+        val state = existing ?: PeerState().also { peers[peerKey] = it }
+        state.failedAttempts++
+        if (state.failedAttempts >= perPeerMaxFailures) {
+            state.failedAttempts = 0
+            state.lockoutCount++
+            val duration = peerLockoutDurationMs(state.lockoutCount)
+            state.lockoutUntilMs = nowMs + duration
+            return Outcome(Kind.PEER_LOCKED_NOW, retryAfterMs = duration)
+        }
+        return Outcome(Kind.INVALID)
+    }
+
+    /** Escalating per-peer lockout: base * 2^(n-1), capped. [lockoutNumber] is 1-based. */
+    fun peerLockoutDurationMs(lockoutNumber: Int): Long {
+        val shift = (lockoutNumber - 1).coerceIn(0, 20)
+        return (basePeerLockoutMs shl shift).coerceAtMost(maxPeerLockoutMs)
+    }
+
+    private fun refill(nowMs: Long) {
+        if (lastRefillMs == Long.MIN_VALUE) {
+            lastRefillMs = nowMs
+            return
+        }
+        val elapsed = nowMs - lastRefillMs
+        if (elapsed <= 0L) return
+        tokens = (tokens + elapsed.toDouble() / globalRefillIntervalMs).coerceAtMost(globalBurst.toDouble())
+        lastRefillMs = nowMs
+    }
+}
+
+/**
  * Ephemeral LAN-only HTTPS server for TV playlist onboarding from a phone or PC browser.
  * Binds to the selected LAN interface, enforces Host validation,
  * per-peer PIN rate-limiting, concurrency caps, and 10-minute auto-expiry.
@@ -115,13 +289,10 @@ class LanOnboardingServer(
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val rng = SecureRandom()
     private val activeClientSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
-    private val pinAttemptsByPeer = HashMap<String, PeerPinState>()
-    private var totalFailedPinAttempts = 0
+    private val pinLimiter = LanPinAttemptLimiter()
 
     @Volatile
     private var activeDefaultLang: String = normalizeLanguageTag(defaultLangTag) ?: "en"
-
-    private data class PeerPinState(var failedAttempts: Int = 0, var lockoutUntilMs: Long = 0L)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -175,9 +346,8 @@ class LanOnboardingServer(
             activeDefaultLang = normalizeLanguageTag(langTag) ?: activeDefaultLang
         }
         activePin = String.format(Locale.US, "%06d", rng.nextInt(1_000_000))
-        synchronized(pinAttemptsByPeer) {
-            pinAttemptsByPeer.clear()
-            totalFailedPinAttempts = 0
+        synchronized(pinLimiter) {
+            pinLimiter.reset()
         }
 
         val rawIp = bindHostIp?.trim()?.removePrefix("[")?.removeSuffix("]")?.substringBefore('%')?.trim().orEmpty()
@@ -379,11 +549,7 @@ class LanOnboardingServer(
                 return
             }
 
-            val peerKey = when (remote) {
-                is java.net.Inet6Address -> remote.address.copyOfRange(0, 8)
-                    .joinToString("") { String.format(Locale.US, "%02x", it) }
-                else -> remote?.hostAddress ?: "unknown"
-            }
+            val peerKey = lanPinPeerKey(remote)
             when {
                 req.method == "GET" && (req.path == "/" || req.path.startsWith("/?")) -> {
                     writeResponse(out, 200, "text/html; charset=utf-8", buildSetupHtml(lang))
@@ -425,110 +591,13 @@ class LanOnboardingServer(
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(lengthError)}}""")
                         return
                     }
-                    val sType = when (sub.preset.lowercase(Locale.US)) {
-                        "xtream" -> SourceType.XTREAM
-                        "m3u" -> SourceType.M3U_PLAYLIST
-                        "stalker" -> SourceType.STALKER
-                        "hdhomerun" -> SourceType.HDHOMERUN
-                        else -> {
-                            writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsupportedType)}}""")
+                    val (entity, secrets) = when (val built = buildSourceFromSubmission(sub, lang, zoneIdProvider())) {
+                        is SourceSubmissionBuild.Rejected -> {
+                            writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(built.error)}}""")
                             return
                         }
+                        is SourceSubmissionBuild.Ok -> built.entity to built.secrets
                     }
-                    val hdhrCleanHost = com.dialbird.app.data.ingest.HdHomeRunClient.normalizeHost(sub.hdhomerunHost)
-                    val primaryUrl = when (sType) {
-                        SourceType.XTREAM -> StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBaseUrl)
-                        SourceType.M3U_PLAYLIST -> sub.playlistUrl.trim()
-                        SourceType.STALKER -> sub.portalUrl.trim()
-                        SourceType.HDHOMERUN -> if (hdhrCleanHost.isNotEmpty()) "http://$hdhrCleanHost" else ""
-                    }
-                    if (sType == SourceType.HDHOMERUN &&
-                        (hdhrCleanHost.isEmpty() || !com.dialbird.app.data.ingest.HdHomeRunClient.isValidLanHost(hdhrCleanHost))
-                    ) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeUrl)}}""")
-                        return
-                    }
-                    if (sType == SourceType.STALKER && (runCatching { com.dialbird.app.data.ingest.StalkerPortal.endpoints(primaryUrl) }.isFailure ||
-                        !com.dialbird.app.data.ingest.StalkerPortal.validMac(sub.portalMac.trim()) ||
-                        sub.portalUser.isBlank() != sub.portalPassword.isBlank())) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidStalker)}}""")
-                        return
-                    }
-                    if (!StreamUrlResolver.isSafeHttpUrl(primaryUrl)) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeUrl)}}""")
-                        return
-                    }
-                    if (sType == SourceType.XTREAM && (sub.xtreamUsername.isBlank() || sub.xtreamPassword.isBlank())) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errXtreamCredsRequired)}}""")
-                        return
-                    }
-                    val cleanBackupUrl = StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBackupBaseUrl).takeIf { sType == SourceType.XTREAM }.orEmpty()
-                    if (sType == SourceType.XTREAM && cleanBackupUrl.isNotEmpty() && !StreamUrlResolver.isSafeHttpUrl(cleanBackupUrl)) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeBackupUrl)}}""")
-                        return
-                    }
-                    if (sub.epgUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(sub.epgUrl)) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeEpgUrl)}}""")
-                        return
-                    }
-                    if (sType == SourceType.STALKER && !StreamUrlResolver.isCredentialSafeTransport(primaryUrl, true)) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errHttpsRequired)}}""")
-                        return
-                    }
-                    val headerName = sub.exportHeaderName.trim()
-                    if (headerName.isNotEmpty() && !StreamUrlResolver.isValidCustomHeaderName(headerName)) {
-                        writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidHeaderName)}}""")
-                        return
-                    }
-                    val manualExpiryDateTrimmed = sub.manualExpiryDate.trim()
-                    val parsedManualExpiryEpochSec = if (manualExpiryDateTrimmed.isEmpty()) {
-                        null
-                    } else {
-                        SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(manualExpiryDateTrimmed, zoneIdProvider())
-                            ?: run {
-                                writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errInvalidExpiryDate)}}""")
-                                return
-                            }
-                    }
-
-                    val sourceId = "src_" + UUID.randomUUID().toString().replace("-", "").take(10)
-                    val cMode = ClassificationMode.fromString(sub.classificationMode)
-                    val entity = PlaylistSourceEntity(
-                        id = sourceId,
-                        name = sub.name.trim().ifBlank {
-                            when (sType) {
-                                SourceType.XTREAM -> strings.optXtream
-                                SourceType.STALKER -> strings.optStalker
-                                SourceType.M3U_PLAYLIST -> strings.optM3u
-                                SourceType.HDHOMERUN -> strings.optHdhr
-                            }
-                        },
-                        sourceType = sType.name,
-                        classificationMode = cMode.name,
-                        priority = if (cMode == ClassificationMode.CURATED_PASSTHROUGH) 0 else 10,
-                        maxConnections = if (sType == SourceType.XTREAM) 1 else sub.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT),
-                        includeUnmatchedGroups = sub.includeUnmatchedGroups || cMode == ClassificationMode.CURATED_PASSTHROUGH,
-                        includeSportsReplayVod = sub.includeSportsReplayVod,
-                        userAgent = StreamUrlResolver.sanitizeHeaderValue(sub.userAgent),
-                        enabled = true,
-                        manualExpiryEpochSec = parsedManualExpiryEpochSec,
-                    )
-                    val secrets = SourceSecrets(
-                        configuredMaxConnections = sub.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT),
-                        portalUrl = primaryUrl.takeIf { sType == SourceType.STALKER }.orEmpty(),
-                        portalMac = sub.portalMac.trim().takeIf { sType == SourceType.STALKER }.orEmpty(),
-                        portalUser = sub.portalUser.trim().takeIf { sType == SourceType.STALKER }.orEmpty(),
-                        portalPassword = sub.portalPassword.takeIf { sType == SourceType.STALKER }.orEmpty(),
-                        playlistUrl = primaryUrl.takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                        epgUrl = sub.epgUrl.trim(),
-                        xtreamBaseUrl = primaryUrl.takeIf { sType == SourceType.XTREAM }.orEmpty(),
-                        xtreamBackupBaseUrl = cleanBackupUrl,
-                        xtreamUsername = sub.xtreamUsername.trim().takeIf { sType == SourceType.XTREAM }.orEmpty(),
-                        xtreamPassword = sub.xtreamPassword.takeIf { sType == SourceType.XTREAM }.orEmpty(),
-                        exportHeaderName = headerName.takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                        exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(sub.exportHeaderValue).takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
-                        hdhomerunHost = hdhrCleanHost.takeIf { sType == SourceType.HDHOMERUN }.orEmpty(),
-                    )
                     val msg = try {
                         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                             onAddSource(entity, secrets)
@@ -913,9 +982,13 @@ class LanOnboardingServer(
             sub.epgUrl,
             sub.xtreamBaseUrl,
             sub.xtreamBackupBaseUrl,
+            sub.dispatcharrUrl,
         )
         if (urlFields.any { it.trim().length > MAX_URL_LENGTH }) {
             return strings.errUrlTooLong
+        }
+        if (sub.dispatcharrProfile.trim().length > MAX_DISPATCHARR_PROFILE_LENGTH) {
+            return strings.errFieldTooLong
         }
         val headerAndCredFields = listOf(
             sub.exportHeaderName,
@@ -945,64 +1018,59 @@ class LanOnboardingServer(
     ): PinCheckResult {
         val strings = stringsFor(lang)
         var shouldStopSession = false
-        val result = synchronized(pinAttemptsByPeer) {
-            val nowMs = System.currentTimeMillis()
-            if (pinAttemptsByPeer.size >= 128 && peerKey !in pinAttemptsByPeer) {
-                pinAttemptsByPeer.entries.removeIf { (_, s) ->
-                    (s.lockoutUntilMs in 1L..nowMs) || (s.lockoutUntilMs == 0L && s.failedAttempts == 0)
-                }
-                if (pinAttemptsByPeer.size >= 128) {
-                    return@synchronized PinCheckResult(
+        val result = synchronized(pinLimiter) {
+            // Monotonic clock: wall-clock jumps must not shorten or lengthen lockouts.
+            val nowMs = System.nanoTime() / 1_000_000L
+            val outcome = pinLimiter.attempt(peerKey, nowMs) {
+                val expected = activePin.toByteArray(Charsets.US_ASCII)
+                val actual = supplied.trim().toByteArray(Charsets.US_ASCII)
+                expected.isNotEmpty() && MessageDigest.isEqual(expected, actual)
+            }
+            when (outcome.kind) {
+                LanPinAttemptLimiter.Kind.ACCEPTED -> PinCheckResult(ok = true, httpStatus = 200)
+                LanPinAttemptLimiter.Kind.INVALID -> PinCheckResult(
+                    ok = false,
+                    httpStatus = 403,
+                    errorCode = "PIN_INVALID",
+                    message = strings.errPinInvalid,
+                )
+                LanPinAttemptLimiter.Kind.PEER_LOCKED_NOW -> PinCheckResult(
+                    ok = false,
+                    httpStatus = 429,
+                    errorCode = "PIN_LOCKED_COOLDOWN",
+                    message = pinLockoutMessage(strings.errPinLockedAttempts, lang, outcome.retryAfterMs),
+                )
+                LanPinAttemptLimiter.Kind.PEER_LOCKED -> PinCheckResult(
+                    ok = false,
+                    httpStatus = 429,
+                    errorCode = "PIN_LOCKED_COOLDOWN",
+                    message = pinLockoutMessage(strings.errPinLockedCooldown, lang, outcome.retryAfterMs),
+                )
+                LanPinAttemptLimiter.Kind.GLOBAL_THROTTLED -> PinCheckResult(
+                    ok = false,
+                    httpStatus = 429,
+                    errorCode = "PIN_RATE_LIMITED",
+                    message = strings.errPinLockedPeers,
+                )
+                LanPinAttemptLimiter.Kind.TOO_MANY_PEERS -> PinCheckResult(
+                    ok = false,
+                    httpStatus = 429,
+                    errorCode = "PIN_LOCKED_TOO_MANY_PEERS",
+                    message = strings.errPinLockedPeers,
+                )
+                LanPinAttemptLimiter.Kind.PIN_BURNED -> {
+                    // Only reachable via the session-wide hard ceiling; it stops the session only
+                    // when no peer has authenticated yet (see LanPinAttemptLimiter).
+                    shouldStopSession = outcome.stopSession
+                    PinCheckResult(
                         ok = false,
                         httpStatus = 429,
-                        errorCode = "PIN_LOCKED_TOO_MANY_PEERS",
-                        message = strings.errPinLockedPeers,
+                        errorCode = "PIN_LOCKED_SESSION",
+                        message = strings.errPinLockedSession,
+                        shouldStopSession = outcome.stopSession,
                     )
                 }
             }
-            val state = pinAttemptsByPeer.getOrPut(peerKey) { PeerPinState() }
-            if (nowMs < state.lockoutUntilMs) {
-                return@synchronized PinCheckResult(
-                    ok = false,
-                    httpStatus = 429,
-                    errorCode = "PIN_LOCKED_COOLDOWN",
-                    message = strings.errPinLockedCooldown,
-                )
-            }
-            val expected = activePin.toByteArray(Charsets.US_ASCII)
-            val actual = supplied.trim().toByteArray(Charsets.US_ASCII)
-            if (expected.isNotEmpty() && MessageDigest.isEqual(expected, actual)) {
-                state.failedAttempts = 0
-                return@synchronized PinCheckResult(ok = true, httpStatus = 200)
-            }
-            state.failedAttempts++
-            totalFailedPinAttempts++
-            if (totalFailedPinAttempts >= 15) {
-                shouldStopSession = true
-                return@synchronized PinCheckResult(
-                    ok = false,
-                    httpStatus = 429,
-                    errorCode = "PIN_LOCKED_SESSION",
-                    message = strings.errPinLockedSession,
-                    shouldStopSession = true,
-                )
-            }
-            if (state.failedAttempts >= 5) {
-                state.lockoutUntilMs = nowMs + 60_000L
-                state.failedAttempts = 0
-                return@synchronized PinCheckResult(
-                    ok = false,
-                    httpStatus = 429,
-                    errorCode = "PIN_LOCKED_COOLDOWN",
-                    message = strings.errPinLockedAttempts,
-                )
-            }
-            PinCheckResult(
-                ok = false,
-                httpStatus = 403,
-                errorCode = "PIN_INVALID",
-                message = strings.errPinInvalid,
-            )
         }
         if (shouldStopSession && stopOnSessionLockout) {
             stop(notifyTimeout = false)
@@ -1319,6 +1387,7 @@ $langOptions
       <option value="stalker">${htmlEscape(s.optStalker)}</option>
       <option value="m3u">${htmlEscape(s.optM3u)}</option>
       <option value="hdhomerun">${htmlEscape(s.optHdhr)}</option>
+      <option value="dispatcharr">${htmlEscape(s.optDispatcharr)}</option>
     </select>
     <label for="name">${htmlEscape(s.sourceNameLabel)}</label>
     <input id="name" placeholder="${htmlEscape(s.sourceNamePlaceholder)}" />
@@ -1373,8 +1442,25 @@ $langOptions
       <label for="hdhrEpg">${htmlEscape(s.epgUrlLabel)}</label>
       <input id="hdhrEpg" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="https://example.com/epg.xml.gz" />
     </div>
+    <div id="dispatcharrFields" style="display:none">
+      <label for="dspUrl">${htmlEscape(s.dispatcharrUrlLabel)}</label>
+      <input id="dspUrl" type="url" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="http://192.168.1.50:9191" />
+      <label for="dspProfile">${htmlEscape(s.dispatcharrProfileLabel)}</label>
+      <input id="dspProfile" dir="ltr" maxlength="128" autocapitalize="none" autocorrect="off" spellcheck="false" />
+      <div class="row">
+        <div><label for="dspUser">${htmlEscape(s.dispatcharrUserLabel)}</label><input id="dspUser" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
+        <div>
+          <label for="dspPass">${htmlEscape(s.dispatcharrPassLabel)}</label>
+          <div class="pw-wrap">
+            <input id="dspPass" dir="ltr" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" />
+            <button type="button" class="pw-toggle" aria-pressed="false" onclick="toggleSecret('dspPass',this)">${htmlEscape(s.showPassLabel)}</button>
+          </div>
+        </div>
+      </div>
+      <label for="dspAuto"><input id="dspAuto" type="checkbox" checked onchange="toggleFields()" style="width:auto;margin-inline-end:6px" />${htmlEscape(s.dispatcharrAutoStreamsLabel)}</label>
+    </div>
     <div class="row">
-      <div>
+      <div id="modeWrap">
         <label for="mode">${htmlEscape(s.mappingModeLabel)}</label>
         <select id="mode" onchange="toggleModeFields()">
           <option value="RAW_PROVIDER_SMART_FILTER">${htmlEscape(s.modeSmart)}</option>
@@ -1471,10 +1557,10 @@ var T = {
   restored: ${jsonEscape(s.jsRestored)},
   restoreFail: ${jsonEscape(s.jsRestoreFailed)}
 };
-var DRAFT_IDS = ['pin','preset','name','xBase','xBackup','xUser','xPass','xEpg','portalUrl','portalMac','portalUser','portalPass','portalEpg','playlistUrl','epgUrl','hdrName','hdrVal','hdhrHost','hdhrEpg','mode','maxConn','expiryDate'];
+var DRAFT_IDS = ['pin','preset','name','xBase','xBackup','xUser','xPass','xEpg','portalUrl','portalMac','portalUser','portalPass','portalEpg','playlistUrl','epgUrl','hdrName','hdrVal','hdhrHost','hdhrEpg','dspUrl','dspProfile','dspUser','mode','maxConn','expiryDate'];
 function switchLanguage(nextLang) {
   try {
-    var snap = { checks: { unmatched: document.getElementById('unmatched').checked, replays: document.getElementById('replays').checked } };
+    var snap = { checks: { unmatched: document.getElementById('unmatched').checked, replays: document.getElementById('replays').checked, dspAuto: document.getElementById('dspAuto').checked } };
     for (var i = 0; i < DRAFT_IDS.length; i++) {
       var el = document.getElementById(DRAFT_IDS[i]);
       if (el) snap[DRAFT_IDS[i]] = el.value;
@@ -1497,6 +1583,7 @@ function restoreDraftOnce() {
     if (snap.checks) {
       if (typeof snap.checks.unmatched === 'boolean') document.getElementById('unmatched').checked = snap.checks.unmatched;
       if (typeof snap.checks.replays === 'boolean') document.getElementById('replays').checked = snap.checks.replays;
+      if (typeof snap.checks.dspAuto === 'boolean') document.getElementById('dspAuto').checked = snap.checks.dspAuto;
     }
   } catch (e) {}
 }
@@ -1523,15 +1610,21 @@ function clearExpiry() {
 }
 function toggleModeFields() {
   var m = document.getElementById('mode').value;
-  document.getElementById('unmatchedWrap').style.display = (m === 'CURATED_PASSTHROUGH') ? 'none' : 'block';
+  var dsp = document.getElementById('preset').value === 'dispatcharr';
+  document.getElementById('unmatchedWrap').style.display = (dsp || m === 'CURATED_PASSTHROUGH') ? 'none' : 'block';
 }
 function toggleFields() {
   var p = document.getElementById('preset').value;
+  var dsp = (p==='dispatcharr');
   document.getElementById('xtreamFields').style.display = (p==='xtream')?'block':'none';
   document.getElementById('portalFields').style.display = (p==='stalker')?'block':'none';
   document.getElementById('m3uFields').style.display = (p==='m3u')?'block':'none';
   document.getElementById('hdhrFields').style.display = (p==='hdhomerun')?'block':'none';
-  document.getElementById('replayWrap').style.display = (p==='hdhomerun')?'none':'block';
+  document.getElementById('dispatcharrFields').style.display = dsp?'block':'none';
+  document.getElementById('replayWrap').style.display = (p==='hdhomerun' || dsp)?'none':'block';
+  // Dispatcharr manages names, groups and numbering itself: no mapping mode, guide URL or unmatched-groups choice.
+  document.getElementById('modeWrap').style.display = dsp?'none':'block';
+  document.getElementById('maxConn').disabled = dsp && document.getElementById('dspAuto').checked;
   toggleModeFields();
 }
 function showBanner(id, ok, text) {
@@ -1610,17 +1703,20 @@ async function saveSource() {
     portalUser:p==='stalker'?document.getElementById('portalUser').value.trim():'',
     portalPassword:p==='stalker'?document.getElementById('portalPass').value:'',
     hdhomerunHost:p==='hdhomerun'?document.getElementById('hdhrHost').value.trim():'',
-    epgUrl:document.getElementById(p==='stalker'?'portalEpg':p==='xtream'?'xEpg':p==='hdhomerun'?'hdhrEpg':'epgUrl').value.trim(),
+    epgUrl:p==='dispatcharr'?'':document.getElementById(p==='stalker'?'portalEpg':p==='xtream'?'xEpg':p==='hdhomerun'?'hdhrEpg':'epgUrl').value.trim(),
     exportHeaderName:p==='m3u'?document.getElementById('hdrName').value.trim():'',
     exportHeaderValue:p==='m3u'?document.getElementById('hdrVal').value.trim():'',
     xtreamBaseUrl:p==='xtream'?document.getElementById('xBase').value.trim():'',
     xtreamBackupBaseUrl:p==='xtream'?document.getElementById('xBackup').value.trim():'',
-    xtreamUsername:p==='xtream'?document.getElementById('xUser').value.trim():'',
-    xtreamPassword:p==='xtream'?document.getElementById('xPass').value:'',
-    classificationMode:document.getElementById('mode').value,
+    xtreamUsername:p==='xtream'?document.getElementById('xUser').value.trim():p==='dispatcharr'?document.getElementById('dspUser').value.trim():'',
+    xtreamPassword:p==='xtream'?document.getElementById('xPass').value:p==='dispatcharr'?document.getElementById('dspPass').value:'',
+    dispatcharrUrl:p==='dispatcharr'?document.getElementById('dspUrl').value.trim():'',
+    dispatcharrProfile:p==='dispatcharr'?document.getElementById('dspProfile').value.trim():'',
+    autoConnections:p==='dispatcharr' && document.getElementById('dspAuto').checked,
+    classificationMode:p==='dispatcharr'?'CURATED_PASSTHROUGH':document.getElementById('mode').value,
     maxConnections:parseInt(document.getElementById('maxConn').value,10)||1,
-    includeUnmatchedGroups:document.getElementById('unmatched').checked,
-    includeSportsReplayVod:p!=='hdhomerun' && document.getElementById('replays').checked,
+    includeUnmatchedGroups:p==='dispatcharr' || document.getElementById('unmatched').checked,
+    includeSportsReplayVod:p!=='hdhomerun' && p!=='dispatcharr' && document.getElementById('replays').checked,
     manualExpiryDate:document.getElementById('expiryDate').value.trim()
   };
   btn.disabled = true;
@@ -1784,6 +1880,14 @@ toggleFields();
         val errUrlTooLong: String,
         val errFieldTooLong: String,
         val errNotFound: String,
+        val optDispatcharr: String,
+        val dispatcharrUrlLabel: String,
+        val dispatcharrProfileLabel: String,
+        val dispatcharrUserLabel: String,
+        val dispatcharrPassLabel: String,
+        val dispatcharrAutoStreamsLabel: String,
+        val errDispatcharrUrl: String,
+        val errDispatcharrCredsPair: String,
     )
 
     companion object {
@@ -1795,6 +1899,7 @@ toggleFields();
         private const val MAX_URL_LENGTH = 2048
         private const val MAX_NAME_LENGTH = 120
         private const val MAX_HEADER_LENGTH = 512
+        private const val MAX_DISPATCHARR_PROFILE_LENGTH = 128
 
         val SUPPORTED_LANGUAGES: List<Pair<String, String>> = listOf(
             "en" to "English",
@@ -1805,6 +1910,44 @@ toggleFields();
             "pt-BR" to "Português (Brasil)",
             "fr" to "Français",
         )
+
+        /** Placeholder in errPinLockedCooldown / errPinLockedAttempts replaced by [lockoutWaitLabel]. */
+        internal const val WAIT_PLACEHOLDER = "{wait}"
+
+        /**
+         * Localized, human-readable remaining lockout wait. The per-peer lockout escalates
+         * (60 s, 120 s, 240 s, 480 s, capped at 10 min), so the message must state the actual wait
+         * rather than a fixed "60s". Up to 90 s it is shown in whole seconds (rounded up, min 1);
+         * longer waits are shown in whole minutes, rounded up so the user never retries too early.
+         */
+        internal fun lockoutWaitLabel(lang: String?, retryAfterMs: Long): String {
+            val seconds = ((retryAfterMs.coerceAtLeast(0L) + 999L) / 1000L).coerceAtLeast(1L)
+            val useMinutes = seconds > 90L
+            val minutes = (seconds + 59L) / 60L
+            return when (normalizeLanguageTag(lang) ?: "en") {
+                "es" -> if (useMinutes) "$minutes min" else "$seconds s"
+                "zh-CN" -> if (useMinutes) "$minutes 分钟" else "$seconds 秒"
+                "hi" -> if (useMinutes) "$minutes मिनट" else "$seconds सेकंड"
+                "ar" -> if (useMinutes) arabicCount(minutes, "دقيقة واحدة", "دقيقتين", "دقائق", "دقيقة")
+                    else arabicCount(seconds, "ثانية واحدة", "ثانيتين", "ثوانٍ", "ثانية")
+                "pt-BR" -> if (useMinutes) "$minutes min" else "$seconds s"
+                "fr" -> if (useMinutes) "$minutes min" else "$seconds s"
+                else -> if (useMinutes) "$minutes min" else "${seconds}s"
+            }
+        }
+
+        /** Arabic number agreement: 1 and 2 have dedicated forms, 3-10 take the plural, 11+ the singular. */
+        private fun arabicCount(n: Long, one: String, two: String, plural3to10: String, singular11Plus: String): String =
+            when {
+                n == 1L -> one
+                n == 2L -> two
+                n in 3L..10L -> "$n $plural3to10"
+                else -> "$n $singular11Plus"
+            }
+
+        /** Fills [template]'s [WAIT_PLACEHOLDER] with the localized remaining wait. */
+        internal fun pinLockoutMessage(template: String, lang: String?, retryAfterMs: Long): String =
+            template.replace(WAIT_PLACEHOLDER, lockoutWaitLabel(lang, retryAfterMs))
 
         fun normalizeLanguageTag(raw: String?): String? {
             val clean = raw?.trim()?.replace('_', '-')?.lowercase(Locale.US) ?: return null
@@ -1941,9 +2084,9 @@ toggleFields();
                 errRestoreFailedPrefix = "Restore failed: ",
                 errInvalidBackup = "Invalid backup",
                 errPinLockedPeers = "PIN locked — too many pairing attempts",
-                errPinLockedCooldown = "PIN locked for 60s after repeated failures",
+                errPinLockedCooldown = "PIN locked after repeated failures; try again in {wait}",
                 errPinLockedSession = "PIN locked — too many failed attempts; restart QR setup on TV",
-                errPinLockedAttempts = "Too many wrong PIN attempts; locked for 60s",
+                errPinLockedAttempts = "Too many wrong PIN attempts; locked for {wait}",
                 errPinInvalid = "Invalid PIN",
                 errRouteDisabledClone = "Route disabled during TV clone sharing",
                 errPayloadTooLarge = "Payload exceeds 2 MiB limit",
@@ -1955,6 +2098,14 @@ toggleFields();
                 errUrlTooLong = "URL exceeds 2048 character limit",
                 errFieldTooLong = "Header or credential field exceeds 512 character limit",
                 errNotFound = "Not found",
+                optDispatcharr = "Dispatcharr Server (LAN or remote)",
+                dispatcharrUrlLabel = "Dispatcharr URL (e.g. http://192.168.1.50:9191)",
+                dispatcharrProfileLabel = "Channel profile (optional)",
+                dispatcharrUserLabel = "XC username (optional)",
+                dispatcharrPassLabel = "XC password (optional)",
+                dispatcharrAutoStreamsLabel = "Simultaneous streams: Auto (from Dispatcharr)",
+                errDispatcharrUrl = "Enter a valid Dispatcharr URL, e.g. http://192.168.1.50:9191",
+                errDispatcharrCredsPair = "Enter both the XC username and password, or leave both blank",
             ),
             "es" to PairingStrings(
                 pageTitle = "Dialbird — Configuración rápida",
@@ -2033,9 +2184,9 @@ toggleFields();
                 errRestoreFailedPrefix = "Error al restaurar: ",
                 errInvalidBackup = "Copia de seguridad no válida",
                 errPinLockedPeers = "PIN bloqueado: demasiados intentos de emparejamiento",
-                errPinLockedCooldown = "PIN bloqueado 60 s tras varios errores",
+                errPinLockedCooldown = "PIN bloqueado tras varios errores; inténtalo de nuevo en {wait}",
                 errPinLockedSession = "PIN bloqueado: demasiados intentos fallidos; reinicia el QR en la TV",
-                errPinLockedAttempts = "Demasiados intentos de PIN incorrectos; bloqueado 60 s",
+                errPinLockedAttempts = "Demasiados intentos de PIN incorrectos; bloqueado {wait}",
                 errPinInvalid = "PIN incorrecto",
                 errRouteDisabledClone = "Ruta deshabilitada durante la clonación de TV",
                 errPayloadTooLarge = "El archivo supera el límite de 2 MiB",
@@ -2047,6 +2198,14 @@ toggleFields();
                 errUrlTooLong = "La URL supera el límite de 2048 caracteres",
                 errFieldTooLong = "El campo de encabezado o credencial supera los 512 caracteres",
                 errNotFound = "No encontrado",
+                optDispatcharr = "Servidor Dispatcharr (LAN o remoto)",
+                dispatcharrUrlLabel = "URL de Dispatcharr (p. ej. http://192.168.1.50:9191)",
+                dispatcharrProfileLabel = "Perfil de canales (opcional)",
+                dispatcharrUserLabel = "Usuario XC (opcional)",
+                dispatcharrPassLabel = "Contraseña XC (opcional)",
+                dispatcharrAutoStreamsLabel = "Transmisiones simultáneas: automático (desde Dispatcharr)",
+                errDispatcharrUrl = "Introduce una URL de Dispatcharr válida, p. ej. http://192.168.1.50:9191",
+                errDispatcharrCredsPair = "Introduce el usuario y la contraseña XC, o deja ambos en blanco",
             ),
             "zh-CN" to PairingStrings(
                 pageTitle = "Dialbird — 快速设置",
@@ -2125,9 +2284,9 @@ toggleFields();
                 errRestoreFailedPrefix = "恢复失败：",
                 errInvalidBackup = "备份文件无效",
                 errPinLockedPeers = "PIN 已锁定：配对尝试过多",
-                errPinLockedCooldown = "连续失败过多，PIN 已锁定 60 秒",
+                errPinLockedCooldown = "连续失败过多，PIN 已锁定，请在 {wait}后重试",
                 errPinLockedSession = "PIN 已锁定：失败次数过多，请在电视上重新启动扫码设置",
-                errPinLockedAttempts = "错误 PIN 次数过多，已锁定 60 秒",
+                errPinLockedAttempts = "错误 PIN 次数过多，已锁定 {wait}",
                 errPinInvalid = "PIN 码无效",
                 errRouteDisabledClone = "电视克隆共享期间已禁用此路径",
                 errPayloadTooLarge = "提交内容超过 2 MiB 限制",
@@ -2139,6 +2298,14 @@ toggleFields();
                 errUrlTooLong = "网址不能超过 2048 个字符",
                 errFieldTooLong = "请求头或凭据字段不能超过 512 个字符",
                 errNotFound = "未找到",
+                optDispatcharr = "Dispatcharr 服务器（局域网或远程）",
+                dispatcharrUrlLabel = "Dispatcharr 地址（例如 http://192.168.1.50:9191）",
+                dispatcharrProfileLabel = "频道配置文件（可选）",
+                dispatcharrUserLabel = "XC 用户名（可选）",
+                dispatcharrPassLabel = "XC 密码（可选）",
+                dispatcharrAutoStreamsLabel = "同时播放流数：自动（由 Dispatcharr 决定）",
+                errDispatcharrUrl = "请输入有效的 Dispatcharr 地址，例如 http://192.168.1.50:9191",
+                errDispatcharrCredsPair = "请同时填写 XC 用户名和密码，或两者都留空",
             ),
             "hi" to PairingStrings(
                 pageTitle = "Dialbird — त्वरित सेटअप",
@@ -2217,9 +2384,9 @@ toggleFields();
                 errRestoreFailedPrefix = "पुनर्स्थापना विफल: ",
                 errInvalidBackup = "अमान्य बैकअप",
                 errPinLockedPeers = "PIN लॉक है — बहुत अधिक पेयरिंग प्रयास",
-                errPinLockedCooldown = "बार-बार विफलता के बाद PIN 60 सेकंड के लिए लॉक है",
+                errPinLockedCooldown = "बार-बार विफलता के बाद PIN लॉक है; {wait} बाद फिर से प्रयास करें",
                 errPinLockedSession = "PIN लॉक है — बहुत अधिक विफल प्रयास; TV पर QR सेटअप फिर से शुरू करें",
-                errPinLockedAttempts = "बहुत अधिक गलत PIN प्रयास; 60 सेकंड के लिए लॉक",
+                errPinLockedAttempts = "बहुत अधिक गलत PIN प्रयास; {wait} के लिए लॉक",
                 errPinInvalid = "अमान्य PIN",
                 errRouteDisabledClone = "TV क्लोन शेयरिंग के दौरान यह मार्ग अक्षम है",
                 errPayloadTooLarge = "डेटा 2 MiB की सीमा से अधिक है",
@@ -2231,6 +2398,14 @@ toggleFields();
                 errUrlTooLong = "URL 2048 अक्षरों की सीमा से अधिक है",
                 errFieldTooLong = "हेडर या क्रेडेंशियल फ़ील्ड 512 अक्षरों से अधिक है",
                 errNotFound = "नहीं मिला",
+                optDispatcharr = "Dispatcharr सर्वर (LAN या रिमोट)",
+                dispatcharrUrlLabel = "Dispatcharr URL (उदा. http://192.168.1.50:9191)",
+                dispatcharrProfileLabel = "चैनल प्रोफ़ाइल (वैकल्पिक)",
+                dispatcharrUserLabel = "XC उपयोगकर्ता नाम (वैकल्पिक)",
+                dispatcharrPassLabel = "XC पासवर्ड (वैकल्पिक)",
+                dispatcharrAutoStreamsLabel = "एक साथ स्ट्रीम: स्वचालित (Dispatcharr से)",
+                errDispatcharrUrl = "मान्य Dispatcharr URL दर्ज करें, उदा. http://192.168.1.50:9191",
+                errDispatcharrCredsPair = "XC उपयोगकर्ता नाम और पासवर्ड दोनों दर्ज करें, या दोनों खाली छोड़ें",
             ),
             "ar" to PairingStrings(
                 pageTitle = "Dialbird — إعداد سريع",
@@ -2309,9 +2484,9 @@ toggleFields();
                 errRestoreFailedPrefix = "فشلت الاستعادة: ",
                 errInvalidBackup = "نسخة احتياطية غير صالحة",
                 errPinLockedPeers = "تم قفل رمز PIN — محاولات اقتران كثيرة جداً",
-                errPinLockedCooldown = "تم قفل رمز PIN لمدة 60 ثانية بعد محاولات فاشلة متكررة",
+                errPinLockedCooldown = "تم قفل رمز PIN بعد محاولات فاشلة متكررة؛ أعد المحاولة بعد {wait}",
                 errPinLockedSession = "تم قفل رمز PIN — محاولات فاشلة كثيرة جداً؛ أعد تشغيل إعداد QR على التلفاز",
-                errPinLockedAttempts = "محاولات PIN خاطئة كثيرة جداً؛ مقفل لمدة 60 ثانية",
+                errPinLockedAttempts = "محاولات PIN خاطئة كثيرة جداً؛ مقفل لمدة {wait}",
                 errPinInvalid = "رمز PIN غير صحيح",
                 errRouteDisabledClone = "تم تعطيل هذا المسار أثناء مشاركة نسخ التلفاز",
                 errPayloadTooLarge = "يتجاوز حجم البيانات الحد المسموح به (2 ميغابايت)",
@@ -2323,6 +2498,14 @@ toggleFields();
                 errUrlTooLong = "يتجاوز الرابط الحد المسموح به وهو 2048 حرفاً",
                 errFieldTooLong = "يتجاوز حقل الترويسة أو بيانات الاعتماد 512 حرفاً",
                 errNotFound = "غير موجود",
+                optDispatcharr = "خادم Dispatcharr (الشبكة المحلية أو عن بُعد)",
+                dispatcharrUrlLabel = "عنوان Dispatcharr (مثل ⁦http://192.168.1.50:9191⁩)",
+                dispatcharrProfileLabel = "ملف تعريف القنوات (اختياري)",
+                dispatcharrUserLabel = "اسم مستخدم XC (اختياري)",
+                dispatcharrPassLabel = "كلمة مرور XC (اختيارية)",
+                dispatcharrAutoStreamsLabel = "البث المتزامن: تلقائي (من Dispatcharr)",
+                errDispatcharrUrl = "أدخل عنوان Dispatcharr صالحًا، مثل ⁦http://192.168.1.50:9191⁩",
+                errDispatcharrCredsPair = "أدخل اسم مستخدم XC وكلمة المرور معًا، أو اترك كليهما فارغين",
             ),
             "pt-BR" to PairingStrings(
                 pageTitle = "Dialbird — Configuração rápida",
@@ -2401,9 +2584,9 @@ toggleFields();
                 errRestoreFailedPrefix = "Falha ao restaurar: ",
                 errInvalidBackup = "Backup inválido",
                 errPinLockedPeers = "PIN bloqueado — muitas tentativas de pareamento",
-                errPinLockedCooldown = "PIN bloqueado por 60s após falhas repetidas",
+                errPinLockedCooldown = "PIN bloqueado após falhas repetidas; tente novamente em {wait}",
                 errPinLockedSession = "PIN bloqueado — muitas tentativas falhas; reinicie o QR na TV",
-                errPinLockedAttempts = "Muitas tentativas incorretas de PIN; bloqueado por 60s",
+                errPinLockedAttempts = "Muitas tentativas incorretas de PIN; bloqueado por {wait}",
                 errPinInvalid = "PIN inválido",
                 errRouteDisabledClone = "Rota desativada durante o compartilhamento de clonagem de TV",
                 errPayloadTooLarge = "Os dados excedem o limite de 2 MiB",
@@ -2415,6 +2598,14 @@ toggleFields();
                 errUrlTooLong = "A URL excede o limite de 2048 caracteres",
                 errFieldTooLong = "O campo de cabeçalho ou credencial excede 512 caracteres",
                 errNotFound = "Não encontrado",
+                optDispatcharr = "Servidor Dispatcharr (LAN ou remoto)",
+                dispatcharrUrlLabel = "URL do Dispatcharr (ex.: http://192.168.1.50:9191)",
+                dispatcharrProfileLabel = "Perfil de canais (opcional)",
+                dispatcharrUserLabel = "Usuário XC (opcional)",
+                dispatcharrPassLabel = "Senha XC (opcional)",
+                dispatcharrAutoStreamsLabel = "Transmissões simultâneas: automático (do Dispatcharr)",
+                errDispatcharrUrl = "Informe uma URL do Dispatcharr válida, ex.: http://192.168.1.50:9191",
+                errDispatcharrCredsPair = "Informe o usuário e a senha XC, ou deixe ambos em branco",
             ),
             "fr" to PairingStrings(
                 pageTitle = "Dialbird — Configuration rapide",
@@ -2493,9 +2684,9 @@ toggleFields();
                 errRestoreFailedPrefix = "Échec de la restauration : ",
                 errInvalidBackup = "Sauvegarde non valide",
                 errPinLockedPeers = "PIN verrouillé — trop de tentatives d'appairage",
-                errPinLockedCooldown = "PIN verrouillé pendant 60 s après plusieurs échecs",
+                errPinLockedCooldown = "PIN verrouillé après plusieurs échecs ; réessayez dans {wait}",
                 errPinLockedSession = "PIN verrouillé — trop de tentatives échouées ; relancez le QR sur la TV",
-                errPinLockedAttempts = "Trop de tentatives de PIN erronées ; verrouillé 60 s",
+                errPinLockedAttempts = "Trop de tentatives de PIN erronées ; verrouillé {wait}",
                 errPinInvalid = "PIN non valide",
                 errRouteDisabledClone = "Route désactivée pendant le partage de clonage TV",
                 errPayloadTooLarge = "Les données dépassent la limite de 2 Mio",
@@ -2507,12 +2698,172 @@ toggleFields();
                 errUrlTooLong = "L'URL dépasse la limite de 2048 caractères",
                 errFieldTooLong = "Le champ d'en-tête ou d'identifiant dépasse 512 caractères",
                 errNotFound = "Introuvable",
+                optDispatcharr = "Serveur Dispatcharr (LAN ou distant)",
+                dispatcharrUrlLabel = "URL de Dispatcharr (ex. http://192.168.1.50:9191)",
+                dispatcharrProfileLabel = "Profil de chaînes (facultatif)",
+                dispatcharrUserLabel = "Nom d'utilisateur XC (facultatif)",
+                dispatcharrPassLabel = "Mot de passe XC (facultatif)",
+                dispatcharrAutoStreamsLabel = "Flux simultanés : automatique (depuis Dispatcharr)",
+                errDispatcharrUrl = "Saisissez une URL Dispatcharr valide, ex. http://192.168.1.50:9191",
+                errDispatcharrCredsPair = "Saisissez le nom d'utilisateur et le mot de passe XC, ou laissez les deux vides",
             ),
             )
         }
 
         private fun stringsFor(lang: String): PairingStrings =
             STRINGS_BY_LANG[normalizeLanguageTag(lang) ?: "en"] ?: STRINGS_BY_LANG.getValue("en")
+
+        /**
+         * Pure mapping of a phone-form submission (POST /api/source) to a new source entity + secrets.
+         * Field lengths are validated separately by [validateSubmissionFieldLengths]. Every rejection is
+         * an HTTP 400 with the localized [SourceSubmissionBuild.Rejected.error].
+         */
+        internal fun buildSourceFromSubmission(
+            sub: WebSourceSubmission,
+            lang: String,
+            zone: java.time.ZoneId,
+            newSourceId: () -> String = { "src_" + UUID.randomUUID().toString().replace("-", "").take(10) },
+        ): SourceSubmissionBuild {
+            val strings = stringsFor(lang)
+            fun reject(msg: String) = SourceSubmissionBuild.Rejected(msg)
+            val sType = when (sub.preset.trim().lowercase(Locale.US)) {
+                "xtream" -> SourceType.XTREAM
+                "m3u" -> SourceType.M3U_PLAYLIST
+                "stalker" -> SourceType.STALKER
+                "hdhomerun" -> SourceType.HDHOMERUN
+                "dispatcharr" -> SourceType.DISPATCHARR
+                else -> return reject(strings.errUnsupportedType)
+            }
+            val isDispatcharr = sType == SourceType.DISPATCHARR
+            // HDHomeRun accepts host[:port][/path] (e.g. a Dispatcharr HDHR emulation at 192.168.1.50:9191/hdhr).
+            val hdhrCleanBase = com.dialbird.app.data.ingest.HdHomeRunClient.normalizeBase(sub.hdhomerunHost)
+            val dispatcharrInput = if (isDispatcharr) {
+                com.dialbird.app.data.ingest.DispatcharrUrls.normalizeBaseUrl(sub.dispatcharrUrl)
+            } else {
+                null
+            }
+            val primaryUrl = when (sType) {
+                SourceType.XTREAM -> StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBaseUrl)
+                SourceType.M3U_PLAYLIST -> sub.playlistUrl.trim()
+                SourceType.STALKER -> sub.portalUrl.trim()
+                SourceType.HDHOMERUN -> if (hdhrCleanBase.isNotEmpty()) "http://$hdhrCleanBase" else ""
+                SourceType.DISPATCHARR -> dispatcharrInput?.baseUrl.orEmpty()
+            }
+            if (isDispatcharr && primaryUrl.isEmpty()) return reject(strings.errDispatcharrUrl)
+            if (sType == SourceType.HDHOMERUN &&
+                (hdhrCleanBase.isEmpty() || !com.dialbird.app.data.ingest.HdHomeRunClient.isValidLanBase(hdhrCleanBase))
+            ) {
+                return reject(strings.errUnsafeUrl)
+            }
+            if (sType == SourceType.STALKER && (runCatching { com.dialbird.app.data.ingest.StalkerPortal.endpoints(primaryUrl) }.isFailure ||
+                    !com.dialbird.app.data.ingest.StalkerPortal.validMac(sub.portalMac.trim()) ||
+                    sub.portalUser.isBlank() != sub.portalPassword.isBlank())
+            ) {
+                return reject(strings.errInvalidStalker)
+            }
+            if (!StreamUrlResolver.isSafeHttpUrl(primaryUrl)) {
+                return reject(if (isDispatcharr) strings.errDispatcharrUrl else strings.errUnsafeUrl)
+            }
+            if (sType == SourceType.XTREAM && (sub.xtreamUsername.isBlank() || sub.xtreamPassword.isBlank())) {
+                return reject(strings.errXtreamCredsRequired)
+            }
+            val dispatcharrUser = sub.xtreamUsername.trim().takeIf { isDispatcharr }.orEmpty()
+            val dispatcharrPass = sub.xtreamPassword.takeIf { isDispatcharr && it.isNotBlank() }.orEmpty()
+            if (isDispatcharr) {
+                if (dispatcharrUser.isEmpty() != dispatcharrPass.isEmpty()) return reject(strings.errDispatcharrCredsPair)
+                // Strict-HTTPS mode never lets Dispatcharr XC credentials travel over cleartext http.
+                if (dispatcharrUser.isNotEmpty() && StreamUrlResolver.isStrictHttpsCredentialsEnabled() &&
+                    !primaryUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    return reject(strings.errHttpsRequired)
+                }
+            }
+            val cleanBackupUrl = StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBackupBaseUrl).takeIf { sType == SourceType.XTREAM }.orEmpty()
+            if (sType == SourceType.XTREAM && cleanBackupUrl.isNotEmpty() && !StreamUrlResolver.isSafeHttpUrl(cleanBackupUrl)) {
+                return reject(strings.errUnsafeBackupUrl)
+            }
+            // Dispatcharr's guide URL is always derived from its base URL; any submitted epgUrl is ignored.
+            if (!isDispatcharr && sub.epgUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(sub.epgUrl)) {
+                return reject(strings.errUnsafeEpgUrl)
+            }
+            if (sType == SourceType.STALKER && !StreamUrlResolver.isCredentialSafeTransport(primaryUrl, true)) {
+                return reject(strings.errHttpsRequired)
+            }
+            val headerName = sub.exportHeaderName.trim().takeIf { !isDispatcharr }.orEmpty()
+            if (headerName.isNotEmpty() && !StreamUrlResolver.isValidCustomHeaderName(headerName)) {
+                return reject(strings.errInvalidHeaderName)
+            }
+            val manualExpiryDateTrimmed = sub.manualExpiryDate.trim()
+            val parsedManualExpiryEpochSec = if (manualExpiryDateTrimmed.isEmpty()) {
+                null
+            } else {
+                SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(manualExpiryDateTrimmed, zone)
+                    ?: return reject(strings.errInvalidExpiryDate)
+            }
+
+            val requestedConnections = sub.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
+            val dispatcharrAuto = isDispatcharr && sub.autoConnections
+            val cMode = if (isDispatcharr) ClassificationMode.CURATED_PASSTHROUGH else ClassificationMode.fromString(sub.classificationMode)
+            val entity = PlaylistSourceEntity(
+                id = newSourceId(),
+                name = sub.name.trim().ifBlank {
+                    when (sType) {
+                        SourceType.XTREAM -> strings.optXtream
+                        SourceType.STALKER -> strings.optStalker
+                        SourceType.M3U_PLAYLIST -> strings.optM3u
+                        SourceType.HDHOMERUN -> strings.optHdhr
+                        SourceType.DISPATCHARR -> strings.optDispatcharr
+                    }
+                },
+                sourceType = sType.name,
+                classificationMode = cMode.name,
+                priority = if (cMode == ClassificationMode.CURATED_PASSTHROUGH) 0 else 10,
+                maxConnections = when {
+                    sType == SourceType.XTREAM -> 1
+                    // Auto: a provisional 2 until the first sync reads TunerCount from Dispatcharr.
+                    dispatcharrAuto -> com.dialbird.app.data.ingest.DispatcharrConnectionBudget.UNKNOWN_DEFAULT
+                    else -> requestedConnections
+                },
+                includeUnmatchedGroups = isDispatcharr || sub.includeUnmatchedGroups || cMode == ClassificationMode.CURATED_PASSTHROUGH,
+                includeSportsReplayVod = !isDispatcharr && sub.includeSportsReplayVod,
+                userAgent = StreamUrlResolver.sanitizeHeaderValue(sub.userAgent),
+                enabled = true,
+                manualExpiryEpochSec = parsedManualExpiryEpochSec,
+            )
+            val secrets = SourceSecrets(
+                // null = Auto (follow Dispatcharr's TunerCount); never persist a guess for Auto.
+                configuredMaxConnections = if (dispatcharrAuto) null else requestedConnections,
+                portalUrl = primaryUrl.takeIf { sType == SourceType.STALKER }.orEmpty(),
+                portalMac = sub.portalMac.trim().takeIf { sType == SourceType.STALKER }.orEmpty(),
+                portalUser = sub.portalUser.trim().takeIf { sType == SourceType.STALKER }.orEmpty(),
+                portalPassword = sub.portalPassword.takeIf { sType == SourceType.STALKER }.orEmpty(),
+                playlistUrl = primaryUrl.takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                epgUrl = if (isDispatcharr) "" else sub.epgUrl.trim(),
+                xtreamBaseUrl = primaryUrl.takeIf { sType == SourceType.XTREAM }.orEmpty(),
+                xtreamBackupBaseUrl = cleanBackupUrl,
+                xtreamUsername = when (sType) {
+                    SourceType.XTREAM -> sub.xtreamUsername.trim()
+                    SourceType.DISPATCHARR -> dispatcharrUser
+                    else -> ""
+                },
+                xtreamPassword = when (sType) {
+                    SourceType.XTREAM -> sub.xtreamPassword
+                    SourceType.DISPATCHARR -> dispatcharrPass
+                    else -> ""
+                },
+                exportHeaderName = headerName.takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                exportHeaderValue = StreamUrlResolver.sanitizeHeaderValue(sub.exportHeaderValue).takeIf { sType == SourceType.M3U_PLAYLIST }.orEmpty(),
+                hdhomerunHost = hdhrCleanBase.takeIf { sType == SourceType.HDHOMERUN }.orEmpty(),
+                dispatcharrUrl = primaryUrl.takeIf { isDispatcharr }.orEmpty(),
+                dispatcharrProfile = if (isDispatcharr) {
+                    sub.dispatcharrProfile.filterNot { it.isISOControl() }.trim()
+                        .ifBlank { dispatcharrInput?.profileFromPath.orEmpty() }
+                } else {
+                    ""
+                },
+            )
+            return SourceSubmissionBuild.Ok(entity, secrets)
+        }
 
         private fun isEligibleUlaIpv6(addr: InetAddress): Boolean {
             if (addr !is Inet6Address) return false

@@ -61,27 +61,27 @@ fun clubhouseFieldColors(): TextFieldColors {
     val idleContainer = if (palette.isDark) palette.drawer else palette.pillIdle
     val focusedContainer = if (palette.isDark) palette.cardFocused else palette.card
     return OutlinedTextFieldDefaults.colors(
-        focusedTextColor = PlexWhite,
-        unfocusedTextColor = PlexWhite,
-        disabledTextColor = PlexTextSubtle,
-        errorTextColor = PlexWhite,
-        focusedLabelColor = PlexAccentText,
-        unfocusedLabelColor = PlexTextMuted,
-        errorLabelColor = PlexRose,
-        focusedPlaceholderColor = PlexTextMuted,
-        unfocusedPlaceholderColor = PlexTextMuted,
-        focusedSupportingTextColor = PlexTextMuted,
-        unfocusedSupportingTextColor = PlexTextMuted,
-        errorSupportingTextColor = PlexRose,
+        focusedTextColor = DialbirdWhite,
+        unfocusedTextColor = DialbirdWhite,
+        disabledTextColor = DialbirdTextSubtle,
+        errorTextColor = DialbirdWhite,
+        focusedLabelColor = DialbirdAccentText,
+        unfocusedLabelColor = DialbirdTextMuted,
+        errorLabelColor = DialbirdRose,
+        focusedPlaceholderColor = DialbirdTextMuted,
+        unfocusedPlaceholderColor = DialbirdTextMuted,
+        focusedSupportingTextColor = DialbirdTextMuted,
+        unfocusedSupportingTextColor = DialbirdTextMuted,
+        errorSupportingTextColor = DialbirdRose,
         focusedBorderColor = ClubhouseFocus,
-        unfocusedBorderColor = PlexBorderSubtle,
-        errorBorderColor = PlexRose,
-        cursorColor = PlexAccentText,
-        errorCursorColor = PlexRose,
+        unfocusedBorderColor = DialbirdBorderSubtle,
+        errorBorderColor = DialbirdRose,
+        cursorColor = DialbirdAccentText,
+        errorCursorColor = DialbirdRose,
         focusedContainerColor = focusedContainer,
         unfocusedContainerColor = idleContainer,
         errorContainerColor = idleContainer,
-        disabledContainerColor = PlexObsidian,
+        disabledContainerColor = DialbirdObsidian,
     )
 }
 
@@ -432,8 +432,8 @@ fun ClubhouseTextField(
 
     val resolvedColors = if (isTv && editing && !isError) {
         colors.copy(
-            focusedIndicatorColor = PlexAccentText,
-            cursorColor = PlexAccentText,
+            focusedIndicatorColor = DialbirdAccentText,
+            cursorColor = DialbirdAccentText,
         )
     } else {
         colors
@@ -467,7 +467,7 @@ fun ClubhouseTextField(
     val resolvedSupportingText: (@Composable () -> Unit)? = when {
         supportingText != null -> supportingText
         isError && !errorMessage.isNullOrBlank() -> {
-            { Text(errorMessage, color = PlexRose, fontSize = 12.sp) }
+            { Text(errorMessage, color = DialbirdRose, fontSize = 12.sp) }
         }
         else -> null
     }
@@ -508,7 +508,7 @@ fun ClubhouseTextField(
 @Composable
 private fun TvFieldModeBadge(editing: Boolean) {
     val badgeText = stringResource(if (editing) R.string.a11y_tv_editing_badge else R.string.a11y_tv_ok_to_edit)
-    val badgeTint = if (editing) PlexAccentText else ClubhouseFocus
+    val badgeTint = if (editing) DialbirdAccentText else ClubhouseFocus
     Box(
         modifier = Modifier
             .drawWithCache {

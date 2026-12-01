@@ -36,6 +36,10 @@ interface PlaylistSourceDao {
     @Query("UPDATE playlist_sources SET providerConnectionLimit = :allowed, maxConnections = :effective WHERE id = :id")
     fun saveVerifiedLimit(id: String, allowed: Int, effective: Int)
 
+    /** Forget a previously verified limit (e.g. Dispatcharr reports only an aggregate TunerCount). */
+    @Query("UPDATE playlist_sources SET providerConnectionLimit = NULL, maxConnections = :effective WHERE id = :id")
+    fun clearVerifiedLimit(id: String, effective: Int)
+
     @Query("UPDATE playlist_sources SET lastSyncReadCount = :count WHERE id = :id")
     suspend fun saveReadCount(id: String, count: Int)
 

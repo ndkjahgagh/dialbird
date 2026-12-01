@@ -22,11 +22,31 @@ object ExternalPlayerLauncher {
         INVALID_STREAM(R.string.err_external_invalid_stream),
         INSECURE_CREDENTIALS(R.string.err_external_insecure_creds),
         BLOCKED_DESTINATION(R.string.cast_reject_dns_blocked),
-        UNAVAILABLE(R.string.err_external_unavailable);
+        UNAVAILABLE(R.string.err_external_unavailable),
+        DISCLOSURE_REQUIRED(R.string.err_external_disclosure_required);
 
         fun resolveMessage(context: Context): String? =
             messageRes?.let { AppLocaleContext.wrap(context).getString(it) }
     }
+
+    /**
+     * Persisted "don't show again" flag (in `dialbird_prefs`) set when the user accepts the one-time
+     * disclosure that the chosen app receives the full stream address, including provider logins.
+     */
+    const val PREF_DISCLOSURE_ACK = "external_player_warning_ack"
+
+    /**
+     * Pure gate: the stream URL (which for Xtream providers embeds username/password in the path) and
+     * headers may only be handed to a third-party app after the disclosure was acknowledged.
+     */
+    fun disclosureGate(acknowledged: Boolean): Result? =
+        if (acknowledged) null else Result.DISCLOSURE_REQUIRED
+
+    fun isDisclosureAcknowledged(context: Context): Boolean = runCatching {
+        context.applicationContext
+            .getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+            .getBoolean(PREF_DISCLOSURE_ACK, false)
+    }.getOrDefault(false)
 
     /**
      * Sender-side transport & DNS destination verification before delegating a materialized stream
@@ -65,6 +85,9 @@ object ExternalPlayerLauncher {
         title: String,
         dnsPreValidated: Boolean = false,
     ): Result {
+        // Defence in depth: every UI entry point shows the one-time disclosure first; refuse to hand
+        // credentials to another app if a caller ever skips it.
+        disclosureGate(isDisclosureAcknowledged(context))?.let { return it }
         StreamUrlResolver.hydrateStrictHttpsPref(context)
         val trimmed = request.url.trim()
         if (!StreamUrlResolver.isSafeHttpUrl(trimmed)) return Result.INVALID_STREAM

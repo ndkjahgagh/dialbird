@@ -161,7 +161,7 @@ fun LocalVectorBadge(
 }
 
 @Composable
-fun PlexSectionIcon(
+fun DialbirdSectionIcon(
     section: NavSection,
     tint: Color,
     size: Dp = 20.dp,
@@ -310,7 +310,7 @@ fun PlexSectionIcon(
 }
 
 @Composable
-fun PlexCheckGlyph(tint: Color, size: Dp = 12.dp) {
+fun DialbirdCheckGlyph(tint: Color, size: Dp = 12.dp) {
     Spacer(
         modifier = Modifier
             .size(size)
@@ -335,7 +335,7 @@ fun PlexCheckGlyph(tint: Color, size: Dp = 12.dp) {
 }
 
 @Composable
-fun PlexMoreGlyph(tint: Color, size: Dp = 20.dp) {
+fun DialbirdMoreGlyph(tint: Color, size: Dp = 20.dp) {
     Spacer(
         modifier = Modifier
             .size(size)
@@ -355,7 +355,7 @@ fun PlexMoreGlyph(tint: Color, size: Dp = 20.dp) {
 }
 
 @Composable
-fun PlexChevronGlyph(expanded: Boolean, tint: Color, size: Dp = 12.dp) {
+fun DialbirdChevronGlyph(expanded: Boolean, tint: Color, size: Dp = 12.dp) {
     Spacer(
         modifier = Modifier
             .size(size)
@@ -387,7 +387,7 @@ fun PlexChevronGlyph(expanded: Boolean, tint: Color, size: Dp = 12.dp) {
 
 /** Play triangle stays strictly LTR across RTL locales per Material BiDi media guidelines. */
 @Composable
-fun PlexPlayGlyph(tint: Color, size: Dp = 18.dp) {
+fun DialbirdPlayGlyph(tint: Color, size: Dp = 18.dp) {
     Spacer(
         modifier = Modifier
             .size(size)
@@ -408,7 +408,7 @@ fun PlexPlayGlyph(tint: Color, size: Dp = 18.dp) {
 }
 
 @Composable
-fun PlexPauseGlyph(tint: Color, size: Dp = 18.dp) {
+fun DialbirdPauseGlyph(tint: Color, size: Dp = 18.dp) {
     Spacer(
         modifier = Modifier
             .size(size)
@@ -425,7 +425,7 @@ fun PlexPauseGlyph(tint: Color, size: Dp = 18.dp) {
 }
 
 @Composable
-fun PlexFavoriteStarGlyph(filled: Boolean, tint: Color, size: Dp = 18.dp) {
+fun DialbirdFavoriteStarGlyph(filled: Boolean, tint: Color, size: Dp = 18.dp) {
     Spacer(
         modifier = Modifier
             .size(size)
@@ -459,7 +459,7 @@ fun PlexFavoriteStarGlyph(filled: Boolean, tint: Color, size: Dp = 18.dp) {
 
 /** Crisp speaker glyph replacing Unicode emoji in Multi-View and audio indicators (UI-P2-07). */
 @Composable
-fun PlexSpeakerGlyph(tint: Color, size: Dp = 14.dp) {
+fun DialbirdSpeakerGlyph(tint: Color, size: Dp = 14.dp) {
     Spacer(
         modifier = Modifier
             .size(size)
@@ -503,7 +503,7 @@ fun PlexSpeakerGlyph(tint: Color, size: Dp = 14.dp) {
 
 /** Circular replay/catch-up glyph replacing raw Unicode arrows (UI-P2-07). */
 @Composable
-fun PlexReplayGlyph(tint: Color, size: Dp = 14.dp) {
+fun DialbirdReplayGlyph(tint: Color, size: Dp = 14.dp) {
     Spacer(
         modifier = Modifier
             .size(size)
@@ -540,7 +540,7 @@ fun PlexReplayGlyph(tint: Color, size: Dp = 14.dp) {
  * - Idle: hollow ring
  */
 @Composable
-fun PlexSyncStatusGlyph(
+fun DialbirdSyncStatusGlyph(
     isSyncing: Boolean,
     hasError: Boolean,
     hasEnabledSources: Boolean,

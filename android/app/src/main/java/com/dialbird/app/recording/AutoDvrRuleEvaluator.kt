@@ -727,6 +727,9 @@ object AutoDvrRuleEvaluator {
         parentAllows: (ChannelEntity) -> Boolean = { true },
         teamAliasesByQuery: Map<String, List<String>> = emptyMap(),
         winningSourceByChannelId: Map<String, String> = emptyMap(),
+        // BACKGROUND when invoked from WorkManager: already-airing matches are started via an exact
+        // alarm instead of a (disallowed) direct background foreground-service start.
+        startMode: RecordingStartMode = RecordingStartMode.FOREGROUND,
         scheduleFn: (suspend (Recording, Int, Int) -> Unit)? = null,
         trimFn: (suspend (ScheduledWindowTrim) -> Unit)? = null,
         scheduleWithTrimsFn: suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit = { item, pre, post, trims ->
@@ -749,6 +752,7 @@ object AutoDvrRuleEvaluator {
                     prePaddingMinutes = pre,
                     postPaddingMinutes = post,
                     trims = trims,
+                    startMode = startMode,
                 )
             }
         },

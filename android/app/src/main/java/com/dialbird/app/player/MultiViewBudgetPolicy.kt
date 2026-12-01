@@ -41,6 +41,14 @@ object MultiViewBudgetPolicy {
                 val host = secrets.portalUrl.toHttpUrlOrNull()
                 if (host != null) aliases += "portal|${host.host}|${host.port}|${secrets.portalMac.uppercase()}"
             }
+            // Two Dialbird sources on one Dispatcharr server (and XC user) share that server's budget.
+            if (secrets.dispatcharrUrl.isNotBlank()) {
+                val url = secrets.dispatcharrUrl.trim().toHttpUrlOrNull()
+                if (url != null) {
+                    val user = secrets.xtreamUsername.trim().takeIf { it.isNotEmpty() && secrets.xtreamPassword.isNotEmpty() } ?: "anon"
+                    aliases += "dispatcharr|${url.host.lowercase(java.util.Locale.ROOT)}|${url.port}|$user"
+                }
+            }
             for (raw in listOf(secrets.xtreamBaseUrl, secrets.xtreamBackupBaseUrl, secrets.playlistUrl)) {
                 val url = raw.toHttpUrlOrNull() ?: continue
                 val user = secrets.xtreamUsername.ifBlank { url.queryParameter("username") ?: url.username }

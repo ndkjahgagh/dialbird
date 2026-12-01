@@ -219,7 +219,7 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
         initialFocusRequester = if (confirmPreemption) first else primary,
         footer = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(if (confirmPreemption) R.string.recordings_keep_watching else R.string.common_cancel),
                     focusRequester = first,
                     enabled = !busy,
@@ -227,7 +227,7 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                 )
                 // UI-P1-18: Keep Schedule actionable when exact-alarm permission is missing so tapping it
                 // directly opens Android's exact-alarm grant screen instead of silently disabling.
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(
                         when {
                             timed && !exact && Build.VERSION.SDK_INT >= 31 -> R.string.recordings_allow_scheduled
@@ -244,23 +244,23 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                         runCatching {
                             grant.launch(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${ctx.packageName}")))
                         }.onFailure { error = alarmSettingsFallback }
-                        return@PlexActionPill
+                        return@DialbirdActionPill
                     }
                     val now = System.currentTimeMillis()
                     val ms = when {
                         fromGuide -> maxOf(now, startSec!! * 1000L)
                         !timed -> now
                         else -> startMs.takeIf { it > now }
-                            ?: run { error = errFutureTime; return@PlexActionPill }
+                            ?: run { error = errFutureTime; return@DialbirdActionPill }
                     }
                     val until = if (fromGuide) endSec!! * 1000 else {
                         val count = minutes.toIntOrNull()?.takeIf { it in 1..720 }
-                            ?: run { error = errDurationRange; return@PlexActionPill }
+                            ?: run { error = errDurationRange; return@DialbirdActionPill }
                         ms + count * 60_000L
                     }
                     if (ms <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
                         confirmPreemption = true
-                        return@PlexActionPill
+                        return@DialbirdActionPill
                     }
                     busy = true
                     scope.launch {
@@ -283,7 +283,7 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(channel.title, color = PlexAccentText)
+            Text(channel.title, color = DialbirdAccentText)
             ClubhouseTextField(
                 value = title,
                 onValueChange = { title = it },
@@ -296,7 +296,7 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                 val endLbl = LocaleFormatters.formatTime(endSec!! * 1000L, zone.toZoneId(), use24Hour, activeLocale)
                 val rangeToken = LocaleFormatters.bidiWrap("$startLbl – $endLbl", isRtl)
                 val tzToken = LocaleFormatters.bidiWrap(zone.id, isRtl)
-                Text("$rangeToken · $tzToken", color = PlexTextMuted)
+                Text("$rangeToken · $tzToken", color = DialbirdTextMuted)
             } else {
                 val nowLaterDownMod = if (isTv && timed) {
                     Modifier.focusProperties { down = firstStepperFocus }
@@ -304,8 +304,8 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                     Modifier
                 }
                 Row(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PlexActionPill(stringResource(R.string.common_now), selected = !timed, selectable = true, modifier = nowLaterDownMod) { timed = false }
-                    PlexActionPill(stringResource(R.string.recordings_dialog_later), selected = timed, selectable = true, modifier = nowLaterDownMod) {
+                    DialbirdActionPill(stringResource(R.string.common_now), selected = !timed, selectable = true, modifier = nowLaterDownMod) { timed = false }
+                    DialbirdActionPill(stringResource(R.string.recordings_dialog_later), selected = timed, selectable = true, modifier = nowLaterDownMod) {
                         timed = true
                         val now = System.currentTimeMillis()
                         if (startMs <= now) {
@@ -319,39 +319,39 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                     if (isTv) {
                         Text(
                             LocaleFormatters.bidiWrap("$dateLabel · $timeWithZoneLabel", isRtl),
-                            color = PlexWhite,
+                            color = DialbirdWhite,
                             fontWeight = FontWeight.SemiBold,
                         )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            PlexActionPill(stringResource(R.string.recordings_step_minus_1d), focusRequester = firstStepperFocus) {
+                            DialbirdActionPill(stringResource(R.string.recordings_step_minus_1d), focusRequester = firstStepperFocus) {
                                 startMs = selectedZoned.minusDays(1).withSecond(0).withNano(0).toInstant().toEpochMilli()
                                 error = null
                             }
-                            PlexActionPill(stringResource(R.string.recordings_step_plus_1d)) {
+                            DialbirdActionPill(stringResource(R.string.recordings_step_plus_1d)) {
                                 startMs = selectedZoned.plusDays(1).withSecond(0).withNano(0).toInstant().toEpochMilli()
                                 error = null
                             }
-                            PlexActionPill(stringResource(R.string.recordings_step_minus_1h)) {
+                            DialbirdActionPill(stringResource(R.string.recordings_step_minus_1h)) {
                                 startMs = selectedZoned.minusHours(1).withSecond(0).withNano(0).toInstant().toEpochMilli()
                                 error = null
                             }
-                            PlexActionPill(stringResource(R.string.recordings_step_plus_1h)) {
+                            DialbirdActionPill(stringResource(R.string.recordings_step_plus_1h)) {
                                 startMs = selectedZoned.plusHours(1).withSecond(0).withNano(0).toInstant().toEpochMilli()
                                 error = null
                             }
-                            PlexActionPill(stringResource(R.string.recordings_step_minus_15m)) {
+                            DialbirdActionPill(stringResource(R.string.recordings_step_minus_15m)) {
                                 startMs = selectedZoned.minusMinutes(15).withSecond(0).withNano(0).toInstant().toEpochMilli()
                                 error = null
                             }
-                            PlexActionPill(stringResource(R.string.recordings_step_plus_15m)) {
+                            DialbirdActionPill(stringResource(R.string.recordings_step_plus_15m)) {
                                 startMs = selectedZoned.plusMinutes(15).withSecond(0).withNano(0).toInstant().toEpochMilli()
                                 error = null
                             }
-                            PlexActionPill(stringResource(R.string.recordings_step_minus_5m)) {
+                            DialbirdActionPill(stringResource(R.string.recordings_step_minus_5m)) {
                                 startMs = selectedZoned.minusMinutes(5).withSecond(0).withNano(0).toInstant().toEpochMilli()
                                 error = null
                             }
-                            PlexActionPill(stringResource(R.string.recordings_step_plus_5m)) {
+                            DialbirdActionPill(stringResource(R.string.recordings_step_plus_5m)) {
                                 startMs = selectedZoned.plusMinutes(5).withSecond(0).withNano(0).toInstant().toEpochMilli()
                                 error = null
                             }
@@ -359,12 +359,12 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                     } else {
                         // UI-P2-05: Dialbird-themed Compose Date/Time pickers instead of legacy Holo dialogs.
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            PlexActionPill(dateLabel) { showDatePicker = true }
-                            PlexActionPill(LocaleFormatters.bidiWrap(timeWithZoneLabel, isRtl)) { showTimePicker = true }
+                            DialbirdActionPill(dateLabel) { showDatePicker = true }
+                            DialbirdActionPill(LocaleFormatters.bidiWrap(timeWithZoneLabel, isRtl)) { showTimePicker = true }
                         }
                         Text(
                             stringResource(R.string.recordings_local_time_zone, LocaleFormatters.bidiWrap(zone.id, isRtl)),
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                         )
                     }
                 }
@@ -381,11 +381,11 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
             }
             if (timed || fromGuide) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(R.string.recordings_pre_padding_label), color = PlexTextMuted, fontSize = 12.sp)
+                    Text(stringResource(R.string.recordings_pre_padding_label), color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
                             val lbl = stringResource(R.string.common_minutes_label, mins)
-                            PlexActionPill(lbl, selected = prePaddingMin == mins, selectable = true, accentTint = PlexGold) {
+                            DialbirdActionPill(lbl, selected = prePaddingMin == mins, selectable = true, accentTint = DialbirdGold) {
                                 prePaddingMin = mins
                             }
                         }
@@ -393,11 +393,11 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.recordings_post_padding_label), color = PlexTextMuted, fontSize = 12.sp)
+                Text(stringResource(R.string.recordings_post_padding_label), color = DialbirdTextMuted, fontSize = 12.sp)
                 FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
                         val lbl = stringResource(R.string.common_minutes_plus_label, mins)
-                        PlexActionPill(lbl, selected = postPaddingMin == mins, selectable = true, accentTint = PlexGold) {
+                        DialbirdActionPill(lbl, selected = postPaddingMin == mins, selectable = true, accentTint = DialbirdGold) {
                             postPaddingMin = mins
                         }
                     }
@@ -417,20 +417,20 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                 )
                 else -> stringResource(R.string.recordings_storage_internal_summary)
             }
-            if (confirmPreemption) Text(stringResource(R.string.recordings_preemption_warning, channel.title), color = PlexAccentText)
-            else Text(storageSummary, color = PlexTextMuted)
+            if (confirmPreemption) Text(stringResource(R.string.recordings_preemption_warning, channel.title), color = DialbirdAccentText)
+            else Text(storageSummary, color = DialbirdTextMuted)
             if (Build.VERSION.SDK_INT >= 35)
-                Text(stringResource(R.string.recordings_android15_limit_note), color = PlexTextMuted)
+                Text(stringResource(R.string.recordings_android15_limit_note), color = DialbirdTextMuted)
             if (timed && !exact && Build.VERSION.SDK_INT >= 31) {
-                Text(stringResource(R.string.recordings_alarm_permission_prompt), color = PlexTextMuted)
+                Text(stringResource(R.string.recordings_alarm_permission_prompt), color = DialbirdTextMuted)
             }
             if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                PlexActionPill(stringResource(R.string.recordings_enable_notifications)) { notify.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                DialbirdActionPill(stringResource(R.string.recordings_enable_notifications)) { notify.launch(Manifest.permission.POST_NOTIFICATIONS) }
             }
             error?.let {
                 Text(
                     it,
-                    color = PlexRose,
+                    color = DialbirdRose,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
@@ -574,7 +574,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(R.string.recordings_new_recording),
                     selected = true,
                     enabled = state.visibleChannels.isNotEmpty(),
@@ -584,9 +584,9 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                     picker = true
                 }
                 if (smbConfigured) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (state.isSyncingNasLibrary) R.string.common_syncing else R.string.recordings_nas_sync_btn),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         enabled = !state.isSyncingNasLibrary,
                     ) { viewModel.syncSharedNasDvrLibrary() }
                 }
@@ -615,7 +615,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
         if (!canSchedule && Build.VERSION.SDK_INT >= 31 && allowed.any { it.status == Recording.SCHEDULED }) {
             item(key = "rec_alarm", contentType = "rec_alarm") {
                 val alarmFallbackMsg = stringResource(R.string.recordings_alarm_settings_fallback)
-                PlexInfoCard(
+                DialbirdInfoCard(
                     title = stringResource(R.string.recordings_alarm_card_title),
                     body = stringResource(R.string.recordings_alarm_card_body),
                     actionLabel = stringResource(R.string.recordings_open_android_settings),
@@ -627,7 +627,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
             }
         }
         if (allowed.isEmpty()) item(key = "rec_empty", contentType = "rec_empty") {
-            PlexInfoCard(stringResource(R.string.recordings_empty_title), stringResource(R.string.recordings_empty_body))
+            DialbirdInfoCard(stringResource(R.string.recordings_empty_title), stringResource(R.string.recordings_empty_body))
         }
         items(allowed, key = { it.id }, contentType = { "rec_card" }) { item ->
             val (displayStatus, displayDetail) = mapRecordingStatusAndDetail(item)
@@ -643,21 +643,21 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                 (progress.durationMs <= 0L || (progress.positionMs * 100L) / progress.durationMs < 95L)
             var cardHasFocus by remember(item.id) { mutableStateOf(false) }
             val railColor = when {
-                item.status == Recording.ACTIVE && isChasePlayReady -> PlexLiveGreen
-                item.status == Recording.ACTIVE -> PlexRose
-                item.status == Recording.FAILED -> PlexRose
-                item.status == Recording.SCHEDULED -> PlexGold
-                item.status == Recording.PARTIAL -> PlexAccentText
-                else -> PlexCardDivider
+                item.status == Recording.ACTIVE && isChasePlayReady -> DialbirdLiveGreen
+                item.status == Recording.ACTIVE -> DialbirdRose
+                item.status == Recording.FAILED -> DialbirdRose
+                item.status == Recording.SCHEDULED -> DialbirdGold
+                item.status == Recording.PARTIAL -> DialbirdAccentText
+                else -> DialbirdCardDivider
             }
             val statusBadgeTint = when {
-                item.status == Recording.ACTIVE && isChasePlayReady -> PlexLiveGreen
-                item.status == Recording.ACTIVE -> PlexRose
-                item.status == Recording.COMPLETE -> PlexLiveGreen
-                item.status == Recording.SCHEDULED -> PlexAccentText
-                item.status == Recording.PARTIAL -> PlexAccentText
-                item.status == Recording.FAILED -> PlexRose
-                else -> PlexTextMuted
+                item.status == Recording.ACTIVE && isChasePlayReady -> DialbirdLiveGreen
+                item.status == Recording.ACTIVE -> DialbirdRose
+                item.status == Recording.COMPLETE -> DialbirdLiveGreen
+                item.status == Recording.SCHEDULED -> DialbirdAccentText
+                item.status == Recording.PARTIAL -> DialbirdAccentText
+                item.status == Recording.FAILED -> DialbirdRose
+                else -> DialbirdTextMuted
             }
             val dateLabel = remember(item.startMs, zone, state.use24HourTime, activeLocale) {
                 readableDateTimeLabel(item.startMs, zone, state.use24HourTime, activeLocale)
@@ -667,7 +667,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RecordingCardShape)
-                    .background(if (cardHasFocus) PlexCardSurfaceFocused else PlexCardSurface)
+                    .background(if (cardHasFocus) DialbirdCardSurfaceFocused else DialbirdCardSurface)
                     .drawWithCache {
                         val railW = 3.dp.toPx()
                         val x = if (isRtl) size.width - railW else 0f
@@ -677,7 +677,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                             drawRect(color = railColor, topLeft = origin, size = railSize)
                         }
                     }
-                    .border(1.dp, if (cardHasFocus) PlexBorderSubtle else PlexCardDivider, RecordingCardShape)
+                    .border(1.dp, if (cardHasFocus) DialbirdBorderSubtle else DialbirdCardDivider, RecordingCardShape)
                     .onFocusChanged { cardHasFocus = it.hasFocus }
                     .padding(start = 15.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -685,7 +685,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                 // UI-P1-18: Full-width title above metadata badge row so phone widths never crush titles.
                 Text(
                     text = item.title,
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontWeight = FontWeight.Bold,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -695,7 +695,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    PlexMetadataTag(
+                    DialbirdMetadataTag(
                         text = if (item.status == Recording.ACTIVE && isChasePlayReady) {
                             stringResource(R.string.recordings_badge_chase_play)
                         } else {
@@ -704,28 +704,28 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                         tint = statusBadgeTint,
                     )
                     val (storageRes, storageTint) = when {
-                        item.isSmbStored -> R.string.recordings_badge_nas_smb to PlexAccentText
-                        item.isExternalStorage -> R.string.recordings_badge_external_saf to PlexAccentText
-                        else -> R.string.recordings_badge_internal to PlexTextMuted
+                        item.isSmbStored -> R.string.recordings_badge_nas_smb to DialbirdAccentText
+                        item.isExternalStorage -> R.string.recordings_badge_external_saf to DialbirdAccentText
+                        else -> R.string.recordings_badge_internal to DialbirdTextMuted
                     }
-                    PlexMetadataTag(text = stringResource(storageRes), tint = storageTint)
+                    DialbirdMetadataTag(text = stringResource(storageRes), tint = storageTint)
                     val adMarkerCount = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson).size }
                     if (adMarkerCount > 0) {
-                        PlexMetadataTag(
+                        DialbirdMetadataTag(
                             text = stringResource(R.string.recordings_badge_ad_breaks, adMarkerCount),
-                            tint = PlexAccentText,
+                            tint = DialbirdAccentText,
                         )
                     }
                     if (item.failoverCount > 0) {
-                        PlexMetadataTag(
+                        DialbirdMetadataTag(
                             text = stringResource(R.string.recordings_badge_failover),
-                            tint = PlexLiveGreen,
+                            tint = DialbirdLiveGreen,
                         )
                     }
                     item.originDevice?.takeIf { it.isNotBlank() }?.let { origin ->
-                        PlexMetadataTag(
+                        DialbirdMetadataTag(
                             text = stringResource(R.string.recordings_badge_origin_device, origin),
-                            tint = PlexTextMuted,
+                            tint = DialbirdTextMuted,
                         )
                     }
                 }
@@ -738,14 +738,14 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                     add(dateLabel)
                     if (paddingNote.isNotEmpty()) add(paddingNote)
                 }
-                Text(metaParts.joinToString(" · "), color = PlexTextMuted, style = TabularTextStyle, fontSize = 13.sp)
-                if (displayDetail.isNotBlank()) Text(displayDetail, color = PlexTextMuted, fontSize = 12.sp)
+                Text(metaParts.joinToString(" · "), color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
+                if (displayDetail.isNotBlank()) Text(displayDetail, color = DialbirdTextMuted, fontSize = 12.sp)
                 val resumeProgress = progress?.takeIf { canResume }
                 if (resumeProgress != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (progressFraction > 0f) {
-                            val barTrack = PlexBorderSubtle
-                            val barFill = PlexGold
+                            val barTrack = DialbirdBorderSubtle
+                            val barFill = DialbirdGold
                             // UI-P1-20: Keep media progress bars consistently LTR across locales.
                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                 Box(
@@ -771,13 +771,13 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                         } else {
                             stringResource(R.string.recordings_resume_at, posText)
                         }
-                        Text(resumeText, color = PlexAccentText, style = TabularTextStyle, fontSize = 12.sp)
+                        Text(resumeText, color = DialbirdAccentText, style = TabularTextStyle, fontSize = 12.sp)
                     }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     val restoreReq = if (item.id == lastPlayedId) playedCardFocus else null
                     if (item.status == Recording.COMPLETE || item.status == Recording.PARTIAL) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(if (canResume) R.string.common_resume else R.string.common_play),
                             selected = true,
                             focusRequester = restoreReq,
@@ -787,7 +787,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                             playing = item
                         }
                         if (canResume) {
-                            PlexActionPill(stringResource(R.string.player_start_over)) {
+                            DialbirdActionPill(stringResource(R.string.player_start_over)) {
                                 viewModel.clearWatchProgress(progressKey)
                                 lastPlayedId = item.id
                                 playFromStart = true
@@ -795,10 +795,10 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                             }
                         }
                     } else if (item.status == Recording.ACTIVE) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(if (isChasePlayReady) R.string.recordings_play_chase_play else R.string.recordings_buffering),
                             selected = isChasePlayReady,
-                            accentTint = if (isChasePlayReady) PlexLiveGreen else null,
+                            accentTint = if (isChasePlayReady) DialbirdLiveGreen else null,
                             focusRequester = restoreReq,
                             enabled = isChasePlayReady,
                         ) {
@@ -819,13 +819,13 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                     }
                     if (item.status == Recording.ACTIVE && !isStaleSharedNas) {
                         if (item.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
-                            PlexActionPill(stringResource(R.string.player_stop_recording), accentTint = PlexRose) { viewModel.stopRecording(item) }
+                            DialbirdActionPill(stringResource(R.string.player_stop_recording), accentTint = DialbirdRose) { viewModel.stopRecording(item) }
                         }
                     } else {
                         val rmKey = "rm_${item.id}"
-                        PlexActionPill(
+                        DialbirdActionPill(
                             stringResource(if (item.status == Recording.SCHEDULED) R.string.recordings_cancel_schedule else R.string.common_delete),
-                            accentTint = PlexRose,
+                            accentTint = DialbirdRose,
                             focusRequester = focusRestore.rememberRequester(rmKey),
                         ) {
                             focusRestore.mark(rmKey)
@@ -974,7 +974,7 @@ private fun RecordingChannelPickerDialog(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             items(pickerFiltered, key = { it.channelId }, contentType = { "rec_picker_ch" }) { ch ->
-                PlexActionPill(ch.title, modifier = Modifier.fillMaxWidth()) { onSelect(ch) }
+                DialbirdActionPill(ch.title, modifier = Modifier.fillMaxWidth()) { onSelect(ch) }
             }
         }
     }
@@ -996,21 +996,21 @@ private fun AutoDvrRulesCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(AutoDvrCardShape)
-            .background(PlexCardSurface)
-            .border(1.dp, PlexBorderSubtle.copy(alpha = 0.7f), AutoDvrCardShape)
+            .background(DialbirdCardSurface)
+            .border(1.dp, DialbirdBorderSubtle.copy(alpha = 0.7f), AutoDvrCardShape)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = stringResource(R.string.recordings_auto_dvr_title, rules.size),
-                color = PlexWhite,
+                color = DialbirdWhite,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
             )
             Text(
                 text = stringResource(R.string.recordings_auto_dvr_subtitle),
-                color = PlexTextMuted,
+                color = DialbirdTextMuted,
                 fontSize = 13.sp,
             )
         }
@@ -1018,14 +1018,14 @@ private fun AutoDvrRulesCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.recordings_auto_dvr_my_teams),
                 selected = true,
-                accentTint = PlexGold,
+                accentTint = DialbirdGold,
                 enabled = hasFavoriteTeams,
                 onClick = onAutoRecordMyTeams,
             )
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.recordings_auto_dvr_add_rule),
                 focusRequester = addRuleFocusRequester,
                 onClick = onAddRule,
@@ -1034,11 +1034,11 @@ private fun AutoDvrRulesCard(
         if (rules.isEmpty()) {
             Text(
                 text = stringResource(R.string.recordings_auto_dvr_empty),
-                color = PlexTextSubtle,
+                color = DialbirdTextSubtle,
                 fontSize = 12.sp,
             )
         } else {
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 rules.forEach { rule ->
                     val typeLabelRes = when (AutoDvrRuleTypes.normalize(rule.ruleType)) {
@@ -1063,10 +1063,10 @@ private fun AutoDvrRulesCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RecordingCardShape)
-                            .background(PlexObsidian)
+                            .background(DialbirdObsidian)
                             .border(
                                 1.dp,
-                                if (rule.enabled) PlexBorderSubtle.copy(alpha = 0.6f) else PlexCardDivider,
+                                if (rule.enabled) DialbirdBorderSubtle.copy(alpha = 0.6f) else DialbirdCardDivider,
                                 RecordingCardShape,
                             )
                             .padding(10.dp),
@@ -1087,21 +1087,21 @@ private fun AutoDvrRulesCard(
                                 ) {
                                     Text(
                                         text = rule.label,
-                                        color = if (rule.enabled) PlexWhite else PlexTextMuted,
+                                        color = if (rule.enabled) DialbirdWhite else DialbirdTextMuted,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    PlexMetadataTag(
+                                    DialbirdMetadataTag(
                                         text = stringResource(typeLabelRes),
-                                        tint = if (rule.enabled) PlexAccentText else PlexTextMuted,
+                                        tint = if (rule.enabled) DialbirdAccentText else DialbirdTextMuted,
                                     )
                                 }
                                 if (metaText.isNotBlank()) {
                                     Text(
                                         text = metaText,
-                                        color = PlexTextMuted,
+                                        color = DialbirdTextMuted,
                                         fontSize = 12.sp,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
@@ -1130,9 +1130,9 @@ private fun AutoDvrRulesCard(
                                         colors = dialbirdSwitchColors(),
                                     )
                                 }
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = stringResource(R.string.common_delete),
-                                    accentTint = PlexRose,
+                                    accentTint = DialbirdRose,
                                     onClick = { onDeleteRule(rule.id) },
                                 )
                             }
@@ -1197,7 +1197,7 @@ private fun AddAutoDvrRuleDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
-                    PlexActionPill(stringResource(R.string.common_back)) { pickingChannel = false }
+                    DialbirdActionPill(stringResource(R.string.common_back)) { pickingChannel = false }
                 }
             }
         } else {
@@ -1207,21 +1207,21 @@ private fun AddAutoDvrRuleDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    PlexActionPill(stringResource(R.string.common_cancel), onClick = onDismiss)
-                    PlexActionPill(
+                    DialbirdActionPill(stringResource(R.string.common_cancel), onClick = onDismiss)
+                    DialbirdActionPill(
                         label = stringResource(R.string.recordings_auto_dvr_save_rule),
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                     ) {
                         val cleanQuery = matchQuery.trim()
                         if (cleanQuery.isEmpty()) {
                             validationError = errQuery
-                            return@PlexActionPill
+                            return@DialbirdActionPill
                         }
                         val chosenChId = if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW) selectedChannel?.channelId else null
                         if (ruleType == AutoDvrRuleTypes.CHANNEL_SHOW && chosenChId.isNullOrBlank()) {
                             validationError = errChannel
-                            return@PlexActionPill
+                            return@DialbirdActionPill
                         }
                         onSave(
                             label.trim().ifBlank { cleanQuery },
@@ -1250,7 +1250,7 @@ private fun AddAutoDvrRuleDialog(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 items(filteredChannels, key = { it.channelId }, contentType = { "rule_picker_ch" }) { ch ->
-                    PlexActionPill(ch.title, modifier = Modifier.fillMaxWidth()) {
+                    DialbirdActionPill(ch.title, modifier = Modifier.fillMaxWidth()) {
                         selectedChannel = ch
                         validationError = null
                         pickingChannel = false
@@ -1263,18 +1263,18 @@ private fun AddAutoDvrRuleDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(R.string.recordings_auto_dvr_type_label), color = PlexTextMuted, fontSize = 12.sp)
+                    Text(stringResource(R.string.recordings_auto_dvr_type_label), color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         AUTO_DVR_TYPE_OPTIONS.forEachIndexed { idx, (typeKey, resId) ->
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(resId),
                                 selected = ruleType == typeKey,
                                 selectable = true,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 focusRequester = if (idx == 0) firstTypeFocus else null,
                             ) {
                                 ruleType = typeKey
@@ -1314,14 +1314,14 @@ private fun AddAutoDvrRuleDialog(
                             text = selectedChannel?.let {
                                 stringResource(R.string.recordings_auto_dvr_selected_channel, it.title)
                             } ?: stringResource(R.string.recordings_auto_dvr_no_channel),
-                            color = if (selectedChannel != null) PlexAccentText else PlexTextMuted,
+                            color = if (selectedChannel != null) DialbirdAccentText else DialbirdTextMuted,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.recordings_choose_channel),
                             selected = selectedChannel == null,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             enabled = channels.isNotEmpty(),
                         ) {
                             pickingChannel = true
@@ -1330,35 +1330,35 @@ private fun AddAutoDvrRuleDialog(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(R.string.recordings_pre_padding_label), color = PlexTextMuted, fontSize = 12.sp)
+                    Text(stringResource(R.string.recordings_pre_padding_label), color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.common_minutes_label, mins),
                                 selected = prePad == mins,
                                 selectable = true,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                             ) { prePad = mins }
                         }
                     }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(stringResource(R.string.recordings_post_padding_label), color = PlexTextMuted, fontSize = 12.sp)
+                    Text(stringResource(R.string.recordings_post_padding_label), color = DialbirdTextMuted, fontSize = 12.sp)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.common_minutes_plus_label, mins),
                                 selected = postPad == mins,
                                 selectable = true,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                             ) { postPad = mins }
                         }
                     }
@@ -1366,7 +1366,7 @@ private fun AddAutoDvrRuleDialog(
                 validationError?.let { err ->
                     Text(
                         err,
-                        color = PlexRose,
+                        color = DialbirdRose,
                         fontSize = 13.sp,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
@@ -1421,7 +1421,7 @@ private fun SavedPlayer(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    CircularProgressIndicator(color = PlexAccentText)
+                    CircularProgressIndicator(color = DialbirdAccentText)
                     Text(stringResource(R.string.recordings_opening), color = Color(0xFFE6E3DA), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -1441,7 +1441,7 @@ private fun SavedPlayer(
             val safeX = if (prefs.isTvDevice) com.dialbird.app.ui.PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive = false).dp else 20.dp
             val safeY = if (prefs.isTvDevice) com.dialbird.app.ui.PlayQualityPolicies.tvOverscanVerticalDp(maxHeight.value, immersive = false).dp else 20.dp
             Box(Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = safeX, vertical = safeY)) {
-                PlexInfoCard(
+                DialbirdInfoCard(
                     title = stringResource(R.string.recordings_unavailable_title),
                     body = stringResource(R.string.recordings_unavailable_body),
                     actionLabel = stringResource(R.string.common_back),
@@ -1769,7 +1769,7 @@ private fun SavedPlayer(
                     .padding(horizontal = maxOf(24.dp, tvSafeX), vertical = maxOf(24.dp, tvSafeY))
                     .widthIn(max = 560.dp),
             ) {
-                PlexInfoCard(
+                DialbirdInfoCard(
                     title = stringResource(R.string.recordings_decode_error_title),
                     body = stringResource(R.string.recordings_decode_error_body),
                     actionLabel = stringResource(R.string.common_back),
@@ -1883,16 +1883,16 @@ private fun SavedPlayer(
                                 }
                             }
                             if (item.status == Recording.ACTIVE) {
-                                PlexMetadataTag(stringResource(R.string.recordings_badge_chase_play), tint = PlexLiveGreen)
+                                DialbirdMetadataTag(stringResource(R.string.recordings_badge_chase_play), tint = DialbirdLiveGreen)
                             }
-                            PlexActionPill(stringResource(R.string.common_close), onClick = onClose)
+                            DialbirdActionPill(stringResource(R.string.common_close), onClick = onClose)
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            PlexActionPill(stringResource(R.string.player_start_over)) {
+                            DialbirdActionPill(stringResource(R.string.player_start_over)) {
                                 completed = false
                                 viewModel.clearWatchProgress(PlaybackProgressEntity.buildKey("recording", item.id))
                                 player.seekTo(0, 0L)
@@ -1904,9 +1904,9 @@ private fun SavedPlayer(
                             } else {
                                 stringResource(R.string.recordings_ad_jump_min, jumpSec / 60)
                             }
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = jumpLabel,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                             ) {
                                 multipartTimeline.syncFromTimeline(player.currentTimeline)
                                 val partIdx = player.currentMediaItemIndex.coerceIn(0, (trackedUris.size - 1).coerceAtLeast(0))
@@ -1919,10 +1919,10 @@ private fun SavedPlayer(
                                 )
                                 player.seekTo(targetPart, targetOffset)
                             }
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = formatSpeedLabel(playbackSpeed),
                                 selected = playbackSpeed != 1.0f || showSpeedPicker,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 focusRequester = speedToggleFocus,
                             ) { showSpeedPicker = !showSpeedPicker }
                         }
@@ -1933,11 +1933,11 @@ private fun SavedPlayer(
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 RECORDING_SPEED_OPTIONS.forEach { sp ->
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = formatSpeedLabel(sp),
                                         selected = playbackSpeed == sp,
                                         selectable = true,
-                                        accentTint = PlexGold,
+                                        accentTint = DialbirdGold,
                                     ) {
                                         playbackSpeed = sp
                                         showSpeedPicker = false
@@ -1960,10 +1960,10 @@ private fun SavedPlayer(
                             .windowInsetsPadding(WindowInsets.safeDrawing)
                             .padding(end = 24.dp + tvSafeX, bottom = skipBottomOffset + tvSafeY),
                     ) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.recordings_skip_commercial_btn),
                             selected = true,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             focusRequester = skipAdFocus,
                         ) {
                             if (adBreak.startMs !in skippedBreakStarts) skippedBreakStarts.add(adBreak.startMs)

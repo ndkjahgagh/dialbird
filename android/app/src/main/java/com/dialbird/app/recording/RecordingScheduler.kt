@@ -34,6 +34,65 @@ sealed class RecordingRemoveResult {
     data object NasTargetMismatch : RecordingRemoveResult()
 }
 
+/**
+ * Who is asking [RecordingScheduler] to schedule a recording. [BACKGROUND] callers (e.g. the
+ * PeriodicSyncWorker's Auto-DVR pass) must not call startForegroundService directly for an
+ * already-airing window, because Android 12+ rejects background FGS starts.
+ */
+enum class RecordingStartMode { FOREGROUND, BACKGROUND }
+
+/** How an already-due (non-future) recording gets its capture service started. */
+enum class ImmediateStartPath {
+    /** Window is in the future; the regular start alarm covers it. */
+    NONE,
+    /** Caller is in the foreground: start the service directly. */
+    DIRECT_START,
+    /** Background caller with exact-alarm access: arm an exact alarm for "now" (FGS-start exempt). */
+    EXACT_ALARM,
+    /** Background caller without exact-alarm access: try a direct start, may be denied by Android. */
+    BEST_EFFORT_DIRECT_START,
+}
+
+/** What to do when a row already holds the unique (channelId, startMs) slot. */
+enum class ExistingSlotAction {
+    /** No row occupies the slot: plain insert. */
+    INSERT,
+    /** The occupant is a retryable failure (Android denied the start): replace it. */
+    REPLACE_RETRYABLE,
+    /** The occupant is a real/terminal recording: reject as a duplicate. */
+    CONFLICT,
+}
+
+/** Pure decisions used by [RecordingScheduler]; kept free of Android types for JVM unit tests. */
+object RecordingStartPolicy {
+    fun immediateStartPath(
+        future: Boolean,
+        startMode: RecordingStartMode,
+        exactAlarmsAllowed: Boolean,
+    ): ImmediateStartPath = when {
+        future -> ImmediateStartPath.NONE
+        startMode == RecordingStartMode.FOREGROUND -> ImmediateStartPath.DIRECT_START
+        exactAlarmsAllowed -> ImmediateStartPath.EXACT_ALARM
+        else -> ImmediateStartPath.BEST_EFFORT_DIRECT_START
+    }
+
+    /**
+     * A FAILED row whose only problem was Android refusing to start the capture service is retryable:
+     * a later evaluation (typically from the foreground app) may legitimately start it.
+     */
+    fun isRetryableFailure(status: String, detailCode: String?, detail: String): Boolean =
+        status == Recording.FAILED && (
+            detailCode == RecordingDetailCodes.ANDROID_LIMIT ||
+                (detailCode == null && detail == RecordingScheduler.ANDROID_LIMIT)
+            )
+
+    fun existingSlotAction(existingStatus: String?, existingDetailCode: String?, existingDetail: String?): ExistingSlotAction = when {
+        existingStatus == null -> ExistingSlotAction.INSERT
+        isRetryableFailure(existingStatus, existingDetailCode, existingDetail.orEmpty()) -> ExistingSlotAction.REPLACE_RETRYABLE
+        else -> ExistingSlotAction.CONFLICT
+    }
+}
+
 object RecordingScheduler {
     const val START = "com.dialbird.app.RECORD"
     const val STOP = "com.dialbird.app.STOP_RECORDING"
@@ -253,6 +312,19 @@ object RecordingScheduler {
     }
 
     /**
+     * Arms the recording's exact start alarm for "now" so [RecordingAlarmReceiver] starts the capture
+     * service from an FGS-start-exempt alarm delivery. Returns false when exact alarms are unavailable.
+     */
+    private fun armImmediateAlarm(context: Context, item: Recording): Boolean = try {
+        arm(context, item.copy(startMs = System.currentTimeMillis()))
+        true
+    } catch (_: SecurityException) {
+        false
+    } catch (_: IllegalStateException) {
+        false
+    }
+
+    /**
      * Schedules (or starts immediately) a recording with optional Sports Overtime pre/post padding,
      * clamped via [DvrPaddingPolicy]. Capture window timestamps are adjusted while padding metadata
      * is stored on the resulting [Recording].
@@ -263,6 +335,7 @@ object RecordingScheduler {
         prePaddingMinutes: Int = 0,
         postPaddingMinutes: Int = 0,
         trims: List<ScheduledWindowTrim> = emptyList(),
+        startMode: RecordingStartMode = RecordingStartMode.FOREGROUND,
     ): Recording {
         val now = System.currentTimeMillis()
         val window = applyPadding(
@@ -278,7 +351,7 @@ object RecordingScheduler {
             prePaddingMinutes = window.prePaddingMinutes,
             postPaddingMinutes = window.postPaddingMinutes,
         )
-        addInternal(context, padded, now, trims)
+        addInternal(context, padded, now, trims, startMode)
         return padded
     }
 
@@ -304,6 +377,7 @@ object RecordingScheduler {
         item: Recording,
         now: Long,
         trims: List<ScheduledWindowTrim>,
+        startMode: RecordingStartMode = RecordingStartMode.FOREGROUND,
     ) = withContext(Dispatchers.IO) {
         val loc = AppLocaleContext.wrap(context)
         val db = DialbirdDatabase.getInstance(context)
@@ -361,6 +435,19 @@ object RecordingScheduler {
             require(peakConcurrentInWindow(deviceIntervals, recordToInsert.startMs, recordToInsert.endMs) < ProviderQuota.DEVICE_LIMIT) {
                 loc.getString(R.string.recordings_err_device_limit, ProviderQuota.DEVICE_LIMIT)
             }
+            // The (channelId, startMs) unique index would make a plain insert fail when an earlier
+            // attempt for the same airing was rejected by Android (FAILED / ANDROID_LIMIT). Reuse that
+            // slot so the retry actually records instead of being silently counted as skipped.
+            val occupant = dao.findBySlot(recordToInsert.channelId, recordToInsert.startMs)
+            when (RecordingStartPolicy.existingSlotAction(occupant?.status, occupant?.detailCode, occupant?.detail)) {
+                ExistingSlotAction.INSERT -> Unit
+                ExistingSlotAction.REPLACE_RETRYABLE -> {
+                    require(occupant != null && dao.deleteIdle(occupant.id) == 1) {
+                        loc.getString(R.string.recordings_err_duplicate_time)
+                    }
+                }
+                ExistingSlotAction.CONFLICT -> throw IllegalArgumentException(loc.getString(R.string.recordings_err_duplicate_time))
+            }
             dao.insert(recordToInsert)
             if (future) arm(context, recordToInsert)
         }
@@ -369,10 +456,21 @@ object RecordingScheduler {
             if (trimmedRec.startMs > postCommitNow) {
                 if (hasExactAccess(context)) rearm(context, trimmedRec)
             } else if (trimmedRec.endMs > postCommitNow) {
-                startDue(context, trimmedRec.id)
+                // Same background FGS restriction as below: a background caller hands the start to the
+                // exempt exact-alarm path when it can, and only falls back to a direct start otherwise.
+                val trimPath = RecordingStartPolicy.immediateStartPath(false, startMode, hasExactAccess(context))
+                if (!(trimPath == ImmediateStartPath.EXACT_ALARM && armImmediateAlarm(context, trimmedRec))) {
+                    startDue(context, trimmedRec.id)
+                }
             }
         }
-        if (!future) try {
+        val startPath = RecordingStartPolicy.immediateStartPath(future, startMode, hasExactAccess(context))
+        // Background callers (WorkManager) may not start a foreground service on Android 12+. Delivery of
+        // an exact alarm is exempt, so hand the start to RecordingAlarmReceiver; the row stays SCHEDULED,
+        // which reconcile() also starts on the next app open if the alarm is somehow never delivered.
+        val armedForNow = startPath == ImmediateStartPath.EXACT_ALARM &&
+            armImmediateAlarm(context, recordToInsert)
+        if (!future && !armedForNow) try {
             ContextCompat.startForegroundService(context, service(context, START, recordToInsert.id))
         } catch (e: RuntimeException) {
             val limitMsg = androidLimitMessage(context)

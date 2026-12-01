@@ -37,10 +37,15 @@ $JdkHome = if ($env:JAVA_HOME -and (Test-Path "$($env:JAVA_HOME)\bin\java.exe"))
 } else {
     Join-Path $ToolsRoot "jdk17"
 }
+# Prefer the checked-in Gradle wrapper (pinned to 8.11.1 with a verified distribution checksum);
+# fall back to the locally installed Gradle 8.11.1, then to any gradle on PATH.
+$UseWrapper = Test-Path (Join-Path $AndroidDir "gradlew.bat")
 $GradleBat = Join-Path $ToolsRoot "gradle-8.11.1\bin\gradle.bat"
-if (-not (Test-Path $GradleBat)) {
+if ($UseWrapper) {
+    $GradleBat = Join-Path $AndroidDir "gradlew.bat"
+} elseif (-not (Test-Path $GradleBat)) {
     $GradleCmd = Get-Command gradle -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($GradleCmd) { $GradleBat = $GradleCmd.Source } else { throw "Gradle 8.11.1 not found at $GradleBat" }
+    if ($GradleCmd) { $GradleBat = $GradleCmd.Source } else { throw "Neither gradlew.bat nor Gradle 8.11.1 found (looked for $GradleBat)" }
 }
 if (-not (Test-Path "$JdkHome\bin\java.exe")) { throw "JDK 17 not found at $JdkHome" }
 if (-not (Test-Path "$SdkRoot\platforms\android-36")) { throw "Android SDK 36 not found at $SdkRoot" }
@@ -116,10 +121,13 @@ function Invoke-GradleInSubst {
         }
         Push-Location $workDir
         try {
+            # Run the wrapper from the (possibly subst-mapped) comma-free directory: cmd.exe treats
+            # commas as argument separators, which breaks gradlew.bat's %~dp0-derived APP_HOME.
+            $gradleExe = if ($UseWrapper) { Join-Path $workDir "gradlew.bat" } else { $GradleBat }
             $prevPref = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
-                & $GradleBat --no-daemon @Tasks
+                & $gradleExe --no-daemon @Tasks
                 $rc = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevPref

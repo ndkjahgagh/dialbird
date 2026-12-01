@@ -31,7 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.NavSection
-import com.dialbird.app.ui.theme.PlexFavoritePill
+import com.dialbird.app.ui.theme.DialbirdFavoritePill
 import org.junit.Rule
 import org.junit.Test
 
@@ -40,7 +40,7 @@ class AdaptiveUiTest {
 
     @Test fun favoriteHasSpokenStateAndATouchSizedTarget() {
         val selected = mutableStateOf(false)
-        compose.setContent { PlexFavoritePill(selected.value) { selected.value = !selected.value } }
+        compose.setContent { DialbirdFavoritePill(selected.value) { selected.value = !selected.value } }
         compose.onNodeWithContentDescription("Favorite channel")
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).assertIsOff().performClick().assertIsOn()
     }

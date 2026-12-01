@@ -98,19 +98,19 @@ import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.settings.FeedbackEvents
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.LocalDialbirdColors
-import com.dialbird.app.ui.theme.PlexAccentText
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexDoubleRingCard
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexInfoCard
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexMetadataTag
-import com.dialbird.app.ui.theme.PlexObsidian
-import com.dialbird.app.ui.theme.PlexRose
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInfoCard
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodDetailInfo
@@ -238,10 +238,10 @@ fun OnDemandScreen(
                 ) {
                     if (showJellyfin) {
                         item(key = "src_jellyfin") {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = state.jellyfin.serverName.ifBlank { stringResource(R.string.jellyfin_label) },
                                 selected = activeKey == "jellyfin",
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 modifier = Modifier.focusProperties {
                                     start = FocusRequester.Cancel
                                     end = if (vodSources.isEmpty()) refreshRequester else FocusRequester.Default
@@ -255,10 +255,10 @@ fun OnDemandScreen(
                     itemsIndexed(vodSources, key = { _, src -> "src_${src.id}" }) { idx, src ->
                         val isFirstSource = !showJellyfin && idx == 0
                         val isLastSource = idx == vodSources.lastIndex
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = src.name,
                             selected = activeKey == src.id,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             modifier = Modifier.focusProperties {
                                 start = if (isFirstSource) FocusRequester.Cancel else FocusRequester.Default
                                 end = if (isLastSource) refreshRequester else FocusRequester.Default
@@ -276,7 +276,7 @@ fun OnDemandScreen(
                     } else {
                         vodSources.firstOrNull()?.name ?: stringResource(R.string.nav_on_demand)
                     },
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -285,7 +285,7 @@ fun OnDemandScreen(
                 )
             }
             Spacer(Modifier.width(8.dp))
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.common_refresh),
                 focusRequester = refreshRequester,
                 modifier = Modifier.focusProperties {
@@ -333,7 +333,7 @@ fun OnDemandScreen(
         } else {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Box(modifier = Modifier.widthIn(max = 520.dp)) {
-                    PlexInfoCard(
+                    DialbirdInfoCard(
                         title = stringResource(R.string.nav_on_demand),
                         body = stringResource(R.string.vod_empty_disabled_hint),
                     )
@@ -455,10 +455,10 @@ private fun JellyfinLibraryBody(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item(key = "jf_home") {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.vod_home),
                     selected = jf.selectedViewId == null && jf.searchQuery.isBlank(),
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     modifier = Modifier.focusProperties {
                         start = FocusRequester.Cancel
                         up = upFocusRequester ?: FocusRequester.Default
@@ -468,10 +468,10 @@ private fun JellyfinLibraryBody(
                 )
             }
             items(jf.views, key = { "jf_view_${it.id}" }) { view ->
-                PlexActionPill(
+                DialbirdActionPill(
                     label = view.name,
                     selected = jf.selectedViewId == view.id,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     modifier = Modifier.focusProperties {
                         up = upFocusRequester ?: FocusRequester.Default
                         down = searchFieldFocusRequester
@@ -482,9 +482,9 @@ private fun JellyfinLibraryBody(
             item(key = "jf_quality_cycle") {
                 val preset = JellyfinQualityPreset.fromBitrateBps(jf.maxStreamingBitrateBps)
                 val nextPreset = JellyfinQualityPreset.entries[(preset.ordinal + 1) % JellyfinQualityPreset.entries.size]
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.jellyfin_quality_pill, jellyfinPresetLabel(preset)),
-                    accentTint = PlexLiveGreen,
+                    accentTint = DialbirdLiveGreen,
                     selected = preset != JellyfinQualityPreset.AUTO_DIRECT,
                     modifier = Modifier.focusProperties {
                         end = FocusRequester.Cancel
@@ -506,7 +506,7 @@ private fun JellyfinLibraryBody(
                 value = searchDraft,
                 onValueChange = { searchDraft = it },
                 singleLine = true,
-                placeholder = { Text(stringResource(R.string.vod_search_placeholder), color = PlexTextMuted, fontSize = 13.sp) },
+                placeholder = { Text(stringResource(R.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(searchFieldFocusRequester)
@@ -520,9 +520,9 @@ private fun JellyfinLibraryBody(
                         }
                     },
             )
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.common_search),
-                accentTint = PlexGold,
+                accentTint = DialbirdGold,
                 selected = searchDraft.isNotBlank(),
                 modifier = Modifier.focusProperties {
                     up = resolvedViewRowRequester
@@ -531,7 +531,7 @@ private fun JellyfinLibraryBody(
                 onClick = { viewModel.updateJellyfinSearchQuery(searchDraft) },
             )
             if (showClearPill) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_clear),
                     modifier = Modifier.focusProperties {
                         up = resolvedViewRowRequester
@@ -550,15 +550,15 @@ private fun JellyfinLibraryBody(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(VodBannerShape)
-                    .background(PlexRose.copy(alpha = 0.14f))
-                    .border(1.dp, PlexRose.copy(alpha = 0.5f), VodBannerShape)
+                    .background(DialbirdRose.copy(alpha = 0.14f))
+                    .border(1.dp, DialbirdRose.copy(alpha = 0.5f), VodBannerShape)
                     .padding(10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(err, color = PlexWhite, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Text(err, color = DialbirdWhite, fontSize = 13.sp, modifier = Modifier.weight(1f))
                 Spacer(Modifier.width(8.dp))
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(R.string.common_retry),
                     modifier = Modifier.focusProperties {
                         start = FocusRequester.Cancel
@@ -581,7 +581,7 @@ private fun JellyfinLibraryBody(
         if (!showGrid) {
             if (homeShowingSpinner) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = PlexGold)
+                    CircularProgressIndicator(color = DialbirdGold)
                 }
             } else {
                 // Keep the at-most-3 Home shelves mounted in a verticalScroll Column (each shelf
@@ -663,7 +663,7 @@ private fun JellyfinLibraryBody(
                     if (jf.resumeItems.isEmpty() && jf.nextUpItems.isEmpty() && jf.latestItems.isEmpty() && !jf.isLoadingHome) {
                         Box(Modifier.fillMaxWidth().padding(top = 12.dp), contentAlignment = Alignment.Center) {
                             Box(Modifier.widthIn(max = 520.dp)) {
-                                PlexInfoCard(
+                                DialbirdInfoCard(
                                     title = stringResource(R.string.vod_no_items_found),
                                     body = stringResource(R.string.vod_search_placeholder),
                                     actionLabel = stringResource(R.string.common_refresh),
@@ -680,12 +680,12 @@ private fun JellyfinLibraryBody(
         } else {
             if (jf.isLoadingItems && jf.browseItems.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = PlexGold)
+                    CircularProgressIndicator(color = DialbirdGold)
                 }
             } else if (jf.browseItems.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Box(Modifier.widthIn(max = 520.dp)) {
-                        PlexInfoCard(
+                        DialbirdInfoCard(
                             title = stringResource(R.string.vod_no_items_found),
                             body = stringResource(R.string.vod_search_placeholder),
                         )
@@ -731,10 +731,10 @@ private fun JellyfinLibraryBody(
                         if (jf.browseHasMore) {
                             item(span = { GridItemSpan(maxLineSpan) }, key = "jf_load_more") {
                                 Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = stringResource(if (jf.isLoadingItems) R.string.common_loading else R.string.vod_load_more),
                                         enabled = !jf.isLoadingItems,
-                                        accentTint = PlexGold,
+                                        accentTint = DialbirdGold,
                                         modifier = Modifier.focusProperties {
                                             start = FocusRequester.Cancel
                                             end = FocusRequester.Cancel
@@ -772,7 +772,7 @@ private fun JellyfinShelfRow(
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             text = title,
-            color = PlexWhite,
+            color = DialbirdWhite,
             fontSize = 15.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.semantics { heading() },
@@ -934,10 +934,10 @@ private fun IptvVodLibraryBody(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.vod_movies),
                 selected = vod.selectedKind == VodKind.MOVIE,
-                accentTint = PlexGold,
+                accentTint = DialbirdGold,
                 focusRequester = resolvedKindRequester,
                 modifier = Modifier.focusProperties {
                     start = FocusRequester.Cancel
@@ -946,10 +946,10 @@ private fun IptvVodLibraryBody(
                 },
                 onClick = { viewModel.selectIptvVodKind(VodKind.MOVIE) },
             )
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.vod_series),
                 selected = vod.selectedKind == VodKind.SERIES,
-                accentTint = PlexGold,
+                accentTint = DialbirdGold,
                 modifier = Modifier.focusProperties {
                     end = FocusRequester.Cancel
                     up = upFocusRequester ?: FocusRequester.Default
@@ -969,7 +969,7 @@ private fun IptvVodLibraryBody(
                 value = searchDraft,
                 onValueChange = { searchDraft = it },
                 singleLine = true,
-                placeholder = { Text(stringResource(R.string.vod_search_placeholder), color = PlexTextMuted, fontSize = 13.sp) },
+                placeholder = { Text(stringResource(R.string.vod_search_placeholder), color = DialbirdTextMuted, fontSize = 13.sp) },
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(searchFieldFocusRequester)
@@ -983,9 +983,9 @@ private fun IptvVodLibraryBody(
                         }
                     },
             )
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(R.string.common_search),
-                accentTint = PlexGold,
+                accentTint = DialbirdGold,
                 selected = searchDraft.isNotBlank(),
                 modifier = Modifier.focusProperties {
                     up = resolvedKindRequester
@@ -994,7 +994,7 @@ private fun IptvVodLibraryBody(
                 onClick = { viewModel.updateIptvVodSearchQuery(searchDraft) },
             )
             if (showClearPill) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_clear),
                     modifier = Modifier.focusProperties {
                         up = resolvedKindRequester
@@ -1011,8 +1011,8 @@ private fun IptvVodLibraryBody(
         // Lazy Category Chips
         if (vod.isLoadingCategories && vod.categories.isEmpty()) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CircularProgressIndicator(color = PlexGold, modifier = Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
-                Text(stringResource(R.string.vod_loading_categories), color = PlexTextMuted, fontSize = 13.sp)
+                CircularProgressIndicator(color = DialbirdGold, modifier = Modifier.height(18.dp).width(18.dp), strokeWidth = 2.dp)
+                Text(stringResource(R.string.vod_loading_categories), color = DialbirdTextMuted, fontSize = 13.sp)
             }
         } else if (hasCategories) {
             LazyRow(
@@ -1024,10 +1024,10 @@ private fun IptvVodLibraryBody(
                 itemsIndexed(vod.categories, key = { _, cat -> "vod_cat_${cat.id}_${cat.kind.name}" }) { idx, cat ->
                     val isFirstCat = idx == 0
                     val isLastCat = idx == vod.categories.lastIndex
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = cat.name,
                         selected = vod.selectedCategoryId == cat.id,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         modifier = Modifier.focusProperties {
                             start = if (isFirstCat) FocusRequester.Cancel else FocusRequester.Default
                             end = if (isLastCat) FocusRequester.Cancel else FocusRequester.Default
@@ -1049,15 +1049,15 @@ private fun IptvVodLibraryBody(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(VodBannerShape)
-                    .background(PlexRose.copy(alpha = 0.14f))
-                    .border(1.dp, PlexRose.copy(alpha = 0.5f), VodBannerShape)
+                    .background(DialbirdRose.copy(alpha = 0.14f))
+                    .border(1.dp, DialbirdRose.copy(alpha = 0.5f), VodBannerShape)
                     .padding(10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(err, color = PlexWhite, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Text(err, color = DialbirdWhite, fontSize = 13.sp, modifier = Modifier.weight(1f))
                 Spacer(Modifier.width(8.dp))
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(R.string.common_retry),
                     modifier = Modifier.focusProperties {
                         start = FocusRequester.Cancel
@@ -1070,12 +1070,12 @@ private fun IptvVodLibraryBody(
 
         if (vod.isLoadingItems && vod.items.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = PlexGold)
+                CircularProgressIndicator(color = DialbirdGold)
             }
         } else if (vod.items.isEmpty() && !vod.isLoadingCategories) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Box(Modifier.widthIn(max = 520.dp)) {
-                    PlexInfoCard(
+                    DialbirdInfoCard(
                         title = stringResource(R.string.vod_no_items_found),
                         body = stringResource(R.string.vod_search_placeholder),
                     )
@@ -1126,10 +1126,10 @@ private fun IptvVodLibraryBody(
                     if (vod.hasMorePages) {
                         item(span = { GridItemSpan(maxLineSpan) }, key = "vod_load_more") {
                             Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = stringResource(if (vod.isLoadingItems) R.string.common_loading else R.string.vod_load_more),
                                     enabled = !vod.isLoadingItems,
-                                    accentTint = PlexGold,
+                                    accentTint = DialbirdGold,
                                     modifier = Modifier.focusProperties {
                                         start = FocusRequester.Cancel
                                         end = FocusRequester.Cancel
@@ -1143,7 +1143,7 @@ private fun IptvVodLibraryBody(
                         item(span = { GridItemSpan(maxLineSpan) }, key = "vod_truncated_note") {
                             Text(
                                 text = stringResource(R.string.vod_category_cap_note),
-                                color = PlexTextMuted,
+                                color = DialbirdTextMuted,
                                 fontSize = 12.sp,
                                 modifier = Modifier.padding(vertical = 4.dp),
                             )
@@ -1322,20 +1322,20 @@ private fun JellyfinArtworkBannerSlot(
         modifier = Modifier
             .fillMaxWidth()
             .clip(VodBannerShape)
-            .background(PlexRose.copy(alpha = 0.14f))
-            .border(1.dp, PlexRose.copy(alpha = 0.5f), VodBannerShape)
+            .background(DialbirdRose.copy(alpha = 0.14f))
+            .border(1.dp, DialbirdRose.copy(alpha = 0.5f), VodBannerShape)
             .padding(10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = pluralStringResource(R.plurals.jellyfin_artwork_load_failed, banner.failedCount, banner.reason, banner.failedCount),
-            color = PlexWhite,
+            color = DialbirdWhite,
             fontSize = 13.sp,
             modifier = Modifier.weight(1f),
         )
         Spacer(Modifier.width(8.dp))
-        PlexActionPill(
+        DialbirdActionPill(
             label = stringResource(R.string.jellyfin_retry_artwork),
             modifier = Modifier.focusProperties {
                 start = FocusRequester.Cancel
@@ -1384,7 +1384,7 @@ private fun PosterMonogramPlaceholder(title: String) {
     ) {
         Text(
             text = monogram,
-            color = PlexTextMuted,
+            color = DialbirdTextMuted,
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold,
         )
@@ -1518,7 +1518,7 @@ private fun VodPosterCardBase(
     onTerminalLoadResult: ((itemKey: String, success: Boolean, errorCode: String?, cacheKey: String?) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
-    PlexDoubleRingCard(
+    DialbirdDoubleRingCard(
         modifier = modifier,
         onClick = onClick,
     ) {
@@ -1579,7 +1579,7 @@ private fun VodPosterCardBase(
                     }
                 }
             }
-            // Transparent over PlexDoubleRingCard's own surface so TV cardFocused elevation shines through with zero overdraw.
+            // Transparent over DialbirdDoubleRingCard's own surface so TV cardFocused elevation shines through with zero overdraw.
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1588,7 +1588,7 @@ private fun VodPosterCardBase(
             ) {
                 Text(
                     text = title,
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 12.sp,
                     lineHeight = 15.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1597,7 +1597,7 @@ private fun VodPosterCardBase(
                 )
                 Text(
                     text = subtitle.ifBlank { " " },
-                    color = PlexTextMuted,
+                    color = DialbirdTextMuted,
                     fontSize = 10.sp,
                     lineHeight = 13.sp,
                     maxLines = 1,
@@ -1708,10 +1708,10 @@ private fun JellyfinDetailDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (hasResume) R.string.vod_resume else R.string.common_play),
                     selected = true,
-                    accentTint = PlexLiveGreen,
+                    accentTint = DialbirdLiveGreen,
                     focusRequester = primaryActionFocus,
                     modifier = Modifier.focusProperties {
                         start = FocusRequester.Cancel
@@ -1720,9 +1720,9 @@ private fun JellyfinDetailDialog(
                     onClick = { onPlayItem(item, null, emptyList(), false) },
                 )
                 if (hasResume) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.vod_play_from_start),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         modifier = Modifier.focusProperties {
                             end = FocusRequester.Cancel
                         },
@@ -1769,7 +1769,7 @@ private fun JellyfinDetailDialog(
                             .width(84.dp)
                             .height(126.dp)
                             .clip(VodHeroPosterShape)
-                            .border(1.dp, PlexCardDivider, VodHeroPosterShape),
+                            .border(1.dp, DialbirdCardDivider, VodHeroPosterShape),
                     )
                     Column(
                         modifier = Modifier.weight(1f),
@@ -1779,20 +1779,20 @@ private fun JellyfinDetailDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            item.productionYear?.let { PlexMetadataTag(it.toString(), PlexAccentText) }
-                            item.officialRating.takeIf { it.isNotBlank() }?.let { PlexMetadataTag(it, PlexTextMuted) }
-                            item.communityRating?.let { PlexMetadataTag(String.format(java.util.Locale.US, "★ %.1f", it), PlexAccentText) }
+                            item.productionYear?.let { DialbirdMetadataTag(it.toString(), DialbirdAccentText) }
+                            item.officialRating.takeIf { it.isNotBlank() }?.let { DialbirdMetadataTag(it, DialbirdTextMuted) }
+                            item.communityRating?.let { DialbirdMetadataTag(String.format(java.util.Locale.US, "★ %.1f", it), DialbirdAccentText) }
                             if (item.durationMs > 0L) {
-                                PlexMetadataTag(stringResource(R.string.common_minutes_short, (item.durationMs / 60_000L).toInt().coerceAtLeast(1)), PlexLiveGreen)
+                                DialbirdMetadataTag(stringResource(R.string.common_minutes_short, (item.durationMs / 60_000L).toInt().coerceAtLeast(1)), DialbirdLiveGreen)
                             }
                         }
                         if (item.genres.isNotEmpty()) {
-                            Text(item.genres.joinToString(" · "), color = PlexTextMuted, fontSize = 12.sp)
+                            Text(item.genres.joinToString(" · "), color = DialbirdTextMuted, fontSize = 12.sp)
                         }
                         if (item.overview.isNotBlank()) {
                             Text(
                                 text = item.overview,
-                                color = PlexWhite,
+                                color = DialbirdWhite,
                                 fontSize = 13.sp,
                                 lineHeight = 19.sp,
                                 maxLines = if (isSeries) 5 else Int.MAX_VALUE,
@@ -1810,10 +1810,10 @@ private fun JellyfinDetailDialog(
                                 val isPrimarySeason = season.id == effectiveSeasonId
                                 val isFirstSeason = idx == 0
                                 val isLastSeason = idx == seasons.lastIndex
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = season.name,
                                     selected = season.id == effectiveSeasonId,
-                                    accentTint = PlexGold,
+                                    accentTint = DialbirdGold,
                                     focusRequester = if (isPrimarySeason) primaryActionFocus else null,
                                     modifier = Modifier.focusProperties {
                                         start = if (isFirstSeason) FocusRequester.Cancel else FocusRequester.Default
@@ -1828,7 +1828,7 @@ private fun JellyfinDetailDialog(
                 if (isLoading) {
                     item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = PlexGold)
+                            CircularProgressIndicator(color = DialbirdGold)
                         }
                     }
                 } else {
@@ -1840,7 +1840,7 @@ private fun JellyfinDetailDialog(
                         val epFrac = if (ep.durationMs > 0L && ep.resumePositionMs >= 5_000L) {
                             (ep.resumePositionMs.toFloat() / ep.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
-                        PlexDoubleRingCard(
+                        DialbirdDoubleRingCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .let {
@@ -1863,7 +1863,7 @@ private fun JellyfinDetailDialog(
                                 ) {
                                     Text(
                                         text = "$epCode${ep.name}",
-                                        color = PlexWhite,
+                                        color = DialbirdWhite,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -1873,24 +1873,24 @@ private fun JellyfinDetailDialog(
                                     if (ep.durationMs > 0L) {
                                         Text(
                                             text = stringResource(R.string.common_minutes_short, (ep.durationMs / 60_000L).toInt().coerceAtLeast(1)),
-                                            color = PlexTextMuted,
+                                            color = DialbirdTextMuted,
                                             style = TabularTextStyle,
                                             fontSize = 11.sp,
                                             maxLines = 1,
                                         )
                                     }
                                     if (ep.played) {
-                                        PlexMetadataTag(stringResource(R.string.vod_watched), PlexLiveGreen)
+                                        DialbirdMetadataTag(stringResource(R.string.vod_watched), DialbirdLiveGreen)
                                     } else if (ep.resumePositionMs >= 5_000L) {
-                                        PlexMetadataTag(stringResource(R.string.vod_resume), PlexAccentText)
+                                        DialbirdMetadataTag(stringResource(R.string.vod_resume), DialbirdAccentText)
                                     }
                                 }
                                 if (ep.overview.isNotBlank()) {
-                                    Text(ep.overview, color = PlexTextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(ep.overview, color = DialbirdTextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                                 if (epFrac > 0.01f && !ep.played) {
-                                    val barTrack = PlexCardDivider
-                                    val barFill = PlexLiveGreen
+                                    val barTrack = DialbirdCardDivider
+                                    val barFill = DialbirdLiveGreen
                                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                         Box(
                                             modifier = Modifier
@@ -1950,10 +1950,10 @@ private fun IptvVodDetailDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (hasResume) R.string.vod_resume else R.string.common_play),
                     selected = true,
-                    accentTint = PlexLiveGreen,
+                    accentTint = DialbirdLiveGreen,
                     focusRequester = primaryActionFocus,
                     modifier = Modifier.focusProperties {
                         start = FocusRequester.Cancel
@@ -1962,9 +1962,9 @@ private fun IptvVodDetailDialog(
                     onClick = { onPlayMovie(false) },
                 )
                 if (hasResume) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.vod_play_from_start),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         modifier = Modifier.focusProperties {
                             end = FocusRequester.Cancel
                         },
@@ -2009,7 +2009,7 @@ private fun IptvVodDetailDialog(
                             .width(84.dp)
                             .height(126.dp)
                             .clip(VodHeroPosterShape)
-                            .border(1.dp, PlexCardDivider, VodHeroPosterShape),
+                            .border(1.dp, DialbirdCardDivider, VodHeroPosterShape),
                     )
                     Column(
                         modifier = Modifier.weight(1f),
@@ -2019,19 +2019,19 @@ private fun IptvVodDetailDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            item.year.takeIf { it.isNotBlank() }?.let { PlexMetadataTag(it, PlexAccentText) }
-                            item.rating.takeIf { it.isNotBlank() }?.let { PlexMetadataTag("★ $it", PlexAccentText) }
+                            item.year.takeIf { it.isNotBlank() }?.let { DialbirdMetadataTag(it, DialbirdAccentText) }
+                            item.rating.takeIf { it.isNotBlank() }?.let { DialbirdMetadataTag("★ $it", DialbirdAccentText) }
                             if (detail.durationSec > 0) {
-                                PlexMetadataTag(stringResource(R.string.common_minutes_short, (detail.durationSec / 60).coerceAtLeast(1)), PlexLiveGreen)
+                                DialbirdMetadataTag(stringResource(R.string.common_minutes_short, (detail.durationSec / 60).coerceAtLeast(1)), DialbirdLiveGreen)
                             }
                         }
                         if (detail.genre.isNotBlank()) {
-                            Text(detail.genre, color = PlexTextMuted, fontSize = 12.sp)
+                            Text(detail.genre, color = DialbirdTextMuted, fontSize = 12.sp)
                         }
                         if (detail.plot.isNotBlank()) {
                             Text(
                                 text = detail.plot,
-                                color = PlexWhite,
+                                color = DialbirdWhite,
                                 fontSize = 13.sp,
                                 lineHeight = 19.sp,
                                 maxLines = if (isMovie) Int.MAX_VALUE else 5,
@@ -2039,7 +2039,7 @@ private fun IptvVodDetailDialog(
                             )
                         }
                         if (detail.cast.isNotBlank()) {
-                            Text(detail.cast, color = PlexTextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(detail.cast, color = DialbirdTextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -2049,7 +2049,7 @@ private fun IptvVodDetailDialog(
                 if (isLoading && sortedSeasons.isEmpty()) {
                     item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = PlexGold)
+                            CircularProgressIndicator(color = DialbirdGold)
                         }
                     }
                 } else if (sortedSeasons.isNotEmpty()) {
@@ -2058,10 +2058,10 @@ private fun IptvVodDetailDialog(
                             itemsIndexed(sortedSeasons, key = { _, seasonNum -> "season_$seasonNum" }, contentType = { _, _ -> "vod_season" }) { idx, seasonNum ->
                                 val isFirstSeason = idx == 0
                                 val isLastSeason = idx == sortedSeasons.lastIndex
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = stringResource(R.string.vod_season_label, seasonNum),
                                     selected = effectiveSeason == seasonNum,
-                                    accentTint = PlexGold,
+                                    accentTint = DialbirdGold,
                                     focusRequester = if (effectiveSeason == seasonNum) primaryActionFocus else null,
                                     modifier = Modifier.focusProperties {
                                         start = if (isFirstSeason) FocusRequester.Cancel else FocusRequester.Default
@@ -2079,7 +2079,7 @@ private fun IptvVodDetailDialog(
                         val epFrac = if (epProg != null && epProg.durationMs > 0L && epProg.positionMs >= 5_000L) {
                             (epProg.positionMs.toFloat() / epProg.durationMs.toFloat()).coerceIn(0f, 1f)
                         } else 0f
-                        PlexDoubleRingCard(
+                        DialbirdDoubleRingCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .focusProperties {
@@ -2099,7 +2099,7 @@ private fun IptvVodDetailDialog(
                                 ) {
                                     Text(
                                         text = "S${ep.seasonNumber}E${ep.episodeNumber} · ${ep.title}",
-                                        color = PlexWhite,
+                                        color = DialbirdWhite,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -2109,22 +2109,22 @@ private fun IptvVodDetailDialog(
                                     if (ep.durationSec > 0) {
                                         Text(
                                             text = stringResource(R.string.common_minutes_short, (ep.durationSec / 60).coerceAtLeast(1)),
-                                            color = PlexTextMuted,
+                                            color = DialbirdTextMuted,
                                             style = TabularTextStyle,
                                             fontSize = 11.sp,
                                             maxLines = 1,
                                         )
                                     }
                                     if (epProg != null && epProg.positionMs >= 5_000L) {
-                                        PlexMetadataTag(stringResource(R.string.vod_resume), PlexAccentText)
+                                        DialbirdMetadataTag(stringResource(R.string.vod_resume), DialbirdAccentText)
                                     }
                                 }
                                 if (ep.overview.isNotBlank()) {
-                                    Text(ep.overview, color = PlexTextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(ep.overview, color = DialbirdTextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                                 if (epFrac > 0.01f) {
-                                    val barTrack = PlexCardDivider
-                                    val barFill = PlexLiveGreen
+                                    val barTrack = DialbirdCardDivider
+                                    val barFill = DialbirdLiveGreen
                                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                         Box(
                                             modifier = Modifier
@@ -2143,7 +2143,7 @@ private fun IptvVodDetailDialog(
                     }
                 } else {
                     item(key = "no_episodes") {
-                        Text(stringResource(R.string.vod_no_episodes_found), color = PlexTextMuted, fontSize = 13.sp)
+                        Text(stringResource(R.string.vod_no_episodes_found), color = DialbirdTextMuted, fontSize = 13.sp)
                     }
                 }
             }

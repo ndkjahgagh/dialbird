@@ -119,7 +119,7 @@ class IptvVodRepository(
                 val catalog = loadM3uVodCatalog(source, secrets, ua, forceRefresh)
                 if (kind == VodKind.MOVIE) catalog.movieCategories else catalog.seriesCategories
             }
-            SourceType.HDHOMERUN -> emptyList()
+            SourceType.HDHOMERUN, SourceType.DISPATCHARR -> emptyList()
         }
         synchronized(lock) { categoriesCache[cacheKey] = result }
         return result
@@ -198,7 +198,7 @@ class IptvVodRepository(
                 }
                 VodCategoryPageResult(items = filtered, hasMore = false, truncated = catalog.truncated)
             }
-            SourceType.HDHOMERUN -> VodCategoryPageResult(emptyList())
+            SourceType.HDHOMERUN, SourceType.DISPATCHARR -> VodCategoryPageResult(emptyList())
         }
     }
 
@@ -240,7 +240,7 @@ class IptvVodRepository(
                 }
                 VodDetailInfo(item = item, seasons = seasons)
             }
-            SourceType.HDHOMERUN -> VodDetailInfo(item = item)
+            SourceType.HDHOMERUN, SourceType.DISPATCHARR -> VodDetailInfo(item = item)
         }
         synchronized(lock) { detailCache[cacheKey] = detail }
         return detail

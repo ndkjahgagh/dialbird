@@ -46,7 +46,14 @@ class SportsChannelMatcher(
         val candidatesBySecNetKey: Map<String, List<ChannelEntity>>
         val candidatesByCopyKey: Map<String, List<ChannelEntity>>
 
+        /** Hidden sports-matching bucket for Dispatcharr rows (their visible bucket is the server's group-title). */
+        private val matchBucketById: Map<String, String>
+
+        /** Bucket used for sports-matching tiers: the semantic class for Dispatcharr rows, else the row's own bucket. */
+        fun matchBucket(ch: ChannelEntity): String = matchBucketById[ch.channelId] ?: ch.bucket
+
         init {
+            val mbTmp = HashMap<String, String>()
             val csTmp = HashMap<String, MutableList<ChannelEntity>>()
             val netTmp = HashMap<String, MutableList<ChannelEntity>>()
             val wordTmp = HashMap<String, MutableList<ChannelEntity>>()
@@ -56,10 +63,13 @@ class SportsChannelMatcher(
             val copyTmp = HashMap<String, MutableList<ChannelEntity>>()
 
             for (ch in channels) {
+                if (SmartChannelMapper.isDispatcharrRow(ch)) {
+                    mbTmp[ch.channelId] = SmartChannelMapper.sportsMatchBucket(ch)
+                }
                 if (ch.callSign.isNotEmpty()) {
                     csTmp.getOrPut(ch.callSign.uppercase(Locale.US)) { mutableListOf() }.add(ch)
                 }
-                if (ch.network.isNotEmpty() && ch.bucket != "Live Events") {
+                if (ch.network.isNotEmpty() && (mbTmp[ch.channelId] ?: ch.bucket) != "Live Events") {
                     val cNet = SmartChannelMapper.canonicalizeBroadcastNetwork(ch.network)
                     netTmp.getOrPut(cNet) { mutableListOf() }.add(ch)
                 }
@@ -96,6 +106,7 @@ class SportsChannelMatcher(
                     copyTmp.getOrPut(copyKey) { mutableListOf() }.add(ch)
                 }
             }
+            matchBucketById = mbTmp
             byCallSign = csTmp
             visibleByNetwork = netTmp
             channelsByWord = wordTmp
@@ -261,7 +272,7 @@ class SportsChannelMatcher(
             val rkWords = rk.split(' ').filter { it.isNotEmpty() }
             val smallest = rkWords.map { index.channelsByWord[it].orEmpty() }.minByOrNull { it.size }.orEmpty()
             for (ch in smallest) {
-                if (ch.bucket != "Live Events") candById[ch.channelId] = ch
+                if (index.matchBucket(ch) != "Live Events") candById[ch.channelId] = ch
             }
         }
         if (normTeamTokens.isNotEmpty()) {
@@ -269,7 +280,7 @@ class SportsChannelMatcher(
                 val words = nt.split(' ').filter { it.isNotEmpty() }
                 val smallest = words.map { index.channelsByWord[it].orEmpty() }.minByOrNull { it.size }.orEmpty()
                 for (ch in smallest) {
-                    if (ch.bucket == "Live Events" || ch.bucket == "Hidden UK/CA Sports" || ch.bucket == "Hidden US Team Feeds") {
+                    if (index.matchBucket(ch) == "Live Events" || index.matchBucket(ch) == "Hidden UK/CA Sports" || index.matchBucket(ch) == "Hidden US Team Feeds") {
                         candById[ch.channelId] = ch
                     }
                 }
@@ -278,7 +289,7 @@ class SportsChannelMatcher(
             val sigWords = singleEventNorm.split(' ').filter { it.length >= 4 }.take(4)
             for (w in sigWords) {
                 index.channelsByWord[w].orEmpty().forEach { ch ->
-                    if (ch.bucket == "Live Events") candById[ch.channelId] = ch
+                    if (index.matchBucket(ch) == "Live Events") candById[ch.channelId] = ch
                 }
             }
         }
@@ -346,7 +357,7 @@ class SportsChannelMatcher(
             // RSN check
             if (confidence == null &&
                 ch.visibility != "hidden_pool" &&
-                ch.bucket != "Live Events" &&
+                index.matchBucket(ch) != "Live Events" &&
                 paddedRsnKeywords.isNotEmpty() &&
                 paddedRsnKeywords.any { it in ch.paddedBlob }
             ) {
@@ -364,14 +375,14 @@ class SportsChannelMatcher(
             // 3. Confirmed National Network
             if (confidence == null &&
                 ch.visibility != "hidden_pool" &&
-                ch.bucket != "Live Events" &&
+                index.matchBucket(ch) != "Live Events" &&
                 ch.network.isNotEmpty()
             ) {
                 val canonNet = SmartChannelMapper.canonicalizeBroadcastNetwork(ch.network)
                 val mismatchedEspnVariant = canonNet == "ESPN" && OTHER_ESPN_FEED.containsMatchIn(ch.title)
                 // Do not treat regional NBC Sports RSNs (e.g. NBC Sports Boston/Bay Area) as national NBC Sports (SP-M6).
                 val regionalNbcSportsRsn = canonNet == "NBC SPORTS" && SmartChannelMapper.hasRegionalQualifier(ch.title)
-                if (!mismatchedEspnVariant && !regionalNbcSportsRsn && canonNet in bcasts && (canonNet in NATIONAL_NETWORKS || ch.bucket in LOCAL_RECOGNIZED_BUCKETS)) {
+                if (!mismatchedEspnVariant && !regionalNbcSportsRsn && canonNet in bcasts && (canonNet in NATIONAL_NETWORKS || index.matchBucket(ch) in LOCAL_RECOGNIZED_BUCKETS)) {
                     if (epgState != "contradicted") {
                         confidence = "network_suggestion"
                         rankTier = 3
@@ -381,7 +392,7 @@ class SportsChannelMatcher(
             }
 
             // 4. Dynamic Live Events
-            if (confidence == null && ch.bucket == "Live Events") {
+            if (confidence == null && index.matchBucket(ch) == "Live Events") {
                 val bothTeams = homeMatchToks.isNotEmpty() && awayMatchToks.isNotEmpty() &&
                     homeMatchToks.any { it in ch.paddedBlob } &&
                     awayMatchToks.any { it in ch.paddedBlob }
@@ -397,7 +408,7 @@ class SportsChannelMatcher(
             }
 
             // 5. Dedicated US Team Feeds
-            if (confidence == null && ch.bucket == "Hidden US Team Feeds" && teamSpecificToks.isNotEmpty()) {
+            if (confidence == null && index.matchBucket(ch) == "Hidden US Team Feeds" && teamSpecificToks.isNotEmpty()) {
                 val feedLeague = teamFeedLeague(ch)
                 val gameLeague = league.trim().lowercase(Locale.US)
                 if (feedLeague != null &&
@@ -412,7 +423,7 @@ class SportsChannelMatcher(
             }
 
             // 6. UK / CA English Sports Backups
-            if (confidence == null && (ch.bucket == "Hidden UK/CA Sports" || SmartChannelMapper.isUkCaChannel(ch))) {
+            if (confidence == null && (index.matchBucket(ch) == "Hidden UK/CA Sports" || SmartChannelMapper.isUkCaChannel(ch))) {
                 val bothTeams = homeMatchToks.isNotEmpty() && awayMatchToks.isNotEmpty() &&
                     homeMatchToks.any { it in ch.paddedBlob } &&
                     awayMatchToks.any { it in ch.paddedBlob }

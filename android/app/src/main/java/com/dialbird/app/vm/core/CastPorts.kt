@@ -1,0 +1,131 @@
+package com.dialbird.app.vm.core
+
+import android.content.SharedPreferences
+import android.view.KeyEvent
+import androidx.fragment.app.FragmentActivity
+import com.dialbird.app.cast.CastErrorReason
+import com.dialbird.app.cast.CastMediaPayload
+import com.dialbird.app.cast.CastPlaybackProgress
+import com.dialbird.app.cast.CastSessionUiState
+import com.dialbird.app.cast.CastTargetRef
+import com.dialbird.app.cast.DialbirdCastController
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * The Cast SDK surface that the cast session controller and the VM player core use. Production is
+ * [DialbirdCastDevice], a straight delegate over [DialbirdCastController]; JVM tests use a fake.
+ */
+interface CastDevice {
+    val state: StateFlow<CastSessionUiState>
+    val progress: StateFlow<CastPlaybackProgress>
+
+    var onSessionConnected: ((deviceName: String, isResume: Boolean) -> Unit)?
+    var onSessionDisconnected: ((lastPositionMs: Long, lastDurationMs: Long) -> Unit)?
+    var onMediaError: ((CastErrorReason) -> Unit)?
+    var onMediaEnded: (() -> Unit)?
+    var onMediaCanceled: ((lastPositionMs: Long, lastDurationMs: Long) -> Unit)?
+    var onRemoteMediaHydrated: ((CastTargetRef?) -> Unit)?
+
+    fun currentRemoteTargetRef(): CastTargetRef?
+    fun currentRemoteContentHash(): String?
+    fun isRemoteMediaIdle(): Boolean
+    fun isAwaitingResumeHydration(): Boolean
+    fun currentSessionId(): String?
+    fun initializeIfAllowed(isTvDevice: Boolean)
+    fun hasActiveRemoteMedia(): Boolean
+    fun load(payload: CastMediaPayload): Boolean
+    fun togglePlayPause()
+    fun seekRelative(deltaMs: Long)
+    fun seekTo(positionMs: Long)
+    fun setVolume(volume: Double)
+    fun adjustVolume(delta: Double)
+    fun toggleMute()
+    fun stopRemoteMedia()
+    fun disconnect(stopCasting: Boolean = true, notifyDisconnected: Boolean = false)
+    fun handleVolumeKeyEvent(event: KeyEvent): Boolean
+    fun showRoutePicker(activity: FragmentActivity, isDarkPalette: Boolean)
+    fun release()
+}
+
+/** Delegates every member to the real [DialbirdCastController]. */
+class DialbirdCastDevice(private val controller: DialbirdCastController) : CastDevice {
+    override val state: StateFlow<CastSessionUiState> get() = controller.state
+    override val progress: StateFlow<CastPlaybackProgress> get() = controller.progress
+
+    override var onSessionConnected: ((deviceName: String, isResume: Boolean) -> Unit)?
+        get() = controller.onSessionConnected
+        set(value) { controller.onSessionConnected = value }
+    override var onSessionDisconnected: ((lastPositionMs: Long, lastDurationMs: Long) -> Unit)?
+        get() = controller.onSessionDisconnected
+        set(value) { controller.onSessionDisconnected = value }
+    override var onMediaError: ((CastErrorReason) -> Unit)?
+        get() = controller.onMediaError
+        set(value) { controller.onMediaError = value }
+    override var onMediaEnded: (() -> Unit)?
+        get() = controller.onMediaEnded
+        set(value) { controller.onMediaEnded = value }
+    override var onMediaCanceled: ((lastPositionMs: Long, lastDurationMs: Long) -> Unit)?
+        get() = controller.onMediaCanceled
+        set(value) { controller.onMediaCanceled = value }
+    override var onRemoteMediaHydrated: ((CastTargetRef?) -> Unit)?
+        get() = controller.onRemoteMediaHydrated
+        set(value) { controller.onRemoteMediaHydrated = value }
+
+    override fun currentRemoteTargetRef(): CastTargetRef? = controller.currentRemoteTargetRef()
+    override fun currentRemoteContentHash(): String? = controller.currentRemoteContentHash()
+    override fun isRemoteMediaIdle(): Boolean = controller.isRemoteMediaIdle()
+    override fun isAwaitingResumeHydration(): Boolean = controller.isAwaitingResumeHydration()
+    override fun currentSessionId(): String? = controller.currentSessionId()
+    override fun initializeIfAllowed(isTvDevice: Boolean) = controller.initializeIfAllowed(isTvDevice)
+    override fun hasActiveRemoteMedia(): Boolean = controller.hasActiveRemoteMedia()
+    override fun load(payload: CastMediaPayload): Boolean = controller.load(payload)
+    override fun togglePlayPause() = controller.togglePlayPause()
+    override fun seekRelative(deltaMs: Long) = controller.seekRelative(deltaMs)
+    override fun seekTo(positionMs: Long) = controller.seekTo(positionMs)
+    override fun setVolume(volume: Double) = controller.setVolume(volume)
+    override fun adjustVolume(delta: Double) = controller.adjustVolume(delta)
+    override fun toggleMute() = controller.toggleMute()
+    override fun stopRemoteMedia() = controller.stopRemoteMedia()
+    override fun disconnect(stopCasting: Boolean, notifyDisconnected: Boolean) =
+        controller.disconnect(stopCasting = stopCasting, notifyDisconnected = notifyDisconnected)
+    override fun handleVolumeKeyEvent(event: KeyEvent): Boolean = controller.handleVolumeKeyEvent(event)
+    override fun showRoutePicker(activity: FragmentActivity, isDarkPalette: Boolean) =
+        controller.showRoutePicker(activity, isDarkPalette)
+    override fun release() = controller.release()
+}
+
+/** The "dialbird_prefs" keys the cast session uses (persisted target ref + credential warning ack). */
+interface CastPrefs {
+    fun lastCastSessionId(): String?
+    fun lastCastRefJson(): String?
+    /** One edit: remove the ref JSON and the session id, then apply(). */
+    fun clearLastCastRef()
+    /** One edit: put the ref JSON and the session id, then apply(). */
+    fun putLastCastRef(json: String, sessionId: String)
+    fun isCastWarningAcknowledged(): Boolean
+    fun acknowledgeCastWarning()
+}
+
+class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
+    override fun lastCastSessionId(): String? = prefs.getString(KEY_LAST_CAST_SESSION_ID, null)
+    override fun lastCastRefJson(): String? = prefs.getString(KEY_LAST_CAST_REF_JSON, null)
+    override fun clearLastCastRef() {
+        prefs.edit().remove(KEY_LAST_CAST_REF_JSON).remove(KEY_LAST_CAST_SESSION_ID).apply()
+    }
+    override fun putLastCastRef(json: String, sessionId: String) {
+        val editor = prefs.edit()
+        editor.putString(KEY_LAST_CAST_REF_JSON, json)
+        editor.putString(KEY_LAST_CAST_SESSION_ID, sessionId)
+        editor.apply()
+    }
+    override fun isCastWarningAcknowledged(): Boolean =
+        prefs.getBoolean("cast_credential_warning_ack", false)
+    override fun acknowledgeCastWarning() {
+        prefs.edit().putBoolean("cast_credential_warning_ack", true).apply()
+    }
+
+    companion object {
+        const val KEY_LAST_CAST_REF_JSON = "last_cast_target_ref_json"
+        const val KEY_LAST_CAST_SESSION_ID = "last_cast_session_id"
+    }
+}

@@ -58,7 +58,7 @@ class TvPosterContentProvider : ContentProvider() {
 
     companion object {
         private const val CACHE_SUBDIR = "tv_posters"
-        private const val FALLBACK_FILE = "fallback_banner.webp"
+        internal const val FALLBACK_FILE = "fallback_banner.webp"
         private val VALID_FILE_RE = Regex("^[a-f0-9]{64}\\.webp$")
         private val fallbackLock = Any()
 
@@ -136,5 +136,62 @@ class TvPosterContentProvider : ContentProvider() {
             val name = segments[0]
             return name.takeIf { VALID_FILE_RE.matches(it) }
         }
+    }
+}
+
+/**
+ * Pure poster file-name derivation. Names are `hex(HMAC-SHA256(perInstallSecret, cleanLogoUrl)).webp`
+ * so another app cannot probe the exported provider with `sha256(knownLogoUrl).webp` to learn which
+ * channels are on the TV Home row. The secret is random per install and never leaves app-private,
+ * non-backed-up storage. Output always matches the provider's `^[a-f0-9]{64}\.webp$` validation.
+ */
+internal object TvPosterFileNaming {
+    const val SECRET_BYTES = 32
+    private const val MIN_SECRET_BYTES = 16
+    private const val HMAC_ALGORITHM = "HmacSHA256"
+    private val HEX_SECRET_RE = Regex("^[a-f0-9]+$")
+
+    fun fileNameFor(secret: ByteArray, cleanUrl: String): String {
+        require(secret.size >= MIN_SECRET_BYTES) { "Poster naming secret too short" }
+        val mac = javax.crypto.Mac.getInstance(HMAC_ALGORITHM)
+        mac.init(javax.crypto.spec.SecretKeySpec(secret, HMAC_ALGORITHM))
+        return toHex(mac.doFinal(cleanUrl.toByteArray(Charsets.UTF_8))) + ".webp"
+    }
+
+    fun newSecret(random: java.security.SecureRandom = java.security.SecureRandom()): ByteArray =
+        ByteArray(SECRET_BYTES).also { random.nextBytes(it) }
+
+    fun encodeSecret(secret: ByteArray): String = toHex(secret)
+
+    /** Returns the decoded secret, or null when [encoded] is missing, malformed or too short. */
+    fun decodeSecret(encoded: String?): ByteArray? {
+        val s = encoded?.trim()?.lowercase(java.util.Locale.ROOT) ?: return null
+        if (s.length % 2 != 0 || s.length < MIN_SECRET_BYTES * 2 || !HEX_SECRET_RE.matches(s)) return null
+        return ByteArray(s.length / 2) { i -> s.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+    }
+
+    /**
+     * Files in the poster cache that must be purged when a new secret is generated (first run after
+     * upgrading from unsalted sha256 names, or after the secret was lost): every file except the
+     * bundled fallback banner, since their names were derived under a different (or no) key.
+     */
+    fun namesToPurgeOnRekey(existingNames: Collection<String>): List<String> =
+        existingNames.filter { name ->
+            // Keep the fallback banner and any in-flight fallback temp file the provider may be
+            // writing concurrently (File.createTempFile("fallback_banner_", ".tmp")).
+            name != TvPosterContentProvider.FALLBACK_FILE && !name.startsWith(FALLBACK_TEMP_PREFIX)
+        }
+
+    private const val FALLBACK_TEMP_PREFIX = "fallback_banner_"
+
+    private fun toHex(bytes: ByteArray): String {
+        val chars = CharArray(bytes.size * 2)
+        val digits = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xff
+            chars[i * 2] = digits[v ushr 4]
+            chars[i * 2 + 1] = digits[v and 0x0f]
+        }
+        return String(chars)
     }
 }

@@ -391,7 +391,7 @@
 
     <!-- Channel Context Menu & External Player Warning -->
     <string name="guide_ext_warning_title">تشغيل في مشغّل خارجي؟</string>
-    <string name="guide_ext_warning_body">يؤدي فتح هذا البث في مشغّل خارجي إلى تمرير رابط البث الفعلي وترويسات الطلب (التي قد تحتوي على بيانات اعتماد المزوّد أو رموز الوصول) إلى ذلك التطبيق.</string>
+    <string name="guide_ext_warning_body">سيتلقى التطبيق الذي تختاره العنوان الكامل لهذا البث، والذي يتضمن لدى معظم مزوّدي IPTV اسم المستخدم وكلمة المرور الخاصين بك لدى المزوّد، إضافةً إلى ترويسات الطلب التي قد تحتوي على رموز وصول. لا تتابع إلا مع مشغّل تثق به. يظهر هذا التنبيه مرة واحدة فقط.</string>
     <string name="guide_ctx_remove_favorite">★ إزالة من المفضلة</string>
     <string name="guide_ctx_add_favorite">☆ إضافة إلى المفضلة</string>
     <string name="guide_ctx_open_external">فتح في مشغّل خارجي</string>
@@ -817,7 +817,7 @@
     <string name="settings_rerun_wizard">إعادة تشغيل معالج الإعداد</string>
     <string name="settings_backup_restore_btn">النسخ الاحتياطي / الاستعادة</string>
     <string name="settings_help_title">المساعدة</string>
-    <string name="settings_help_subtitle">الإبلاغ عن مشكلة أو قراءة سياسة الخصوصية.</string>
+    <string name="settings_help_subtitle">الإبلاغ عن مشكلة أو قراءة سياسة الخصوصية أو عرض تراخيص البرامج مفتوحة المصدر.</string>
     <string name="settings_playback_title">التشغيل وAFR والتخزين المؤقت</string>
     <string name="settings_playback_subtitle">مطابقة معدل التحديث الفعلي وفك التشفير بالأجهزة أو البرمجيات وسياسة معدل البت التكيفي والتخزين المؤقت المباشر.</string>
     <string name="settings_afr_title">معدل الإطارات التلقائي (AFR)</string>
@@ -943,6 +943,13 @@
 
     <!-- Settings: Privacy Policy -->
     <string name="settings_privacy_title">سياسة خصوصية Dialbird</string>
+    <string name="settings_licenses_title">تراخيص البرامج مفتوحة المصدر</string>
+    <string name="settings_licenses_intro">تم بناء Dialbird باستخدام البرامج مفتوحة المصدر أدناه. يُستخدم كل مكوّن وفق ترخيصه الخاص.</string>
+    <string name="settings_licenses_view_text">عرض النصوص الكاملة للتراخيص:</string>
+    <string name="settings_licenses_notices">إشعارات الجهات الخارجية</string>
+    <string name="settings_licenses_loading">جارٍ التحميل…</string>
+    <string name="settings_licenses_unavailable">نص الترخيص غير متاح.</string>
+    <string name="settings_licenses_scroll_hint">استخدم أعلى/أسفل للتمرير. اضغط رجوع للعودة إلى القائمة.</string>
     <string name="settings_privacy_effective">سارية اعتبارًا من 25 نوفمبر 2026</string>
     <string name="settings_privacy_h1">البيانات المخزّنة على جهازك</string>
     <string name="settings_privacy_b1">يخزّن Dialbird على جهازك المصادر التي تضيفها، وبيانات القنوات والدليل، والفرق والقنوات المفضلة، والتذكيرات، والقنوات الأخيرة، وتفضيلات التشغيل. وتبقى ملفات التسجيل والجداول وقواعد الرقابة الأبوية ومُتحقّق رمز PIN المملّح على هذا الجهاز. يمكنك حذف التسجيلات الفردية من قسم التسجيلات. تُستخدم بيانات اعتماد المزوّد وتفاصيل البث الخاصة للاتصال بالخدمات التي تختارها. لا يتطلب التطبيق إنشاء حساب في Dialbird.</string>
@@ -1266,6 +1273,7 @@
     <string name="err_external_invalid_stream">لا يمكن فتح رابط البث هذا في مشغّل خارجي.</string>
     <string name="err_external_insecure_creds">استخدم مصدر HTTPS لفتح بث يتضمن بيانات اعتماد في مشغّل آخر.</string>
     <string name="err_external_unavailable">لا يتوفر مشغّل فيديو خارجي متوافق.</string>
+    <string name="err_external_disclosure_required">أكّد تنبيه المشغّل الخارجي قبل فتح هذا البث في تطبيق آخر.</string>
     <string name="err_sleep_timer_cleared">تم إلغاء مؤقت النوم</string>
     <string name="err_sleep_timer_set">تم ضبط مؤقت النوم على %1$d دقيقة</string>
     <string name="err_sleep_timer_finished">انتهى مؤقت النوم — جارٍ إيقاف التشغيل</string>
@@ -1438,14 +1446,14 @@
     <string name="source_groups_select_visible">تحديد الظاهر</string>
     <string name="source_hdhr_description">صل موالف Silicondust HDHomeRun OTA الشبكي على شبكة Wi-Fi أو Ethernet المحلية. يتم تخطي القنوات المحمية بـ DRM تلقائيًا.</string>
     <string name="source_hdhr_err_lan_host">أدخل عنوان IP محلي أو اسم مضيف صالحًا لموالف HDHomeRun.</string>
-    <string name="source_hdhr_host_label">عنوان IP المحلي / المضيف لـ HDHomeRun (مثال: 192.168.1.40)</string>
+    <string name="source_hdhr_host_label">عنوان HDHomeRun (مثال: 192.168.1.40 أو 192.168.1.50:9191/hdhr)</string>
     <string name="source_hdhr_none_found">لم يستجب أي موالف HDHomeRun على شبكتك المحلية. أدخل عنوان IP المحلي يدويًا.</string>
     <string name="source_hdhr_scan_lan">فحص الشبكة المحلية</string>
     <string name="source_hdhr_scanning">جارٍ فحص الشبكة المحلية…</string>
     <string name="source_type_hdhomerun">HDHomeRun OTA</string>
     <string name="tv_clone_fp_label">بصمة الشهادة (أول 32 حرفاً ست عشرياً أو أكثر)</string>
     <string name="tv_clone_host_label">عنوان IP المحلي للتلفزيون المصدر (مثال: 192.168.1.25)</string>
-    <string name="tv_clone_import_body">على التلفزيون المُعد مسبقًا، افتح الإعدادات ← مشاركة مع تلفزيون آخر. افحص شبكة Wi-Fi المحلية أو أدخل عنوان IP المحلي وبصمة الشهادة ورمز PIN المكوّن من 6 أرقام.</string>
+    <string name="tv_clone_import_body">على التلفزيون المُعد مسبقًا، افتح الإعدادات ← مشاركة مع تلفزيون آخر. افحص شبكة Wi-Fi المحلية أو أدخل عنوان IP المحلي، واكتب رمز الأمان الظاهر على ذلك التلفزيون، ثم أدخل رمز PIN المكوّن من 6 أرقام. لا يُرسَل رمز PIN إلا بعد تطابق رمز الأمان.</string>
     <string name="tv_clone_import_btn">استيراد من تلفزيون آخر</string>
     <string name="tv_clone_import_confirm">سحب واستعادة</string>
     <string name="tv_clone_import_title">استيراد الإعدادات من تلفزيون آخر</string>
@@ -1456,8 +1464,8 @@
     <string name="tv_clone_scanning">جارٍ الفحص…</string>
     <string name="tv_clone_share_btn">مشاركة مع تلفزيون آخر</string>
     <string name="tv_clone_share_choose_body">انسخ تخطيط Dialbird والمفضلة والفرق والإعدادات مباشرة إلى تلفزيون آخر على نفس شبكة Wi-Fi عبر اتصال HTTPS محلي مثبّت الشهادة.</string>
-    <string name="tv_clone_share_instructions_creds">جارٍ مشاركة الإعداد الكامل متضمنًا بيانات اعتماد المزوّد عبر HTTPS محلي. على التلفزيون الثاني، افتح الإعدادات ← استيراد من تلفزيون آخر، وتحقّق من بصمة SHA-256 أدناه، ثم أدخل رمز PIN المكوّن من 6 أرقام.</string>
-    <string name="tv_clone_share_instructions_sanitized">جارٍ مشاركة الإعدادات فقط (بدون كلمات مرور المزوّدين) عبر HTTPS محلي. على التلفزيون الثاني، افتح الإعدادات ← استيراد من تلفزيون آخر، وتحقّق من بصمة SHA-256 أدناه، ثم أدخل رمز PIN المكوّن من 6 أرقام.</string>
+    <string name="tv_clone_share_instructions_creds">جارٍ مشاركة الإعداد الكامل متضمنًا بيانات اعتماد المزوّد عبر HTTPS محلي. على التلفزيون الثاني، افتح الإعدادات ← استيراد من تلفزيون آخر، وابحث عن هذا التلفزيون (أو أدخل عنوان IP المحلي)، واكتب رمز الأمان الظاهر أعلاه، ثم أدخل رمز PIN المكوّن من 6 أرقام. لا حاجة إلى البصمة أدناه إلا إذا اخترت إدخالها يدويًا.</string>
+    <string name="tv_clone_share_instructions_sanitized">جارٍ مشاركة الإعدادات فقط (بدون كلمات مرور المزوّدين) عبر HTTPS محلي. على التلفزيون الثاني، افتح الإعدادات ← استيراد من تلفزيون آخر، وابحث عن هذا التلفزيون (أو أدخل عنوان IP المحلي)، واكتب رمز الأمان الظاهر أعلاه، ثم أدخل رمز PIN المكوّن من 6 أرقام. لا حاجة إلى البصمة أدناه إلا إذا اخترت إدخالها يدويًا.</string>
     <string name="tv_clone_share_settings_only">الإعدادات فقط (بدون كلمات مرور)</string>
     <string name="tv_clone_share_title">مشاركة الإعدادات مع تلفزيون آخر</string>
     <string name="tv_clone_share_with_creds">نسخ كامل (مع بيانات الاعتماد)</string>
@@ -1623,16 +1631,20 @@
     <string name="sports_espn_quarter_prefix">الربع</string>
     <string name="sports_espn_top">أعلى</string>
     <string name="sports_sport_soccer">كرة القدم</string>
-    <string name="tv_clone_confirm_sas">يطابق التلفاز المصدر</string>
+    <string name="tv_clone_confirm_sas">تحقّق من الرمز</string>
     <string name="tv_clone_hide_manual_fp">إخفاء البصمة اليدوية</string>
     <string name="tv_clone_host_placeholder">مثال: &#x2066;192.168.1.50&#x2069;</string>
     <string name="tv_clone_manual_fp_toggle">إدخال البصمة يدويًا</string>
     <string name="tv_clone_sas_code_label">رمز الأمان: %1$s</string>
     <string name="tv_clone_sas_confirmed">تم التحقق من رمز الأمان</string>
-    <string name="tv_clone_sas_verify_prompt">تأكد من تطابق رمز الأمان هذا مع التلفاز المشارِك قبل النسخ:</string>
+    <string name="tv_clone_sas_verify_prompt">اكتب رمز الأمان المعروض على التلفاز المشارِك (أول %1$d أحرف على الأقل). لن يُرسَل رمز PIN إلا إذا تطابق.</string>
     <string name="tv_clone_share_creds_warning">يشمل أسماء المستخدمين وكلمات المرور والرموز عبر HTTPS محلي مشفر.</string>
     <string name="tv_clone_verify_btn">التحقق من رمز أمان التلفاز</string>
     <string name="tv_clone_verifying">جارٍ التحقق…</string>
+    <string name="tv_clone_sas_entry_label">رمز الأمان من التلفاز المشارِك</string>
+    <string name="tv_clone_sas_err_short">أدخل %1$d أحرف على الأقل من رمز الأمان.</string>
+    <string name="tv_clone_sas_err_mismatch">رمز الأمان غير مطابق. تحقّق من الرمز على التلفاز المشارِك وتأكد من اختيار التلفاز الصحيح. لم يُرسَل رمز PIN.</string>
+    <string name="tv_clone_sas_required">اكتب رمز الأمان الخاص بالتلفاز المشارِك وتحقّق منه (أو أدخل بصمته يدويًا) قبل الاستيراد. لم يُرسَل رمز PIN بعد.</string>
     <!-- Dialbird 2.6.0: Security, SMB3 NAS, DVR & Localization Hardening -->
     <string name="recordings_err_device_limit">يمكن تداخل ما يصل إلى %1$d تسجيلات في الوقت نفسه على هذا الجهاز.</string>
     <string name="recordings_delete_blocked_active">أوقف التسجيل النشط قبل حذفه.</string>
@@ -1784,4 +1796,45 @@
     <string name="settings_lan_editor_btn">محرّر القوائم والدليل عبر LAN</string>
     <string name="source_lan_editor_hint">محرّر القوائم والدليل: %1$s</string>
     <string name="settings_smb_saved_toast">تم حفظ إعدادات SMB NAS</string>
+    <!-- Dispatcharr -->
+    <string name="source_type_dispatcharr">Dispatcharr</string>
+    <string name="source_default_name_dispatcharr">Dispatcharr</string>
+    <string name="onboarding_add_dispatcharr">إضافة Dispatcharr</string>
+    <string name="source_dispatcharr_description">اتصل بخادم Dispatcharr الخاص بك. تتم إدارة القنوات والأرقام والأسماء والمجموعات والشعارات والدليل والتبديل الاحتياطي للبث في Dispatcharr، ويتبعه Dialbird تلقائيًا.</string>
+    <string name="source_dispatcharr_url_label">عنوان URL لخادم Dispatcharr</string>
+    <string name="source_dispatcharr_url_placeholder">http://192.168.1.50:9191</string>
+    <string name="source_dispatcharr_profile_label">ملف القنوات (اختياري)</string>
+    <string name="source_dispatcharr_profile_hint">اتركه فارغًا لكل القنوات، أو أدخل اسم ملف قنوات في Dispatcharr.</string>
+    <string name="source_dispatcharr_xc_user_label">اسم مستخدم XC (اختياري)</string>
+    <string name="source_dispatcharr_xc_pass_label">كلمة مرور XC (اختياري)</string>
+    <string name="source_dispatcharr_xc_hint">مطلوب فقط عندما يطلب Dispatcharr حساب مستخدم، مثلًا للوصول عن بُعد. أدخل الاثنين معًا أو لا شيء.</string>
+    <string name="source_dispatcharr_test">اختبار الاتصال</string>
+    <string name="source_dispatcharr_testing">جارٍ الاختبار…</string>
+    <string name="source_dispatcharr_test_ok">Dispatcharr %1$s · %2$d موالفات · %3$d قنوات</string>
+    <string name="source_dispatcharr_test_ok_no_tuners">Dispatcharr %1$s · %2$d قنوات</string>
+    <string name="source_dispatcharr_find">البحث في الشبكة</string>
+    <string name="source_dispatcharr_finding">جارٍ البحث…</string>
+    <string name="source_dispatcharr_none_found">لم يتم العثور على خادم Dispatcharr. أدخل عنوانه بدلًا من ذلك.</string>
+    <string name="source_dispatcharr_err_url">أدخل عنوان Dispatcharr صالحًا، مثل http://192.168.1.50:9191</string>
+    <string name="source_dispatcharr_err_unreachable">تعذّر الوصول إلى خادم Dispatcharr. تحقّق من العنوان ومن أنه قيد التشغيل.</string>
+    <string name="source_dispatcharr_err_not_dispatcharr">لا يبدو أن هذا العنوان خادم Dispatcharr.</string>
+    <string name="source_dispatcharr_err_auth">يتطلب Dispatcharr اسم مستخدم وكلمة مرور XC صالحين.</string>
+    <string name="source_dispatcharr_err_forbidden">رفض Dispatcharr الوصول. تحقّق من إعدادات الوصول إلى الشبكة فيه.</string>
+    <string name="source_dispatcharr_err_profile">لم يتم العثور على ملف القنوات في Dispatcharr.</string>
+    <string name="source_dispatcharr_err_empty">لم يُرجع Dispatcharr أي قنوات.</string>
+    <string name="source_dispatcharr_err_timeout">استغرق خادم Dispatcharr وقتًا طويلًا للرد.</string>
+    <string name="source_dispatcharr_err_https_required">خيار «طلب HTTPS للطلبات التي تتضمن بيانات اعتماد» مفعّل. استخدم عنوان Dispatcharr يبدأ بـ https:// مع بيانات اعتماد XC، أو احذفها.</string>
+    <string name="source_dispatcharr_err_lan_blocked">حظر Dialbird هذا العنوان لأن اسمه يشير إلى عنوان شبكة خاصة. أدخل عنوان IP المحلي للخادم بدلًا من ذلك، مثل http://192.168.1.50:9191.</string>
+    <string name="source_dispatcharr_err_creds_pair">أدخل اسم مستخدم وكلمة مرور XC معًا، أو اترك كليهما فارغين.</string>
+    <string name="source_dispatcharr_connections_label">البث المتزامن</string>
+    <string name="source_dispatcharr_connections_auto">تلقائي (من Dispatcharr)</string>
+    <string name="source_dispatcharr_connections_auto_n">تلقائي (%1$d من Dispatcharr)</string>
+    <string name="source_dispatcharr_managed_note">تتم إدارته بواسطة Dispatcharr</string>
+    <string name="source_hdhr_base_hint">يُسمح بالمنفذ والمسار، مثل 192.168.1.50:9191/hdhr لمحاكاة HDHomeRun في Dispatcharr.</string>
+    <string name="source_hdhr_dispatcharr_hint">هذا الموالف هو خادم Dispatcharr. الاتصال به كـ Dispatcharr يُبقي الأسماء والمجموعات والشعارات والدليل متزامنة.</string>
+    <string name="source_hdhr_use_dispatcharr">استخدام Dispatcharr</string>
+    <string name="err_sync_dispatcharr_url_invalid">عنوان خادم Dispatcharr مفقود أو غير صالح. عدّل المصدر.</string>
+    <string name="err_sync_dispatcharr_auth">رفض Dispatcharr الوصول. تحقّق من اسم مستخدم وكلمة مرور XC أو من إعدادات الوصول إلى الشبكة فيه.</string>
+    <string name="err_sync_dispatcharr_profile">لم يتم العثور على ملف قنوات Dispatcharr. تحقّق من اسمه.</string>
+    <string name="err_backup_unsafe_dispatcharr_url">تحتوي النسخة الاحتياطية على عنوان خادم Dispatcharr غير صالح.</string>
 </resources>

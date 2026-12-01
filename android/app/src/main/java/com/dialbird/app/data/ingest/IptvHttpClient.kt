@@ -16,6 +16,7 @@ import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -48,6 +49,19 @@ internal class CredentialTransportException(downgraded: Boolean) : IOException(
     }
 }
 
+/**
+ * SSRF guard refusal: a public-looking host resolved to a private-LAN address and the request was not LAN-scoped.
+ * Thrown as a plain [IOException] (its class name is surfaced in editor probe results), recognised by message.
+ */
+internal object PrivateLanResolutionBlocked {
+    const val MESSAGE: String = "Blocked public-origin request resolving to private LAN IP"
+
+    fun exception(): IOException = IOException(MESSAGE)
+
+    fun isIn(cause: Throwable): Boolean =
+        generateSequence(cause) { it.cause }.any { it is IOException && it.message == MESSAGE }
+}
+
 class NonImageArtworkResponseException(
     val mimeType: String,
 ) : IOException("Unexpected non-image artwork response ($mimeType)")
@@ -76,7 +90,7 @@ class IptvHttpClient(
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         headers: Map<String, String> = emptyMap(),
         longCatalogImport: Boolean = false,
-        allowPrivateLan: Boolean = true,
+        allowPrivateLan: Boolean = false,
     ): Response {
         val req = buildRequest(url, userAgent, headers, etag = "", lastModified = "", allowPrivateLan = allowPrivateLan)
         val call = client.newCall(req)
@@ -104,7 +118,7 @@ class IptvHttpClient(
         etag: String = "",
         lastModified: String = "",
         longGuideImport: Boolean = false,
-        allowPrivateLan: Boolean = true,
+        allowPrivateLan: Boolean = false,
     ): ConditionalHttpResult {
         val req = buildRequest(url, userAgent, headers, etag = etag, lastModified = lastModified, allowPrivateLan = allowPrivateLan)
         val call = client.newCall(req)
@@ -182,7 +196,7 @@ class IptvHttpClient(
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         headers: Map<String, String> = emptyMap(),
         maxBytes: Int = 16 * 1024 * 1024,
-        allowPrivateLan: Boolean = true,
+        allowPrivateLan: Boolean = false,
     ): String {
         openStream(url, userAgent, headers, allowPrivateLan = allowPrivateLan).use { resp ->
             val body = resp.body ?: throw IOException("Empty response body")
@@ -209,16 +223,16 @@ class IptvHttpClient(
         headers: Map<String, String>,
         etag: String,
         lastModified: String,
-        allowPrivateLan: Boolean = true,
+        allowPrivateLan: Boolean = false,
     ): Request {
         val safeUa = StreamUrlResolver.sanitizeHeaderValue(userAgent).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", safeUa)
             .header("Accept", "*/*")
-        if (!allowPrivateLan) {
-            reqBuilder.tag(OriginZonePolicy::class.java, OriginZonePolicy(allowPrivateLan = false))
-        }
+        // Always tag explicitly: the shared client's untagged default is fail-closed (no private LAN),
+        // so only callers whose source is itself a configured private-LAN source opt in.
+        reqBuilder.tag(OriginZonePolicy::class.java, OriginZonePolicy(allowPrivateLan = allowPrivateLan))
         if (etag.isNotBlank()) {
             reqBuilder.header("If-None-Match", StreamUrlResolver.sanitizeHeaderValue(etag))
         }
@@ -389,7 +403,7 @@ class IptvHttpClient(
                 }
             }
             if (!allowPrivateLan && initialResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
-                throw IOException("Blocked public-origin request resolving to private LAN IP")
+                throw PrivateLanResolutionBlocked.exception()
             }
             val isConfiguredDualStackLanRoot = allowPrivateLan &&
                 rootOriginHost != null &&
@@ -656,12 +670,18 @@ class IptvHttpClient(
         private val sharedDns = CachedIpv4FirstDns(negativeTtlMs = 15_000L)
         private val imageNegativeDns = CachedIpv4FirstDns(negativeTtlMs = 10 * 60_000L)
 
+        /**
+         * Shared guarded client. Untagged requests are fail-closed (private LAN blocked): every caller
+         * that legitimately targets a private-LAN source (HDHomeRun, LAN M3U/Xtream/Stalker/Dispatcharr,
+         * Jellyfin on LAN, LAN playback/recording/probes) tags an explicit [OriginZonePolicy] derived
+         * from the source's own configured host. Clients derived via `newBuilder()` inherit this.
+         */
         val sharedBaseClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
                 .dns(sharedDns)
-                .addInterceptor(SafeRedirectAndSsrfInterceptor(sharedDns))
-                .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = true))
+                .addInterceptor(SafeRedirectAndSsrfInterceptor(sharedDns, defaultAllowPrivateLan = false))
+                .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .retryOnConnectionFailure(true)
@@ -1066,10 +1086,28 @@ class IptvHttpClient(
                         .connectionPool(ConnectionPool(6, 1, TimeUnit.MINUTES))
                         .dns(imageNegativeDns)
                         .addInterceptor { chain ->
-                            val req = chain.request().newBuilder()
+                            val original = chain.request()
+                            val builder = original.newBuilder()
                                 .header("Accept", COIL_ACCEPT_HEADER)
-                                .build()
-                            chain.proceed(req)
+                            // Logos/posters from public playlists never reach private LAN hosts. The only
+                            // exception is artwork served by a host the user configured as a private-LAN
+                            // source (e.g. a LAN Dispatcharr/M3U server's own logo cache), pinned to that
+                            // origin (host + port).
+                            val lanOrigin = LanArtworkOriginPolicy.pinnedLanOriginFor(
+                                original.url.host,
+                                original.url.port,
+                                LanArtworkOriginPolicy.configuredLanOrigins(),
+                            )
+                            if (lanOrigin != null) {
+                                builder.tag(
+                                    OriginZonePolicy::class.java,
+                                    OriginZonePolicy(allowPrivateLan = true, rootOriginHost = original.url.host),
+                                )
+                                builder.tag(LanArtworkOriginPolicy.Pin::class.java, lanOrigin)
+                            } else {
+                                builder.tag(OriginZonePolicy::class.java, OriginZonePolicy(allowPrivateLan = false))
+                            }
+                            chain.proceed(builder.build())
                         }
                         .addInterceptor(
                             SafeRedirectAndSsrfInterceptor(
@@ -1078,6 +1116,7 @@ class IptvHttpClient(
                                 blockHttpsToHttpDowngradeProvider = { false },
                             )
                         )
+                        .addNetworkInterceptor(LanArtworkOriginPolicy.hopGuardNetworkInterceptor())
                         .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
                         .followRedirects(false)
                         .followSslRedirects(false)
@@ -1113,5 +1152,129 @@ class IptvHttpClient(
                 .crossfade(false)
                 .build()
         }
+    }
+}
+
+/**
+ * Private-LAN artwork policy for the shared Coil image loader (channel logos, VOD posters).
+ *
+ * Policy: artwork URLs come from playlists/providers and are untrusted, so private-LAN destinations
+ * are blocked by default. They are allowed only when the artwork host is itself the host of a
+ * private-LAN source the user explicitly configured (HDHomeRun, LAN M3U/Xtream/Stalker server,
+ * LAN Dispatcharr whose playlist points logos at its own `/api/channels/logos/...` cache, or a LAN
+ * EPG URL), matched on host AND port. Such requests are pinned to that origin: any redirect hop to
+ * a *different* host or port must land on a public address. Public-host artwork is unaffected
+ * (still public-only).
+ *
+ * The registry is global (Coil has no per-source context), so it is deliberately narrow: pinning the
+ * port as well as the host means an untrusted (e.g. public) playlist can at most point logo GETs at
+ * the configured LAN service itself (e.g. Dispatcharr on :9191), never at other services on the same
+ * machine (NAS admin UI, router pages, ...). Ports 80 and 443 are treated as one web origin so an
+ * HTTPS reverse proxy that emits http:// logo URLs (or vice versa) keeps working.
+ *
+ * The registry is refreshed from the configured source secrets (see
+ * [com.dialbird.app.data.config.StreamUrlResolver.updateActiveConfiguredSecrets]).
+ */
+object LanArtworkOriginPolicy {
+    /**
+     * A configured private-LAN source origin (normalized host + port key, see [portKey]); also the
+     * request tag marking an artwork request pinned to that origin.
+     */
+    data class Pin(val host: String, val port: Int)
+
+    /** Port key shared by the default web ports 80 and 443. */
+    const val DEFAULT_WEB_PORT_KEY = 0
+
+    private val lanOriginsRef = java.util.concurrent.atomic.AtomicReference<Set<Pin>>(emptySet())
+
+    fun configuredLanOrigins(): Set<Pin> = lanOriginsRef.get()
+
+    fun updateFromSecrets(allSecrets: Collection<com.dialbird.app.data.config.SourceSecrets>) {
+        lanOriginsRef.set(lanSourceOrigins(allSecrets))
+    }
+
+    fun clear() {
+        lanOriginsRef.set(emptySet())
+    }
+
+    fun portKey(port: Int): Int = if (port == 80 || port == 443) DEFAULT_WEB_PORT_KEY else port
+
+    /** Pure: the normalized private-LAN origins (host + port key) of every user-configured source endpoint. */
+    fun lanSourceOrigins(allSecrets: Collection<com.dialbird.app.data.config.SourceSecrets>): Set<Pin> {
+        val out = LinkedHashSet<Pin>()
+        for (s in allSecrets) {
+            val endpoints = listOf(
+                s.playlistUrl,
+                s.xtreamBaseUrl,
+                s.xtreamBackupBaseUrl,
+                s.portalUrl,
+                s.epgUrl,
+                s.hdhomerunHost,
+                s.dispatcharrUrl,
+            )
+            for (raw in endpoints) {
+                val origin = configuredOriginOf(raw) ?: continue
+                if (StreamUrlResolver.isSafeHostString(origin.host) && StreamUrlResolver.isPrivateLanHostString(origin.host)) {
+                    out.add(origin)
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Pure: returns the pinned LAN origin when [requestHost]:[requestPort] exactly matches a
+     * configured private-LAN source origin, else `null` (artwork must stay on the public Internet).
+     */
+    fun pinnedLanOriginFor(requestHost: String, requestPort: Int, configuredLanOrigins: Set<Pin>): Pin? {
+        if (configuredLanOrigins.isEmpty()) return null
+        val host = normalizeHost(requestHost)
+        if (host.isEmpty()) return null
+        val candidate = Pin(host, portKey(requestPort))
+        return candidate.takeIf { it in configuredLanOrigins && StreamUrlResolver.isPrivateLanHostString(host) }
+    }
+
+    /**
+     * Pure: whether a (possibly redirected) hop of a pinned artwork request may use a socket whose
+     * peer is ([peerIsPrivateLan]) on the private LAN. Only the pinned origin may be private.
+     */
+    fun isHopAllowed(pin: Pin, hopHost: String, hopPort: Int, peerIsPrivateLan: Boolean): Boolean =
+        !peerIsPrivateLan || (normalizeHost(hopHost) == pin.host && portKey(hopPort) == pin.port)
+
+    /** Pure: the normalized origin pin (host + port key) of [host]:[port]. */
+    fun pinOf(host: String, port: Int): Pin = Pin(normalizeHost(host), portKey(port))
+
+    /**
+     * Network interceptor: a LAN-pinned artwork request (tagged with a [Pin]) may only touch a private-LAN
+     * socket on its own configured origin; redirects elsewhere must stay on the public Internet.
+     */
+    fun hopGuardNetworkInterceptor(): Interceptor = Interceptor { chain ->
+        val req = chain.request()
+        val pin = req.tag(Pin::class.java)
+        val peerAddr = chain.connection()?.socket()?.inetAddress
+        if (pin != null && peerAddr != null &&
+            !isHopAllowed(pin, req.url.host, req.url.port, StreamUrlResolver.isPrivateLanAddress(peerAddr))
+        ) {
+            runCatching { chain.connection()?.socket()?.close() }
+            throw IOException("Blocked LAN artwork redirect to a different private LAN host")
+        }
+        chain.proceed(req)
+    }
+
+    private fun configuredOriginOf(raw: String): Pin? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("content://", ignoreCase = true)) return null
+        val withScheme = if ("://" in trimmed) trimmed else "http://$trimmed"
+        val parsed = withScheme.toHttpUrlOrNull() ?: return null
+        val host = normalizeHost(parsed.host)
+        if (host.isEmpty()) return null
+        return Pin(host, portKey(parsed.port))
+    }
+
+    private fun normalizeHost(rawHost: String): String {
+        var host = rawHost.trim().lowercase(Locale.ROOT)
+        while (host.endsWith('.')) host = host.dropLast(1)
+        if (host.startsWith("[") && host.endsWith("]") && host.length > 2) host = host.substring(1, host.length - 1)
+        return host
     }
 }

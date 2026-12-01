@@ -99,27 +99,27 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
-import com.dialbird.app.ui.PlexPauseGlyph
-import com.dialbird.app.ui.PlexPlayGlyph
+import com.dialbird.app.ui.DialbirdPauseGlyph
+import com.dialbird.app.ui.DialbirdPlayGlyph
 import com.dialbird.app.ui.extractBadgeCode
 import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalMotionEnabled
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
-import com.dialbird.app.ui.theme.PlexAccentText
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexBorderSubtle
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexInk
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexMetadataTag
-import com.dialbird.app.ui.theme.PlexRose
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexTextSubtle
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInk
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdTextSubtle
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -269,7 +269,7 @@ private fun CastChevronGlyph(
 }
 
 @Composable
-fun PlexCastButton(
+fun DialbirdCastButton(
     castState: CastSessionUiState,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -294,7 +294,7 @@ fun PlexCastButton(
         connected -> effectivePalette.accent
         focused -> if (onVideo) effectivePalette.overlayCardFocused else palette.cardFocused
         onVideo -> effectivePalette.overlayCard
-        else -> PlexCardSurface
+        else -> DialbirdCardSurface
     }
     // UI-P2-02: Visible ClubhouseFocus ring for tablet/Chromebook keyboard users.
     val border = when {
@@ -302,12 +302,12 @@ fun PlexCastButton(
         connected -> effectivePalette.accent
         connecting -> effectivePalette.accent.copy(alpha = 0.7f)
         onVideo -> effectivePalette.overlayBorder
-        else -> PlexBorderSubtle
+        else -> DialbirdBorderSubtle
     }
     val tint = when {
         connected -> if (effectivePalette.isDark) Color(0xFF0A110E) else effectivePalette.onAccent
         onVideo -> effectivePalette.overlayText
-        else -> PlexWhite
+        else -> DialbirdWhite
     }
 
     Box(
@@ -351,8 +351,8 @@ fun CastMiniControllerBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(CastMiniBarShape)
-                .background(PlexCardSurface)
-                .border(1.dp, PlexGold.copy(alpha = 0.52f), CastMiniBarShape)
+                .background(DialbirdCardSurface)
+                .border(1.dp, DialbirdGold.copy(alpha = 0.52f), CastMiniBarShape)
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -361,10 +361,10 @@ fun CastMiniControllerBar(
             // Play/Pause and Stop pills never nest Role.Button inside a clickable parent Role.Button.
             var remoteFocused by remember { mutableStateOf(false) }
             val statusDotColor = when {
-                castState.connectionState == CastConnectionState.CONNECTING || castState.isBuffering -> PlexGold
-                castState.isPaused -> PlexTextMuted
-                castState.isConnected -> PlexLiveGreen
-                else -> PlexTextMuted
+                castState.connectionState == CastConnectionState.CONNECTING || castState.isBuffering -> DialbirdGold
+                castState.isPaused -> DialbirdTextMuted
+                castState.isConnected -> DialbirdLiveGreen
+                else -> DialbirdTextMuted
             }
             Row(
                 modifier = Modifier
@@ -386,14 +386,14 @@ fun CastMiniControllerBar(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CastIconFrameShape)
-                        .background(PlexAccentText.copy(alpha = 0.14f))
-                        .border(1.dp, PlexAccentText.copy(alpha = 0.35f), CastIconFrameShape),
+                        .background(DialbirdAccentText.copy(alpha = 0.14f))
+                        .border(1.dp, DialbirdAccentText.copy(alpha = 0.35f), CastIconFrameShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     CastGlyph(
                         connected = castState.isConnected,
                         connecting = castState.connectionState == CastConnectionState.CONNECTING,
-                        tint = PlexAccentText,
+                        tint = DialbirdAccentText,
                         size = 20.dp,
                     )
                 }
@@ -405,7 +405,7 @@ fun CastMiniControllerBar(
                 ) {
                     Text(
                         text = castState.activeTitle.ifBlank { stringResource(R.string.cast_ready_to_cast) },
-                        color = PlexWhite,
+                        color = DialbirdWhite,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -428,14 +428,14 @@ fun CastMiniControllerBar(
                                 castState.isConnected -> stringResource(R.string.cast_connected_generic)
                                 else -> stringResource(R.string.cast_btn_connecting)
                             },
-                            color = PlexAccentText,
+                            color = DialbirdAccentText,
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
-                CastChevronGlyph(tint = PlexTextMuted, pointUp = true, size = 12.dp)
+                CastChevronGlyph(tint = DialbirdTextMuted, pointUp = true, size = 12.dp)
             }
             if (castState.activeTitle.isNotBlank()) {
                 if (compactIcons) {
@@ -445,7 +445,7 @@ fun CastMiniControllerBar(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(DialbirdShapeControl)
-                            .background(PlexGold)
+                            .background(DialbirdGold)
                             .border(
                                 if (playPauseFocused) 2.5.dp else 0.dp,
                                 if (playPauseFocused) ClubhouseFocus else Color.Transparent,
@@ -459,13 +459,13 @@ fun CastMiniControllerBar(
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (castState.isPaused) PlexPlayGlyph(fg, size = 18.dp) else PlexPauseGlyph(fg, size = 18.dp)
+                        if (castState.isPaused) DialbirdPlayGlyph(fg, size = 18.dp) else DialbirdPauseGlyph(fg, size = 18.dp)
                     }
                 } else {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = playPauseDesc,
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         maxLines = 1,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -480,10 +480,10 @@ fun CastMiniControllerBar(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(DialbirdShapeControl)
-                        .background(PlexCardSurface)
+                        .background(DialbirdCardSurface)
                         .border(
                             if (stopFocused) 2.5.dp else 1.dp,
-                            if (stopFocused) ClubhouseFocus else PlexRose,
+                            if (stopFocused) ClubhouseFocus else DialbirdRose,
                             DialbirdShapeControl,
                         )
                         .onFocusChanged { stopFocused = it.hasFocus }
@@ -494,7 +494,7 @@ fun CastMiniControllerBar(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    val stopSquareColor = PlexRose
+                    val stopSquareColor = DialbirdRose
                     Canvas(modifier = Modifier.size(14.dp)) {
                         val cr = this.size.minDimension * 0.16f
                         drawRoundRect(
@@ -504,9 +504,9 @@ fun CastMiniControllerBar(
                     }
                 }
             } else {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.cast_stop_short),
-                    accentTint = PlexRose,
+                    accentTint = DialbirdRose,
                     maxLines = 1,
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -651,7 +651,7 @@ fun CastRemotePlayerOverlay(
                         .width(40.dp)
                         .height(4.dp)
                         .clip(CastDragHandleShape)
-                        .background(PlexBorderSubtle)
+                        .background(DialbirdBorderSubtle)
                         .semantics { contentDescription = collapseSwipeDesc },
                 )
 
@@ -672,34 +672,34 @@ fun CastRemotePlayerOverlay(
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
                                 .clip(DialbirdShapeControl)
-                                .background(PlexGold.copy(alpha = 0.14f))
+                                .background(DialbirdGold.copy(alpha = 0.14f))
                                 .border(
                                     width = if (headerFocused) 2.5.dp else 1.dp,
-                                    color = if (headerFocused) ClubhouseFocus else PlexAccentText.copy(alpha = 0.65f),
+                                    color = if (headerFocused) ClubhouseFocus else DialbirdAccentText.copy(alpha = 0.65f),
                                     shape = DialbirdShapeControl,
                                 )
                                 .onFocusChanged { headerFocused = it.hasFocus }
                                 .clickable(role = Role.Button, onClick = onOpenRoutePicker)
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                         ) {
-                            CastGlyph(connected = true, connecting = false, tint = PlexAccentText, size = 18.dp)
+                            CastGlyph(connected = true, connecting = false, tint = DialbirdAccentText, size = 18.dp)
                             Text(
                                 text = if (castState.deviceName.isNotBlank()) {
                                     stringResource(R.string.cast_casting_to, LocaleFormatters.bidiWrap(castState.deviceName, isRtl))
                                 } else {
                                     stringResource(R.string.cast_connected_generic)
                                 },
-                                color = PlexAccentText,
+                                color = DialbirdAccentText,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            CastChevronGlyph(tint = PlexAccentText, pointUp = false, size = 10.dp)
+                            CastChevronGlyph(tint = DialbirdAccentText, pointUp = false, size = 10.dp)
                         }
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_close),
                         maxLines = 1,
                         onClick = onCloseToMiniController,
@@ -712,8 +712,8 @@ fun CastRemotePlayerOverlay(
                         .widthIn(max = 520.dp)
                         .fillMaxWidth()
                         .clip(CastDeckShape)
-                        .background(PlexCardSurface)
-                        .border(1.dp, PlexBorderSubtle, CastDeckShape)
+                        .background(DialbirdCardSurface)
+                        .border(1.dp, DialbirdBorderSubtle, CastDeckShape)
                         .padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -725,7 +725,7 @@ fun CastRemotePlayerOverlay(
                     )
                     Text(
                         text = effectiveTitle,
-                        color = PlexWhite,
+                        color = DialbirdWhite,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         textAlign = TextAlign.Center,
@@ -736,7 +736,7 @@ fun CastRemotePlayerOverlay(
                     if (effectiveSubtitle.isNotBlank()) {
                         Text(
                             text = effectiveSubtitle,
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                             fontSize = 14.sp,
                             textAlign = TextAlign.Center,
                             maxLines = 2,
@@ -749,12 +749,12 @@ fun CastRemotePlayerOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (isLive) {
-                            PlexMetadataTag(stringResource(R.string.common_live), PlexLiveGreen)
+                            DialbirdMetadataTag(stringResource(R.string.common_live), DialbirdLiveGreen)
                         }
                         if (castState.isBuffering) {
-                            PlexMetadataTag(stringResource(R.string.player_buffering_stream), PlexAccentText)
+                            DialbirdMetadataTag(stringResource(R.string.player_buffering_stream), DialbirdAccentText)
                         } else if (castState.isPaused) {
-                            PlexMetadataTag(stringResource(R.string.cast_paused_badge), PlexTextMuted)
+                            DialbirdMetadataTag(stringResource(R.string.cast_paused_badge), DialbirdTextMuted)
                         }
                     }
 
@@ -770,7 +770,7 @@ fun CastRemotePlayerOverlay(
                         )
                     }
 
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
 
                     // Primary transport buttons (LTR order: -15s left, Play/Pause center, +15s right)
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
@@ -779,18 +779,18 @@ fun CastRemotePlayerOverlay(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             if (castState.canSeek) {
-                                PlexActionPill(seekMinus15Label) {
+                                DialbirdActionPill(seekMinus15Label) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSeekRelative(-15_000L)
                                 }
                             }
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(if (castState.isPaused) R.string.common_play else R.string.common_pause),
                                 selected = true,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 leadingIcon = { fg ->
-                                    if (castState.isPaused) PlexPlayGlyph(fg, size = 14.dp)
-                                    else PlexPauseGlyph(fg, size = 14.dp)
+                                    if (castState.isPaused) DialbirdPlayGlyph(fg, size = 14.dp)
+                                    else DialbirdPauseGlyph(fg, size = 14.dp)
                                 },
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -798,7 +798,7 @@ fun CastRemotePlayerOverlay(
                                 },
                             )
                             if (castState.canSeek) {
-                                PlexActionPill(seekPlus15Label) {
+                                DialbirdActionPill(seekPlus15Label) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onSeekRelative(15_000L)
                                 }
@@ -813,8 +813,8 @@ fun CastRemotePlayerOverlay(
                         .widthIn(max = 520.dp)
                         .fillMaxWidth()
                         .clip(CastDeckShape)
-                        .background(PlexCardSurface)
-                        .border(1.dp, PlexBorderSubtle, CastDeckShape)
+                        .background(DialbirdCardSurface)
+                        .border(1.dp, DialbirdBorderSubtle, CastDeckShape)
                         .padding(horizontal = 20.dp, vertical = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -828,7 +828,7 @@ fun CastRemotePlayerOverlay(
                         ) {
                             Text(
                                 text = stringResource(R.string.cast_tv_volume, displayedVolumePercent),
-                                color = PlexTextMuted,
+                                color = DialbirdTextMuted,
                                 style = TabularTextStyle,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -836,7 +836,7 @@ fun CastRemotePlayerOverlay(
                             if (castState.isMuted) {
                                 Text(
                                     text = stringResource(R.string.cast_muted),
-                                    color = PlexRose,
+                                    color = DialbirdRose,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                 )
@@ -861,9 +861,9 @@ fun CastRemotePlayerOverlay(
                                         .heightIn(min = 48.dp)
                                         .semantics { contentDescription = volumeSliderDesc },
                                     colors = SliderDefaults.colors(
-                                        thumbColor = PlexLiveGreen,
-                                        activeTrackColor = PlexLiveGreen,
-                                        inactiveTrackColor = PlexBorderSubtle.copy(alpha = 0.45f),
+                                        thumbColor = DialbirdLiveGreen,
+                                        activeTrackColor = DialbirdLiveGreen,
+                                        inactiveTrackColor = DialbirdBorderSubtle.copy(alpha = 0.45f),
                                     ),
                                 )
                                 FlowRow(
@@ -871,20 +871,20 @@ fun CastRemotePlayerOverlay(
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    PlexActionPill(stringResource(R.string.cast_vol_down)) { onAdjustVolume(-0.10) }
-                                    PlexActionPill(
+                                    DialbirdActionPill(stringResource(R.string.cast_vol_down)) { onAdjustVolume(-0.10) }
+                                    DialbirdActionPill(
                                         label = stringResource(if (castState.isMuted) R.string.cast_unmute else R.string.cast_mute),
                                         selected = castState.isMuted,
-                                        accentTint = if (castState.isMuted) PlexRose else null,
+                                        accentTint = if (castState.isMuted) DialbirdRose else null,
                                         onClick = onToggleMute,
                                     )
-                                    PlexActionPill(stringResource(R.string.cast_vol_up)) { onAdjustVolume(0.10) }
+                                    DialbirdActionPill(stringResource(R.string.cast_vol_up)) { onAdjustVolume(0.10) }
                                 }
                             }
                         }
                     }
 
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
 
                     // Channel & session controls
                     FlowRow(
@@ -893,23 +893,23 @@ fun CastRemotePlayerOverlay(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (isLive) {
-                            PlexActionPill(stringResource(R.string.player_ch_down)) { onZapChannel(-1) }
-                            PlexActionPill(stringResource(R.string.player_ch_up)) { onZapChannel(1) }
-                            PlexActionPill(stringResource(R.string.nav_guide_short), onClick = onOpenMiniGuide)
-                            PlexActionPill(stringResource(R.string.player_recents), onClick = onOpenRecents)
+                            DialbirdActionPill(stringResource(R.string.player_ch_down)) { onZapChannel(-1) }
+                            DialbirdActionPill(stringResource(R.string.player_ch_up)) { onZapChannel(1) }
+                            DialbirdActionPill(stringResource(R.string.nav_guide_short), onClick = onOpenMiniGuide)
+                            DialbirdActionPill(stringResource(R.string.player_recents), onClick = onOpenRecents)
                         }
                         if (hasFeedOptions && feedOptionsCount > 1) {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.sports_action_broadcasts_count, feedOptionsCount),
                                 selected = true,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 onClick = onOpenBroadcastPicker,
                             )
                         }
-                        PlexActionPill(stringResource(R.string.player_sleep_timer), onClick = onOpenSleepTimer)
+                        DialbirdActionPill(stringResource(R.string.player_sleep_timer), onClick = onOpenSleepTimer)
                     }
 
-                    Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
 
                     // Handoff & disconnect actions
                     FlowRow(
@@ -917,15 +917,15 @@ fun CastRemotePlayerOverlay(
                         horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.cast_play_on_this_device),
                             selected = true,
-                            accentTint = PlexLiveGreen,
+                            accentTint = DialbirdLiveGreen,
                             onClick = onPlayLocally,
                         )
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.cast_stop_casting),
-                            accentTint = PlexRose,
+                            accentTint = DialbirdRose,
                             onClick = onDisconnect,
                         )
                     }
@@ -933,7 +933,7 @@ fun CastRemotePlayerOverlay(
 
                 Text(
                     text = stringResource(R.string.cast_direct_hint),
-                    color = PlexTextMuted,
+                    color = DialbirdTextMuted,
                     fontSize = 11.sp,
                     lineHeight = if (isTallScript) 20.sp else 16.sp,
                     modifier = Modifier.widthIn(max = 520.dp),
@@ -984,22 +984,22 @@ private fun CastTimelineScrubSection(
                     .heightIn(min = 48.dp)
                     .semantics { contentDescription = seekTimelineDesc },
                 colors = SliderDefaults.colors(
-                    thumbColor = PlexAccentText,
-                    activeTrackColor = PlexGold,
-                    inactiveTrackColor = PlexBorderSubtle.copy(alpha = 0.45f),
+                    thumbColor = DialbirdAccentText,
+                    activeTrackColor = DialbirdGold,
+                    inactiveTrackColor = DialbirdBorderSubtle.copy(alpha = 0.45f),
                 ),
             )
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(
                     text = LocaleFormatters.formatDuration(displayedPosMs, isRtl = isRtl),
-                    color = if (isScrubbingTimeline) PlexAccentText else PlexTextMuted,
+                    color = if (isScrubbingTimeline) DialbirdAccentText else DialbirdTextMuted,
                     style = TabularTextStyle,
                     fontSize = 12.sp,
                     fontWeight = if (isScrubbingTimeline) FontWeight.Bold else FontWeight.Normal,
                 )
                 Text(
                     text = LocaleFormatters.formatDuration(progress.durationMs, isRtl = isRtl),
-                    color = PlexTextMuted,
+                    color = DialbirdTextMuted,
                     style = TabularTextStyle,
                     fontSize = 12.sp,
                 )
@@ -1033,7 +1033,7 @@ private fun CastHeroArtwork(
             .size(size)
             .clip(CastArtworkShape)
             .background(Color(0xFF141D1A))
-            .border(1.dp, PlexCardDivider, CastArtworkShape),
+            .border(1.dp, DialbirdCardDivider, CastArtworkShape),
         contentAlignment = Alignment.Center,
     ) {
         val painter = rememberAsyncImagePainter(req, contentScale = ContentScale.Fit)
@@ -1072,40 +1072,40 @@ fun CastCredentialWarningDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .clip(DialbirdShapeDialog)
-                    .background(PlexCardSurface)
-                    .border(1.dp, PlexBorderSubtle, DialbirdShapeDialog)
+                    .background(DialbirdCardSurface)
+                    .border(1.dp, DialbirdBorderSubtle, DialbirdShapeDialog)
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
                     text = stringResource(R.string.cast_warning_title),
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.semantics { heading() },
                 )
-                Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 Text(
                     text = stringResource(R.string.cast_warning_body),
-                    color = PlexTextMuted,
+                    color = DialbirdTextMuted,
                     fontSize = 13.sp,
                     lineHeight = bodyLineHeight,
                 )
-                Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_cancel),
                         selected = false,
                         focusRequester = cancelFocus,
                         onClick = onCancel,
                     )
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_continue),
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         onClick = onContinue,
                     )
                 }

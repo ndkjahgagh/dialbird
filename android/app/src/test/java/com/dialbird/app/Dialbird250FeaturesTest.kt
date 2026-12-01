@@ -257,7 +257,7 @@ class Dialbird250FeaturesTest {
             includeCredentials = true,
         )
         val decoded = ConfigBackupCodec.decodeJson(exported)
-        assertEquals(ConfigBackupCodec.CURRENT_SCHEMA_VERSION, decoded.schemaVersion)
+        assertEquals(ConfigBackupCodec.PRE_DISPATCHARR_SCHEMA_VERSION, decoded.schemaVersion) // no DISPATCHARR source -> v7
         assertEquals("192.168.1.42", decoded.sources.single().secrets?.hdhomerunHost)
         assertEquals(src.includedGroupsJson, decoded.sources.single().includedGroupsJson)
         assertEquals("ch_backup", decoded.channelPrefs.single().backupChannelId)

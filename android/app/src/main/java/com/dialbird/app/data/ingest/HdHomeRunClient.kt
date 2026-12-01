@@ -48,6 +48,10 @@ data class DiscoveredHdHomeRunTuner(
     val modelNumber: String,
     val deviceId: String,
     val tunerCount: Int,
+    /** True when the discover.json FriendlyName identifies a Dispatcharr HDHomeRun emulation. */
+    val looksLikeDispatcharr: Boolean = false,
+    /** discover.json BaseURL as reported by the device (informational only). */
+    val baseUrl: String = "",
 )
 
 data class HdHomeRunLineupResult(
@@ -77,23 +81,31 @@ class HdHomeRunClient(
 
     fun isValidLanHost(rawHost: String): Boolean = Companion.isValidLanHost(rawHost)
 
-    fun fetchDiscoverInfo(rawHost: String, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): HdHomeRunDiscoverInfo {
-        val host = normalizeHost(rawHost)
-        if (!isValidLanHost(host)) {
+    fun normalizeBase(raw: String): String = Companion.normalizeBase(raw)
+
+    fun isValidLanBase(raw: String): Boolean = Companion.isValidLanBase(raw)
+
+    /**
+     * [rawBase] is "host[:port][/path]" (e.g. a real tuner "192.168.1.40" or Dispatcharr's emulation
+     * "192.168.1.50:9191/hdhr"); fetches http://{base}/discover.json.
+     */
+    fun fetchDiscoverInfo(rawBase: String, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): HdHomeRunDiscoverInfo {
+        val base = normalizeBase(rawBase)
+        if (base.isEmpty() || !isValidLanBase(base)) {
             throw IOException("HDHomeRun host must be a private LAN IP address or local hostname.")
         }
-        val url = "http://$host/discover.json"
+        val url = "http://$base/discover.json"
         val body = getJsonText(url, userAgent)
         return runCatching { json.decodeFromString<HdHomeRunDiscoverInfo>(body) }
             .getOrElse { throw IOException("Invalid HDHomeRun discover.json response", it) }
     }
 
     fun fetchLineup(
-        rawHost: String,
+        rawBase: String,
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
     ): HdHomeRunLineupResult {
-        val host = normalizeHost(rawHost)
-        if (!isValidLanHost(host)) {
+        val host = normalizeBase(rawBase)
+        if (host.isEmpty() || !isValidLanBase(host)) {
             throw IOException("HDHomeRun host must be a private LAN IP address or local hostname.")
         }
         val info = try {
@@ -228,21 +240,29 @@ class HdHomeRunClient(
                     modelNumber = info.modelNumber,
                     deviceId = info.deviceId,
                     tunerCount = info.tunerCount.coerceIn(1, ProviderQuota.DEVICE_LIMIT),
+                    looksLikeDispatcharr = DispatcharrUrls.looksLikeDispatcharr(info.friendlyName),
+                    baseUrl = info.baseUrl.trim().take(512),
                 )
             }.getOrNull()
         }
     }
 
-    private fun resolveSafeLineupUrl(host: String, rawLineupUrl: String): String {
+    /** Accepts the device's LineupURL only on the same host AND port as [base]; else http://{base}/lineup.json. */
+    internal fun resolveSafeLineupUrl(base: String, rawLineupUrl: String): String {
+        val normalizedBase = normalizeBase(base)
         val candidate = rawLineupUrl.trim()
         val parsed = candidate.toHttpUrlOrNull()
-        if (parsed != null &&
+        val baseAuthority = parseAuthority(normalizedBase)
+        val baseHost = baseAuthority?.let { (h, _) -> "http://${formatAuthority(h, null)}".toHttpUrlOrNull()?.host }
+        if (parsed != null && baseAuthority != null && baseHost != null &&
             (parsed.scheme.equals("http", ignoreCase = true) || parsed.scheme.equals("https", ignoreCase = true)) &&
-            isValidLanHost(parsed.host)
+            isValidLanHost(parsed.host) &&
+            parsed.host.equals(baseHost, ignoreCase = true) &&
+            parsed.port == (baseAuthority.second ?: 80)
         ) {
             return candidate
         }
-        return "http://${normalizeHost(host)}/lineup.json"
+        return "http://$normalizedBase/lineup.json"
     }
 
     private fun getJsonText(url: String, userAgent: String): String {
@@ -328,6 +348,41 @@ class HdHomeRunClient(
             if ("http://$authority/discover.json".toHttpUrlOrNull() == null) return false
             return SmbRecordingStorage.isAllowedLanSmbHost(authority) &&
                 StreamUrlResolver.isSafeHostString(parsed.first)
+        }
+
+        private val BASE_PATH_RE = Regex("""^[A-Za-z0-9._~%\-/]+$""")
+        private val DEVICE_DOC_RE = Regex("""^(?:discover|lineup)\.json$""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Normalizes an HDHomeRun base "host[:port][/path]" (scheme optional, query/fragment dropped, trailing '/'
+         * and a trailing discover.json / lineup.json stripped; path chars [A-Za-z0-9._~%-/] only, no "."/".."
+         * segments). Returns "" if invalid. "http://192.168.1.50:9191/hdhr/" -> "192.168.1.50:9191/hdhr".
+         */
+        fun normalizeBase(raw: String): String {
+            val noScheme = raw.trim().replaceFirst(SCHEME_PREFIX_RE, "")
+            val cut = noScheme.substringBefore('?').substringBefore('#').trim()
+            if (cut.isEmpty() || cut.any { it.isWhitespace() || it == '\\' }) return ""
+            val slash = cut.indexOf('/')
+            val authorityPart = if (slash >= 0) cut.substring(0, slash) else cut
+            val rawPath = if (slash >= 0) cut.substring(slash + 1) else ""
+            val authority = normalizeHost(authorityPart)
+            if (authority.isEmpty()) return ""
+            val segs = rawPath.split('/').filter { it.isNotEmpty() }.toMutableList()
+            if (segs.isNotEmpty() && DEVICE_DOC_RE.matches(segs.last())) segs.removeAt(segs.size - 1)
+            if (segs.isEmpty()) return authority
+            if (segs.any { it == "." || it == ".." }) return ""
+            val path = segs.joinToString("/")
+            if (!BASE_PATH_RE.matches(path) || path.length > 512) return ""
+            return "$authority/$path"
+        }
+
+        /** [isValidLanHost] of the base's authority and a valid path (see [normalizeBase]). */
+        fun isValidLanBase(raw: String): Boolean {
+            val base = normalizeBase(raw)
+            if (base.isEmpty()) return false
+            val authority = base.substringBefore('/')
+            if (!isValidLanHost(authority)) return false
+            return "http://$base/discover.json".toHttpUrlOrNull() != null
         }
 
         /** Builds standard SiliconDust HDHomeRun UDP discovery request frame (type 0x0002 + CRC32). */

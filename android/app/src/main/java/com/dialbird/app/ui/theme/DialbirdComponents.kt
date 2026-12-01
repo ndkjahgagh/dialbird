@@ -36,9 +36,9 @@ import androidx.compose.material3.SwitchColors
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.dialbird.app.ui.AdaptiveDialogScaffold
-import com.dialbird.app.ui.PlexCheckGlyph
-import com.dialbird.app.ui.PlexChevronGlyph
-import com.dialbird.app.ui.PlexSyncStatusGlyph
+import com.dialbird.app.ui.DialbirdCheckGlyph
+import com.dialbird.app.ui.DialbirdChevronGlyph
+import com.dialbird.app.ui.DialbirdSyncStatusGlyph
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -131,7 +131,7 @@ import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.ui.LocalVectorBadge
-import com.dialbird.app.ui.PlexFavoriteStarGlyph
+import com.dialbird.app.ui.DialbirdFavoriteStarGlyph
 import com.dialbird.app.ui.PlexSansFontFamily
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -148,23 +148,23 @@ import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 
 // Semantic theme accessors backed by LocalDialbirdColors (Clubhouse Light / Broadcast OLED Dark).
-val PlexObsidian: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.canvas
-val PlexDrawerBlack: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.drawer
-val PlexCardSurface: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.card
-val PlexCardSurfaceFocused: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.cardFocused
-val PlexPillIdle: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.pillIdle
-val PlexWhite: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textPrimary
-val PlexInk: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.onAccent
-val PlexTextMuted: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textMuted
-val PlexTextSubtle: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textSubtle
-val PlexGold: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.accent
-val PlexAccentText: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.accentText
-val PlexLiveGreen: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.liveGreen
-val PlexRose: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.error
-val PlexWarning: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.warning
-val PlexBorderSubtle: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.borderSubtle
-val PlexCardDivider: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.cardDivider
-val PlexFieldOutline: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.fieldOutline
+val DialbirdObsidian: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.canvas
+val DialbirdDrawerBlack: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.drawer
+val DialbirdCardSurface: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.card
+val DialbirdCardSurfaceFocused: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.cardFocused
+val DialbirdPillIdle: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.pillIdle
+val DialbirdWhite: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textPrimary
+val DialbirdInk: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.onAccent
+val DialbirdTextMuted: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textMuted
+val DialbirdTextSubtle: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.textSubtle
+val DialbirdGold: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.accent
+val DialbirdAccentText: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.accentText
+val DialbirdLiveGreen: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.liveGreen
+val DialbirdRose: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.error
+val DialbirdWarning: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.warning
+val DialbirdBorderSubtle: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.borderSubtle
+val DialbirdCardDivider: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.cardDivider
+val DialbirdFieldOutline: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.fieldOutline
 val ClubhouseFocus: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.focusRing
 
 val DialbirdDefaultColorScheme = dialbirdColorScheme(ClubhouseLightPalette)
@@ -375,12 +375,12 @@ fun DialbirdAppTheme(
 /** Unified Dialbird Switch color tokens shared across Settings, Browse, Source Setup & Parental (UI-P2-09). */
 @Composable
 fun dialbirdSwitchColors(): SwitchColors = SwitchDefaults.colors(
-    checkedThumbColor = if (LocalDialbirdColors.current.isDark) Color(0xFF0A110E) else PlexInk,
-    checkedTrackColor = PlexGold,
-    checkedBorderColor = PlexGold,
-    uncheckedThumbColor = PlexTextMuted,
-    uncheckedTrackColor = PlexPillIdle,
-    uncheckedBorderColor = PlexBorderSubtle,
+    checkedThumbColor = if (LocalDialbirdColors.current.isDark) Color(0xFF0A110E) else DialbirdInk,
+    checkedTrackColor = DialbirdGold,
+    checkedBorderColor = DialbirdGold,
+    uncheckedThumbColor = DialbirdTextMuted,
+    uncheckedTrackColor = DialbirdPillIdle,
+    uncheckedBorderColor = DialbirdBorderSubtle,
 )
 
 /** Unified ClubhouseFocus ring modifier shared across focusable controls (UI-P2-02). */
@@ -416,11 +416,11 @@ fun isConfirmKey(keyCode: Int): Boolean =
 
 @Composable
 fun confidenceColor(confidence: String): Color = when (confidence) {
-    "confirmed_xmltv" -> PlexLiveGreen
+    "confirmed_xmltv" -> DialbirdLiveGreen
     "inferred_home_dma", "inferred_team_feed" -> if (LocalDialbirdColors.current.isDark) Color(0xFF60A5FA) else Color(0xFF24617A)
     "confirmed_national" -> if (LocalDialbirdColors.current.isDark) Color(0xFFA78BFA) else Color(0xFF494978)
-    "verified_event", "team_in_arena", "live_event" -> PlexAccentText
-    else -> PlexTextMuted
+    "verified_event", "team_in_arena", "live_event" -> DialbirdAccentText
+    else -> DialbirdTextMuted
 }
 
 private data class ZoneClockFormatterKey(
@@ -547,7 +547,7 @@ fun ChannelBadgeOrLogo(
                 .size(size)
                 .clip(DialbirdShapeControl)
                 .background(ChannelLogoPlateColor)
-                .border(1.dp, PlexCardDivider, DialbirdShapeControl),
+                .border(1.dp, DialbirdCardDivider, DialbirdShapeControl),
             contentAlignment = Alignment.Center,
         ) {
             Image(
@@ -573,10 +573,10 @@ private fun SyncStatusSubtitle(
     modifier: Modifier = Modifier,
 ) {
     val statusColor = when {
-        isSyncing -> PlexAccentText
-        hasError -> PlexRose
-        hasEnabledSources -> PlexLiveGreen
-        else -> PlexTextSubtle
+        isSyncing -> DialbirdAccentText
+        hasError -> DialbirdRose
+        hasEnabledSources -> DialbirdLiveGreen
+        else -> DialbirdTextSubtle
     }
     val syncStatusText by syncStatusTextFlow.collectAsStateWithLifecycle()
     val statusLabel = syncStatusText.ifBlank {
@@ -599,7 +599,7 @@ private fun SyncStatusSubtitle(
             contentDescription = statusStateDesc
         },
     ) {
-        PlexSyncStatusGlyph(
+        DialbirdSyncStatusGlyph(
             isSyncing = isSyncing,
             hasError = hasError,
             hasEnabledSources = hasEnabledSources,
@@ -608,7 +608,7 @@ private fun SyncStatusSubtitle(
         )
         Text(
             text = statusLabel,
-            color = PlexTextMuted,
+            color = DialbirdTextMuted,
             fontSize = if (compactLandscape) 11.sp else 12.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -617,7 +617,7 @@ private fun SyncStatusSubtitle(
 }
 
 @Composable
-fun PlexTopUtilityRow(
+fun DialbirdTopUtilityRow(
     state: MainUiState,
     syncStatusTextFlow: StateFlow<String> = MutableStateFlow(""),
     activeTimeZone: TimeZone = TimeZone.getDefault(),
@@ -637,7 +637,7 @@ fun PlexTopUtilityRow(
         horizontalArrangement = Arrangement.spacedBy(if (isPhoneCompact || compactLandscape) 8.dp else 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (showMenuButton) PlexActionPill(stringResource(R.string.common_menu), maxLines = 1, onClick = onToggleMenu)
+        if (showMenuButton) DialbirdActionPill(stringResource(R.string.common_menu), maxLines = 1, onClick = onToggleMenu)
         if (compactLandscape) {
             // UI-P1-02: Slim single-line utility bar in short landscape windows keeping title, status, Sync, and Cast.
             Row(
@@ -648,7 +648,7 @@ fun PlexTopUtilityRow(
                 Text(
                     text = stringResource(state.activeSection.titleRes),
                     fontFamily = sectionTitleFont,
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -670,7 +670,7 @@ fun PlexTopUtilityRow(
                 Text(
                     stringResource(state.activeSection.titleRes),
                     fontFamily = sectionTitleFont,
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = if (isPhoneCompact) 21.sp else 23.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -688,7 +688,7 @@ fun PlexTopUtilityRow(
             }
         }
         if (enabledSources > 0 && state.activeSection != NavSection.SETTINGS && state.activeSection != NavSection.SPORTS) {
-            PlexActionPill(
+            DialbirdActionPill(
                 label = when {
                     state.isSyncing -> stringResource(R.string.common_syncing)
                     isPhoneCompact || compactLandscape -> stringResource(R.string.common_sync)
@@ -702,7 +702,7 @@ fun PlexTopUtilityRow(
         }
         val showCastPicker = com.dialbird.app.LocalShowCastPicker.current
         if (!state.isTvDevice && state.cast.isSupported && showCastPicker != null) {
-            com.dialbird.app.cast.PlexCastButton(
+            com.dialbird.app.cast.DialbirdCastButton(
                 castState = state.cast,
                 onClick = showCastPicker,
             )
@@ -727,7 +727,7 @@ private fun HeaderClock(timeZone: TimeZone, use24Hour: Boolean) {
     ) {
         Text(
             formatEpochMsInZone(now, timeZone, use24Hour, activeLocale),
-            color = PlexTextMuted,
+            color = DialbirdTextMuted,
             style = TabularTextStyle,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
@@ -769,7 +769,7 @@ private fun Modifier.controlSurface(
 }
 
 @Composable
-fun PlexActionPill(
+fun DialbirdActionPill(
     label: String,
     selected: Boolean = false,
     accentTint: Color? = null,
@@ -881,7 +881,7 @@ fun PlexActionPill(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (selectable && selected) {
-                PlexCheckGlyph(tint = textColor, size = 12.dp)
+                DialbirdCheckGlyph(tint = textColor, size = 12.dp)
             }
             if (leadingIcon != null) {
                 leadingIcon(textColor)
@@ -902,7 +902,7 @@ fun PlexActionPill(
 }
 
 @Composable
-fun PlexMetadataTag(text: String, tint: Color = PlexTextMuted) {
+fun DialbirdMetadataTag(text: String, tint: Color = DialbirdTextMuted) {
     val isTv = LocalIsTvDevice.current
     val isDark = LocalDialbirdColors.current.isDark || LocalVideoOverlaySurface.current
     val fillAlpha = if (isDark) 0.13f else 0.09f
@@ -954,7 +954,7 @@ private class CardKeyHoldState {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PlexDoubleRingCard(
+fun DialbirdDoubleRingCard(
     modifier: Modifier = Modifier,
     onFocused: () -> Unit = {},
     onLongClick: (() -> Unit)? = null,
@@ -1150,7 +1150,7 @@ fun PlexDoubleRingCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun PlexInfoCard(
+fun DialbirdInfoCard(
     title: String,
     body: String,
     actionLabel: String? = null,
@@ -1165,27 +1165,27 @@ fun PlexInfoCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(DialbirdShapeCard)
-            .background(PlexCardSurface)
-            .border(1.dp, PlexCardDivider, DialbirdShapeCard)
+            .background(DialbirdCardSurface)
+            .border(1.dp, DialbirdCardDivider, DialbirdShapeCard)
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(text = title, color = PlexWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text(text = body, color = PlexTextMuted, fontSize = 13.sp, lineHeight = bodyLineHeight)
+        Text(text = title, color = DialbirdWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(text = body, color = DialbirdTextMuted, fontSize = 13.sp, lineHeight = bodyLineHeight)
         if ((actionLabel != null && onAction != null) || (secondaryActionLabel != null && onSecondaryAction != null)) {
             Spacer(modifier = Modifier.height(2.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (actionLabel != null && onAction != null) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = actionLabel,
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = actionFocusRequester,
                         onClick = onAction,
                     )
                 }
                 if (secondaryActionLabel != null && onSecondaryAction != null) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = secondaryActionLabel,
                         onClick = onSecondaryAction,
                     )
@@ -1196,7 +1196,7 @@ fun PlexInfoCard(
 }
 
 @Composable
-fun PlexFavoritePill(
+fun DialbirdFavoritePill(
     isFavorite: Boolean,
     onClick: () -> Unit,
 ) {
@@ -1240,7 +1240,7 @@ fun PlexFavoritePill(
             .indication(interactionSource, LocalIndication.current),
         contentAlignment = Alignment.Center,
     ) {
-        PlexFavoriteStarGlyph(
+        DialbirdFavoriteStarGlyph(
             filled = isFavorite,
             tint = glyphTint,
             size = 18.dp,
@@ -1266,19 +1266,19 @@ fun ExternalPlayerWarningContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(DialbirdShapeDialog)
-                .background(PlexCardSurface)
-                .border(1.dp, PlexBorderSubtle.copy(alpha = 0.78f), DialbirdShapeDialog)
+                .background(DialbirdCardSurface)
+                .border(1.dp, DialbirdBorderSubtle.copy(alpha = 0.78f), DialbirdShapeDialog)
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
                 stringResource(R.string.guide_ext_warning_title),
-                color = PlexWhite,
+                color = DialbirdWhite,
                 fontSize = 19.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.semantics { heading() },
             )
-            Spacer(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             Column(
                 modifier = Modifier
                     .weight(1f, fill = false)
@@ -1287,19 +1287,19 @@ fun ExternalPlayerWarningContent(
             ) {
                 Text(
                     text = stringResource(R.string.guide_ext_warning_body),
-                    color = PlexTextMuted,
+                    color = DialbirdTextMuted,
                     fontSize = 13.sp,
                     lineHeight = bodyLineHeight,
                 )
             }
-            Spacer(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(stringResource(R.string.common_cancel), selected = false, focusRequester = cancelFocus, onClick = onCancel)
-                PlexActionPill(stringResource(R.string.common_continue), selected = true, accentTint = PlexGold, onClick = onContinue)
+                DialbirdActionPill(stringResource(R.string.common_cancel), selected = false, focusRequester = cancelFocus, onClick = onCancel)
+                DialbirdActionPill(stringResource(R.string.common_continue), selected = true, accentTint = DialbirdGold, onClick = onContinue)
             }
         }
     }
@@ -1419,7 +1419,7 @@ fun ChannelContextMenuDialog(
             ChannelBadgeOrLogo(channel, size = 38.dp)
             Text(
                 text = subtitle,
-                color = PlexTextMuted,
+                color = DialbirdTextMuted,
                 fontSize = 12.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -1436,10 +1436,10 @@ fun ChannelContextMenuDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (isFavorite) R.string.guide_ctx_remove_favorite else R.string.guide_ctx_add_favorite),
                     selected = isFavorite,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     focusRequester = firstFocus,
                     onClick = {
                         onToggleFavorite()
@@ -1447,9 +1447,9 @@ fun ChannelContextMenuDialog(
                     },
                 )
                 if (onCastChannel != null) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.cast_to_tv),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         onClick = {
                             onCastChannel()
                             onDismiss()
@@ -1457,7 +1457,7 @@ fun ChannelContextMenuDialog(
                     )
                 }
                 if (onOpenExternal != null) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.guide_ctx_open_external),
                         onClick = {
                             if (hasAcknowledgedExternalWarning) {
@@ -1470,9 +1470,9 @@ fun ChannelContextMenuDialog(
                     )
                 }
                 if (onToggleHidden != null) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (pref?.hidden == true) R.string.guide_ctx_unhide_channel else R.string.guide_ctx_hide_channel),
-                        accentTint = PlexRose,
+                        accentTint = DialbirdRose,
                         onClick = {
                             onToggleHidden()
                             onDismiss()
@@ -1482,7 +1482,7 @@ fun ChannelContextMenuDialog(
             }
 
             if (onRenameChannel != null || onAssignCustomGroup != null) {
-                Spacer(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             }
             if (onRenameChannel != null) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1492,7 +1492,7 @@ fun ChannelContextMenuDialog(
                         } else {
                             stringResource(R.string.guide_ctx_rename_channel)
                         },
-                        color = PlexTextMuted,
+                        color = DialbirdTextMuted,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1510,12 +1510,12 @@ fun ChannelContextMenuDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        PlexActionPill(stringResource(R.string.guide_ctx_save_name), selected = true, accentTint = PlexGold) {
+                        DialbirdActionPill(stringResource(R.string.guide_ctx_save_name), selected = true, accentTint = DialbirdGold) {
                             val trimmed = customTitleDraft.trim()
                             onRenameChannel(trimmed.ifEmpty { null })
                         }
                         if (customTitleDraft.isNotBlank() || !currentCustomTitle.isNullOrBlank()) {
-                            PlexActionPill(stringResource(R.string.guide_ctx_reset_name)) {
+                            DialbirdActionPill(stringResource(R.string.guide_ctx_reset_name)) {
                                 customTitleDraft = ""
                                 onRenameChannel(null)
                             }
@@ -1539,7 +1539,7 @@ fun ChannelContextMenuDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         stringResource(R.string.guide_ctx_assign_group_default, defaultBucketDisplay),
-                        color = PlexTextMuted,
+                        color = DialbirdTextMuted,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1550,7 +1550,7 @@ fun ChannelContextMenuDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.common_default),
                             selected = currentCustomGroup.isNullOrBlank(),
                             selectable = true,
@@ -1559,10 +1559,10 @@ fun ChannelContextMenuDialog(
                             onAssignCustomGroup(null)
                         }
                         groupOptions.forEach { groupName ->
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = DialbirdStringMappers.localizedBucketLabel(groupName),
                                 selected = currentCustomGroup.equals(groupName, ignoreCase = true),
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 selectable = true,
                             ) {
                                 customGroupDraft = groupName
@@ -1581,17 +1581,17 @@ fun ChannelContextMenuDialog(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.guide_ctx_assign_group),
                             selected = customGroupDraft.isNotBlank(),
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             enabled = customGroupDraft.isNotBlank(),
                         ) {
                             val trimmed = customGroupDraft.trim()
                             onAssignCustomGroup(trimmed.ifEmpty { null })
                         }
                         if (!currentCustomGroup.isNullOrBlank() || customGroupDraft.isNotBlank()) {
-                            PlexActionPill(stringResource(R.string.guide_ctx_clear_group)) {
+                            DialbirdActionPill(stringResource(R.string.guide_ctx_clear_group)) {
                                 customGroupDraft = ""
                                 onAssignCustomGroup(null)
                             }
@@ -1600,15 +1600,15 @@ fun ChannelContextMenuDialog(
                 }
             }
 
-            Spacer(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             // Progressive disclosure toggle for Stream & EPG power-user overrides (UI-P3-01)
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(
                     if (showAdvancedOverrides) R.string.guide_ctx_hide_advanced_overrides
                     else R.string.guide_ctx_show_advanced_overrides,
                 ),
                 selected = showAdvancedOverrides,
-                leadingIcon = { tint -> PlexChevronGlyph(expanded = showAdvancedOverrides, tint = tint) },
+                leadingIcon = { tint -> DialbirdChevronGlyph(expanded = showAdvancedOverrides, tint = tint) },
                 modifier = Modifier.fillMaxWidth(),
                 onClick = { showAdvancedOverrides = !showAdvancedOverrides },
             )
@@ -1657,7 +1657,7 @@ fun ChannelContextMenuDialog(
                             } else {
                                 stringResource(R.string.guide_ctx_backup_auto)
                             },
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -1667,14 +1667,14 @@ fun ChannelContextMenuDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(if (showBackupPicker) R.string.common_hide else R.string.guide_ctx_backup_choose),
                                 selected = showBackupPicker,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 enabled = backupCandidates.size > 1,
                             ) { showBackupPicker = !showBackupPicker }
                             if (activeBackupId.isNotEmpty()) {
-                                PlexActionPill(stringResource(R.string.common_reset_default)) {
+                                DialbirdActionPill(stringResource(R.string.common_reset_default)) {
                                     onSetBackupChannelId(null)
                                 }
                             }
@@ -1683,7 +1683,7 @@ fun ChannelContextMenuDialog(
                             ClubhouseTextField(
                                 value = backupSearchQuery,
                                 onValueChange = { backupSearchQuery = it },
-                                label = { Text(stringResource(R.string.guide_ctx_backup_search), color = PlexTextMuted, fontSize = 12.sp) },
+                                label = { Text(stringResource(R.string.guide_ctx_backup_search), color = DialbirdTextMuted, fontSize = 12.sp) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1693,10 +1693,10 @@ fun ChannelContextMenuDialog(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 rankedBackups.forEach { cand ->
-                                    PlexActionPill(
+                                    DialbirdActionPill(
                                         label = cand.title,
                                         selected = cand.channelId == activeBackupId,
-                                        accentTint = PlexGold,
+                                        accentTint = DialbirdGold,
                                         selectable = true,
                                     ) {
                                         onSetBackupChannelId(cand.channelId)
@@ -1709,29 +1709,29 @@ fun ChannelContextMenuDialog(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(stringResource(R.string.guide_ctx_per_channel_decoder), color = PlexTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(stringResource(R.string.guide_ctx_per_channel_decoder), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        PlexActionPill(stringResource(R.string.common_auto), selected = decMode == null, selectable = true) { onSetDecoderOverride(null) }
-                        PlexActionPill(stringResource(VideoDecoderMode.HARDWARE.labelRes), selected = decMode == VideoDecoderMode.HARDWARE, selectable = true) { onSetDecoderOverride(VideoDecoderMode.HARDWARE) }
-                        PlexActionPill(stringResource(VideoDecoderMode.SOFTWARE.labelRes), selected = decMode == VideoDecoderMode.SOFTWARE, selectable = true) { onSetDecoderOverride(VideoDecoderMode.SOFTWARE) }
+                        DialbirdActionPill(stringResource(R.string.common_auto), selected = decMode == null, selectable = true) { onSetDecoderOverride(null) }
+                        DialbirdActionPill(stringResource(VideoDecoderMode.HARDWARE.labelRes), selected = decMode == VideoDecoderMode.HARDWARE, selectable = true) { onSetDecoderOverride(VideoDecoderMode.HARDWARE) }
+                        DialbirdActionPill(stringResource(VideoDecoderMode.SOFTWARE.labelRes), selected = decMode == VideoDecoderMode.SOFTWARE, selectable = true) { onSetDecoderOverride(VideoDecoderMode.SOFTWARE) }
                     }
                 }
 
                 if (onSetAudioModeOverride != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(stringResource(R.string.guide_ctx_per_channel_audio), color = PlexTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.guide_ctx_per_channel_audio), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         FlowRow(
                             modifier = Modifier.selectableGroup(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            PlexActionPill(stringResource(R.string.common_auto_global), selected = audioMode == null, selectable = true) { onSetAudioModeOverride(null) }
+                            DialbirdActionPill(stringResource(R.string.common_auto_global), selected = audioMode == null, selectable = true) { onSetAudioModeOverride(null) }
                             CTX_AUDIO_MODES.forEach { mode ->
-                                PlexActionPill(stringResource(mode.labelRes), selected = audioMode == mode, accentTint = PlexGold, selectable = true) {
+                                DialbirdActionPill(stringResource(mode.labelRes), selected = audioMode == mode, accentTint = DialbirdGold, selectable = true) {
                                     onSetAudioModeOverride(mode)
                                 }
                             }
@@ -1747,7 +1747,7 @@ fun ChannelContextMenuDialog(
                             } else {
                                 stringResource(R.string.guide_ctx_per_channel_audio_sync_ms, curAudioOffset)
                             },
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -1762,7 +1762,7 @@ fun ChannelContextMenuDialog(
                                     ms > 0 -> stringResource(R.string.common_ms_plus_short, ms)
                                     else -> stringResource(R.string.common_ms_short, ms)
                                 }
-                                PlexActionPill(lbl, selected = curAudioOffset == ms, accentTint = PlexGold, selectable = true) {
+                                DialbirdActionPill(lbl, selected = curAudioOffset == ms, accentTint = DialbirdGold, selectable = true) {
                                     onSetAudioOffsetMs(ms)
                                 }
                             }
@@ -1771,7 +1771,7 @@ fun ChannelContextMenuDialog(
                 }
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(stringResource(R.string.guide_ctx_epg_offset_min, curOffset), color = PlexTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(stringResource(R.string.guide_ctx_epg_offset_min, curOffset), color = DialbirdTextMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     FlowRow(
                         modifier = Modifier.selectableGroup(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1779,7 +1779,7 @@ fun ChannelContextMenuDialog(
                     ) {
                         CTX_EPG_OFFSETS_MIN.forEach { m ->
                             val lbl = if (m > 0) stringResource(R.string.common_minutes_plus_short, m) else stringResource(R.string.common_minutes_short, m)
-                            PlexActionPill(lbl, selected = curOffset == m, accentTint = PlexGold, selectable = true) { onSetEpgOffset(m) }
+                            DialbirdActionPill(lbl, selected = curOffset == m, accentTint = DialbirdGold, selectable = true) { onSetEpgOffset(m) }
                         }
                     }
                 }
@@ -1797,7 +1797,7 @@ fun ChannelContextMenuDialog(
                             } else {
                                 stringResource(R.string.guide_ctx_manual_tvgid_default, wrappedDefaultTvg)
                             },
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -1807,7 +1807,7 @@ fun ChannelContextMenuDialog(
                             ClubhouseTextField(
                                 value = epgSearchQuery,
                                 onValueChange = { epgSearchQuery = it },
-                                label = { Text(stringResource(R.string.guide_ctx_search_epg_channels), color = PlexTextMuted, fontSize = 12.sp) },
+                                label = { Text(stringResource(R.string.guide_ctx_search_epg_channels), color = DialbirdTextMuted, fontSize = 12.sp) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -1823,22 +1823,22 @@ fun ChannelContextMenuDialog(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 if (epgSearchQuery.isBlank() && quickSeed.isNotBlank()) {
-                                    PlexActionPill(stringResource(R.string.guide_ctx_find_seed, quickSeed)) {
+                                    DialbirdActionPill(stringResource(R.string.guide_ctx_find_seed, quickSeed)) {
                                         epgSearchQuery = quickSeed
                                     }
                                 }
                                 if (epgSearchQuery.isNotBlank()) {
-                                    PlexActionPill(stringResource(R.string.guide_ctx_clear_search)) {
+                                    DialbirdActionPill(stringResource(R.string.guide_ctx_clear_search)) {
                                         epgSearchQuery = ""
                                     }
                                 }
                                 if (activeCustomTvg.isNotEmpty() || customTvgDraft.isNotBlank()) {
-                                    PlexActionPill(stringResource(R.string.common_reset_default)) {
+                                    DialbirdActionPill(stringResource(R.string.common_reset_default)) {
                                         customTvgDraft = ""
                                         onSetCustomEpgTvgId("")
                                     }
                                 }
-                                PlexActionPill(
+                                DialbirdActionPill(
                                     label = stringResource(if (showManualTvgInput) R.string.guide_ctx_hide_manual_tvgid else R.string.guide_ctx_manual_tvgid),
                                     selected = showManualTvgInput,
                                 ) {
@@ -1847,12 +1847,12 @@ fun ChannelContextMenuDialog(
                             }
                             when {
                                 isSearchingEpg && epgOptions.isEmpty() -> {
-                                    Text(stringResource(R.string.guide_ctx_searching_epg), color = PlexTextMuted, fontSize = 12.sp)
+                                    Text(stringResource(R.string.guide_ctx_searching_epg), color = DialbirdTextMuted, fontSize = 12.sp)
                                 }
                                 epgOptions.isEmpty() -> {
                                     Text(
                                         stringResource(R.string.guide_ctx_no_epg_matches),
-                                        color = PlexTextMuted,
+                                        color = DialbirdTextMuted,
                                         fontSize = 12.sp,
                                     )
                                 }
@@ -1872,7 +1872,7 @@ fun ChannelContextMenuDialog(
                                         if (epgOptions.size > displayed.size) {
                                             Text(
                                                 stringResource(R.string.guide_ctx_showing_epg_matches, displayed.size, epgOptions.size),
-                                                color = PlexTextSubtle,
+                                                color = DialbirdTextSubtle,
                                                 fontSize = 11.sp,
                                             )
                                         }
@@ -1883,7 +1883,7 @@ fun ChannelContextMenuDialog(
                                 ClubhouseTextField(
                                     value = customTvgDraft,
                                     onValueChange = { customTvgDraft = it },
-                                    label = { Text(stringResource(R.string.guide_ctx_custom_tvgid_label), color = PlexTextMuted, fontSize = 12.sp) },
+                                    label = { Text(stringResource(R.string.guide_ctx_custom_tvgid_label), color = DialbirdTextMuted, fontSize = 12.sp) },
                                     singleLine = true,
                                     forceLtr = true,
                                     modifier = Modifier.fillMaxWidth(),
@@ -1892,7 +1892,7 @@ fun ChannelContextMenuDialog(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    PlexActionPill(stringResource(R.string.guide_ctx_apply_epg_id), selected = true, accentTint = PlexGold) {
+                                    DialbirdActionPill(stringResource(R.string.guide_ctx_apply_epg_id), selected = true, accentTint = DialbirdGold) {
                                         onSetCustomEpgTvgId(customTvgDraft.trim())
                                     }
                                 }
@@ -1901,7 +1901,7 @@ fun ChannelContextMenuDialog(
                             ClubhouseTextField(
                                 value = customTvgDraft,
                                 onValueChange = { customTvgDraft = it },
-                                label = { Text(stringResource(R.string.guide_ctx_custom_tvgid_label), color = PlexTextMuted, fontSize = 12.sp) },
+                                label = { Text(stringResource(R.string.guide_ctx_custom_tvgid_label), color = DialbirdTextMuted, fontSize = 12.sp) },
                                 singleLine = true,
                                 forceLtr = true,
                                 modifier = Modifier.fillMaxWidth(),
@@ -1910,11 +1910,11 @@ fun ChannelContextMenuDialog(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                PlexActionPill(stringResource(R.string.guide_ctx_apply_epg_id), selected = true, accentTint = PlexGold) {
+                                DialbirdActionPill(stringResource(R.string.guide_ctx_apply_epg_id), selected = true, accentTint = DialbirdGold) {
                                     onSetCustomEpgTvgId(customTvgDraft.trim())
                                 }
                                 if (customTvgDraft.isNotBlank() || !pref?.customEpgTvgId.isNullOrBlank()) {
-                                    PlexActionPill(stringResource(R.string.common_reset_default)) {
+                                    DialbirdActionPill(stringResource(R.string.common_reset_default)) {
                                         customTvgDraft = ""
                                         onSetCustomEpgTvgId("")
                                     }

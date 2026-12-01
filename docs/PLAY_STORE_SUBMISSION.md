@@ -1,10 +1,24 @@
-# Dialbird — Google Play Console Submission Kit (`v2.5.4`)
+# Dialbird: Google Play Console Submission Kit (`v3.1.0`)
 
-Ready-to-paste store metadata, Policy & Data Safety declarations, IARC Content Rating responses, Android TV / Leanback compliance checks, and pre-release domain swap instructions for **Dialbird** (`com.dialbird.app`, `versionCode = 254`, `versionName = "2.5.4"`).
+This kit covers everything needed to submit **Dialbird** (`com.dialbird.app`, `versionCode = 310`, `versionName = "3.1.0"`) to Google Play:
+- ready-to-paste store listing text;
+- Policy and Data Safety declarations;
+- IARC content rating responses;
+- Android TV / Leanback compliance checks;
+- pre-release domain swap instructions.
 
 ---
 
 ## 1. Store Listing Copy (Ready to Paste)
+
+### Listing policy notes (read before editing the copy)
+- **Lead with bring-your-own-content.** The disclaimer must stay the first paragraph of the full description. Dialbird ships no channels, playlists, subscriptions or streams.
+- **Describe protocols generically.** Use "M3U/M3U8 playlists", "Xtream-compatible API accounts", "MAC-portal (Stalker-compatible) services", "HDHomeRun-compatible network tuners" and "self-hosted IPTV managers". Do not name or promote specific IPTV providers or services.
+- **Keep third-party trademarks out of the short and full descriptions.** Do not name sports leagues, broadcasters, networks, or the scores data source. Say "live scores" and "sports schedules" instead. Technical format names (Dolby Vision, HDR10+, Google Cast) are only used descriptively.
+- **Describe On-Demand accurately.** Dialbird is **not** live-only. Its On-Demand tab shows two kinds of content:
+  - the movie and series catalog from the user's own IPTV provider (Xtream-compatible, Stalker-compatible or M3U VOD, off by default);
+  - the user's own Jellyfin media server library.
+- **Self-hosted servers** such as Dispatcharr may be named in project docs. In the store listing, call them "self-hosted IPTV managers".
 
 ### App Identity
 - **App Name:** `Dialbird`
@@ -13,58 +27,59 @@ Ready-to-paste store metadata, Policy & Data Safety declarations, IARC Content R
 - **Target Platforms:** Android TV, Google TV, Android Tablets, Android Phones (`minSdk = 29`, `targetSdk = 36`)
 - **Pricing / Monetization:** Free / No Ads / No In-App Purchases (adjust in Play Console if adding paid tiers later)
 
-### Short Description (`76 / 80` characters)
+### Short Description (`74 / 80` characters)
 
 ```text
-Live TV, EPG guide, sports replays & DVR player for your own IPTV playlists.
+Live TV, guide, DVR and sports scores for your own IPTV and media sources.
 ```
 
-### Full Description (`<= 4,000` characters — Ready to Paste)
+### Full Description (`~3,950 / 4,000` characters, Ready to Paste)
 
 ```text
-IMPORTANT NOTICE — BRING YOUR OWN PLAYLIST:
-Dialbird is a standalone media player only. Dialbird does NOT supply, bundle, host, sell, or promote any TV channels, playlists, IPTV subscriptions, guide feeds, or video streams. You must connect your own legally authorized M3U/M3U8 playlist, Xtream Codes account, or Stalker Portal subscription. Dialbird has no affiliation with any third-party provider and does not endorse streaming copyrighted material without authorization.
+IMPORTANT, BRING YOUR OWN CONTENT:
+Dialbird is a media player only. It does NOT supply, bundle, host, sell or promote any TV channels, playlists, IPTV subscriptions, guide feeds, movies, series or video streams. You must connect your own sources and be legally authorized to use them: an M3U/M3U8 playlist, an Xtream-compatible API account, a MAC-portal (Stalker-compatible) service, a network OTA tuner, a self-hosted IPTV manager, or your own media server. Dialbird is not affiliated with any content provider and does not condone unauthorized use of copyrighted content.
 
-Watch your own Live TV, EPG Catch-Up, and Sports Game Replays in a fast, private player built for Android TV, Google TV, tablets, and phones.
+A fast, private player for Android TV, Google TV, tablets and phones: live TV, guide, catch-up, recordings and on-demand.
 
-CONNECT YOUR OWN SOURCES & CLONE BETWEEN TVS
-• Add M3U/M3U8 URLs, local M3U files, Xtream Codes accounts (with optional XMLTV EPG override), Stalker Portals, or a local Silicondust HDHomeRun OTA network tuner (LAN-only).
-• Selective Channel-Group Sync lets you choose which playlist groups to import before database sync, keeping large playlists fast and clean.
-• Attach extra XMLTV EPG feeds, assign a dedicated Backup Failover Feed per channel, and customize channel names, groups, and EPG mappings.
-• Pair a phone or laptop via encrypted local HTTPS QR setup, or clone your layout and settings directly to another TV on the same Wi-Fi using certificate-fingerprint-pinned LAN transfer + 6-digit PIN.
-• Built strictly for Live TV, EPG Catch-Up, and Sports Game Replays (general movie and TV series libraries are excluded).
+CONNECT YOUR OWN SOURCES
+• M3U/M3U8 playlists (URL or local file), Xtream-compatible API accounts with an optional custom XMLTV guide, and MAC-portal (Stalker-compatible) services.
+• HDHomeRun-compatible OTA network tuners on your home network.
+• Self-hosted IPTV managers on your home server. Channel numbers, names, groups, logos and order are kept exactly as you set them, and changes appear automatically.
+• Extra XMLTV guide feeds, selective channel-group import for large playlists, per-channel renaming, regrouping and guide mapping, and a backup feed per channel.
+• Set up from your phone or laptop over encrypted local HTTPS (QR code + PIN), or copy your setup to another TV on the same network.
 
-LIVE SPORTS HUB & RECURRING AUTO-DVR
-• Personalize local stations across 49 US markets in 6 regions, 13 sports leagues, and 166 ESPN-backed teams (0 pre-selected by default).
-• Follow live scoreboards, find matching live feeds and date-aware game replays, and switch alternates with automatic failover protection.
-• Create recurring Auto-DVR rules for favorite teams, keywords, or shows with configurable pre-roll and sports overtime post-padding.
+LIVE TV, GUIDE & ON DEMAND
+• Fast channel zapping, a virtualized programme guide with search, date jump and preview, catch-up Start Over where your source supports it, and broadcast reminders.
+• On-Demand tab: browse your own IPTV provider's movies and series (optional, off by default), or your own Jellyfin media server library.
 
-FLEXIBLE DVR, COMMERCIAL SKIP & SHARED NAS LIBRARY
-• Record live TV immediately, schedule from the EPG or a manual time, watch active captures right away with Chase-Play, and stay protected with seamless mid-recording backup feed failover.
-• Detect broadcast SCTE-35 commercial break cues in MPEG-TS captures with Off / Prompt / Auto-Skip modes plus configurable quick commercial jump (30s–3m).
-• Save to private device storage, an external USB/SD folder via Android Storage Access Framework (SAF), or a local-network SMB2/SMB3 NAS share (LAN-only) with Whole-Home Shared DVR library sync across household TVs.
+SPORTS HUB
+• Pick your local markets and favorite teams (none pre-selected) to see live scores and sports schedules, find matching live channels and game replays from your own sources, and switch between alternate feeds with automatic failover.
+• Optional, spoiler-safe in-player score alerts for teams you follow.
 
-BROADCAST-GRADE PLAYBACK, LIVE TIMESHIFT & OLED THEMES
-• Media3 ExoPlayer with FFmpeg software audio/video fallback, True Auto Frame Rate (AFR), HDMI passthrough / Stereo Downmix, audio sync offset, and custom caption styling.
-• "Stats for Nerds" HUD with real-time HDR format badges (Dolby Vision, HDR10+, HDR10, HLG, SDR).
-• Opt-in in-memory live timeshift buffering (up to 2 minutes) with behind-live offset badge, ±15s live scrubbing, and one-tap Jump to Live.
-• Continue Watching auto-resume, 0.75x–2.0x playback speed for replays/catch-up/recordings, and one-tap live Catch-Up Start Over.
-• Five themes: Broadcast Dark (true #000000 OLED), Charcoal Dark, Clubhouse Light, Follow System, and Scheduled Light / OLED Dark.
+DVR, AUTO-RECORD & SHARED NAS LIBRARY
+• Record live TV, schedule from the guide, or create recurring auto-record rules for teams, keywords or shows, with pre-roll and overtime padding.
+• Watch recordings while they are still capturing, with backup-feed failover mid-recording and broadcast ad-break cue detection (Off / Prompt / Auto-Skip).
+• Save to device storage, a USB/SD folder (Android Storage Access Framework), or a home-network SMB NAS share, with a shared library across your household TVs.
 
-MULTI-VIEW, REMINDERS & LIVING-ROOM CONTROLS
-• Watch up to 4 streams in Multi-View (2-Split, 2x2, 1+3) with saved presets and per-tile audio isolation when provider connections and hardware decoders permit.
-• Background alarm-backed broadcast reminders with direct tune-in notifications.
-• TV Voice Search, customizable TV remote key bindings, Android TV Home "Watch Next" integration, foldable tabletop playback, handheld Picture-in-Picture (phones & tablets), opt-in mobile background live audio, and mobile/tablet Chromecast casting (automatically hidden on TV devices).
-• Fast Startup Channel Cache and configurable background EPG/playlist auto-refresh (Full Catalog or EPG Guide Only, 2h–24h schedule).
-• Local parental PIN lock (plus optional biometric unlock) protecting settings, channel groups, channels, recordings, and sports replays.
+PLAYBACK
+• Media3 ExoPlayer with software decoding fallback, Auto Frame Rate, HDMI passthrough or stereo downmix, audio sync offset, and custom captions.
+• Stats overlay with HDR format detection (Dolby Vision, HDR10+, HDR10, HLG, SDR).
+• Optional live timeshift (up to 2 minutes), Continue Watching, and 0.75x–2.0x speed for replays and recordings.
+• Multi-View (2-Split, 2x2, 1+3) with per-tile audio when your sources and device allow it.
+• Phones & tablets: Picture-in-Picture, optional background audio with system media controls, foldable tabletop mode, and Google Cast. Android TV: voice search, custom remote buttons, and Home screen "Watch Next" cards.
+• Five themes, including true-black OLED.
 
-7 LANGUAGES + FULL ARABIC RTL
-• Native UI in English, Español, 简体中文, हिन्दी, العربية (full RTL layout & Western 0–9 digits), Português (Brasil), and Français — switchable in-app or via Android per-app language settings.
+7 LANGUAGES
+• English, Español, 简体中文, हिन्दी, العربية (full right-to-left layout), Português (Brasil) and Français, switchable in-app or in Android's per-app language settings.
 
 PRIVATE BY DESIGN
-• No Dialbird account required, no ads, no Ad ID permission, and no central viewing-history server.
-• Provider and NAS credentials stay encrypted on your device via Android Keystore.
+• No account required, no ads, no analytics SDKs, no advertising ID, and no viewing-history server.
+• Credentials are encrypted on your device with the Android Keystore.
+• Feedback is sent only when you choose to send it. A diagnostic log is attached only if you tick the box.
+• Local parental PIN lock (optional biometric unlock) for settings, channel groups, channels, recordings, replays and on-demand libraries.
 ```
+
+> Re-check the 4,000-character limit in Play Console after any edit.
 
 ---
 
@@ -90,11 +105,11 @@ Accurately aligned with `PrivacyPolicyDialog` (`SettingsScreen.kt`), `FeedbackDi
 | **App activity** | App interactions *(Google Cast SDK on mobile/tablet)* | **Yes** *(SDK automatic on handhelds)* | No | No | App functionality, Analytics *(Google Cast SDK)* | Automatic Cast button/session interaction metrics collected by Google Play Services Cast SDK on mobile/tablet devices per Google's Cast Android Sender Data Disclosure (not shared with third parties; never initialized on Android TV). |
 | **Messages** | Other in-app messages (support feedback) | **Yes** | No | **Yes** (user-initiated only) | Developer communications | Only when the user voluntarily submits text in **Send feedback**. Client-side regex redacts URLs (`https?://...`), `user`/`pass`/`token`/`authorization`/`mac` fields, and MAC addresses before transmission. Stored in private support inbox with a returned case reference. |
 | **Personal info** | Email address | **No** *(in-app)* / **Optional** *(web privacy form)* | No | **Yes** | Developer communications | Not requested inside the Android app. If a user submits the external web privacy inquiry form, their reply email, message, timestamp, and case reference are stored strictly to respond or process deletion requests. |
-| **Device or other IDs** | Cast SDK device/app-set identifiers *(Google Cast SDK on mobile/tablet)* & transient IP address *(voluntary support contact & direct ESPN public scoreboard fetches)* | **Yes** *(Google Cast SDK on mobile/tablet)* / **Transient** *(support contact)* | No | **No** *(Google Cast SDK on mobile/tablet)* / **Yes** *(support contact)* | App functionality, Analytics *(Google Cast SDK)*, Developer communications, Fraud/abuse prevention | On mobile phones and tablets with Google Play Services, `play-services-cast-framework` (`datatransport`) automatically collects device/app-set identifiers and encrypted Cast diagnostics per Google's Cast Android Sender Data Disclosure (never initialized on Android TV; `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"`). Standard transient HTTPS IP metadata applies on voluntary feedback submission or direct HTTPS GET requests to ESPN's public scoreboard API (`site.api.espn.com`) containing only requested league/team codes — zero personal identifiers, zero account tokens, and zero viewing history. Direct connections to user-configured IPTV providers and local-network SMB NAS servers go directly from the user's device to those hosts under their respective policies (Dialbird operates no central proxy or viewing-history server). |
+| **Device or other IDs** | Cast SDK device/app-set identifiers *(Google Cast SDK on mobile/tablet)* & transient IP address *(voluntary support contact & direct ESPN public scoreboard fetches)* | **Yes** *(Google Cast SDK on mobile/tablet)* / **Transient** *(support contact)* | No | **No** *(Google Cast SDK on mobile/tablet)* / **Yes** *(support contact)* | App functionality, Analytics *(Google Cast SDK)*, Developer communications, Fraud/abuse prevention | On mobile phones and tablets with Google Play Services, `play-services-cast-framework` (`datatransport`) automatically collects device/app-set identifiers and encrypted Cast diagnostics per Google's Cast Android Sender Data Disclosure (never initialized on Android TV; `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"`). Standard transient HTTPS IP metadata applies on voluntary feedback submission or direct HTTPS GET requests to ESPN's public scoreboard API (`site.api.espn.com`) containing only requested league/team codes — zero personal identifiers, zero account tokens, and zero viewing history. Direct connections to user-configured IPTV providers, self-hosted servers (Dispatcharr, Jellyfin, HDHomeRun tuners) and local-network SMB NAS servers go directly from the user's device to those hosts under their respective policies (Dialbird operates no central proxy or viewing-history server). |
 | **Location, Contacts, Photos/Videos, Audio, Files, Financial, Health, Web Browsing** | All other Play Data Safety types | **No** | No | N/A | N/A | Not collected or shared by Dialbird. `com.google.android.gms.permission.AD_ID` is explicitly stripped via `tools:node="remove"` and verified by `build-local.ps1`. |
 
 ### Strictly On-Device Data (Not Collected by Developer)
-- **Provider & NAS Credentials:** Xtream passwords, M3U auth tokens, Stalker MAC/credentials, and LAN SMB/NAS credentials are encrypted locally via Android Keystore AES-256 (`EncryptedSharedPreferences` in `dialbird_secrets`), and private stream/catch-up URLs in Room are encrypted via `StreamFieldCipher`. `android:allowBackup="false"` and `data_extraction_rules.xml` prevent Google Drive cloud backup and D2D transfer of secrets.
+- **Provider, Server & NAS Credentials:** Xtream passwords, M3U auth tokens, Stalker MAC/credentials, Dispatcharr URLs/XC credentials, Jellyfin access tokens, and LAN SMB/NAS credentials are encrypted locally via Android Keystore AES-256 (`EncryptedSharedPreferences` in `dialbird_secrets`), and private stream/catch-up URLs in Room are encrypted via `StreamFieldCipher`. `android:allowBackup="false"` and `data_extraction_rules.xml` prevent Google Drive cloud backup and D2D transfer of secrets.
 - **Parental Controls:** Salted PIN verifier and restricted channel/group/replay rules remain strictly on-device (`dialbird_parental`) and are excluded from backups.
 - **Library, Preferences & DVR Recordings:** Channels, EPG data, favorites, reminders, Continue Watching progress, Auto-DVR rules, Multi-View presets, and recorded media files stay exclusively on the user's device, user-selected SAF folder, or user-configured local LAN NAS.
 - **Ephemeral LAN QR Setup & TV Quick Clone:** Local HTTPS pairing/cloning server (`LanOnboardingServer`) runs only while the user opens pairing or clone setup and stops immediately on close; protected by a screen-verified TLS certificate fingerprint (`>= 32` hex chars, never broadcast over UDP) and an ephemeral 6-digit PIN.
@@ -133,7 +148,8 @@ Complete **App Content → Content ratings (IARC)** in Play Console under **Util
 - [x] **Notifications (`POST_NOTIFICATIONS`):** Requested strictly for active DVR capture progress/stop notifications, interrupted-recording notices after device restart, and opt-in user-scheduled broadcast tune-in reminders. Zero promotional or marketing notifications.
 - [x] **Foreground Service Declarations (Play Console → App Content → Foreground service permissions):**
   - `FOREGROUND_SERVICE_SPECIAL_USE` (`RecordingService`, `PROPERTY_SPECIAL_USE_FGS_SUBTYPE`: `"User-initiated and user-scheduled local/LAN DVR live television stream recording to device, external USB/SAF, or private LAN SMB NAS storage."`): Long-running user-initiated or user-scheduled live TV DVR stream capture writing MPEG-TS/HLS segments to device, SAF, or private LAN SMB storage with a persistent user-visible stoppable notification. Uses `specialUse` rather than `dataSync` because API 35/36 enforces a 6-hour rolling `dataSync` timeout that would prematurely abort marathon sports/event DVR schedules, and `mediaPlayback` does not apply to headless stream capture.
-  - `FOREGROUND_SERVICE_MEDIA_PLAYBACK` (`MediaPlaybackService`): Strictly opt-in handheld-only background live TV audio continuation (`MediaSession` notification with Play/Pause/Stop controls when user switches apps on phone/tablet).
+  - `FOREGROUND_SERVICE_MEDIA_PLAYBACK` (`MediaPlaybackService`, `foregroundServiceType="mediaPlayback"`, not exported): Strictly opt-in, handheld-only continuation of live TV audio after the user leaves the app on a phone/tablet (Settings → background live audio; off by default). The service is a Media3 `MediaSessionService` that adopts the app's single player `MediaSession` (it never creates a second one), so the foreground notification is the standard Media3 media notification (`DefaultMediaNotificationProvider`, MediaStyle with the session token, Dialbird small icon) with Play/Pause and Stop, and Android shows the system media controls / lockscreen controls / Android 13+ media carousel entry. It starts only when the user backgrounds active, unpaused live playback; it never runs on Android TV/Google TV, while casting, or while a parental-controls session is unlocked, and only for content allowed under the locked parental rules. It stops when the user returns to the app, taps Stop, swipes the app away, closes or switches the player, starts casting, disables the setting, or when playback stays stopped/ended (no long-running idle service).
+  - Play Console video/description for the `mediaPlayback` declaration: show enabling background live audio on a phone, starting a live channel, pressing Home, the media notification/lockscreen controls continuing audio, and Stop dismissing the notification and ending playback.
 
 ### Binary, Native Alignment, Debug Symbols & Localization Gates
 - [x] **API Level:** `minSdk = 29` (Android 10), `compileSdk = 36`, `targetSdk = 36` (Android 16).

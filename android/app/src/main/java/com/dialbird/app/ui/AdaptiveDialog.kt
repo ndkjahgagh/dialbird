@@ -85,16 +85,16 @@ import com.dialbird.app.ui.theme.DialbirdShapeDialog
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
-import com.dialbird.app.ui.theme.PlexAccentText
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexBorderSubtle
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexCardSurfaceFocused
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexRose
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdWhite
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -244,7 +244,7 @@ internal fun AdaptiveDialogScaffold(
                 ) {
                     Text(
                         text = title,
-                        color = PlexWhite,
+                        color = DialbirdWhite,
                         fontSize = 19.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = (-0.2).sp,
@@ -258,7 +258,7 @@ internal fun AdaptiveDialogScaffold(
                     if (headerAction != null) {
                         headerAction()
                     } else {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.common_close),
                             focusRequester = resolvedCloseFocus,
                             enabled = dismissEnabled,
@@ -271,14 +271,14 @@ internal fun AdaptiveDialogScaffold(
                         )
                     }
                 }
-                Spacer(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 Column(
                     modifier = Modifier.weight(1f, fill = false).fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     content = body,
                 )
                 if (footer != null) {
-                    Spacer(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                    Spacer(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                     footer()
                 }
             }
@@ -379,16 +379,16 @@ internal fun DialbirdConfirmDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = cancelLabel,
                     selected = false,
                     focusRequester = cancelFocus,
                     onClick = onDismiss,
                 )
-                PlexActionPill(
+                DialbirdActionPill(
                     label = confirmLabel,
                     selected = !destructive,
-                    accentTint = if (destructive) PlexRose else PlexGold,
+                    accentTint = if (destructive) DialbirdRose else DialbirdGold,
                     onClick = onConfirm,
                 )
             }
@@ -396,7 +396,7 @@ internal fun DialbirdConfirmDialog(
     ) {
         Text(
             text = body,
-            color = PlexTextMuted,
+            color = DialbirdTextMuted,
             fontSize = 13.sp,
             lineHeight = 19.sp,
             modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -432,18 +432,18 @@ internal fun DialbirdDatePickerDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_cancel),
                     focusRequester = cancelFocus,
                     onClick = onDismiss,
                 )
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_confirm),
                     selected = true,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     enabled = pickerState.selectedDateMillis != null,
                     onClick = {
-                        val ms = pickerState.selectedDateMillis ?: return@PlexActionPill
+                        val ms = pickerState.selectedDateMillis ?: return@DialbirdActionPill
                         val chosen = Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate()
                         onDateSelected(chosen)
                     },
@@ -512,15 +512,15 @@ internal fun DialbirdTimePickerDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_cancel),
                     focusRequester = cancelFocus,
                     onClick = onDismiss,
                 )
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.common_confirm),
                     selected = true,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     onClick = { onTimeSelected(pickerState.hour, pickerState.minute) },
                 )
             }
@@ -533,7 +533,7 @@ internal fun DialbirdTimePickerDialog(
             TimePicker(
                 state = pickerState,
                 colors = TimePickerDefaults.colors(
-                    clockDialColor = PlexCardSurfaceFocused,
+                    clockDialColor = DialbirdCardSurfaceFocused,
                     clockDialSelectedContentColor = if (palette.isDark) Color(0xFF0A110E) else palette.onAccent,
                     clockDialUnselectedContentColor = palette.textPrimary,
                     selectorColor = palette.accent,

@@ -74,6 +74,10 @@
                 android:name="autoStoreLocales"
                 android:value="true" />
         </service>
+        <!-- Media3 MediaSessionService for opt-in handheld background live audio. It adopts the player
+             pool's MediaSession (no second session) and posts the Media3 media notification. Not
+             exported and no MediaSessionService intent filter: only in-process controllers connect,
+             and live TV offers no playback resumption. -->
         <service android:name=".player.MediaPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
         <service
             android:name=".recording.RecordingService"
@@ -105,7 +109,12 @@
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </receiver>
-        <receiver android:name=".tvhome.TvHomeLiveExpiryReceiver" android:exported="false" />
+        <receiver android:name=".tvhome.TvHomeLiveExpiryReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <provider
             android:name=".tvhome.TvPosterContentProvider"
             android:authorities="${applicationId}.tvposters"

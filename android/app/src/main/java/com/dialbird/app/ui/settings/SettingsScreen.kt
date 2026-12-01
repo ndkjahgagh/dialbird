@@ -152,22 +152,22 @@ import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
-import com.dialbird.app.ui.theme.PlexAccentText
-import com.dialbird.app.ui.theme.PlexActionPill
-import com.dialbird.app.ui.theme.PlexBorderSubtle
-import com.dialbird.app.ui.theme.PlexCardDivider
-import com.dialbird.app.ui.theme.PlexCardSurface
-import com.dialbird.app.ui.theme.PlexCardSurfaceFocused
-import com.dialbird.app.ui.theme.PlexDrawerBlack
-import com.dialbird.app.ui.theme.PlexGold
-import com.dialbird.app.ui.theme.PlexInk
-import com.dialbird.app.ui.theme.PlexLiveGreen
-import com.dialbird.app.ui.theme.PlexMetadataTag
-import com.dialbird.app.ui.theme.PlexObsidian
-import com.dialbird.app.ui.theme.PlexRose
-import com.dialbird.app.ui.theme.PlexTextMuted
-import com.dialbird.app.ui.theme.PlexTextSubtle
-import com.dialbird.app.ui.theme.PlexWhite
+import com.dialbird.app.ui.theme.DialbirdAccentText
+import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
+import com.dialbird.app.ui.theme.DialbirdCardDivider
+import com.dialbird.app.ui.theme.DialbirdCardSurface
+import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
+import com.dialbird.app.ui.theme.DialbirdDrawerBlack
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdInk
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
+import com.dialbird.app.ui.theme.DialbirdTextMuted
+import com.dialbird.app.ui.theme.DialbirdTextSubtle
+import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.dialbirdSwitchColors
 import com.dialbird.app.ui.theme.formatMinuteOfDay
@@ -240,6 +240,7 @@ fun SettingsScreen(
     var pendingDeleteExtraEpg by remember { mutableStateOf<ExtraEpgSourceEntity?>(null) }
     var showFeedback by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
+    var showLicenses by remember { mutableStateOf(false) }
     var showBackupModal by remember { mutableStateOf(false) }
     var showRemoteKeyModal by remember { mutableStateOf(false) }
     var showCaptionStyleModal by remember { mutableStateOf(false) }
@@ -265,7 +266,7 @@ fun SettingsScreen(
     val jumpScope = rememberCoroutineScope()
 
     val anyModalOpen = pinOpen || restrictionsOpen || editorTarget != null ||
-        pendingDeleteSource != null || pendingDeleteExtraEpg != null || showFeedback || showPrivacy ||
+        pendingDeleteSource != null || pendingDeleteExtraEpg != null || showFeedback || showPrivacy || showLicenses ||
         showBackupModal || showRemoteKeyModal || showCaptionStyleModal || showAddExtraEpgModal ||
         showSmbDvrModal || showJellyfinModal || confirmDisconnectJellyfin || showCountryFilterModal || showTitleOptimizerWordsModal ||
         filterGroupsSource != null || showTvCloneImport || showTvCloneShareDialog ||
@@ -279,7 +280,7 @@ fun SettingsScreen(
     if (pinOpen) ParentPinDialog(viewModel, create = !state.parent.enabled) { pinOpen = false }
     if (state.parent.restricted) {
         val unlockKey = "unlock_settings"
-        com.dialbird.app.ui.theme.PlexInfoCard(
+        com.dialbird.app.ui.theme.DialbirdInfoCard(
             title = stringResource(R.string.parental_on_title),
             body = stringResource(R.string.parental_on_body),
             actionLabel = stringResource(R.string.parental_unlock_settings),
@@ -352,12 +353,12 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     items(categoryAnchors, key = { it.first }, contentType = { "settings_cat" }) { (labelRes, targetIndex) ->
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(labelRes),
                             selected = activeAnchorTarget == targetIndex,
                             selectable = true,
                             role = Role.Tab,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             modifier = Modifier.focusProperties {
                                 val targetVisible = gridState.layoutInfo.visibleItemsInfo.any { it.index == targetIndex }
                                 if (targetVisible) {
@@ -378,7 +379,7 @@ fun SettingsScreen(
                         }
                     }
                 }
-                Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             }
             LazyVerticalGrid(
                 state = gridState,
@@ -401,47 +402,51 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.settings_paste_import_m3u),
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = focusRestore.rememberRequester("add_m3u"),
                     ) {
                         openSourceEditor(SourceEditorTarget(null, SourceType.M3U_PLAYLIST), "add_m3u")
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.onboarding_add_stalker),
                         focusRequester = focusRestore.rememberRequester("add_stalker"),
                     ) { openSourceEditor(SourceEditorTarget(null, SourceType.STALKER), "add_stalker") }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.onboarding_add_xtream),
                         focusRequester = focusRestore.rememberRequester("add_xtream"),
                     ) { openSourceEditor(SourceEditorTarget(null, SourceType.XTREAM), "add_xtream") }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.onboarding_add_hdhomerun),
                         focusRequester = focusRestore.rememberRequester("add_hdhr"),
                     ) { openSourceEditor(SourceEditorTarget(null, SourceType.HDHOMERUN), "add_hdhr") }
+                    DialbirdActionPill(
+                        stringResource(R.string.onboarding_add_dispatcharr),
+                        focusRequester = focusRestore.rememberRequester("add_dispatcharr"),
+                    ) { openSourceEditor(SourceEditorTarget(null, SourceType.DISPATCHARR), "add_dispatcharr") }
                 }
-                Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+                Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.settings_pair_qr),
                         focusRequester = focusRestore.rememberRequester("lan_pair"),
                     ) {
                         focusRestore.mark("lan_pair")
                         viewModel.startLanOnboarding()
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.settings_lan_editor_btn),
                         focusRequester = focusRestore.rememberRequester("lan_editor"),
                     ) {
                         focusRestore.mark("lan_editor")
                         viewModel.startLanOnboarding()
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(if (state.isSyncing) R.string.common_syncing else R.string.settings_sync_all),
                         enabled = !state.isSyncing && state.sources.any { it.enabled },
                         onClick = { viewModel.syncAllSources() },
@@ -493,17 +498,17 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.settings_add_xmltv_feed),
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = focusRestore.rememberRequester("add_epg"),
                     ) {
                         focusRestore.mark("add_epg")
                         showAddExtraEpgModal = true
                     }
                     if (state.extraEpgSources.any { it.enabled }) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(if (state.isSyncing) R.string.common_syncing else R.string.settings_sync_extra_epg),
                             enabled = !state.isSyncing,
                             onClick = { viewModel.syncExtraEpgSourcesNow() },
@@ -549,17 +554,17 @@ fun SettingsScreen(
                         title = stringResource(R.string.settings_bg_sync_scope_title),
                         subtitle = stringResource(R.string.settings_bg_sync_scope_subtitle),
                     ) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.settings_bg_sync_scope_full),
                             selected = state.bgSyncScope == BackgroundSyncScope.FULL_CATALOG_AND_EPG,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             selectable = true,
                             onClick = { viewModel.setBgSyncScope(BackgroundSyncScope.FULL_CATALOG_AND_EPG) },
                         )
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.settings_bg_sync_scope_epg_only),
                             selected = state.bgSyncScope == BackgroundSyncScope.EPG_ONLY,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             selectable = true,
                             onClick = { viewModel.setBgSyncScope(BackgroundSyncScope.EPG_ONLY) },
                         )
@@ -569,10 +574,10 @@ fun SettingsScreen(
                         subtitle = stringResource(R.string.settings_bg_refresh_subtitle),
                     ) {
                         BackgroundSyncPolicy.INTERVAL_OPTIONS_HOURS.forEach { hrs ->
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.common_every_hours, hrs),
                                 selected = state.epgRefreshIntervalHours == hrs,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 selectable = true,
                                 onClick = { viewModel.setEpgRefreshIntervalHours(hrs) },
                             )
@@ -617,16 +622,16 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (state.sources.any { it.enabled }) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(if (state.isSyncing) R.string.common_syncing else R.string.settings_refresh_epg_only_btn),
                             selected = true,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             enabled = !state.isSyncing,
                             onClick = { viewModel.syncEpgOnlyNow() },
                         )
                     }
                     if (cacheStats.exists) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.settings_startup_cache_clear_btn),
                             onClick = { viewModel.clearStartupCatalogCache() },
                         )
@@ -650,18 +655,18 @@ fun SettingsScreen(
                     title = stringResource(R.string.common_language),
                     subtitle = stringResource(R.string.settings_language_subtitle),
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_system_default),
                         selected = state.appLanguageTag.isEmpty(),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         selectable = true,
                         onClick = { viewModel.setAppLanguage(DialbirdLocales.SYSTEM_TAG) },
                     )
                     DialbirdLocales.SUPPORTED.forEach { loc ->
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = loc.endonym,
                             selected = state.appLanguageTag == loc.tag,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             selectable = true,
                             onClick = { viewModel.setAppLanguage(loc.tag) },
                         )
@@ -669,10 +674,10 @@ fun SettingsScreen(
                 }
                 OptionChipGroup(title = stringResource(R.string.settings_theme_mode)) {
                     AppThemeMode.entries.forEach { mode ->
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(mode.labelRes),
                             selected = state.themeMode == mode,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             selectable = true,
                             onClick = { viewModel.setThemeMode(mode) },
                         )
@@ -684,20 +689,20 @@ fun SettingsScreen(
                         subtitle = stringResource(R.string.settings_light_mode_subtitle),
                         isRadioGroup = false,
                     ) {
-                        PlexActionPill(stringResource(R.string.settings_step_minus_1h)) { viewModel.setThemeLightStartMin(state.themeLightStartMin - 60) }
-                        PlexActionPill(stringResource(R.string.settings_step_minus_30m)) { viewModel.setThemeLightStartMin(state.themeLightStartMin - 30) }
-                        PlexActionPill(stringResource(R.string.settings_step_plus_30m)) { viewModel.setThemeLightStartMin(state.themeLightStartMin + 30) }
-                        PlexActionPill(stringResource(R.string.settings_step_plus_1h)) { viewModel.setThemeLightStartMin(state.themeLightStartMin + 60) }
+                        DialbirdActionPill(stringResource(R.string.settings_step_minus_1h)) { viewModel.setThemeLightStartMin(state.themeLightStartMin - 60) }
+                        DialbirdActionPill(stringResource(R.string.settings_step_minus_30m)) { viewModel.setThemeLightStartMin(state.themeLightStartMin - 30) }
+                        DialbirdActionPill(stringResource(R.string.settings_step_plus_30m)) { viewModel.setThemeLightStartMin(state.themeLightStartMin + 30) }
+                        DialbirdActionPill(stringResource(R.string.settings_step_plus_1h)) { viewModel.setThemeLightStartMin(state.themeLightStartMin + 60) }
                     }
                     OptionChipGroup(
                         title = stringResource(R.string.settings_oled_dark_start, formatMinuteOfDay(state.themeDarkStartMin, state.use24HourTime, activeLocale)),
                         subtitle = stringResource(R.string.settings_oled_dark_subtitle),
                         isRadioGroup = false,
                     ) {
-                        PlexActionPill(stringResource(R.string.settings_step_minus_1h)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin - 60) }
-                        PlexActionPill(stringResource(R.string.settings_step_minus_30m)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin - 30) }
-                        PlexActionPill(stringResource(R.string.settings_step_plus_30m)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin + 30) }
-                        PlexActionPill(stringResource(R.string.settings_step_plus_1h)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin + 60) }
+                        DialbirdActionPill(stringResource(R.string.settings_step_minus_1h)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin - 60) }
+                        DialbirdActionPill(stringResource(R.string.settings_step_minus_30m)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin - 30) }
+                        DialbirdActionPill(stringResource(R.string.settings_step_plus_30m)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin + 30) }
+                        DialbirdActionPill(stringResource(R.string.settings_step_plus_1h)) { viewModel.setThemeDarkStartMin(state.themeDarkStartMin + 60) }
                     }
                 }
             }
@@ -723,16 +728,16 @@ fun SettingsScreen(
                     subtitle = stringResource(if (isExternal) R.string.settings_dvr_storage_external_sub else R.string.settings_dvr_storage_internal_sub),
                     isRadioGroup = false,
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.settings_dvr_choose_external),
                         selected = isExternal,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         enabled = launchDvrFolderPicker != null,
                     ) {
                         launchDvrFolderPicker?.invoke {}
                     }
                     if (isExternal) {
-                        PlexActionPill(stringResource(R.string.settings_dvr_reset_internal)) {
+                        DialbirdActionPill(stringResource(R.string.settings_dvr_reset_internal)) {
                             viewModel.setDvrSafTreeUri(null)
                         }
                     }
@@ -753,17 +758,17 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_dvr_smb_subtitle),
                     isRadioGroup = false,
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.settings_dvr_smb_configure),
                         selected = smbActive,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = focusRestore.rememberRequester("smb_dvr"),
                     ) {
                         focusRestore.mark("smb_dvr")
                         showSmbDvrModal = true
                     }
                     if (smbActive) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(if (state.isSyncingNasLibrary) R.string.common_syncing else R.string.recordings_nas_sync_btn),
                             enabled = !state.isSyncingNasLibrary,
                         ) {
@@ -776,10 +781,10 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_dvr_ad_skip_subtitle),
                 ) {
                     SETTINGS_COMMERCIAL_SKIP_MODES.forEach { (mode, lblRes) ->
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(lblRes),
                             selected = state.commercialSkipMode == mode,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             selectable = true,
                         ) { viewModel.setCommercialSkipMode(mode) }
                     }
@@ -794,7 +799,7 @@ fun SettingsScreen(
                         } else {
                             stringResource(R.string.common_minutes_short, sec / 60)
                         }
-                        PlexActionPill(lbl, selected = state.commercialJumpSec == sec, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(lbl, selected = state.commercialJumpSec == sec, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setCommercialJumpSeconds(sec)
                         }
                     }
@@ -805,7 +810,7 @@ fun SettingsScreen(
                 ) {
                     DvrPaddingPolicy.PRE_OPTIONS_MIN.forEach { mins ->
                         val lbl = stringResource(R.string.common_minutes_short, mins)
-                        PlexActionPill(lbl, selected = state.dvrPrePaddingMin == mins, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(lbl, selected = state.dvrPrePaddingMin == mins, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setDvrPadding(mins, state.dvrPostPaddingMin)
                         }
                     }
@@ -816,7 +821,7 @@ fun SettingsScreen(
                 ) {
                     DvrPaddingPolicy.POST_OPTIONS_MIN.forEach { mins ->
                         val lbl = if (mins == 0) stringResource(R.string.common_minutes_short, 0) else stringResource(R.string.common_minutes_plus_short, mins)
-                        PlexActionPill(lbl, selected = state.dvrPostPaddingMin == mins, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(lbl, selected = state.dvrPostPaddingMin == mins, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setDvrPadding(state.dvrPrePaddingMin, mins)
                         }
                     }
@@ -835,7 +840,7 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (state.parent.enabled) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             stringResource(R.string.parental_restricted_content),
                             selected = true,
                             focusRequester = focusRestore.rememberRequester("parent_restrictions"),
@@ -843,17 +848,17 @@ fun SettingsScreen(
                             focusRestore.mark("parent_restrictions")
                             restrictionsOpen = true
                         }
-                        PlexActionPill(stringResource(R.string.parental_lock_now)) { viewModel.lockParentalControls() }
+                        DialbirdActionPill(stringResource(R.string.parental_lock_now)) { viewModel.lockParentalControls() }
                         // UI-P1-14: Gate "Turn off PIN" behind destructive confirmation dialog.
-                        PlexActionPill(
+                        DialbirdActionPill(
                             stringResource(R.string.parental_turn_off_pin),
-                            accentTint = PlexRose,
+                            accentTint = DialbirdRose,
                             focusRequester = focusRestore.rememberRequester("parent_off"),
                         ) {
                             focusRestore.mark("parent_off")
                             confirmDisablePin = true
                         }
-                    } else PlexActionPill(
+                    } else DialbirdActionPill(
                         stringResource(R.string.parental_set_pin),
                         focusRequester = focusRestore.rememberRequester("parent_set_pin"),
                     ) {
@@ -875,36 +880,36 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    PlexActionPill(stringResource(R.string.settings_cities_markets_count, state.selectedMetros.size)) {
+                    DialbirdActionPill(stringResource(R.string.settings_cities_markets_count, state.selectedMetros.size)) {
                         viewModel.openOnboardingWizard(startStep = 1)
                     }
-                    PlexActionPill(stringResource(R.string.settings_leagues_count, state.enabledLeagues.size)) {
+                    DialbirdActionPill(stringResource(R.string.settings_leagues_count, state.enabledLeagues.size)) {
                         viewModel.openOnboardingWizard(startStep = 2)
                     }
-                    PlexActionPill(stringResource(R.string.settings_favorite_teams_count, state.myTeamEntities.count { it.enabled })) {
+                    DialbirdActionPill(stringResource(R.string.settings_favorite_teams_count, state.myTeamEntities.count { it.enabled })) {
                         viewModel.openOnboardingWizard(startStep = 3)
                     }
-                    PlexActionPill(stringResource(R.string.settings_rerun_wizard)) {
+                    DialbirdActionPill(stringResource(R.string.settings_rerun_wizard)) {
                         viewModel.openOnboardingWizard(startStep = 0)
                     }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.settings_backup_restore_btn),
                         focusRequester = focusRestore.rememberRequester("backup"),
                     ) {
                         focusRestore.mark("backup")
                         showBackupModal = true
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.tv_clone_share_btn),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = focusRestore.rememberRequester("clone_share"),
                     ) {
                         focusRestore.mark("clone_share")
                         showTvCloneShareDialog = true
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.tv_clone_import_btn),
                         focusRequester = focusRestore.rememberRequester("clone_import"),
                     ) {
@@ -925,19 +930,26 @@ fun SettingsScreen(
                     onCheckedChange = viewModel::setStrictHttpsCredentials,
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.common_send_feedback),
                         focusRequester = focusRestore.rememberRequester("feedback"),
                     ) {
                         focusRestore.mark("feedback")
                         showFeedback = true
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.common_privacy_policy),
                         focusRequester = focusRestore.rememberRequester("privacy"),
                     ) {
                         focusRestore.mark("privacy")
                         showPrivacy = true
+                    }
+                    DialbirdActionPill(
+                        stringResource(R.string.settings_licenses_title),
+                        focusRequester = focusRestore.rememberRequester("licenses"),
+                    ) {
+                        focusRestore.mark("licenses")
+                        showLicenses = true
                     }
                 }
             }
@@ -955,7 +967,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_afr_subtitle),
                 ) {
                     AfrMode.entries.forEach { mode ->
-                        PlexActionPill(stringResource(mode.labelRes), selected = state.afrMode == mode, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(stringResource(mode.labelRes), selected = state.afrMode == mode, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAfrMode(mode)
                         }
                     }
@@ -963,7 +975,7 @@ fun SettingsScreen(
 
                 OptionChipGroup(title = stringResource(R.string.settings_afr_delay_title), subtitle = stringResource(R.string.settings_afr_delay_subtitle)) {
                     SETTINGS_AFR_DELAY_OPTIONS_MS.forEach { ms ->
-                        PlexActionPill(stringResource(R.string.common_seconds_short, ms / 1000), selected = state.afrSwitchDelayMs == ms, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(stringResource(R.string.common_seconds_short, ms / 1000), selected = state.afrSwitchDelayMs == ms, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAfrSwitchDelayMs(ms)
                         }
                     }
@@ -971,7 +983,7 @@ fun SettingsScreen(
 
                 OptionChipGroup(title = stringResource(R.string.settings_live_buffer_title)) {
                     LiveBufferProfile.entries.forEach { prof ->
-                        PlexActionPill(stringResource(prof.labelRes), selected = state.liveBufferProfile == prof, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(stringResource(prof.labelRes), selected = state.liveBufferProfile == prof, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setLiveBufferProfile(prof)
                         }
                     }
@@ -987,7 +999,7 @@ fun SettingsScreen(
                             sec < 60 -> stringResource(R.string.common_seconds_short, sec)
                             else -> stringResource(R.string.common_minutes_label, sec / 60)
                         }
-                        PlexActionPill(lbl, selected = state.liveTimeshiftSec == sec, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(lbl, selected = state.liveTimeshiftSec == sec, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setLiveTimeshiftSeconds(sec)
                         }
                     }
@@ -995,7 +1007,7 @@ fun SettingsScreen(
 
                 OptionChipGroup(title = stringResource(R.string.settings_decoder_title)) {
                     VideoDecoderMode.entries.forEach { mode ->
-                        PlexActionPill(stringResource(mode.labelRes), selected = state.videoDecoderMode == mode, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(stringResource(mode.labelRes), selected = state.videoDecoderMode == mode, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setVideoDecoderMode(mode)
                         }
                     }
@@ -1003,7 +1015,7 @@ fun SettingsScreen(
 
                 OptionChipGroup(title = stringResource(R.string.settings_abr_title)) {
                     AbrPolicy.entries.forEach { pol ->
-                        PlexActionPill(stringResource(pol.labelRes), selected = state.abrPolicy == pol, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(stringResource(pol.labelRes), selected = state.abrPolicy == pol, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAbrPolicy(pol)
                         }
                     }
@@ -1053,17 +1065,17 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_controls_subtitles_subtitle),
                     isRadioGroup = false,
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.settings_remote_key_mapping),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = focusRestore.rememberRequester("remote_keys"),
                     ) {
                         focusRestore.mark("remote_keys")
                         showRemoteKeyModal = true
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.settings_caption_style_pct, state.captionStyle.textScalePercent),
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = focusRestore.rememberRequester("caption_style"),
                     ) {
                         focusRestore.mark("caption_style")
@@ -1081,7 +1093,7 @@ fun SettingsScreen(
             ) {
                 OptionChipGroup(title = stringResource(R.string.settings_audio_output_mode)) {
                     AudioOutputMode.entries.forEach { mode ->
-                        PlexActionPill(stringResource(mode.labelRes), selected = state.audioOutputMode == mode, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(stringResource(mode.labelRes), selected = state.audioOutputMode == mode, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAudioOutputMode(mode)
                         }
                     }
@@ -1095,7 +1107,7 @@ fun SettingsScreen(
                 OptionChipGroup(title = stringResource(R.string.settings_global_audio_offset, state.audioSyncOffsetMs)) {
                     SETTINGS_AUDIO_OFFSET_OPTIONS_MS.forEach { ms ->
                         val lbl = if (ms > 0) stringResource(R.string.common_ms_plus_short, ms) else stringResource(R.string.common_ms_short, ms)
-                        PlexActionPill(lbl, selected = state.audioSyncOffsetMs == ms, accentTint = PlexGold, selectable = true) {
+                        DialbirdActionPill(lbl, selected = state.audioSyncOffsetMs == ms, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAudioSyncOffsetMs(ms)
                         }
                     }
@@ -1141,37 +1153,37 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(SettingsInsetShape)
-                        .background(PlexDrawerBlack)
-                        .border(0.75.dp, PlexBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
+                        .background(DialbirdDrawerBlack)
+                        .border(0.75.dp, DialbirdBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.settings_country_filter_title),
-                        color = PlexWhite,
+                        color = DialbirdWhite,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
                         text = countrySummary,
-                        color = if (activeCountriesSorted.isNotEmpty()) PlexAccentText else PlexTextMuted,
+                        color = if (activeCountriesSorted.isNotEmpty()) DialbirdAccentText else DialbirdTextMuted,
                         fontSize = 12.sp,
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.settings_country_filter_choose_btn),
                             selected = activeCountriesSorted.isNotEmpty(),
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             focusRequester = focusRestore.rememberRequester("country_filter_btn"),
                         ) {
                             focusRestore.mark("country_filter_btn")
                             showCountryFilterModal = true
                         }
                         if (activeCountriesSorted.isNotEmpty()) {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.settings_country_filter_reset_btn),
                             ) {
                                 viewModel.setAllowedCountries(emptySet())
@@ -1192,7 +1204,7 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(1.dp)
-                        .background(PlexBorderSubtle.copy(alpha = 0.5f)),
+                        .background(DialbirdBorderSubtle.copy(alpha = 0.5f)),
                 )
 
                 SettingToggleRow(
@@ -1204,7 +1216,7 @@ fun SettingsScreen(
                 if (state.titleOptimizerEnabled) {
                     Text(
                         text = stringResource(R.string.settings_title_optimizer_preview, sampleRaw, sampleCleaned),
-                        color = PlexLiveGreen,
+                        color = DialbirdLiveGreen,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                     )
@@ -1218,9 +1230,9 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.settings_title_optimizer_edit_words_btn, state.titleOptimizerWords.size),
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             focusRequester = focusRestore.rememberRequester("title_opt_words_btn"),
                         ) {
                             focusRestore.mark("title_opt_words_btn")
@@ -1280,7 +1292,7 @@ fun SettingsScreen(
                 if (!state.useDeviceLocalTimezone) {
                     OptionChipGroup(title = stringResource(R.string.settings_manual_tz_override)) {
                         SETTINGS_MANUAL_TIMEZONES.forEach { (id, lblRes) ->
-                            PlexActionPill(stringResource(lblRes), selected = state.manualTimezoneId == id, accentTint = PlexGold, selectable = true) {
+                            DialbirdActionPill(stringResource(lblRes), selected = state.manualTimezoneId == id, accentTint = DialbirdGold, selectable = true) {
                                 viewModel.setManualTimezoneId(id)
                             }
                         }
@@ -1310,10 +1322,10 @@ fun SettingsScreen(
                     ),
                 ) {
                     SETTINGS_MV_DECODER_CAPS.forEach { cap ->
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.settings_mv_decoders_pill, cap),
                             selected = state.multiViewDecoderCap == cap,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             selectable = true,
                             onClick = { viewModel.setMultiViewDecoderCap(cap) },
                         )
@@ -1359,19 +1371,19 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_jellyfin_subtitle),
                     isRadioGroup = false,
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (jf.isConfigured) R.string.settings_jellyfin_reconnect else R.string.settings_jellyfin_connect_btn),
                         selected = jf.isConfigured,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         focusRequester = focusRestore.rememberRequester("jellyfin_cfg"),
                     ) {
                         focusRestore.mark("jellyfin_cfg")
                         showJellyfinModal = true
                     }
                     if (jf.isConfigured) {
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.settings_jellyfin_disconnect_btn),
-                            accentTint = PlexRose,
+                            accentTint = DialbirdRose,
                         ) {
                             confirmDisconnectJellyfin = true
                         }
@@ -1385,10 +1397,10 @@ fun SettingsScreen(
                         subtitle = stringResource(R.string.settings_jellyfin_quality_subtitle),
                     ) {
                         com.dialbird.app.data.config.JellyfinQualityPreset.entries.forEach { preset ->
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = com.dialbird.app.ui.vod.jellyfinPresetLabel(preset),
                                 selected = activePreset == preset,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 selectable = true,
                                 onClick = { viewModel.setJellyfinMaxBitrateBps(preset.maxBitrateBps) },
                             )
@@ -1411,15 +1423,15 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         previewHidden.forEach { ch ->
-                            PlexActionPill(stringResource(R.string.settings_restore_channel, ch.title), accentTint = PlexLiveGreen) {
+                            DialbirdActionPill(stringResource(R.string.settings_restore_channel, ch.title), accentTint = DialbirdLiveGreen) {
                                 viewModel.setChannelHidden(ch.channelId, hidden = false, title = ch.title)
                             }
                         }
                         if (hiddenChannels.size > 8) {
-                            PlexActionPill(
+                            DialbirdActionPill(
                                 label = stringResource(R.string.settings_hidden_manage_all, hiddenChannels.size),
                                 selected = true,
-                                accentTint = PlexGold,
+                                accentTint = DialbirdGold,
                                 focusRequester = focusRestore.rememberRequester("hidden_manage"),
                             ) {
                                 focusRestore.mark("hidden_manage")
@@ -1443,15 +1455,15 @@ fun SettingsScreen(
             closeFocusRequester = closeHiddenFocus,
             autoFocusCloseOnTv = true,
         ) {
-            Text(stringResource(R.string.settings_hidden_channels_subtitle), color = PlexTextMuted, fontSize = 13.sp)
+            Text(stringResource(R.string.settings_hidden_channels_subtitle), color = DialbirdTextMuted, fontSize = 13.sp)
             LazyColumn(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp).weight(1f, fill = false),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 items(hiddenChannels, key = { it.channelId }, contentType = { "hidden_ch" }) { ch ->
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.settings_restore_channel, ch.title),
-                        accentTint = PlexLiveGreen,
+                        accentTint = DialbirdLiveGreen,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         viewModel.setChannelHidden(ch.channelId, hidden = false, title = ch.title)
@@ -1478,6 +1490,7 @@ fun SettingsScreen(
 
     if (showFeedback) FeedbackDialog { showFeedback = false }
     if (showPrivacy) PrivacyPolicyDialog { showPrivacy = false }
+    if (showLicenses) OpenSourceLicensesDialog { showLicenses = false }
     if (state.lanSetup.isActive) {
         LanSetupModal(
             lanSetup = state.lanSetup,
@@ -1497,6 +1510,9 @@ fun SettingsScreen(
             initialDraft = editorDraftRef[0],
             onDraftChanged = { editorDraftRef[0] = it },
             onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
+            onTestDispatcharr = viewModel::testDispatcharrConnection,
+            onDiscoverDispatcharr = viewModel::discoverDispatcharrServers,
+            onProbeHdHomeRun = viewModel::probeHdHomeRunBase,
             activeTimeZone = activeTimeZone,
             initialCatchupOffsetMinutes = state.sourceCatchupOffsets[target.existing?.id] ?: 0,
             onCatchupOffsetSaved = viewModel::setSourceCatchupOffsetMinutes,
@@ -1534,7 +1550,7 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 ) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_cancel),
                         focusRequester = cancelCloneFocus,
                         onClick = { showTvCloneShareDialog = false },
@@ -1546,20 +1562,20 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(stringResource(R.string.tv_clone_share_choose_body), color = PlexTextMuted, fontSize = 13.sp)
-                PlexActionPill(
+                Text(stringResource(R.string.tv_clone_share_choose_body), color = DialbirdTextMuted, fontSize = 13.sp)
+                DialbirdActionPill(
                     label = stringResource(R.string.tv_clone_share_settings_only),
                     selected = true,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     showTvCloneShareDialog = false
                     viewModel.startLanOnboarding(cloneShareMode = true, cloneIncludeCredentials = false)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.tv_clone_share_with_creds),
-                        accentTint = PlexRose,
+                        accentTint = DialbirdRose,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         showTvCloneShareDialog = false
@@ -1567,7 +1583,7 @@ fun SettingsScreen(
                     }
                     Text(
                         stringResource(R.string.tv_clone_share_creds_warning),
-                        color = PlexTextSubtle,
+                        color = DialbirdTextSubtle,
                         fontSize = 12.sp,
                     )
                 }
@@ -1738,10 +1754,10 @@ private fun DefaultUserAgentSection(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            PlexActionPill(stringResource(R.string.settings_save_ua), selected = true, accentTint = PlexGold) {
+            DialbirdActionPill(stringResource(R.string.settings_save_ua), selected = true, accentTint = DialbirdGold) {
                 onSaveUserAgent(userAgentDraft)
             }
-            PlexActionPill(stringResource(R.string.common_reset_default)) {
+            DialbirdActionPill(stringResource(R.string.common_reset_default)) {
                 userAgentDraft = StreamUrlResolver.DEFAULT_USER_AGENT
                 onSaveUserAgent(StreamUrlResolver.DEFAULT_USER_AGENT)
             }
@@ -1760,22 +1776,22 @@ private fun SettingsCard(
         modifier = modifier
             .fillMaxWidth()
             .clip(SettingsCardShape)
-            .background(PlexCardSurface)
-            .border(1.dp, PlexBorderSubtle.copy(alpha = 0.7f), SettingsCardShape)
+            .background(DialbirdCardSurface)
+            .border(1.dp, DialbirdBorderSubtle.copy(alpha = 0.7f), SettingsCardShape)
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = title,
-                color = PlexWhite,
+                color = DialbirdWhite,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.semantics { heading() },
             )
-            Text(subtitle, color = PlexTextMuted, fontSize = 14.sp, lineHeight = 20.sp)
+            Text(subtitle, color = DialbirdTextMuted, fontSize = 14.sp, lineHeight = 20.sp)
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
         content()
     }
 }
@@ -1792,14 +1808,14 @@ private fun OptionChipGroup(
         modifier = Modifier
             .fillMaxWidth()
             .clip(SettingsInsetShape)
-            .background(PlexDrawerBlack)
-            .border(0.75.dp, PlexBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
+            .background(DialbirdDrawerBlack)
+            .border(0.75.dp, DialbirdBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(title, color = PlexWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Text(title, color = DialbirdWhite, fontSize = 14.sp, fontWeight = FontWeight.Bold)
         if (!subtitle.isNullOrBlank()) {
-            Text(subtitle, color = PlexTextSubtle, fontSize = 12.sp)
+            Text(subtitle, color = DialbirdTextSubtle, fontSize = 12.sp)
         }
         FlowRow(
             modifier = if (isRadioGroup) Modifier.selectableGroup() else Modifier,
@@ -1830,8 +1846,11 @@ private fun SourceEntryCard(
     val activeLocale = rememberActiveDialbirdLocale()
     val palette = LocalDialbirdColors.current
     val typeLabel = stringResource(DialbirdStringMappers.sourceTypeLabelRes(SourceType.fromString(source.sourceType)))
+    val isDispatcharr = SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR
     val modeLabel = stringResource(
-        if (ClassificationMode.fromString(source.classificationMode) == ClassificationMode.CURATED_PASSTHROUGH) {
+        if (isDispatcharr) {
+            R.string.source_dispatcharr_managed_note
+        } else if (ClassificationMode.fromString(source.classificationMode) == ClassificationMode.CURATED_PASSTHROUGH) {
             R.string.source_mode_playlist_groups
         } else {
             R.string.source_mode_smart_classifier
@@ -1851,10 +1870,10 @@ private fun SourceEntryCard(
         SourceExpiryStatus.NONE
     }
     val cardBorderColor = when {
-        !source.enabled -> PlexCardDivider
-        expiryStatus == SourceExpiryStatus.EXPIRED -> PlexRose.copy(alpha = 0.55f)
+        !source.enabled -> DialbirdCardDivider
+        expiryStatus == SourceExpiryStatus.EXPIRED -> DialbirdRose.copy(alpha = 0.55f)
         expiryStatus == SourceExpiryStatus.EXPIRING_SOON -> palette.warning.copy(alpha = 0.45f)
-        else -> PlexBorderSubtle
+        else -> DialbirdBorderSubtle
     }
     val filteredGroupCount = remember(source.includedGroupsJson) {
         SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson).size
@@ -1864,7 +1883,7 @@ private fun SourceEntryCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(SettingsInsetShape)
-            .background(PlexObsidian)
+            .background(DialbirdObsidian)
             .border(1.dp, cardBorderColor, SettingsInsetShape)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1881,29 +1900,29 @@ private fun SourceEntryCard(
                 ) {
                     Text(
                         text = source.name,
-                        color = if (source.enabled) PlexWhite else PlexTextMuted,
+                        color = if (source.enabled) DialbirdWhite else DialbirdTextMuted,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.align(Alignment.CenterVertically),
                     )
-                    PlexMetadataTag(typeLabel, if (source.enabled) PlexAccentText else PlexTextMuted)
+                    DialbirdMetadataTag(typeLabel, if (source.enabled) DialbirdAccentText else DialbirdTextMuted)
                     if (filteredGroupCount > 0) {
-                        PlexMetadataTag(
+                        DialbirdMetadataTag(
                             text = stringResource(R.string.source_groups_badge_active, filteredGroupCount),
-                            tint = PlexAccentText,
+                            tint = DialbirdAccentText,
                         )
                     }
                 }
                 val capacity = pluralStringResource(R.plurals.source_max_streams, source.maxConnections, source.maxConnections)
-                Text("$modeLabel · $capacity", color = PlexTextMuted, style = TabularTextStyle, fontSize = 13.sp)
+                Text("$modeLabel · $capacity", color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
                 val replaySummary = if (replayCount > 0) " · ${pluralStringResource(R.plurals.source_replay_count, replayCount, replayCount)}" else ""
                 val readPrefix = if (source.lastSyncReadCount >= 0) "${stringResource(R.string.source_meta_read_count, source.lastSyncReadCount)} · " else ""
                 val priorityLabel = stringResource(R.string.source_meta_priority, source.priority)
                 Text(
                     text = "$readPrefix${pluralStringResource(R.plurals.channels, source.lastSyncChannelCount, source.lastSyncChannelCount)}$replaySummary · ${pluralStringResource(R.plurals.epg_programs, source.lastSyncEpgCount, source.lastSyncEpgCount)} · $priorityLabel",
-                    color = PlexTextSubtle,
+                    color = DialbirdTextSubtle,
                     style = TabularTextStyle,
                     fontSize = 12.sp,
                 )
@@ -1918,9 +1937,9 @@ private fun SourceEntryCard(
                     val isExpired = expiryStatus == SourceExpiryStatus.EXPIRED
                     val isExpiringSoon = expiryStatus == SourceExpiryStatus.EXPIRING_SOON
                     val expiryColor = when {
-                        isExpired -> PlexRose
+                        isExpired -> DialbirdRose
                         isExpiringSoon -> palette.warning
-                        else -> PlexTextSubtle
+                        else -> DialbirdTextSubtle
                     }
                     val expiryText = stringResource(
                         when {
@@ -1941,7 +1960,7 @@ private fun SourceEntryCard(
                     )
                 }
                 if (source.lastSyncError.isNotBlank()) {
-                    Text(stringResource(R.string.common_error_prefix, source.lastSyncError), color = PlexRose, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(stringResource(R.string.common_error_prefix, source.lastSyncError), color = DialbirdRose, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             var switchFocused by remember { mutableStateOf(false) }
@@ -1964,17 +1983,20 @@ private fun SourceEntryCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            PlexActionPill(stringResource(R.string.common_sync_now), enabled = !isSyncing, onClick = onSync)
-            PlexActionPill(
-                label = stringResource(R.string.source_groups_filter_btn),
-                selected = filteredGroupCount > 0,
-                accentTint = if (filteredGroupCount > 0) PlexGold else null,
-                enabled = !isSyncing,
-                focusRequester = filterFocusRequester,
-                onClick = onFilterGroups,
-            )
-            PlexActionPill(stringResource(R.string.common_edit), focusRequester = editFocusRequester, onClick = onEdit)
-            PlexActionPill(stringResource(R.string.common_delete), accentTint = PlexRose, selected = false, focusRequester = deleteFocusRequester, onClick = onDelete)
+            DialbirdActionPill(stringResource(R.string.common_sync_now), enabled = !isSyncing, onClick = onSync)
+            // Dispatcharr decides which groups/channels exist (group filter is ignored for it at sync).
+            if (!isDispatcharr) {
+                DialbirdActionPill(
+                    label = stringResource(R.string.source_groups_filter_btn),
+                    selected = filteredGroupCount > 0,
+                    accentTint = if (filteredGroupCount > 0) DialbirdGold else null,
+                    enabled = !isSyncing,
+                    focusRequester = filterFocusRequester,
+                    onClick = onFilterGroups,
+                )
+            }
+            DialbirdActionPill(stringResource(R.string.common_edit), focusRequester = editFocusRequester, onClick = onEdit)
+            DialbirdActionPill(stringResource(R.string.common_delete), accentTint = DialbirdRose, selected = false, focusRequester = deleteFocusRequester, onClick = onDelete)
         }
     }
 }
@@ -2021,10 +2043,10 @@ internal fun SettingToggleRow(
             .heightIn(min = 48.dp)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .clip(SettingsInsetShape)
-            .background(if (focused) PlexCardSurfaceFocused else PlexDrawerBlack)
+            .background(if (focused) DialbirdCardSurfaceFocused else DialbirdDrawerBlack)
             .border(
                 width = if (focused) 2.dp else 0.75.dp,
-                color = if (focused) ClubhouseFocus else PlexBorderSubtle.copy(alpha = 0.45f),
+                color = if (focused) ClubhouseFocus else DialbirdBorderSubtle.copy(alpha = 0.45f),
                 shape = SettingsInsetShape,
             )
             .onFocusChanged {
@@ -2045,8 +2067,8 @@ internal fun SettingToggleRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, color = if (enabled) PlexWhite else PlexTextMuted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, color = PlexTextSubtle, fontSize = 12.sp)
+            Text(title, color = if (enabled) DialbirdWhite else DialbirdTextMuted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(subtitle, color = DialbirdTextSubtle, fontSize = 12.sp)
         }
         Switch(checked = checked, onCheckedChange = null, enabled = enabled, colors = dialbirdSwitchColors())
     }
@@ -2156,9 +2178,9 @@ private fun BackupRestoreDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (confirmSaveWithCreds) R.string.settings_backup_confirm_save_creds else R.string.settings_backup_save_file),
-                    accentTint = if (confirmSaveWithCreds) PlexRose else null,
+                    accentTint = if (confirmSaveWithCreds) DialbirdRose else null,
                     selected = confirmSaveWithCreds,
                     enabled = !restoring && jsonText.isNotBlank(),
                 ) {
@@ -2166,7 +2188,7 @@ private fun BackupRestoreDialog(
                         if (jsonHasPlaintextSecrets(jsonText)) {
                             confirmSaveWithCreds = false
                             statusText = locStr(R.string.settings_backup_refuse_plaintext_share)
-                            return@PlexActionPill
+                            return@DialbirdActionPill
                         }
                         val isSensitive = jsonHasSensitiveSecrets(jsonText)
                         if (isSensitive && !confirmSaveWithCreds) {
@@ -2179,9 +2201,9 @@ private fun BackupRestoreDialog(
                         }
                     }
                 }
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (confirmCopyWithCreds) R.string.settings_backup_confirm_copy_creds else R.string.settings_backup_copy),
-                    accentTint = if (confirmCopyWithCreds) PlexRose else null,
+                    accentTint = if (confirmCopyWithCreds) DialbirdRose else null,
                     selected = confirmCopyWithCreds,
                     enabled = !restoring && jsonText.isNotBlank(),
                 ) {
@@ -2189,7 +2211,7 @@ private fun BackupRestoreDialog(
                         if (jsonHasPlaintextSecrets(jsonText)) {
                             confirmCopyWithCreds = false
                             statusText = locStr(R.string.settings_backup_refuse_plaintext_share)
-                            return@PlexActionPill
+                            return@DialbirdActionPill
                         }
                         val isSensitive = jsonHasSensitiveSecrets(jsonText)
                         if (isSensitive && !confirmCopyWithCreds) {
@@ -2213,9 +2235,9 @@ private fun BackupRestoreDialog(
                         }
                     }
                 }
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(if (confirmShareWithCreds) R.string.settings_backup_confirm_share_creds else R.string.settings_backup_share),
-                    accentTint = if (confirmShareWithCreds) PlexRose else null,
+                    accentTint = if (confirmShareWithCreds) DialbirdRose else null,
                     selected = confirmShareWithCreds,
                     enabled = !restoring && jsonText.isNotBlank(),
                 ) {
@@ -2223,7 +2245,7 @@ private fun BackupRestoreDialog(
                         if (jsonHasPlaintextSecrets(jsonText)) {
                             confirmShareWithCreds = false
                             statusText = locStr(R.string.settings_backup_refuse_plaintext_share)
-                            return@PlexActionPill
+                            return@DialbirdActionPill
                         }
                         val isSensitive = jsonHasSensitiveSecrets(jsonText)
                         if (isSensitive && !confirmShareWithCreds) {
@@ -2239,13 +2261,13 @@ private fun BackupRestoreDialog(
                         }
                     }
                 }
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(if (restoring) R.string.settings_backup_restoring else R.string.settings_backup_preview_restore),
                     selected = true,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     enabled = !restoring && jsonText.isNotBlank(),
                 ) {
-                    if (restoring) return@PlexActionPill
+                    if (restoring) return@DialbirdActionPill
                     val payload = jsonText.trim()
                     if (payload.isEmpty()) {
                         statusText = locStr(R.string.settings_backup_paste_first)
@@ -2317,17 +2339,17 @@ private fun BackupRestoreDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(SettingsInsetShape)
-                    .background(if (isWarningConfirm) PlexRose.copy(alpha = 0.12f) else PlexObsidian)
+                    .background(if (isWarningConfirm) DialbirdRose.copy(alpha = 0.12f) else DialbirdObsidian)
                     .border(
                         1.dp,
-                        if (isWarningConfirm) PlexRose.copy(alpha = 0.55f) else PlexCardDivider,
+                        if (isWarningConfirm) DialbirdRose.copy(alpha = 0.55f) else DialbirdCardDivider,
                         SettingsInsetShape,
                     )
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
                 Text(
                     statusText,
-                    color = if (isWarningConfirm) PlexRose else PlexTextMuted,
+                    color = if (isWarningConfirm) DialbirdRose else DialbirdTextMuted,
                     fontSize = 12.sp,
                     fontWeight = if (isWarningConfirm) FontWeight.SemiBold else FontWeight.Normal,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -2337,10 +2359,10 @@ private fun BackupRestoreDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     stringResource(R.string.settings_backup_export_settings),
                     selected = !includesCreds,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     focusRequester = firstFocus,
                 ) {
                     scope.launch {
@@ -2361,11 +2383,11 @@ private fun BackupRestoreDialog(
                             }
                     }
                 }
-                PlexActionPill(stringResource(R.string.settings_backup_export_creds), selected = includesCreds && jsonText.isNotBlank()) {
+                DialbirdActionPill(stringResource(R.string.settings_backup_export_creds), selected = includesCreds && jsonText.isNotBlank()) {
                     val pass = backupPassphrase.trim()
                     if (pass.length < ConfigBackupCodec.MIN_PASSPHRASE_LENGTH) {
                         statusText = locStr(R.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
-                        return@PlexActionPill
+                        return@DialbirdActionPill
                     }
                     scope.launch {
                         includesCreds = true
@@ -2385,7 +2407,7 @@ private fun BackupRestoreDialog(
                             }
                     }
                 }
-                PlexActionPill(stringResource(R.string.settings_backup_open_file), enabled = !restoring) {
+                DialbirdActionPill(stringResource(R.string.settings_backup_open_file), enabled = !restoring) {
                     runCatching { openFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
                         .onFailure { statusText = locStr(R.string.settings_backup_no_file_picker) }
                 }
@@ -2513,36 +2535,36 @@ fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
                 ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(stringResource(R.string.settings_privacy_effective), color = PlexTextMuted)
-            Text(stringResource(R.string.settings_privacy_h1), color = PlexWhite, fontWeight = FontWeight.Bold)
-            Text(stringResource(R.string.settings_privacy_b1), color = PlexTextMuted)
-            Text(stringResource(R.string.settings_privacy_h2), color = PlexWhite, fontWeight = FontWeight.Bold)
-            Text(stringResource(R.string.settings_privacy_b2), color = PlexTextMuted)
-            Text(stringResource(R.string.settings_privacy_h3), color = PlexWhite, fontWeight = FontWeight.Bold)
-            Text(stringResource(R.string.settings_privacy_b3), color = PlexTextMuted)
-            Text(stringResource(R.string.settings_privacy_h4), color = PlexWhite, fontWeight = FontWeight.Bold)
-            Text(stringResource(R.string.settings_privacy_b4), color = PlexTextMuted)
-            Text(stringResource(R.string.settings_privacy_b5), color = PlexTextMuted)
-            Text(stringResource(R.string.settings_privacy_h5), color = PlexWhite, fontWeight = FontWeight.Bold)
-            Text(stringResource(R.string.settings_privacy_b6), color = PlexTextMuted)
-            Text(LocaleFormatters.bidiWrap(contactAddress, isRtl), color = com.dialbird.app.ui.theme.PlexAccentText)
+            Text(stringResource(R.string.settings_privacy_effective), color = DialbirdTextMuted)
+            Text(stringResource(R.string.settings_privacy_h1), color = DialbirdWhite, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.settings_privacy_b1), color = DialbirdTextMuted)
+            Text(stringResource(R.string.settings_privacy_h2), color = DialbirdWhite, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.settings_privacy_b2), color = DialbirdTextMuted)
+            Text(stringResource(R.string.settings_privacy_h3), color = DialbirdWhite, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.settings_privacy_b3), color = DialbirdTextMuted)
+            Text(stringResource(R.string.settings_privacy_h4), color = DialbirdWhite, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.settings_privacy_b4), color = DialbirdTextMuted)
+            Text(stringResource(R.string.settings_privacy_b5), color = DialbirdTextMuted)
+            Text(stringResource(R.string.settings_privacy_h5), color = DialbirdWhite, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.settings_privacy_b6), color = DialbirdTextMuted)
+            Text(LocaleFormatters.bidiWrap(contactAddress, isRtl), color = com.dialbird.app.ui.theme.DialbirdAccentText)
             val resolvedQr = qrBitmap
             val resolvedQrImage = remember(resolvedQr) { resolvedQr?.asImageBitmap() }
             if (tv && resolvedQrImage != null) {
-                Text(stringResource(R.string.settings_privacy_qr_hint), color = PlexTextMuted, fontSize = 12.sp)
+                Text(stringResource(R.string.settings_privacy_qr_hint), color = DialbirdTextMuted, fontSize = 12.sp)
                 Image(
                     bitmap = resolvedQrImage,
                     contentDescription = policyAddress,
                     modifier = Modifier.size(160.dp).background(Color.White).padding(6.dp),
                 )
             } else if (!tv) {
-                PlexActionPill(stringResource(R.string.settings_privacy_open_public)) {
+                DialbirdActionPill(stringResource(R.string.settings_privacy_open_public)) {
                     browserUnavailable = runCatching { uriHandler.openUri(policyAddress) }.isFailure
                 }
-                PlexActionPill(stringResource(R.string.settings_privacy_contact)) {
+                DialbirdActionPill(stringResource(R.string.settings_privacy_contact)) {
                     browserUnavailable = runCatching { uriHandler.openUri(contactAddress) }.isFailure
                 }
-                if (browserUnavailable) Text(stringResource(R.string.settings_privacy_browser_unavailable), color = PlexTextMuted)
+                if (browserUnavailable) Text(stringResource(R.string.settings_privacy_browser_unavailable), color = DialbirdTextMuted)
             }
         }
     }
@@ -2564,8 +2586,8 @@ private fun ExtraEpgSourceCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(SettingsInsetShape)
-            .background(PlexObsidian)
-            .border(1.dp, if (source.enabled) PlexBorderSubtle else PlexCardDivider, SettingsInsetShape)
+            .background(DialbirdObsidian)
+            .border(1.dp, if (source.enabled) DialbirdBorderSubtle else DialbirdCardDivider, SettingsInsetShape)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -2575,16 +2597,16 @@ private fun ExtraEpgSourceCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(source.name, color = if (source.enabled) PlexWhite else PlexTextMuted, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(LocaleFormatters.bidiWrap(safeOrigin, isRtl), color = PlexTextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(source.name, color = if (source.enabled) DialbirdWhite else DialbirdTextMuted, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(LocaleFormatters.bidiWrap(safeOrigin, isRtl), color = DialbirdTextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     text = pluralStringResource(R.plurals.epg_programs, source.programCount, source.programCount),
-                    color = PlexTextSubtle,
+                    color = DialbirdTextSubtle,
                     style = TabularTextStyle,
                     fontSize = 12.sp,
                 )
                 source.lastError?.takeIf { it.isNotBlank() }?.let { err ->
-                    Text(stringResource(R.string.common_error_prefix, err), color = PlexRose, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(stringResource(R.string.common_error_prefix, err), color = DialbirdRose, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
             }
             var switchFocused by remember { mutableStateOf(false) }
@@ -2604,7 +2626,7 @@ private fun ExtraEpgSourceCard(
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PlexActionPill(stringResource(R.string.common_delete), accentTint = PlexRose, focusRequester = deleteFocusRequester, onClick = onDelete)
+            DialbirdActionPill(stringResource(R.string.common_delete), accentTint = DialbirdRose, focusRequester = deleteFocusRequester, onClick = onDelete)
         }
     }
 }
@@ -2631,8 +2653,8 @@ private fun AddExtraEpgDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                PlexActionPill(stringResource(R.string.common_cancel), onClick = onDismiss)
-                PlexActionPill(stringResource(R.string.settings_add_epg_confirm), selected = true, accentTint = PlexGold) {
+                DialbirdActionPill(stringResource(R.string.common_cancel), onClick = onDismiss)
+                DialbirdActionPill(stringResource(R.string.settings_add_epg_confirm), selected = true, accentTint = DialbirdGold) {
                     val err = onAdd(name, url)
                     if (err == null) onDismiss() else error = err
                 }
@@ -2643,7 +2665,7 @@ private fun AddExtraEpgDialog(
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(stringResource(R.string.settings_add_epg_body), color = PlexTextMuted, fontSize = 13.sp)
+            Text(stringResource(R.string.settings_add_epg_body), color = DialbirdTextMuted, fontSize = 13.sp)
             ClubhouseTextField(
                 value = name,
                 onValueChange = { name = it },
@@ -2664,7 +2686,7 @@ private fun AddExtraEpgDialog(
             error?.let {
                 Text(
                     it,
-                    color = PlexRose,
+                    color = DialbirdRose,
                     fontSize = 13.sp,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
@@ -2745,20 +2767,20 @@ private fun JellyfinConfigDialog(
                 modifier = Modifier.selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.settings_jellyfin_quick_connect_tab),
                     selected = useQuickConnect,
                     selectable = true,
                     role = Role.Tab,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     onClick = { useQuickConnect = true },
                 )
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.settings_jellyfin_password_tab),
                     selected = !useQuickConnect,
                     selectable = true,
                     role = Role.Tab,
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     onClick = {
                         onCancelQuickConnect()
                         useQuickConnect = false
@@ -2769,7 +2791,7 @@ private fun JellyfinConfigDialog(
             if (useQuickConnect) {
                 Text(
                     text = stringResource(R.string.settings_jellyfin_quick_connect_hint),
-                    color = PlexTextMuted,
+                    color = DialbirdTextMuted,
                     fontSize = 13.sp,
                 )
                 if (jellyfinState.quickConnectCode.isNotBlank()) {
@@ -2777,15 +2799,15 @@ private fun JellyfinConfigDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(SettingsQuickConnectShape)
-                            .background(PlexObsidian)
-                            .border(1.dp, PlexAccentText.copy(alpha = 0.65f), SettingsQuickConnectShape)
+                            .background(DialbirdObsidian)
+                            .border(1.dp, DialbirdAccentText.copy(alpha = 0.65f), SettingsQuickConnectShape)
                             .padding(16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
                             text = jellyfinState.quickConnectCode,
-                            color = PlexAccentText,
+                            color = DialbirdAccentText,
                             style = TabularTextStyle,
                             fontSize = 32.sp,
                             fontWeight = FontWeight.Bold,
@@ -2793,23 +2815,23 @@ private fun JellyfinConfigDialog(
                         )
                         Text(
                             text = stringResource(R.string.settings_jellyfin_quick_connect_waiting),
-                            color = PlexTextMuted,
+                            color = DialbirdTextMuted,
                             fontSize = 12.sp,
                         )
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(R.string.common_cancel),
-                            accentTint = PlexRose,
+                            accentTint = DialbirdRose,
                             focusRequester = quickConnectActionFocus,
                             onClick = onCancelQuickConnect,
                         )
                     }
                 } else {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(
                             if (jellyfinState.authBusy) R.string.common_loading else R.string.settings_jellyfin_get_code_btn,
                         ),
                         selected = true,
-                        accentTint = PlexLiveGreen,
+                        accentTint = DialbirdLiveGreen,
                         enabled = !jellyfinState.authBusy && serverUrl.isNotBlank(),
                         focusRequester = quickConnectActionFocus,
                         onClick = { onStartQuickConnect(serverUrl) },
@@ -2836,14 +2858,14 @@ private fun JellyfinConfigDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (showPassword) R.string.common_hide else R.string.common_show),
                         onClick = { showPassword = !showPassword },
                     )
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(if (jellyfinState.authBusy) R.string.common_loading else R.string.settings_jellyfin_sign_in_btn),
                         selected = true,
-                        accentTint = PlexLiveGreen,
+                        accentTint = DialbirdLiveGreen,
                         enabled = !jellyfinState.authBusy && serverUrl.isNotBlank() && username.isNotBlank(),
                         onClick = { onSignInPassword(serverUrl, username, password) },
                     )
@@ -2853,7 +2875,7 @@ private fun JellyfinConfigDialog(
             jellyfinState.authError?.let { err ->
                 Text(
                     err,
-                    color = PlexRose,
+                    color = DialbirdRose,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -2922,7 +2944,7 @@ private fun SmbDvrConfigDialog(
                     smbState.testing -> {
                         Text(
                             text = stringResource(R.string.settings_dvr_smb_testing),
-                            color = PlexAccentText,
+                            color = DialbirdAccentText,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -2931,7 +2953,7 @@ private fun SmbDvrConfigDialog(
                     localError != null -> {
                         Text(
                             localError.orEmpty(),
-                            color = PlexRose,
+                            color = DialbirdRose,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -2942,7 +2964,7 @@ private fun SmbDvrConfigDialog(
                         val isOk = smbState.testResultOk == true
                         Text(
                             text = msg,
-                            color = if (isOk) PlexLiveGreen else PlexRose,
+                            color = if (isOk) DialbirdLiveGreen else DialbirdRose,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -2955,15 +2977,15 @@ private fun SmbDvrConfigDialog(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     // UI-P1-14: Gate destructive Clear behind DialbirdConfirmDialog.
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_clear),
-                        accentTint = PlexRose,
+                        accentTint = DialbirdRose,
                         enabled = !saving && !smbState.testing,
                         focusRequester = clearFocus,
                     ) {
                         confirmClearSmb = true
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.settings_dvr_smb_test_btn),
                         enabled = !saving && !smbState.testing && host.isNotBlank() && share.isNotBlank(),
                         focusRequester = testFocus,
@@ -2979,10 +3001,10 @@ private fun SmbDvrConfigDialog(
                             allowLegacySmb2,
                         )
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(R.string.common_save),
                         selected = true,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         enabled = !saving && !smbState.testing,
                     ) {
                         val cleanHost = host.trim()
@@ -2990,15 +3012,15 @@ private fun SmbDvrConfigDialog(
                         val cleanSubdir = subdir.trim()
                         if (enabled && (cleanHost.isEmpty() || cleanShare.isEmpty())) {
                             localError = errHostShare
-                            return@PlexActionPill
+                            return@DialbirdActionPill
                         }
                         if (cleanShare.isNotEmpty() && SmbRecordingStorage.sanitizeShareName(cleanShare) == null) {
                             localError = errInvalidShare
-                            return@PlexActionPill
+                            return@DialbirdActionPill
                         }
                         if (SmbRecordingStorage.sanitizeSubdir(cleanSubdir) == null) {
                             localError = errInvalidSubdir
-                            return@PlexActionPill
+                            return@DialbirdActionPill
                         }
                         saving = true
                         localError = null
@@ -3043,7 +3065,7 @@ private fun SmbDvrConfigDialog(
         ) {
             Text(
                 text = stringResource(R.string.settings_dvr_smb_dialog_body),
-                color = PlexTextMuted,
+                color = DialbirdTextMuted,
                 fontSize = 13.sp,
             )
             SettingToggleRow(
@@ -3090,7 +3112,7 @@ private fun SmbDvrConfigDialog(
                 forceLtr = true,
                 modifier = Modifier.fillMaxWidth(),
             )
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             ClubhouseTextField(
                 value = username,
                 onValueChange = {
@@ -3119,13 +3141,13 @@ private fun SmbDvrConfigDialog(
                 visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
             )
-            PlexActionPill(
+            DialbirdActionPill(
                 label = stringResource(if (showPassword) R.string.source_hide_password else R.string.source_show_password),
                 selected = showPassword,
             ) {
                 showPassword = !showPassword
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(PlexCardDivider))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(DialbirdCardDivider))
             SettingToggleRow(
                 title = stringResource(R.string.settings_dvr_smb_legacy_title),
                 subtitle = stringResource(R.string.settings_dvr_smb_legacy_subtitle),
@@ -3209,14 +3231,14 @@ private fun RemoteKeyMappingDialog(
                         RemoteButtonSlot.BLUE -> bindings.blue
                         RemoteButtonSlot.OK_LONG -> bindings.okLongPress
                     }
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(
                             R.string.remote_slot_assigned,
                             stringResource(slot.labelRes),
                             stringResource(DialbirdStringMappers.remoteKeyActionLabelRes(assigned)),
                         ),
                         selected = selectedSlot == slot,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         selectable = true,
                         focusRequester = if (idx == 0) firstFocus else null,
                         onClick = { selectedSlot = slot },
@@ -3227,10 +3249,10 @@ private fun RemoteKeyMappingDialog(
                 title = stringResource(R.string.remote_step_assign_action, stringResource(selectedSlot.labelRes)),
             ) {
                 RemoteKeyAction.entries.forEach { action ->
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(DialbirdStringMappers.remoteKeyActionLabelRes(action)),
                         selected = currentAction == action,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         selectable = true,
                         onClick = {
                             val next = when (selectedSlot) {
@@ -3246,7 +3268,7 @@ private fun RemoteKeyMappingDialog(
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PlexActionPill(stringResource(R.string.remote_reset_defaults), onClick = onReset)
+                DialbirdActionPill(stringResource(R.string.remote_reset_defaults), onClick = onReset)
             }
         }
     }
@@ -3287,7 +3309,7 @@ private fun CaptionStyleDialog(
                 .fillMaxWidth()
                 .clip(SettingsInsetShape)
                 .background(SettingsCinemaPreviewBrush)
-                .border(1.dp, PlexBorderSubtle, SettingsInsetShape)
+                .border(1.dp, DialbirdBorderSubtle, SettingsInsetShape)
                 .padding(14.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -3311,10 +3333,10 @@ private fun CaptionStyleDialog(
         ) {
             OptionChipGroup(title = stringResource(R.string.caption_text_size, norm.textScalePercent)) {
                 CaptionStylePresets.TEXT_SCALE_PERCENTS.forEachIndexed { idx, pct ->
-                    PlexActionPill(
+                    DialbirdActionPill(
                         stringResource(R.string.common_percent_value, pct),
                         selected = norm.textScalePercent == pct,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         selectable = true,
                         focusRequester = if (idx == 0) firstFocus else null,
                     ) {
@@ -3325,10 +3347,10 @@ private fun CaptionStyleDialog(
             OptionChipGroup(title = stringResource(R.string.caption_text_color)) {
                 SETTINGS_CAPTION_COLOR_OPTIONS.forEach { (labelRes, argb) ->
                     val swatchColor = Color(argb)
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = stringResource(labelRes),
                         selected = norm.textColorArgb == argb,
-                        accentTint = PlexGold,
+                        accentTint = DialbirdGold,
                         selectable = true,
                         leadingIcon = {
                             Box(
@@ -3346,7 +3368,7 @@ private fun CaptionStyleDialog(
             }
             OptionChipGroup(title = stringResource(R.string.caption_bg_opacity, norm.bgAlphaPercent)) {
                 CaptionStylePresets.BG_ALPHA_PERCENTS.forEach { alpha ->
-                    PlexActionPill(stringResource(R.string.common_percent_value, alpha), selected = norm.bgAlphaPercent == alpha, accentTint = PlexGold, selectable = true) {
+                    DialbirdActionPill(stringResource(R.string.common_percent_value, alpha), selected = norm.bgAlphaPercent == alpha, accentTint = DialbirdGold, selectable = true) {
                         onSave(norm.copy(bgAlphaPercent = alpha))
                     }
                 }
@@ -3358,7 +3380,7 @@ private fun CaptionStyleDialog(
                         2 -> R.string.caption_edge_drop_shadow
                         else -> R.string.caption_edge_outline
                     }
-                    PlexActionPill(stringResource(labelRes), selected = norm.edgeType == edge, accentTint = PlexGold, selectable = true) {
+                    DialbirdActionPill(stringResource(labelRes), selected = norm.edgeType == edge, accentTint = DialbirdGold, selectable = true) {
                         onSave(norm.copy(edgeType = edge))
                     }
                 }
@@ -3370,7 +3392,7 @@ private fun CaptionStyleDialog(
             ) {
                 CaptionStylePresets.OFFSET_STEP_DELTAS_MS.forEach { delta ->
                     if (delta == 0L) {
-                        PlexActionPill(stringResource(R.string.common_ms_short, 0), selected = norm.offsetMs == 0L, accentTint = PlexGold) {
+                        DialbirdActionPill(stringResource(R.string.common_ms_short, 0), selected = norm.offsetMs == 0L, accentTint = DialbirdGold) {
                             onSave(norm.copy(offsetMs = 0L))
                         }
                     } else {
@@ -3379,14 +3401,14 @@ private fun CaptionStyleDialog(
                         } else {
                             stringResource(R.string.common_ms_short, delta.toInt())
                         }
-                        PlexActionPill(lbl) {
+                        DialbirdActionPill(lbl) {
                             onSave(norm.copy(offsetMs = (norm.offsetMs + delta).coerceIn(-10_000L, 10_000L)))
                         }
                     }
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PlexActionPill(stringResource(R.string.common_reset_default), onClick = onReset)
+                DialbirdActionPill(stringResource(R.string.common_reset_default), onClick = onReset)
             }
         }
     }
@@ -3440,17 +3462,17 @@ private fun CountryFilterDialog(
         ) {
             Text(
                 text = stringResource(R.string.settings_country_filter_dialog_subtitle),
-                color = PlexTextMuted,
+                color = DialbirdTextMuted,
                 fontSize = 12.sp,
             )
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.settings_country_filter_all),
                     selected = selectedCountries.isEmpty(),
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     selectable = true,
                     focusRequester = firstFocus,
                     onClick = onClearAll,
@@ -3472,7 +3494,7 @@ private fun CountryFilterDialog(
             if (filteredDetected.isNotEmpty()) {
                 Text(
                     text = stringResource(R.string.settings_country_filter_detected_header),
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -3482,7 +3504,7 @@ private fun CountryFilterDialog(
                 ) {
                     filteredDetected.forEach { (code, count) ->
                         val isSelected = code in selectedCountries
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = stringResource(
                                 R.string.settings_country_filter_chip_count,
                                 CountryChannelFilter.labelForCode(code),
@@ -3491,7 +3513,7 @@ private fun CountryFilterDialog(
                             selected = isSelected,
                             selectable = true,
                             role = Role.Checkbox,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             onClick = { onToggleCountry(code) },
                         )
                     }
@@ -3500,7 +3522,7 @@ private fun CountryFilterDialog(
             if (filteredPopular.isNotEmpty()) {
                 Text(
                     text = stringResource(R.string.settings_country_filter_popular_header),
-                    color = PlexWhite,
+                    color = DialbirdWhite,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -3510,12 +3532,12 @@ private fun CountryFilterDialog(
                 ) {
                     filteredPopular.forEach { preset ->
                         val isSelected = preset.code in selectedCountries
-                        PlexActionPill(
+                        DialbirdActionPill(
                             label = preset.label,
                             selected = isSelected,
                             selectable = true,
                             role = Role.Checkbox,
-                            accentTint = PlexGold,
+                            accentTint = DialbirdGold,
                             onClick = { onToggleCountry(preset.code) },
                         )
                     }
@@ -3547,7 +3569,7 @@ private fun TitleOptimizerWordsDialog(
         ) {
             Text(
                 text = stringResource(R.string.settings_title_optimizer_dialog_subtitle),
-                color = PlexTextMuted,
+                color = DialbirdTextMuted,
                 fontSize = 12.sp,
             )
             Row(
@@ -3562,9 +3584,9 @@ private fun TitleOptimizerWordsDialog(
                     singleLine = true,
                     modifier = Modifier.weight(1f).focusRequester(firstFocus),
                 )
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.settings_title_optimizer_add_btn),
-                    accentTint = PlexLiveGreen,
+                    accentTint = DialbirdLiveGreen,
                     onClick = {
                         val trimmed = draftWord.trim()
                         if (trimmed.isNotEmpty()) {
@@ -3579,17 +3601,17 @@ private fun TitleOptimizerWordsDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 words.forEach { token ->
-                    PlexActionPill(
+                    DialbirdActionPill(
                         label = "$token ✕",
-                        accentTint = PlexRose,
+                        accentTint = DialbirdRose,
                         onClick = { onSaveWords(words.filterNot { it.equals(token, ignoreCase = true) }) },
                     )
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PlexActionPill(
+                DialbirdActionPill(
                     label = stringResource(R.string.settings_title_optimizer_reset_btn),
-                    accentTint = PlexGold,
+                    accentTint = DialbirdGold,
                     onClick = onResetDefaults,
                 )
             }

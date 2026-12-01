@@ -8,6 +8,8 @@ Lcom/dialbird/app/MainActivity;
 HSPLcom/dialbird/app/MainViewModel;->**(**)**
 Lcom/dialbird/app/MainViewModel;
 Lcom/dialbird/app/MainUiState;
+HSPLcom/dialbird/app/vm/**;->**(**)**
+Lcom/dialbird/app/vm/**;
 
 # Startup catalog, configuration, credentials, and URL safety
 HSPLcom/dialbird/app/data/config/StartupCatalogCache;->**(**)**
@@ -77,8 +79,8 @@ HSPLcom/dialbird/app/ui/vod/OnDemandScreenKt;->**(**)**
 Lcom/dialbird/app/ui/vod/OnDemandScreenKt;
 HSPLcom/dialbird/app/ui/sports/SportsScreenKt;->**(**)**
 Lcom/dialbird/app/ui/sports/SportsScreenKt;
-HSPLcom/dialbird/app/ui/theme/PlexThemeKt;->**(**)**
-Lcom/dialbird/app/ui/theme/PlexThemeKt;
+HSPLcom/dialbird/app/ui/theme/DialbirdComponentsKt;->**(**)**
+Lcom/dialbird/app/ui/theme/DialbirdComponentsKt;
 HSPLcom/dialbird/app/player/VerifiedStreamStatsStore;->**(**)**
 Lcom/dialbird/app/player/VerifiedStreamStatsStore;
 HSPLcom/dialbird/app/sports/ScoreAlertMonitor;->**(**)**
