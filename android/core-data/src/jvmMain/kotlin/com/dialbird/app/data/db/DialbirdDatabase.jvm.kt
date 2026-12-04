@@ -26,6 +26,7 @@ actual open class DialbirdDatabaseCompanionBase {
                         connection = connection,
                         cacheSizeKb = cacheSizeKb,
                     )
+                    connection.prepare("PRAGMA busy_timeout = 10000").use { it.step() }
                 }
             })
             .fallbackToDestructiveMigrationOnDowngrade(true)
@@ -43,6 +44,7 @@ actual open class DialbirdDatabaseCompanionBase {
                         connection = connection,
                         cacheSizeKb = cacheSizeKb,
                     )
+                    connection.prepare("PRAGMA busy_timeout = 10000").use { it.step() }
                 }
             })
             .build()

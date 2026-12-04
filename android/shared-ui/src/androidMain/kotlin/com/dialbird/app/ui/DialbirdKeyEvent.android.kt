@@ -59,6 +59,15 @@ actual fun KeyEvent.isPageUpKey(): Boolean = nativeKeyEvent.keyCode == AndroidKe
 actual fun KeyEvent.isPageDownKey(): Boolean = nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_PAGE_DOWN
 actual fun KeyEvent.isSpaceKey(): Boolean = nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_SPACE
 actual fun KeyEvent.isFKey(): Boolean = nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_F
+actual fun KeyEvent.isGKey(): Boolean = nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_G
+actual fun KeyEvent.isMKey(): Boolean = nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_M
+actual fun KeyEvent.isPlusKey(): Boolean =
+    nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_EQUALS ||
+        nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_PLUS ||
+        nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_NUMPAD_ADD
+actual fun KeyEvent.isMinusKey(): Boolean =
+    nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_MINUS ||
+        nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_NUMPAD_SUBTRACT
 actual fun KeyEvent.isDeleteKey(): Boolean = nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DEL
 
 actual fun KeyEvent.dialbirdDigitCharOrNull(): Char? {

@@ -147,8 +147,10 @@ import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdPauseGlyph
 import com.dialbird.app.ui.DialbirdPlayGlyph
 import com.dialbird.app.ui.LocalCastUiSlot
+import com.dialbird.app.ui.LocalDesktopMuteToggle
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalShowCastPicker
+import com.dialbird.app.ui.LocalToggleFullscreen
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.PlatformBackHandler
 import com.dialbird.app.ui.PlatformSubtitleOverlay
@@ -170,14 +172,20 @@ import com.dialbird.app.ui.isDpadLeftKey
 import com.dialbird.app.ui.isDpadRightKey
 import com.dialbird.app.ui.isDpadUpKey
 import com.dialbird.app.ui.isEscapeKey
+import com.dialbird.app.ui.isGKey
 import com.dialbird.app.ui.isGuideKey
 import com.dialbird.app.ui.isInfoKey
+import com.dialbird.app.ui.isMKey
 import com.dialbird.app.ui.isMediaFastForwardKey
 import com.dialbird.app.ui.isMediaPauseKey
 import com.dialbird.app.ui.isMediaPlayKey
 import com.dialbird.app.ui.isMediaPlayPauseKey
 import com.dialbird.app.ui.isMediaRewindKey
 import com.dialbird.app.ui.isMenuKey
+import com.dialbird.app.ui.isMinusKey
+import com.dialbird.app.ui.isPageDownKey
+import com.dialbird.app.ui.isPageUpKey
+import com.dialbird.app.ui.isPlusKey
 import com.dialbird.app.ui.isProgBlueKey
 import com.dialbird.app.ui.isProgGreenKey
 import com.dialbird.app.ui.isProgRedKey
@@ -412,6 +420,8 @@ fun PlayerScreen(
     val retryFocusRequester = remember { FocusRequester() }
     val unlockFocusRequester = remember { FocusRequester() }
     var feedbackOpen by remember { mutableStateOf(false) }
+    val toggleFullscreen = LocalToggleFullscreen.current
+    val desktopMuteToggle = LocalDesktopMuteToggle.current
     if (feedbackOpen) com.dialbird.app.ui.settings.FeedbackDialog { feedbackOpen = false }
     val recoveryVisible = sp.errorMessage != null || sp.stallDetected
     val effectiveRecoveryVisible = recoveryVisible && !touchLocked
@@ -958,11 +968,35 @@ fun PlayerScreen(
                                 }
                                 return@onPreviewKeyEvent true
                             }
-                            ev.isInfoKey() || ev.isMenuKey() -> {
-                                showOsd = true
-                                return@onPreviewKeyEvent true
-                            }
+                        ev.isInfoKey() || ev.isMenuKey() -> {
+                            showOsd = true
+                            return@onPreviewKeyEvent true
                         }
+                        !state.isTvDevice && ev.isGKey() && repeatCount == 0 -> {
+                            if (sp.isLiveStream) {
+                                showMiniGuide = true
+                            } else {
+                                viewModel.closeSinglePlayer()
+                                viewModel.selectSection(NavSection.TV_GUIDE)
+                            }
+                            return@onPreviewKeyEvent true
+                        }
+                        !state.isTvDevice && ev.isMKey() && repeatCount == 0 && desktopMuteToggle != null -> {
+                            desktopMuteToggle()
+                            showOsd = true
+                            return@onPreviewKeyEvent true
+                        }
+                        !state.isTvDevice && (ev.isPageUpKey() || ev.isPlusKey()) -> {
+                            viewModel.zapChannel(1)
+                            showOsd = true
+                            return@onPreviewKeyEvent true
+                        }
+                        !state.isTvDevice && (ev.isPageDownKey() || ev.isMinusKey()) -> {
+                            viewModel.zapChannel(-1)
+                            showOsd = true
+                            return@onPreviewKeyEvent true
+                        }
+                    }
                     }
                 } else if (isUp && confirmKey) {
                     flags.okLongPressJob?.cancel()
@@ -1003,7 +1037,10 @@ fun PlayerScreen(
                                     bumpOsdTimer()
                                 }
                             }
-                        }
+                        },
+                        onDoubleTap = toggleFullscreen?.let { toggle ->
+                            { _ -> toggle() }
+                        },
                     )
                 } else {
                     detectTapGestures(
@@ -1022,14 +1059,20 @@ fun PlayerScreen(
                                 if (offset.x < size.width * 0.4f) {
                                     viewModel.seekRelativeSinglePlayer(-15_000L)
                                     lastTapSeekLabel = seekMinus15Label
+                                    showOsd = true
+                                    bumpOsdTimer()
                                 } else if (offset.x > size.width * 0.6f) {
                                     viewModel.seekRelativeSinglePlayer(15_000L)
                                     lastTapSeekLabel = seekPlus15Label
+                                    showOsd = true
+                                    bumpOsdTimer()
+                                } else if (toggleFullscreen != null) {
+                                    toggleFullscreen()
                                 } else {
                                     viewModel.togglePauseSinglePlayer()
+                                    showOsd = true
+                                    bumpOsdTimer()
                                 }
-                                showOsd = true
-                                bumpOsdTimer()
                             }
                         },
                     )

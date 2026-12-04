@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
+import com.dialbird.app.ui.LocalPlatformExtraOssComponents
 import com.dialbird.app.ui.isDpadDownKey
 import com.dialbird.app.ui.isDpadUpKey
 import com.dialbird.app.ui.isPageDownKey
@@ -181,6 +182,18 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
         return
     }
     val tv = LocalIsTvDevice.current
+    val extraComponents = LocalPlatformExtraOssComponents.current
+    val groupedByLicense = remember(extraComponents) {
+        val merged = OpenSourceLicenses.components + extraComponents
+        OssLicense.entries.mapNotNull { lic ->
+            merged.filter { it.license == lic }.takeIf { it.isNotEmpty() }?.let { lic to it }
+        }
+    }
+    val assetPaths = remember(extraComponents) {
+        val licAssets = (OpenSourceLicenses.components + extraComponents).map { it.license.assetPath }
+        (OpenSourceLicenses.textAssets() + licAssets).distinct()
+            .sortedBy { if (it == OpenSourceLicenses.NOTICES_ASSET) 1 else 0 }
+    }
     val scrollState = rememberScrollState()
     val scrollScope = rememberCoroutineScope()
     var bodyFocused by remember { mutableStateOf(false) }
@@ -200,7 +213,7 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
                 .tvScrollableBody(tv, scrollState, scrollScope, bodyFocused, focusRing) { bodyFocused = it },
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            for ((license, items) in OpenSourceLicenses.byLicense()) {
+            for ((license, items) in groupedByLicense) {
                 Text(
                     license.displayName,
                     color = DialbirdGold,
@@ -215,7 +228,7 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
         }
         Text(stringResource(Res.string.settings_licenses_view_text), color = DialbirdTextMuted, fontSize = 12.sp)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (path in OpenSourceLicenses.textAssets()) {
+            for (path in assetPaths) {
                 val label = if (path == OpenSourceLicenses.NOTICES_ASSET) {
                     stringResource(Res.string.settings_licenses_notices)
                 } else {
@@ -231,6 +244,18 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
 private fun LicenseTextDialog(assetPath: String, onBack: () -> Unit) {
     val platformUi = LocalDialbirdPlatformUi.current
     val tv = LocalIsTvDevice.current
+    val extraComponents = LocalPlatformExtraOssComponents.current
+    val groupedByLicense = remember(extraComponents) {
+        val merged = OpenSourceLicenses.components + extraComponents
+        OssLicense.entries.mapNotNull { lic ->
+            merged.filter { it.license == lic }.takeIf { it.isNotEmpty() }?.let { lic to it }
+        }
+    }
+    val assetPaths = remember(extraComponents) {
+        val licAssets = (OpenSourceLicenses.components + extraComponents).map { it.license.assetPath }
+        (OpenSourceLicenses.textAssets() + licAssets).distinct()
+            .sortedBy { if (it == OpenSourceLicenses.NOTICES_ASSET) 1 else 0 }
+    }
     val scrollState = rememberScrollState()
     val scrollScope = rememberCoroutineScope()
     var bodyFocused by remember { mutableStateOf(false) }

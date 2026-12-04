@@ -84,9 +84,38 @@ object PairingTls {
         val ctx = SSLContext.getInstance("TLS").apply { init(arrayOf<KeyManager>(manager), null, null) }
         val server = ctx.serverSocketFactory.createServerSocket() as SSLServerSocket
         server.enabledProtocols = server.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
-        val fingerprint = MessageDigest.getInstance("SHA-256").digest(chain.first().encoded)
-            .joinToString(":") { String.format(Locale.US, "%02X", it) }
+        val fingerprint = certificateFingerprint(chain.first())
         return server to fingerprint
+    }
+
+    fun certificateFingerprint(cert: X509Certificate): String =
+        MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+            .joinToString(":") { String.format(Locale.US, "%02X", it) }
+
+    fun loadOrCreateCompanionServerIdentity(
+        alias: String = "dialbird_dvr_companion_tls_ec_p256",
+        bindAddress: InetAddress? = null,
+    ): Pair<java.security.PrivateKey, Array<X509Certificate>> {
+        val identity = loadOrCreateTlsIdentity(alias = alias, rotateKey = false)
+        val baseChain = identity.certificateChain
+        val chain = if (bindAddress != null) {
+            runCatching {
+                val baseCert = baseChain.first()
+                arrayOf(
+                    signSelfSignedIpSanCert(
+                        privateKey = identity.privateKey,
+                        publicKeySpki = baseCert.publicKey.encoded,
+                        notBefore = baseCert.notBefore,
+                        notAfter = baseCert.notAfter,
+                        bindAddress = bindAddress,
+                        deterministicSerial = true,
+                    ),
+                )
+            }.getOrElse { baseChain }
+        } else {
+            baseChain
+        }
+        return identity.privateKey to chain
     }
 
     fun signSelfSignedIpSanCert(

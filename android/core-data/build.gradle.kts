@@ -63,6 +63,8 @@ kotlin {
         }
         jvmMain.dependencies {
             implementation(libs.androidx.sqlite.bundled)
+            implementation(libs.jna)
+            implementation(libs.jna.platform)
         }
         commonTest.dependencies {
             implementation(kotlin("test"))

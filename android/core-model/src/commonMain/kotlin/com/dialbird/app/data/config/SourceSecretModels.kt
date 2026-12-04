@@ -88,3 +88,17 @@ interface SourceSecretProvider {
     fun pendingDeletions(): Set<String> = emptySet()
     fun clearPendingDeletion(id: String) {}
 }
+
+/** The SMB DVR slice of the credential store. */
+interface SmbDvrSecretStore {
+    fun getSmbDvrConfig(): SmbDvrConfig
+    fun setSmbDvrConfig(config: SmbDvrConfig)
+    fun clearSmbDvrConfig()
+}
+
+/** The Jellyfin slice of the credential store. */
+interface JellyfinSecretStore {
+    fun getJellyfinConfig(): JellyfinConfig
+    fun setJellyfinConfig(config: JellyfinConfig)
+    fun clearJellyfinConfig()
+}

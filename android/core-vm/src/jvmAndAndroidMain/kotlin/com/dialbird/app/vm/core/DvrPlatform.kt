@@ -69,8 +69,4 @@ interface DvrPlatform {
 }
 
 /** The SMB DVR slice of the credential store. */
-interface SmbDvrSecretStore {
-    fun getSmbDvrConfig(): SmbDvrConfig
-    fun setSmbDvrConfig(config: SmbDvrConfig)
-    fun clearSmbDvrConfig()
-}
+typealias SmbDvrSecretStore = com.dialbird.app.data.config.SmbDvrSecretStore

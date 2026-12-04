@@ -14,6 +14,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.geometry.Offset
@@ -247,6 +250,15 @@ val LocalShowCastPicker = staticCompositionLocalOf<(() -> Unit)?> { null }
 
 val LocalCastChannel = staticCompositionLocalOf<((ChannelEntity) -> Unit)?> { null }
 
+/** Desktop window fullscreen toggle callback supplied by `:app-desktop`. */
+val LocalToggleFullscreen = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+/** Desktop mute toggle callback supplied by `:app-desktop` (`M` key / tray / player bar). */
+val LocalDesktopMuteToggle = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+/** Extra desktop-only open-source notices (e.g. libmpv, JNA, Skiko) merged into [OpenSourceLicensesDialog]. */
+val LocalPlatformExtraOssComponents = staticCompositionLocalOf<List<com.dialbird.app.ui.settings.OssComponent>> { emptyList() }
+
 @Composable
 fun PlatformVideoSurface(
     slotId: Int,
@@ -362,4 +374,20 @@ fun rememberDialbirdLocale(appLanguageTag: String = ""): Locale {
 fun rememberIs24HourFormat(): Boolean {
     val bridge = LocalDialbirdPlatformUi.current
     return remember(bridge) { bridge.is24HourFormat() }
+}
+
+/** Triggers [onSecondaryClick] on mouse right-click (`PointerEventType.Press` + secondary button). */
+fun Modifier.dialbirdSecondaryClick(onSecondaryClick: (() -> Unit)?): Modifier {
+    if (onSecondaryClick == null) return this
+    return this.pointerInput(onSecondaryClick) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent()
+                if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                    event.changes.forEach { it.consume() }
+                    onSecondaryClick()
+                }
+            }
+        }
+    }
 }

@@ -16,6 +16,17 @@ dist/*.apk
 dist/*.aab
 *.apk
 *.aab
+*.msix
+*.appx
+*.exe
+*.dll
+*.cer
+*.pfx
+windows/build/
+windows/dist/
+windows/.tools/
+.tools/
+test-media/
 
 # Secrets, keystores, and signing config (NEVER commit)
 secrets.env

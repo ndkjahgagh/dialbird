@@ -40,6 +40,10 @@ actual fun KeyEvent.isPageUpKey(): Boolean = key == Key.PageUp
 actual fun KeyEvent.isPageDownKey(): Boolean = key == Key.PageDown
 actual fun KeyEvent.isSpaceKey(): Boolean = key == Key.Spacebar
 actual fun KeyEvent.isFKey(): Boolean = key == Key.F
+actual fun KeyEvent.isGKey(): Boolean = key == Key.G
+actual fun KeyEvent.isMKey(): Boolean = key == Key.M
+actual fun KeyEvent.isPlusKey(): Boolean = key == Key.Equals || key == Key.NumPadAdd
+actual fun KeyEvent.isMinusKey(): Boolean = key == Key.Minus || key == Key.NumPadSubtract
 actual fun KeyEvent.isDeleteKey(): Boolean = key == Key.Backspace || key == Key.Delete
 
 actual fun KeyEvent.dialbirdDigitCharOrNull(): Char? = when (key) {

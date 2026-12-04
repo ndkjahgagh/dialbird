@@ -1,0 +1,12 @@
+# Local Windows staging/binaries (never commit)
+build/
+dist/
+.tools/
+test-media/
+*.msix
+*.appx
+*.exe
+*.dll
+*.pfx
+*.cer
+*.pri

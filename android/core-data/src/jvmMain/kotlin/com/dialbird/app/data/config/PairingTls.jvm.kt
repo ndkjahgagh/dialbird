@@ -1,8 +1,12 @@
 package com.dialbird.app.data.config
 
+import java.io.ByteArrayInputStream
+import java.security.KeyFactory
 import java.security.KeyPairGenerator
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Calendar
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
@@ -11,16 +15,41 @@ private object JvmTlsIdentityCache {
     val entries = ConcurrentHashMap<String, PlatformTlsIdentity>()
 }
 
+private fun decodeStoredMaterial(material: StoredTlsKeyMaterial): PlatformTlsIdentity? = runCatching {
+    val keyFactory = KeyFactory.getInstance("EC")
+    val privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(material.pkcs8PrivateKey))
+    val certFactory = CertificateFactory.getInstance("X.509")
+    val certs = material.certDerChain.map { bytes ->
+        certFactory.generateCertificate(ByteArrayInputStream(bytes)) as X509Certificate
+    }
+    if (certs.isEmpty()) return null
+    certs.first().checkValidity()
+    PlatformTlsIdentity(
+        privateKey = privateKey,
+        certificateChain = certs.toTypedArray(),
+    )
+}.getOrNull()
+
 internal actual fun loadOrCreateTlsIdentity(
     alias: String,
     rotateKey: Boolean,
 ): PlatformTlsIdentity {
+    val persistentStore = PlatformTlsKeyStoreRegistry.currentOrNull()
     if (rotateKey) {
         JvmTlsIdentityCache.entries.remove(alias)
+        if (persistentStore != null) {
+            runCatching { persistentStore.delete(alias) }
+        }
     } else {
         JvmTlsIdentityCache.entries[alias]?.let { existing ->
             val valid = runCatching { existing.certificateChain.firstOrNull()?.checkValidity() }.isSuccess
             if (valid) return existing
+        }
+        persistentStore?.load(alias)?.let { stored ->
+            decodeStoredMaterial(stored)?.let { decoded ->
+                JvmTlsIdentityCache.entries[alias] = decoded
+                return decoded
+            }
         }
     }
     val kp = KeyPairGenerator.getInstance("EC").apply {
@@ -43,5 +72,14 @@ internal actual fun loadOrCreateTlsIdentity(
         certificateChain = arrayOf(cert),
     ).also { created ->
         JvmTlsIdentityCache.entries[alias] = created
+        if (persistentStore != null && !rotateKey) {
+            persistentStore.save(
+                alias = alias,
+                material = StoredTlsKeyMaterial(
+                    pkcs8PrivateKey = kp.private.encoded,
+                    certDerChain = created.certificateChain.map { it.encoded },
+                ),
+            )
+        }
     }
 }

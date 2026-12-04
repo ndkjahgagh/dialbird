@@ -38,6 +38,7 @@ import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdCheckGlyph
 import com.dialbird.app.ui.DialbirdChevronGlyph
 import com.dialbird.app.ui.DialbirdSyncStatusGlyph
+import com.dialbird.app.ui.dialbirdSecondaryClick
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -1150,15 +1151,16 @@ fun DialbirdDoubleRingCard(
                 }
             }
             .let { base ->
+                val withSecondary = base.dialbirdSecondaryClick(onLongClick)
                 if (onLongClick != null) {
-                    base.combinedClickable(
+                    withSecondary.combinedClickable(
                         interactionSource = interactionSource,
                         indication = indication,
                         onClick = onClick,
                         onLongClick = onLongClick,
                     )
                 } else {
-                    base.clickable(
+                    withSecondary.clickable(
                         interactionSource = interactionSource,
                         indication = indication,
                         onClick = onClick,

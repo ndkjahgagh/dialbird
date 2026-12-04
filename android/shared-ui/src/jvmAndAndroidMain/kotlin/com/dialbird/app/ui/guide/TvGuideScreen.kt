@@ -116,6 +116,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isShiftPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import com.dialbird.app.ui.dialbirdSecondaryClick
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -1547,7 +1551,39 @@ private fun VirtualizedTimelineEpgView(
             spotlightState.isVerticalJumping = false
             pendingRowFocusIdx = null
         }
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        var horizontalWheelAccum by remember { mutableStateOf(0f) }
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.type == PointerEventType.Scroll) {
+                                val delta = event.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
+                                val rawHorizontal = when {
+                                    kotlin.math.abs(delta.x) > 0.01f -> delta.x
+                                    event.keyboardModifiers.isShiftPressed && kotlin.math.abs(delta.y) > 0.01f -> delta.y
+                                    else -> 0f
+                                }
+                                if (rawHorizontal != 0f) {
+                                    event.changes.forEach { it.consume() }
+                                    horizontalWheelAccum += rawHorizontal
+                                    val steps = horizontalWheelAccum.toInt()
+                                    if (steps != 0) {
+                                        horizontalWheelAccum -= steps
+                                        val next = (windowStepOffset + steps).coerceIn(MIN_GUIDE_STEP_OFFSET, MAX_GUIDE_STEP_OFFSET)
+                                        if (next != windowStepOffset) {
+                                            windowStepOffset = next
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+        ) {
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -2350,6 +2386,7 @@ private fun TimelineProgramCell(
                     else -> false
                 }
             }
+            .dialbirdSecondaryClick { currentOnLongClick() }
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = indication,

@@ -48,6 +48,10 @@ expect fun KeyEvent.isPageUpKey(): Boolean
 expect fun KeyEvent.isPageDownKey(): Boolean
 expect fun KeyEvent.isSpaceKey(): Boolean
 expect fun KeyEvent.isFKey(): Boolean
+expect fun KeyEvent.isGKey(): Boolean
+expect fun KeyEvent.isMKey(): Boolean
+expect fun KeyEvent.isPlusKey(): Boolean
+expect fun KeyEvent.isMinusKey(): Boolean
 expect fun KeyEvent.isDeleteKey(): Boolean
 expect fun KeyEvent.dialbirdDigitCharOrNull(): Char?
 expect fun KeyEvent.dialbirdKeyChar(): DialbirdKeyCharResult

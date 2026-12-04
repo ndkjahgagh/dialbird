@@ -1080,6 +1080,9 @@ object SmbRecordingStorage {
     ) : Closeable {
         private val closed = AtomicBoolean(false)
 
+        fun read(offset: Long, buffer: ByteArray, bufferOffset: Int = 0, length: Int = buffer.size - bufferOffset): Int =
+            file.read(buffer, offset, bufferOffset, length)
+
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
             runCatching { file.close() }

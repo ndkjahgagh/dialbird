@@ -13,8 +13,4 @@ interface JellyfinPlatform {
 }
 
 /** The Jellyfin slice of the credential store. */
-interface JellyfinSecretStore {
-    fun getJellyfinConfig(): JellyfinConfig
-    fun setJellyfinConfig(config: JellyfinConfig)
-    fun clearJellyfinConfig()
-}
+typealias JellyfinSecretStore = com.dialbird.app.data.config.JellyfinSecretStore
