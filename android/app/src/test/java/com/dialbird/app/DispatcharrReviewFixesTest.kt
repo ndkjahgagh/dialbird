@@ -21,6 +21,9 @@ import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.SportsChannelMatcher
 import com.dialbird.app.sports.TeamCompetitor
 import com.dialbird.app.ui.settings.DispatcharrEditorValidation
+import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.source_dispatcharr_err_https_required
+import com.dialbird.shared.ui.generated.resources.source_dispatcharr_err_lan_blocked
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -210,8 +213,8 @@ class DispatcharrReviewFixesTest {
             DispatcharrClient.mapNetworkError(IOException("wrapped", PrivateLanResolutionBlocked.exception())),
         )
         assertEquals(DispatcharrProbeError.UNREACHABLE, DispatcharrClient.mapNetworkError(java.net.ConnectException("refused")))
-        assertEquals(R.string.source_dispatcharr_err_https_required, DispatcharrEditorValidation.probeErrorRes(DispatcharrProbeError.HTTPS_REQUIRED))
-        assertEquals(R.string.source_dispatcharr_err_lan_blocked, DispatcharrEditorValidation.probeErrorRes(DispatcharrProbeError.LAN_ADDRESS_BLOCKED))
+        assertEquals(Res.string.source_dispatcharr_err_https_required, DispatcharrEditorValidation.probeErrorRes(DispatcharrProbeError.HTTPS_REQUIRED))
+        assertEquals(Res.string.source_dispatcharr_err_lan_blocked, DispatcharrEditorValidation.probeErrorRes(DispatcharrProbeError.LAN_ADDRESS_BLOCKED))
     }
 
     @Test

@@ -7,6 +7,7 @@ import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.i18n.activeLocale
 
 class AndroidLanPlatform(private val app: Application) : LanPlatform {
     override fun resolveLocalLanIp(): String = LanOnboardingServer.resolveLocalLanIp(app)

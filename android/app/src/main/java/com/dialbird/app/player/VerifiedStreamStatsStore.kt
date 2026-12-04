@@ -171,40 +171,13 @@ class VerifiedStreamStatsStore(
         const val MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L
         private const val MAX_DISK_BYTES = 128 * 1024L
 
-        fun normalizeHdrLabel(raw: String): String {
-            val clean = raw.trim()
-            if (clean.isEmpty() || clean.equals("SDR", ignoreCase = true)) return "SDR"
-            val upper = clean.uppercase(Locale.US)
-            return when {
-                "DOLBY" in upper || upper == "DV" -> "DV"
-                "HDR10+" in upper -> "HDR10+"
-                "HLG" in upper -> "HLG"
-                "HDR" in upper -> "HDR"
-                else -> clean.take(12)
-            }
-        }
+        fun normalizeHdrLabel(raw: String): String =
+            VerifiedStreamStatsFormatter.normalizeHdrLabel(raw)
 
-        fun formatBadge(stats: VerifiedStreamStats): String {
-            val fps50Plus = stats.fps >= 48
-            val base = when {
-                stats.height >= 2160 && fps50Plus -> "4K${stats.fps} \u2713"
-                stats.height >= 2160 -> "4K \u2713"
-                stats.height >= 1080 && fps50Plus -> "1080p${stats.fps} \u2713"
-                stats.height >= 1080 -> "1080p \u2713"
-                stats.height >= 720 && fps50Plus -> "720p${stats.fps} \u2713"
-                stats.height >= 720 -> "720p \u2713"
-                stats.height > 0 && fps50Plus -> "${stats.height}p${stats.fps} \u2713"
-                stats.height > 0 -> "${stats.height}p \u2713"
-                else -> "\u2713"
-            }
-            val hdr = normalizeHdrLabel(stats.hdrFormat)
-            return if (hdr == "SDR") base else "$base \u00B7 $hdr"
-        }
+        fun formatBadge(stats: VerifiedStreamStats): String =
+            VerifiedStreamStatsFormatter.formatBadge(stats)
 
-        fun qualityRankScore(stats: VerifiedStreamStats?): Int {
-            if (stats == null || stats.height <= 0) return 0
-            val hdrBonus = if (!normalizeHdrLabel(stats.hdrFormat).equals("SDR", ignoreCase = true)) 10_000 else 0
-            return stats.height * 100 + stats.fps.coerceAtLeast(0) + hdrBonus
-        }
+        fun qualityRankScore(stats: VerifiedStreamStats?): Int =
+            VerifiedStreamStatsFormatter.qualityRankScore(stats)
     }
 }

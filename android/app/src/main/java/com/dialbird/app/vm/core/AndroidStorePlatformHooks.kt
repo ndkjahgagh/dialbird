@@ -27,6 +27,7 @@ import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.sync.PlaybackActivityGate
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.i18n.activeLocale
 import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.DeviceMediaCapabilities
 import com.dialbird.app.player.LiveTimeshiftCache

@@ -3,6 +3,11 @@ package com.dialbird.app
 import com.dialbird.app.data.ingest.DispatcharrProbeError
 import com.dialbird.app.ui.settings.DispatcharrEditorValidation
 import com.dialbird.app.ui.settings.DispatcharrEditorValidation.Error
+import com.dialbird.shared.ui.generated.resources.Res
+import com.dialbird.shared.ui.generated.resources.source_dispatcharr_err_auth
+import com.dialbird.shared.ui.generated.resources.source_dispatcharr_err_creds_pair
+import com.dialbird.shared.ui.generated.resources.source_dispatcharr_err_profile
+import com.dialbird.shared.ui.generated.resources.source_dispatcharr_err_url
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -28,7 +33,7 @@ class DispatcharrEditorValidationTest {
         // URL errors win over the credential pair rule.
         assertEquals(Error.INVALID_URL, DispatcharrEditorValidation.validateError("ftp://x", "u", ""))
 
-        assertEquals(R.string.source_dispatcharr_err_url, DispatcharrEditorValidation.validate("", "", ""))
+        assertEquals(Res.string.source_dispatcharr_err_url, DispatcharrEditorValidation.validate("", "", ""))
         assertNull(DispatcharrEditorValidation.validate(lan, "", ""))
     }
 
@@ -38,7 +43,7 @@ class DispatcharrEditorValidationTest {
         assertEquals(Error.CREDS_PAIR, DispatcharrEditorValidation.validateError(lan, "exampleuser", ""))
         assertEquals(Error.CREDS_PAIR, DispatcharrEditorValidation.validateError(lan, "", "examplepass"))
         assertEquals(Error.CREDS_PAIR, DispatcharrEditorValidation.validateError(lan, "exampleuser", "   "))
-        assertEquals(R.string.source_dispatcharr_err_creds_pair, DispatcharrEditorValidation.validate(lan, "", "examplepass"))
+        assertEquals(Res.string.source_dispatcharr_err_creds_pair, DispatcharrEditorValidation.validate(lan, "", "examplepass"))
     }
 
     @Test
@@ -97,7 +102,7 @@ class DispatcharrEditorValidationTest {
     fun everyProbeErrorHasAMessage() {
         val mapped = DispatcharrProbeError.entries.map { DispatcharrEditorValidation.probeErrorRes(it) }.toSet()
         assertEquals(DispatcharrProbeError.entries.size, mapped.size)
-        assertEquals(R.string.source_dispatcharr_err_auth, DispatcharrEditorValidation.probeErrorRes(DispatcharrProbeError.AUTH_REQUIRED))
-        assertEquals(R.string.source_dispatcharr_err_profile, DispatcharrEditorValidation.probeErrorRes(DispatcharrProbeError.PROFILE_NOT_FOUND))
+        assertEquals(Res.string.source_dispatcharr_err_auth, DispatcharrEditorValidation.probeErrorRes(DispatcharrProbeError.AUTH_REQUIRED))
+        assertEquals(Res.string.source_dispatcharr_err_profile, DispatcharrEditorValidation.probeErrorRes(DispatcharrProbeError.PROFILE_NOT_FOUND))
     }
 }

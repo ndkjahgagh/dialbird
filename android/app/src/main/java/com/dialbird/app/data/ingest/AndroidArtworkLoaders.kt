@@ -1,21 +1,27 @@
 package com.dialbird.app.data.ingest
 
 import android.content.Context
-import coil.ImageLoader
-import coil.annotation.ExperimentalCoilApi
-import coil.disk.DiskCache
-import coil.memory.MemoryCache
+import coil3.ImageLoader
+import coil3.annotation.ExperimentalCoilApi
+import coil3.disk.DiskCache
+import coil3.memory.MemoryCache
+import coil3.request.CachePolicy
+import coil3.request.allowHardware
+import coil3.request.allowRgb565
+import coil3.request.crossfade
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.player.DeviceProfile
+import com.dialbird.app.ui.dialbirdOkHttpFetcherFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
+import okio.Path.Companion.toOkioPath
 import java.io.File
 
-/** Android Coil [ImageLoader] factories and memory/disk cache management backed by [IptvHttpClient] OkHttp policies. */
+/** Android Coil 3 [ImageLoader] factories and memory/disk cache management backed by [IptvHttpClient] OkHttp policies. */
 object AndroidArtworkLoaders {
     private const val JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache_v2"
     private const val LEGACY_JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache"
@@ -35,9 +41,9 @@ object AndroidArtworkLoaders {
 
     fun hasJellyfinImageLoader(): Boolean = jellyfinImageLoaderRef != null
 
-    fun trimJellyfinImageMemoryCache(level: Int) {
-        jellyfinImageLoaderRef?.let { loader ->
-            runCatching { loader.memoryCache?.trimMemory(level) }
+    fun trimJellyfinImageMemoryCache(@Suppress("UNUSED_PARAMETER") level: Int) {
+        jellyfinImageLoaderRef?.memoryCache?.let { cache ->
+            runCatching { cache.trimToSize((cache.maxSize / 2L).coerceAtLeast(0L)) }
         }
     }
 
@@ -141,31 +147,31 @@ object AndroidArtworkLoaders {
                 minFreeBytes = 200L * 1024L * 1024L,
             )
             created = ImageLoader.Builder(appCtx)
-                .okHttpClient { IptvHttpClient.createJellyfinArtworkHttpClient(allowedOrigin) }
-                .networkObserverEnabled(false)
+                .components {
+                    add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createJellyfinArtworkHttpClient(allowedOrigin) })
+                }
                 .allowHardware(false)
                 .allowRgb565(false)
-                .fetcherDispatcher(Dispatchers.IO.limitedParallelism(3))
-                .decoderDispatcher(Dispatchers.Default.limitedParallelism(2))
+                .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(3))
+                .decoderCoroutineContext(Dispatchers.Default.limitedParallelism(2))
                 .memoryCache {
-                    MemoryCache.Builder(appCtx)
-                        .maxSizeBytes((DeviceProfile.coilMemoryCacheBytes(appCtx) / 2).coerceAtLeast(4 * 1024 * 1024))
+                    MemoryCache.Builder()
+                        .maxSizeBytes((DeviceProfile.coilMemoryCacheBytes(appCtx) / 2).coerceAtLeast(4 * 1024 * 1024).toLong())
                         .build()
                 }
                 .apply {
                     if (diskCapBytes > 0L) {
                         diskCache {
                             DiskCache.Builder()
-                                .directory(File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR))
+                                .directory(File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR).toOkioPath())
                                 .maxSizeBytes(diskCapBytes)
                                 .build()
                         }
                     } else {
-                        diskCache(null)
-                        diskCachePolicy(coil.request.CachePolicy.DISABLED)
+                        diskCache { null }
+                        diskCachePolicy(CachePolicy.DISABLED)
                     }
                 }
-                .respectCacheHeaders(false)
                 .crossfade(false)
                 .build()
             jellyfinImageLoaderRef = created
@@ -185,31 +191,31 @@ object AndroidArtworkLoaders {
             minFreeBytes = 200L * 1024L * 1024L,
         )
         return ImageLoader.Builder(appCtx)
-            .okHttpClient { IptvHttpClient.createArtworkHttpClient() }
-            .networkObserverEnabled(false)
-            .fetcherDispatcher(Dispatchers.IO.limitedParallelism(4))
-            .decoderDispatcher(Dispatchers.Default.limitedParallelism(2))
+            .components {
+                add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createArtworkHttpClient() })
+            }
+            .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(4))
+            .decoderCoroutineContext(Dispatchers.Default.limitedParallelism(2))
             .memoryCache {
-                MemoryCache.Builder(appCtx)
-                    .maxSizeBytes(DeviceProfile.coilMemoryCacheBytes(appCtx))
+                MemoryCache.Builder()
+                    .maxSizeBytes(DeviceProfile.coilMemoryCacheBytes(appCtx).toLong())
                     .build()
             }
             .apply {
                 if (diskCapBytes > 0L) {
                     diskCache {
                         DiskCache.Builder()
-                            .directory(File(appCtx.cacheDir, "image_cache"))
+                            .directory(File(appCtx.cacheDir, "image_cache").toOkioPath())
                             .maxSizeBytes(diskCapBytes)
                             .build()
                     }
                 } else {
-                    diskCache(null)
-                    diskCachePolicy(coil.request.CachePolicy.DISABLED)
+                    diskCache { null }
+                    diskCachePolicy(CachePolicy.DISABLED)
                 }
             }
             .allowRgb565(true)
             .allowHardware(true)
-            .respectCacheHeaders(false)
             .crossfade(false)
             .build()
     }

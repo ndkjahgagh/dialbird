@@ -1,6 +1,5 @@
 package com.dialbird.app.cast
 
-import android.graphics.Bitmap
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -44,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -75,13 +75,15 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImagePainter
-import coil.compose.rememberAsyncImagePainter
-import coil.request.ImageRequest
+import coil3.compose.AsyncImagePainter
+import coil3.compose.rememberAsyncImagePainter
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import com.dialbird.app.R
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.AdaptiveDialog
 import com.dialbird.app.ui.LocalVectorBadge
+import com.dialbird.app.ui.configureSoftwareArgb8888
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -1024,7 +1026,7 @@ private fun CastHeroArtwork(
         ImageRequest.Builder(ctx)
             .data(cleanUrl)
             .size(192, 192)
-            .bitmapConfig(Bitmap.Config.ARGB_8888)
+            .configureSoftwareArgb8888()
             .crossfade(false)
             .build()
     }
@@ -1037,7 +1039,8 @@ private fun CastHeroArtwork(
         contentAlignment = Alignment.Center,
     ) {
         val painter = rememberAsyncImagePainter(req, contentScale = ContentScale.Fit)
-        if (painter.state is AsyncImagePainter.State.Success) {
+        val painterState by painter.state.collectAsState()
+        if (painterState is AsyncImagePainter.State.Success) {
             Image(
                 painter = painter,
                 contentDescription = null,

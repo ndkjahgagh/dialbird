@@ -29,6 +29,10 @@ object RecordingDetailCodes {
     const val SOURCE_DISABLED = "SOURCE_DISABLED"
     const val PROTECTED_STREAM = "PROTECTED_STREAM"
     const val FAILOVER_RECOVERED = "FAILOVER_RECOVERED"
+    const val AFTER_BOOT_LEGACY_MESSAGE = "Open Dialbird to resume this recording after the device restart."
+
+    fun isAfterBoot(item: Recording): Boolean =
+        item.detailCode == AFTER_BOOT || item.detail == AFTER_BOOT_LEGACY_MESSAGE
 }
 
 enum class RecordingOrigin {

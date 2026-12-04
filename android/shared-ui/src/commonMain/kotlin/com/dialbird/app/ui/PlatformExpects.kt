@@ -1,0 +1,108 @@
+package com.dialbird.app.ui
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.ui.Modifier
+import coil3.request.ImageRequest
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+data class PlatformFoldingState(
+    val isSeparating: Boolean = false,
+    val isHalfOpenedHorizontal: Boolean = false,
+    val isVerticalOrientation: Boolean = false,
+    val boundsLeft: Int = 0,
+    val boundsTop: Int = 0,
+    val boundsRight: Int = 0,
+    val boundsBottom: Int = 0,
+)
+
+expect object PlatformSystemInfo {
+    val osLabel: String
+    val sdkInt: Int
+    fun elapsedRealtimeMs(): Long
+}
+
+expect object PlatformLogging {
+    fun warn(tag: String, message: String)
+}
+
+@Composable
+expect fun PlatformBackHandler(enabled: Boolean = true, onBack: () -> Unit)
+
+@Composable
+expect fun ProvidePlatformBackHost(content: @Composable () -> Unit)
+
+expect fun Modifier.dialbirdPlatformBackDispatch(): Modifier
+
+@Composable
+expect fun PlatformDialogWindowEffect(
+    secure: Boolean = false,
+    keepScreenOn: Boolean = false,
+    immersiveBars: Boolean = false,
+)
+
+@Composable
+expect fun rememberPlatformDialogBoundsPx(): Pair<Int, Int>
+
+@Composable
+expect fun PlatformDialogDecorEffect()
+
+@Composable
+expect fun rememberEnsureHostFocus(): () -> Unit
+
+@Composable
+expect fun rememberViewportHeightDp(): Int
+
+@Composable
+expect fun rememberPlatformFoldingState(): PlatformFoldingState?
+
+@Composable
+expect fun rememberAccessibilityRecommendedTimeoutMs(desiredMs: Int): Long
+
+@Composable
+expect fun PlatformLifecycleObserver(
+    onResume: () -> Unit = {},
+    onStop: () -> Unit = {},
+)
+
+@Composable
+expect fun PlatformRepeatWhileStarted(
+    key1: Any? = Unit,
+    key2: Any? = Unit,
+    key3: Any? = Unit,
+    block: suspend () -> Unit,
+)
+
+@Composable
+expect fun <T> StateFlow<T>.collectAsStateMultiplatform(): State<T>
+
+@Composable
+expect fun <T> Flow<T>.collectAsStateMultiplatform(initial: T): State<T>
+
+@Composable
+expect fun rememberPlatformSaveTextDocumentLauncher(
+    onResult: (Boolean) -> Unit,
+): (suggestedFileName: String, content: String) -> Unit
+
+@Composable
+expect fun rememberPlatformOpenTextDocumentLauncher(
+    maxBytes: Int,
+    onResult: (String?) -> Unit,
+): (mimeTypes: Array<String>) -> Unit
+
+@Composable
+expect fun rememberPlatformOpenDocumentUriLauncher(
+    onResult: (String?) -> Unit,
+): (mimeTypes: Array<String>) -> Unit
+
+@Composable
+expect fun rememberPlatformNotificationPermissionRequester(): () -> Unit
+
+@Composable
+expect fun rememberPlatformExactAlarmSettingsLauncher(
+    onReturned: () -> Unit,
+    onUnavailable: () -> Unit,
+): () -> Unit
+
+expect fun ImageRequest.Builder.configureSoftwareArgb8888(): ImageRequest.Builder

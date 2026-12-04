@@ -52,10 +52,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
-import coil.Coil
+import coil3.SingletonImageLoader
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.i18n.DialbirdLocales
+import com.dialbird.app.i18n.activeLocale
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.MediaPlaybackService
 import com.dialbird.app.player.VideoAspectMode
@@ -64,6 +65,11 @@ import com.dialbird.app.recording.RecordingStorage
 import com.dialbird.app.reminder.ReminderAlarmReceiver
 import com.dialbird.app.tvhome.TvHomeChannelPublisher
 import com.dialbird.app.ui.DialbirdRootApp
+import com.dialbird.app.ui.LocalCastChannel
+import com.dialbird.app.ui.LocalIsVoiceSearchAvailable
+import com.dialbird.app.ui.LocalLaunchDvrFolderPicker
+import com.dialbird.app.ui.LocalLaunchVoiceSearch
+import com.dialbird.app.ui.LocalShowCastPicker
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMotionEnabled
@@ -73,20 +79,7 @@ import kotlinx.coroutines.flow.map
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Launches system/Android TV voice recognition via RecognizerIntent (zero RECORD_AUDIO permission). */
-val LocalLaunchVoiceSearch = staticCompositionLocalOf<((prompt: String?, onResult: (String) -> Unit) -> Unit)?> { null }
 
-/** Whether the device has an Activity capable of handling RecognizerIntent.ACTION_RECOGNIZE_SPEECH. */
-val LocalIsVoiceSearchAvailable = staticCompositionLocalOf { false }
-
-/** Launches SAF ACTION_OPEN_DOCUMENT_TREE for external DVR storage, persisting URI permissions. */
-val LocalLaunchDvrFolderPicker = staticCompositionLocalOf<((onResult: (String?) -> Unit) -> Unit)?> { null }
-
-/** Opens the Google Cast route chooser/controller strictly on mobile & tablet handhelds (always null on TV). */
-val LocalShowCastPicker = staticCompositionLocalOf<(() -> Unit)?> { null }
-
-/** Initiates casting a specific channel strictly on mobile & tablet handhelds (always null on TV). */
-val LocalCastChannel = staticCompositionLocalOf<((com.dialbird.app.data.db.ChannelEntity) -> Unit)?> { null }
 
 class MainActivity : AppCompatActivity() {
 
@@ -227,7 +220,7 @@ class MainActivity : AppCompatActivity() {
         volumeControlStream = AudioManager.STREAM_MUSIC
         com.dialbird.app.ui.settings.FeedbackEvents.record(com.dialbird.app.ui.settings.FeedbackEvents.Event.APP_OPENED)
         if (!coilConfigured) {
-            Coil.setImageLoader { AndroidArtworkLoaders.createCoilImageLoader(applicationContext) }
+            SingletonImageLoader.setSafe { AndroidArtworkLoaders.createCoilImageLoader(applicationContext) }
             coilConfigured = true
         }
         motionEnabledState.value = readMotionEnabled()

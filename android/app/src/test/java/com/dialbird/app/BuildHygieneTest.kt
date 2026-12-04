@@ -19,9 +19,12 @@ class BuildHygieneTest {
 
     @Test
     fun ibmPlexSansFontsShipWithTheirOflLicence() {
-        val fontDir = File(appDir, "src/main/res/font")
-        val ships = fontDir.listFiles()?.any { it.name.startsWith("plex_sans_") } == true
-        if (!ships) return
+        val sharedFontDir = File(androidDir, "shared-ui/src/commonMain/composeResources/font")
+        val appFontDir = File(appDir, "src/main/res/font")
+        val ships = listOf(sharedFontDir, appFontDir).any { dir ->
+            dir.listFiles()?.any { it.name.startsWith("plex_sans_") } == true
+        }
+        assertTrue("Expected bundled plex_sans_* fonts in shared-ui composeResources/font", ships)
         val licence = File(appDir, "src/main/assets/licenses/OFL-IBM-Plex-Sans.txt")
         assertTrue("OFL licence asset missing for bundled IBM Plex Sans fonts", licence.isFile)
         val text = licence.readText()

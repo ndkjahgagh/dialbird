@@ -48,7 +48,16 @@ class Dialbird240PoliciesTest {
         val plurals: Map<String, Map<String, String>>,
     )
 
-    private fun locateResDir(): File {
+    private fun locateSharedComposeResDir(): File {
+        val candidates = listOf(
+            File("../shared-ui/src/commonMain/composeResources"),
+            File("shared-ui/src/commonMain/composeResources"),
+        )
+        return candidates.firstOrNull { File(it, "values/strings.xml").isFile }
+            ?: error("Could not locate shared-ui/src/commonMain/composeResources from working dir ${File(".").absolutePath}")
+    }
+
+    private fun locateAppResDir(): File {
         val candidates = listOf(
             File("src/main/res"),
             File("app/src/main/res"),
@@ -141,21 +150,48 @@ class Dialbird240PoliciesTest {
 
     @Test
     fun allSevenLocaleStringResourcesHaveFullParityFormatSafetyCldrPluralsAndNoUnescapedApostrophes() {
-        val resDir = locateResDir()
+        verifyResourceTreeParity(
+            resDir = locateSharedComposeResDir(),
+            minTranslatableStrings = 1219,
+            minPlurals = 24,
+            requireEscapedApostrophes = false,
+        )
+        verifyResourceTreeParity(
+            resDir = locateAppResDir(),
+            minTranslatableStrings = 1,
+            minPlurals = 1,
+            requireEscapedApostrophes = true,
+        )
+    }
+
+    private fun verifyResourceTreeParity(
+        resDir: File,
+        minTranslatableStrings: Int,
+        minPlurals: Int,
+        requireEscapedApostrophes: Boolean,
+    ) {
+        fun assertApostropheHygiene(context: String, raw: String) {
+            if (requireEscapedApostrophes) {
+                assertFalse("Unescaped apostrophe in $context: $raw", hasUnescapedApostrophe(raw))
+            } else {
+                assertFalse("Compose Resource must not contain AAPT \\' escape in $context: $raw", raw.contains("\\'"))
+            }
+        }
+
         val baseFile = File(resDir, "values/strings.xml")
         val base = parseStringsXml(baseFile)
 
-        assertTrue("Expected at least 1,219 translatable strings in base values/strings.xml (got ${base.translatableStrings.size})", base.translatableStrings.size >= 1219)
-        assertTrue("Expected at least 24 plurals in base values/strings.xml (got ${base.plurals.size})", base.plurals.size >= 24)
-        assertTrue("Expected translatable=\"false\" keys in base values/strings.xml", base.nonTranslatableStrings.isNotEmpty())
+        assertTrue("Expected at least $minTranslatableStrings translatable strings in ${baseFile.path} (got ${base.translatableStrings.size})", base.translatableStrings.size >= minTranslatableStrings)
+        assertTrue("Expected at least $minPlurals plurals in ${baseFile.path} (got ${base.plurals.size})", base.plurals.size >= minPlurals)
+        assertTrue("Expected translatable=\"false\" keys in ${baseFile.path}", base.nonTranslatableStrings.isNotEmpty())
 
         // Base file apostrophe sanity check
         for ((key, value) in base.translatableStrings) {
-            assertFalse("Unescaped apostrophe in values/strings.xml key '$key': $value", hasUnescapedApostrophe(value))
+            assertApostropheHygiene("${baseFile.path} key '$key'", value)
         }
         for ((key, items) in base.plurals) {
             for ((qty, value) in items) {
-                assertFalse("Unescaped apostrophe in values/strings.xml plural '$key'[$qty]: $value", hasUnescapedApostrophe(value))
+                assertApostropheHygiene("${baseFile.path} plural '$key'[$qty]", value)
             }
         }
 
@@ -191,10 +227,10 @@ class Dialbird240PoliciesTest {
             assertEquals("$dirName extra <string> keys", emptySet<String>(), extraStrings)
             assertEquals("$dirName translatable string count", base.translatableStrings.size, loc.translatableStrings.size)
 
-            // Exact format arg-type parity & zero unescaped apostrophes for every <string>
+            // Exact format arg-type parity & apostrophe hygiene for every <string>
             for ((key, value) in loc.translatableStrings) {
                 assertTrue("$dirName key '$key' must not be blank", value.isNotBlank())
-                assertFalse("Unescaped apostrophe in $dirName key '$key': $value", hasUnescapedApostrophe(value))
+                assertApostropheHygiene("$dirName key '$key'", value)
                 assertEquals(
                     "Format specifier mismatch in $dirName key '$key'",
                     baseStringFormats.getValue(key),
@@ -221,7 +257,7 @@ class Dialbird240PoliciesTest {
                 val expectedFmt = basePluralFormats.getValue(key)
                 for ((qty, value) in items) {
                     assertTrue("$dirName plural '$key'[$qty] must not be blank", value.isNotBlank())
-                    assertFalse("Unescaped apostrophe in $dirName plural '$key'[$qty]: $value", hasUnescapedApostrophe(value))
+                    assertApostropheHygiene("$dirName plural '$key'[$qty]", value)
                     assertEquals(
                         "Format specifier mismatch in $dirName plural '$key'[$qty]",
                         expectedFmt,

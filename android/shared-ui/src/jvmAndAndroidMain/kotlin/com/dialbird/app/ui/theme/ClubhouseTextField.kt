@@ -1,0 +1,542 @@
+package com.dialbird.app.ui.theme
+
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldColors
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.dialbird.app.ui.DialbirdKeyCharResult
+import com.dialbird.app.ui.PlatformBackHandler
+import com.dialbird.app.ui.dialbirdIsCanceled
+import com.dialbird.app.ui.dialbirdKeyChar
+import com.dialbird.app.ui.dialbirdRepeatCount
+import com.dialbird.app.ui.isBackOrEscapeKey
+import com.dialbird.app.ui.isConfirmKeyPress
+import com.dialbird.app.ui.isDeleteKey
+import com.dialbird.app.ui.isDpadDownKey
+import com.dialbird.app.ui.isDpadLeftKey
+import com.dialbird.app.ui.isDpadRightKey
+import com.dialbird.app.ui.isDpadUpKey
+import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.stringResource
+
+@Composable
+fun clubhouseFieldColors(): TextFieldColors {
+    val palette = LocalDialbirdColors.current
+    val idleContainer = if (palette.isDark) palette.drawer else palette.pillIdle
+    val focusedContainer = if (palette.isDark) palette.cardFocused else palette.card
+    return OutlinedTextFieldDefaults.colors(
+        focusedTextColor = DialbirdWhite,
+        unfocusedTextColor = DialbirdWhite,
+        disabledTextColor = DialbirdTextSubtle,
+        errorTextColor = DialbirdWhite,
+        focusedLabelColor = DialbirdAccentText,
+        unfocusedLabelColor = DialbirdTextMuted,
+        errorLabelColor = DialbirdRose,
+        focusedPlaceholderColor = DialbirdTextMuted,
+        unfocusedPlaceholderColor = DialbirdTextMuted,
+        focusedSupportingTextColor = DialbirdTextMuted,
+        unfocusedSupportingTextColor = DialbirdTextMuted,
+        errorSupportingTextColor = DialbirdRose,
+        focusedBorderColor = ClubhouseFocus,
+        unfocusedBorderColor = DialbirdBorderSubtle,
+        errorBorderColor = DialbirdRose,
+        cursorColor = DialbirdAccentText,
+        errorCursorColor = DialbirdRose,
+        focusedContainerColor = focusedContainer,
+        unfocusedContainerColor = idleContainer,
+        errorContainerColor = idleContainer,
+        disabledContainerColor = DialbirdObsidian,
+    )
+}
+
+/**
+ * TV-safe OutlinedTextField with explicit Browse Mode vs. Edit Mode on Android TV (UI-P1-10, UI-P2-06).
+ * - On TV, D-pad traversal moves freely Up/Down/Left/Right without popping the IME, and displays a
+ *   clear "OK to edit" / "Editing" visual & TalkBack state signifier.
+ * - Pressing OK/Enter or typing a printable hardware key enters Edit Mode immediately.
+ * - Pressing Back/Escape or IME Done exits Edit Mode back to Browse Mode without dismissing dialogs.
+ * - Supports [isError] / [errorMessage] semantics and [editTrigger] (for Ctrl+F hardware shortcut).
+ */
+private class ClubhouseFieldKeyState {
+    var imeRequestedThisEdit: Boolean = false
+    var imeSeenWhileEditing: Boolean = false
+    var confirmArmed: Boolean = false
+    var backArmed: Boolean = false
+
+    fun resetIme() {
+        imeRequestedThisEdit = false
+        imeSeenWhileEditing = false
+    }
+
+    fun resetAll() {
+        resetIme()
+        confirmArmed = false
+        backArmed = false
+    }
+}
+
+@Composable
+fun ClubhouseTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
+    label: @Composable (() -> Unit)? = null,
+    placeholder: @Composable (() -> Unit)? = null,
+    supportingText: @Composable (() -> Unit)? = null,
+    trailingIcon: @Composable (() -> Unit)? = null,
+    isError: Boolean = false,
+    errorMessage: String? = null,
+    editTrigger: Int = 0,
+    colors: TextFieldColors = clubhouseFieldColors(),
+    keyboardOptions: KeyboardOptions = KeyboardOptions(
+        imeAction = if (singleLine) ImeAction.Done else ImeAction.Default,
+    ),
+    keyboardActions: KeyboardActions? = null,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
+    forceLtr: Boolean = false,
+) {
+    val isTv = LocalIsTvDevice.current
+
+    var editing by remember { mutableStateOf(false) }
+    var hasFocus by remember { mutableStateOf(false) }
+    val keyState = remember { ClubhouseFieldKeyState() }
+    var textFieldValue by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+
+    // UI-P2-06: Synchronize external value updates outside composition, placing caret at end of new text.
+    LaunchedEffect(value) {
+        if (textFieldValue.text != value) {
+            textFieldValue = TextFieldValue(text = value, selection = TextRange(value.length))
+        }
+    }
+    // Re-sync after one frame if the caller rejected/filtered an edit so internal TextFieldValue
+    // never stays permanently out of sync without breaking async StateFlow-backed fields.
+    LaunchedEffect(textFieldValue.text, value) {
+        if (textFieldValue.text != value) {
+            withFrameNanos { }
+            if (textFieldValue.text != value) {
+                val selStart = textFieldValue.selection.start.coerceIn(0, value.length)
+                val selEnd = textFieldValue.selection.end.coerceIn(0, value.length)
+                textFieldValue = TextFieldValue(text = value, selection = TextRange(selStart, selEnd))
+            }
+        }
+    }
+    LaunchedEffect(editTrigger) {
+        if (editTrigger > 0 && isTv && enabled) {
+            keyState.resetIme()
+            editing = true
+        }
+    }
+
+    val displayedValue = if (textFieldValue.text == value) {
+        textFieldValue
+    } else {
+        TextFieldValue(
+            text = value,
+            selection = TextRange(
+                textFieldValue.selection.start.coerceIn(0, value.length),
+                textFieldValue.selection.end.coerceIn(0, value.length),
+            ),
+        )
+    }
+
+    val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(isTv, editing, density, imeInsets) {
+        androidx.compose.runtime.derivedStateOf { isTv && editing && imeInsets.getBottom(density) > 0 }
+    }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+
+    // Under targetSdk 36 Predictive Back, ComponentDialog dispatches TV Back via OnBackInvokedDispatcher
+    // rather than KeyEvent.KEYCODE_BACK; intercept here so Back exits Edit Mode without dismissing dialogs.
+    PlatformBackHandler(enabled = isTv && editing) {
+        keyState.backArmed = false
+        editing = false
+        keyState.resetIme()
+        keyboard?.hide()
+    }
+
+    LaunchedEffect(editing, imeVisible, isTv, enabled) {
+        if (!isTv) return@LaunchedEffect
+        if (!enabled) {
+            editing = false
+            keyState.resetAll()
+            return@LaunchedEffect
+        }
+        if (editing) {
+            if (!keyState.imeRequestedThisEdit) {
+                // Wait one frame after readOnly flips false before requesting IME so a prior field's
+                // closing IME animation cannot prematurely latch imeSeenWhileEditing.
+                withFrameNanos { }
+                keyboard?.show()
+                keyState.imeRequestedThisEdit = true
+            } else if (imeVisible) {
+                keyState.imeSeenWhileEditing = true
+            } else if (keyState.imeSeenWhileEditing) {
+                // Soft IME dismissed via Done or Back consumed by IME -> return to TV Browse Mode.
+                editing = false
+                keyState.resetIme()
+            }
+        } else {
+            keyState.resetIme()
+        }
+    }
+
+    val browseHintDesc = stringResource(Res.string.a11y_tv_field_browse_hint)
+    val editHintDesc = stringResource(Res.string.a11y_tv_field_edit_hint)
+    val tvBehavior = if (!isTv) {
+        Modifier
+    } else {
+        Modifier
+            .semantics {
+                stateDescription = if (editing) editHintDesc else browseHintDesc
+            }
+            .onFocusChanged { focusState ->
+                hasFocus = focusState.hasFocus
+                if (!focusState.hasFocus) {
+                    editing = false
+                    keyState.resetAll()
+                }
+            }
+            .onPreviewKeyEvent { ev ->
+                if (!editing) {
+                    when {
+                        ev.isConfirmKeyPress() -> {
+                            when (ev.type) {
+                                KeyEventType.KeyDown -> {
+                                    if (ev.dialbirdRepeatCount == 0 && enabled) keyState.confirmArmed = true
+                                    true
+                                }
+                                KeyEventType.KeyUp -> {
+                                    val fire = keyState.confirmArmed && enabled && !ev.dialbirdIsCanceled
+                                    keyState.confirmArmed = false
+                                    if (fire) {
+                                        keyState.resetIme()
+                                        editing = true
+                                    }
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
+                        ev.isDpadDownKey() -> {
+                            if (ev.type == KeyEventType.KeyDown) {
+                                focusManager.moveFocus(FocusDirection.Down)
+                            }
+                            true
+                        }
+                        ev.isDpadUpKey() -> {
+                            if (ev.type == KeyEventType.KeyDown) {
+                                focusManager.moveFocus(FocusDirection.Up)
+                            }
+                            true
+                        }
+                        ev.isDpadLeftKey() -> {
+                            if (ev.type == KeyEventType.KeyDown) {
+                                focusManager.moveFocus(FocusDirection.Left)
+                            }
+                            true
+                        }
+                        ev.isDpadRightKey() -> {
+                            if (ev.type == KeyEventType.KeyDown) {
+                                focusManager.moveFocus(FocusDirection.Right)
+                            }
+                            true
+                        }
+                        ev.isDeleteKey() -> {
+                            if (ev.type == KeyEventType.KeyDown && enabled) {
+                                editing = true
+                                keyState.imeRequestedThisEdit = true
+                                if (displayedValue.text.isNotEmpty()) {
+                                    val trimmed = displayedValue.text.dropLast(1)
+                                    textFieldValue = TextFieldValue(trimmed, TextRange(trimmed.length))
+                                    onValueChange(trimmed)
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        else -> {
+                            // UI-P1-10: Auto-enter Edit Mode on printable hardware keyboard keystrokes.
+                            if (enabled && ev.type == KeyEventType.KeyDown) {
+                                when (val kcRes = ev.dialbirdKeyChar()) {
+                                    DialbirdKeyCharResult.CombiningAccent -> {
+                                        // Dead key diacritic: hand off to native OutlinedTextField composition.
+                                        keyState.imeRequestedThisEdit = true
+                                        editing = true
+                                        false
+                                    }
+                                    is DialbirdKeyCharResult.Printable -> {
+                                        val nextText = displayedValue.text + kcRes.text
+                                        textFieldValue = TextFieldValue(nextText, TextRange(nextText.length))
+                                        onValueChange(nextText)
+                                        keyState.imeRequestedThisEdit = true
+                                        editing = true
+                                        true
+                                    }
+                                    DialbirdKeyCharResult.None -> false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    }
+                } else {
+                    when {
+                        ev.isBackOrEscapeKey() -> {
+                            when (ev.type) {
+                                KeyEventType.KeyDown -> {
+                                    if (ev.dialbirdRepeatCount == 0) keyState.backArmed = true
+                                    true
+                                }
+                                KeyEventType.KeyUp -> {
+                                    val fire = keyState.backArmed && !ev.dialbirdIsCanceled
+                                    keyState.backArmed = false
+                                    if (fire) {
+                                        editing = false
+                                        keyState.resetIme()
+                                        keyboard?.hide()
+                                    }
+                                    true
+                                }
+                                else -> true
+                            }
+                        }
+                        ev.isDpadDownKey() -> {
+                            val cursorEnd = displayedValue.selection.end.coerceIn(0, displayedValue.text.length)
+                            val onLastLine = singleLine || '\n' !in displayedValue.text.substring(cursorEnd)
+                            if (!imeVisible && onLastLine) {
+                                if (ev.type == KeyEventType.KeyDown) {
+                                    editing = false
+                                    keyState.resetIme()
+                                    focusManager.moveFocus(FocusDirection.Down)
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        ev.isDpadUpKey() -> {
+                            val cursorStart = displayedValue.selection.start.coerceIn(0, displayedValue.text.length)
+                            val onFirstLine = singleLine || '\n' !in displayedValue.text.substring(0, cursorStart)
+                            if (!imeVisible && onFirstLine) {
+                                if (ev.type == KeyEventType.KeyDown) {
+                                    editing = false
+                                    keyState.resetIme()
+                                    focusManager.moveFocus(FocusDirection.Up)
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        ev.isDpadLeftKey() || ev.isDpadRightKey() -> {
+                            if (!imeVisible && singleLine && displayedValue.text.isEmpty()) {
+                                if (ev.type == KeyEventType.KeyDown && ev.dialbirdRepeatCount == 0) {
+                                    editing = false
+                                    keyState.resetIme()
+                                    keyboard?.hide()
+                                    focusManager.moveFocus(
+                                        if (ev.isDpadLeftKey()) FocusDirection.Left else FocusDirection.Right,
+                                    )
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        else -> false
+                    }
+                }
+            }
+            .pointerInput(enabled) {
+                if (enabled) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        keyState.resetIme()
+                        editing = true
+                    }
+                }
+            }
+    }
+
+    val resolvedActions = remember(keyboardActions, keyboard, focusManager) {
+        keyboardActions ?: KeyboardActions(
+            onDone = {
+                editing = false
+                keyState.resetIme()
+                keyboard?.hide()
+            },
+            onNext = {
+                editing = false
+                keyState.resetIme()
+                keyboard?.hide()
+                focusManager.moveFocus(FocusDirection.Down)
+            },
+        )
+    }
+
+    val baseTextStyle = LocalTextStyle.current
+    val effectiveTextStyle = if (forceLtr) {
+        baseTextStyle.copy(textDirection = TextDirection.Ltr)
+    } else {
+        baseTextStyle
+    }
+
+    val resolvedColors = if (isTv && editing && !isError) {
+        colors.copy(
+            focusedIndicatorColor = DialbirdAccentText,
+            cursorColor = DialbirdAccentText,
+        )
+    } else {
+        colors
+    }
+
+    val showTvModeBadge = isTv && enabled && (hasFocus || editing)
+    val resolvedTrailingIcon: (@Composable () -> Unit)? = when {
+        trailingIcon != null && showTvModeBadge -> {
+            {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(end = 4.dp),
+                ) {
+                    TvFieldModeBadge(editing = editing)
+                    trailingIcon()
+                }
+            }
+        }
+        trailingIcon != null -> trailingIcon
+        showTvModeBadge -> {
+            {
+                Box(modifier = Modifier.padding(end = 6.dp)) {
+                    TvFieldModeBadge(editing = editing)
+                }
+            }
+        }
+        else -> null
+    }
+
+    val resolvedSupportingText: (@Composable () -> Unit)? = when {
+        supportingText != null -> supportingText
+        isError && !errorMessage.isNullOrBlank() -> {
+            { Text(errorMessage, color = DialbirdRose, fontSize = 12.sp) }
+        }
+        else -> null
+    }
+
+    val errorSemanticsMod = if (isError && !errorMessage.isNullOrBlank()) {
+        Modifier.semantics { error(errorMessage) }
+    } else {
+        Modifier
+    }
+
+    OutlinedTextField(
+        value = displayedValue,
+        onValueChange = { next ->
+            val textChanged = next.text != displayedValue.text
+            textFieldValue = next
+            if (textChanged) onValueChange(next.text)
+        },
+        modifier = modifier.then(errorSemanticsMod).then(tvBehavior),
+        enabled = enabled,
+        readOnly = isTv && !editing,
+        isError = isError,
+        textStyle = effectiveTextStyle,
+        singleLine = singleLine,
+        minLines = minLines,
+        maxLines = maxLines,
+        label = label,
+        placeholder = placeholder,
+        supportingText = resolvedSupportingText,
+        trailingIcon = resolvedTrailingIcon,
+        keyboardOptions = keyboardOptions,
+        keyboardActions = resolvedActions,
+        visualTransformation = visualTransformation,
+        shape = DialbirdShapeControl,
+        colors = resolvedColors,
+    )
+}
+
+@Composable
+private fun TvFieldModeBadge(editing: Boolean) {
+    val badgeText = stringResource(if (editing) Res.string.a11y_tv_editing_badge else Res.string.a11y_tv_ok_to_edit)
+    val badgeTint = if (editing) DialbirdAccentText else ClubhouseFocus
+    Box(
+        modifier = Modifier
+            .drawWithCache {
+                val sw = 1.dp.toPx()
+                val half = sw / 2f
+                val r = 6.dp.toPx()
+                val cr = CornerRadius(r, r)
+                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
+                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
+                val stroke = Stroke(width = sw)
+                val fill = badgeTint.copy(alpha = 0.14f)
+                val outline = badgeTint.copy(alpha = 0.7f)
+                onDrawBehind {
+                    drawRoundRect(fill, cornerRadius = cr)
+                    drawRoundRect(outline, Offset(half, half), insetSize, insetCr, style = stroke)
+                }
+            }
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = badgeText,
+            color = badgeTint,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}

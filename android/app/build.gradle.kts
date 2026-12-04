@@ -174,6 +174,7 @@ dependencies {
     implementation(project(":core-player-api"))
     implementation(project(":core-data"))
     implementation(project(":core-vm"))
+    implementation(project(":shared-ui"))
     constraints {
         implementation("org.bouncycastle:bcprov-jdk18on:1.80") {
             because("G-L2: pin current BouncyCastle JCA provider for SMBJ")
@@ -209,7 +210,8 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.security.crypto)
     implementation(libs.androidx.work.runtime.ktx)
-    implementation(libs.coil.compose)
+    implementation(libs.coil3.compose)
+    implementation(libs.coil3.network.okhttp)
     implementation(libs.zxing.core)
     implementation(libs.gson)
     implementation(libs.smbj)

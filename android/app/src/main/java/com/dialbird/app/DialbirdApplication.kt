@@ -6,7 +6,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import androidx.work.Configuration
-import coil.Coil
+import coil3.SingletonImageLoader
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
@@ -17,6 +17,7 @@ import com.dialbird.app.player.DeviceProfile
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.RecordingService
 import com.dialbird.app.recording.SmbSharedDvrIndex
+import com.dialbird.app.ui.settings.FeedbackEvents
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,6 +33,7 @@ class DialbirdApplication : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        FeedbackEvents.appVersionName = BuildConfig.VERSION_NAME
         SyncRepository.hasRunningRecordingsHook = RecordingService::hasRunningRecordings
         SmbSharedDvrIndex.isDeletingHook = RecordingScheduler::isDeleting
         SmbSharedDvrIndex.isActivelyRecordingHook = RecordingService::isRunning
@@ -74,7 +76,9 @@ class DialbirdApplication : Application(), Configuration.Provider {
         // Soft pre-eviction on moderate pressure before RUNNING_LOW forces a full bitmap purge.
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
             if (AndroidArtworkLoaders.isCoilImageLoaderInitialized) {
-                runCatching { Coil.imageLoader(this).memoryCache?.trimMemory(level) }
+                SingletonImageLoader.get(this).memoryCache?.let { cache ->
+                    runCatching { cache.trimToSize((cache.maxSize / 2L).coerceAtLeast(0L)) }
+                }
             }
             AndroidArtworkLoaders.trimJellyfinImageMemoryCache(level)
             return
@@ -85,7 +89,7 @@ class DialbirdApplication : Application(), Configuration.Provider {
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
         ) {
             if (AndroidArtworkLoaders.isCoilImageLoaderInitialized) {
-                runCatching { Coil.imageLoader(this).memoryCache?.clear() }
+                runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
             }
             AndroidArtworkLoaders.clearJellyfinImageMemoryCache()
         }

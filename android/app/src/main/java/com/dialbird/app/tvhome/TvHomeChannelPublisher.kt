@@ -28,8 +28,8 @@ import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
+import com.dialbird.app.i18n.AndroidLocaleStrings
 import com.dialbird.app.i18n.AppLocaleContext
-import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.sports.GameEventItem
@@ -212,7 +212,7 @@ object TvHomeChannelPublisher {
                     val title = game.shortTitle.ifBlank { game.title }
                     if (title.isBlank()) continue
                     val description = listOfNotNull(
-                        DialbirdStringMappers.leagueDisplayLabel(appContext, game.league, game.leagueLabel).takeIf { it.isNotBlank() },
+                        AndroidLocaleStrings.leagueDisplayLabel(appContext, game.league, game.leagueLabel).takeIf { it.isNotBlank() },
                         game.statusDetail.takeIf { it.isNotBlank() },
                     ).joinToString(" · ")
                     val posterUrlRaw = matchedFav?.logoUrl ?: allById[targetChannelId]?.logoUrl
@@ -244,7 +244,7 @@ object TvHomeChannelPublisher {
                     val providerId = "ch:${channel.channelId}"
                     if (providerId in desired) continue
                     val description = channel.bucket.takeIf { it.isNotBlank() }
-                        ?.let { DialbirdStringMappers.bucketDisplayLabel(appContext, it) }
+                        ?.let { AndroidLocaleStrings.bucketDisplayLabel(appContext, it) }
                         ?: channel.rawGroup
                     val posterUri = resolveCachedPosterUri(
                         context = appContext,

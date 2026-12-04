@@ -90,7 +90,7 @@ object RecordingScheduler {
     const val START = "com.dialbird.app.RECORD"
     const val STOP = "com.dialbird.app.STOP_RECORDING"
     const val ANDROID_LIMIT = "Android did not allow background recording. Open Dialbird before starting another recording."
-    const val AFTER_BOOT = "Open Dialbird to resume this recording after the device restart."
+    const val AFTER_BOOT = RecordingDetailCodes.AFTER_BOOT_LEGACY_MESSAGE
     private const val RESUME_HINT = 2802
     private const val RESUME_CHANNEL = "dialbird_recording_resume"
     private const val MISSED_RESTART = "The device restarted and the recording window ended before capture could resume."
@@ -170,8 +170,7 @@ object RecordingScheduler {
     fun afterBootMessage(context: Context): String =
         AppLocaleContext.wrap(context).getString(R.string.recordings_detail_after_boot)
 
-    fun isAfterBoot(item: Recording): Boolean =
-        item.detailCode == RecordingDetailCodes.AFTER_BOOT || item.detail == AFTER_BOOT
+    fun isAfterBoot(item: Recording): Boolean = RecordingDetailCodes.isAfterBoot(item)
 
     fun expiredReason(item: Recording): String = when {
         isAfterBoot(item) -> MISSED_RESTART

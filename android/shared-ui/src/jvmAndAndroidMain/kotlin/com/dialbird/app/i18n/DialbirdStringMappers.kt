@@ -1,0 +1,406 @@
+package com.dialbird.app.i18n
+
+import androidx.compose.runtime.Composable
+import com.dialbird.app.NavSection
+import com.dialbird.app.SportsSubTab
+import com.dialbird.app.data.config.RemoteKeyAction
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.player.AbrPolicy
+import com.dialbird.app.player.AfrMode
+import com.dialbird.app.player.AfrScope
+import com.dialbird.app.player.AudioOutputMode
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.LiveBufferProfile
+import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingDetailCodes
+import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.sports.GameFeedOption
+import com.dialbird.app.sports.GameScorecardPolicy
+import com.dialbird.app.sports.GameStatusCategory
+import com.dialbird.app.sports.PrimaryActionKind
+import com.dialbird.app.ui.theme.AppThemeMode
+import com.dialbird.shared.ui.generated.resources.*
+import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.stringResource
+import java.util.Locale
+import java.util.TimeZone
+
+object DialbirdStringMappers {
+
+    private val LIVE_PREFIX_RE = Regex("""^\s*LIVE\s*[·•-]?\s*""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Maps canonical bucket names to string resources directly so Frame 1 UI rendering
+     * never triggers [com.dialbird.app.data.mapping.SmartChannelMapper]'s heavy `<clinit>`.
+     */
+    fun bucketLabelRes(canonicalBucket: String): StringResource? = when (canonicalBucket.trim().lowercase(Locale.US)) {
+        "us sports", "sports" -> Res.string.bucket_sports
+        "local tv", "us local tv", "local news" -> Res.string.bucket_local_news
+        "regional tv" -> Res.string.bucket_regional_tv
+        "live events" -> Res.string.bucket_live_events
+        "us news", "news" -> Res.string.bucket_news
+        "us movies", "movies" -> Res.string.bucket_movies
+        "us entertainment", "entertainment" -> Res.string.bucket_entertainment
+        "us kids", "kids" -> Res.string.bucket_kids
+        "music" -> Res.string.bucket_music
+        "us documentaries", "documentary", "documentaries" -> Res.string.bucket_documentary
+        "lifestyle" -> Res.string.bucket_lifestyle
+        "international" -> Res.string.bucket_international
+        "other", "uncategorized" -> Res.string.bucket_other
+        "live tv" -> Res.string.bucket_live_tv
+        else -> null
+    }
+
+    @Composable
+    fun localizedBucketLabel(canonicalBucket: String): String {
+        val resId = bucketLabelRes(canonicalBucket) ?: return canonicalBucket
+        return stringResource(resId)
+    }
+
+    fun regionLabelRes(region: String): StringResource? = when (region.trim().lowercase(Locale.US)) {
+        "northeast" -> Res.string.onboarding_region_northeast
+        "southeast" -> Res.string.onboarding_region_southeast
+        "midwest" -> Res.string.onboarding_region_midwest
+        "southwest" -> Res.string.onboarding_region_southwest
+        "west coast" -> Res.string.onboarding_region_west_coast
+        "mountain" -> Res.string.onboarding_region_mountain
+        else -> null
+    }
+
+    @Composable
+    fun localizedRegionLabel(region: String): String {
+        val resId = regionLabelRes(region) ?: return region
+        return stringResource(resId)
+    }
+
+    fun leagueLabelRes(leagueKey: String): StringResource? = when (leagueKey.trim().lowercase(Locale.US)) {
+        "nfl" -> Res.string.sports_league_nfl
+        "cfb", "ncaaf" -> Res.string.sports_league_cfb
+        "nba" -> Res.string.sports_league_nba
+        "nhl" -> Res.string.sports_league_nhl
+        "mlb" -> Res.string.sports_league_mlb
+        "ncaab", "cbb", "ncaam" -> Res.string.sports_league_ncaab
+        "college-baseball" -> Res.string.sports_league_college_baseball
+        "ufc", "mma" -> Res.string.sports_league_ufc
+        "golf", "pga" -> Res.string.sports_league_golf
+        "f1" -> Res.string.sports_league_f1
+        "epl" -> Res.string.sports_league_epl
+        "mls" -> Res.string.sports_league_mls
+        "ucl" -> Res.string.sports_league_ucl
+        "provider" -> Res.string.sports_league_provider
+        else -> null
+    }
+
+    @Composable
+    fun localizedLeagueLabel(leagueKey: String, fallback: String): String {
+        val resId = leagueLabelRes(leagueKey) ?: return fallback
+        return stringResource(resId)
+    }
+
+    /** Translates raw sport/league category keys (e.g., "college-baseball" -> "College Baseball") for UI badges (UI-P2-07). */
+    @Composable
+    fun localizedSportKeyLabel(sportOrLeagueKey: String): String {
+        val key = sportOrLeagueKey.trim().lowercase(Locale.US)
+        val resId = leagueLabelRes(key) ?: when (key) {
+            "football" -> Res.string.sports_sport_football
+            "basketball" -> Res.string.sports_sport_basketball
+            "baseball" -> Res.string.sports_sport_baseball
+            "hockey" -> Res.string.sports_sport_hockey
+            "soccer" -> Res.string.sports_sport_soccer
+            "mma", "combat" -> Res.string.sports_league_ufc
+            "racing", "motorsport" -> Res.string.sports_league_f1
+            else -> null
+        }
+        return if (resId != null) stringResource(resId) else sportOrLeagueKey.replace('-', ' ').replace('_', ' ').uppercase(Locale.ROOT)
+    }
+
+    /**
+     * Translates common ESPN English status fragments (`Halftime`, `End of`, `Final/OT`, `Q1`-`Q4`,
+     * `Top`/`Bot`, `Delayed`, `Postponed`, `OT`) into the active locale while keeping numeric scores/clocks crisp (UI-P1-20).
+     */
+    fun translateEspnStatusTokens(
+        raw: String,
+        halftimeLabel: String,
+        endOfLabel: String,
+        finalLabel: String,
+        otLabel: String,
+        delayedLabel: String,
+        topLabel: String,
+        botLabel: String,
+        midLabel: String,
+        quarterPrefix: String,
+    ): String {
+        if (raw.isBlank()) return ""
+        var s = raw.replace("•", "·").trim()
+        s = Regex("""\bHalftime\b""", RegexOption.IGNORE_CASE).replace(s, halftimeLabel)
+        s = Regex("""\bEnd of\b""", RegexOption.IGNORE_CASE).replace(s, endOfLabel)
+        s = Regex("""\bDelayed\b""", RegexOption.IGNORE_CASE).replace(s, delayedLabel)
+        s = Regex("""\bFinal/(\d*OT)\b""", RegexOption.IGNORE_CASE).replace(s) { m ->
+            val otNum = m.groupValues[1].uppercase(Locale.US).replace("OT", otLabel)
+            "$finalLabel/$otNum"
+        }
+        s = Regex("""\bFinal\b""", RegexOption.IGNORE_CASE).replace(s, finalLabel)
+        s = Regex("""\b(\d*)OT\b""").replace(s) { m -> "${m.groupValues[1]}$otLabel" }
+        s = Regex("""\bQ([1-4])\b""").replace(s) { m -> "$quarterPrefix${m.groupValues[1]}" }
+        s = Regex("""\bTop\b""").replace(s, topLabel)
+        s = Regex("""\bBot\b""").replace(s, botLabel)
+        s = Regex("""\bMid\b""").replace(s, midLabel)
+        return s
+    }
+
+    @Composable
+    fun localizedEspnStatusDetail(raw: String): String = translateEspnStatusTokens(
+        raw = raw,
+        halftimeLabel = stringResource(Res.string.sports_espn_halftime),
+        endOfLabel = stringResource(Res.string.sports_espn_end_of),
+        finalLabel = stringResource(Res.string.sports_status_final),
+        otLabel = stringResource(Res.string.sports_espn_ot),
+        delayedLabel = stringResource(Res.string.sports_espn_delayed),
+        topLabel = stringResource(Res.string.sports_espn_top),
+        botLabel = stringResource(Res.string.sports_espn_bot),
+        midLabel = stringResource(Res.string.sports_espn_mid),
+        quarterPrefix = stringResource(Res.string.sports_espn_quarter_prefix),
+    )
+
+    fun primaryActionLabelRes(kind: PrimaryActionKind): StringResource = when (kind) {
+        PrimaryActionKind.WATCH_LIVE -> Res.string.sports_action_watch_live
+        PrimaryActionKind.WATCH_REPLAY -> Res.string.sports_action_watch_replay
+        PrimaryActionKind.TUNE_PREGAME -> Res.string.sports_action_open_channel
+        PrimaryActionKind.VIEW_BROADCASTS -> Res.string.sports_action_broadcasts
+        PrimaryActionKind.SET_REMINDER -> Res.string.sports_action_set_reminder
+        PrimaryActionKind.REMOVE_REMINDER -> Res.string.sports_action_remove_reminder
+        PrimaryActionKind.NONE -> Res.string.sports_action_no_broadcast
+    }
+
+    @Composable
+    fun localizedSportDisambiguationLabel(raw: String): String {
+        val sep = " · "
+        val idx = raw.lastIndexOf(sep)
+        val sportPart = if (idx >= 0) raw.substring(idx + sep.length) else raw
+        val resId = when (sportPart.trim().lowercase(Locale.US)) {
+            "football" -> Res.string.sports_sport_football
+            "men's basketball" -> Res.string.sports_sport_mens_basketball
+            "women's basketball" -> Res.string.sports_sport_womens_basketball
+            "basketball" -> Res.string.sports_sport_basketball
+            "baseball" -> Res.string.sports_sport_baseball
+            "hockey" -> Res.string.sports_sport_hockey
+            "sports" -> Res.string.sports_sport_generic
+            else -> null
+        } ?: return raw
+        val translatedSport = stringResource(resId)
+        return if (idx >= 0) "${raw.substring(0, idx)}$sep$translatedSport" else translatedSport
+    }
+
+    @Composable
+    fun localizedFeedBadgeLabel(feed: GameFeedOption): String {
+        val raw = feed.badge.trim()
+        if (raw.isEmpty()) return stringResource(Res.string.sports_broadcast_fallback)
+        val isAlt = raw.endsWith("• Alt")
+        val base = if (isAlt) raw.removeSuffix("• Alt").trim() else raw
+        val baseRes = when (base.lowercase(Locale.US)) {
+            "verified epg" -> Res.string.sports_badge_verified_epg
+            "home market (inferred)" -> Res.string.sports_badge_home_market
+            "network suggestion" -> Res.string.sports_badge_network_suggestion
+            "provider event" -> Res.string.sports_badge_provider_event
+            "team feed" -> Res.string.sports_badge_team_feed
+            "uk/ca sports backup" -> Res.string.sports_badge_uk_ca_backup
+            "alternate feed" -> Res.string.sports_badge_alternate_feed
+            else -> null
+        }
+        val baseLabel = if (baseRes != null) stringResource(baseRes) else base
+        return if (isAlt) stringResource(Res.string.sports_badge_alt_suffix, baseLabel) else baseLabel
+    }
+
+    @Composable
+    fun localizedGameTopStatus(
+        game: GameEventItem,
+        includeDateForScheduled: Boolean,
+        timeZone: TimeZone,
+        use24Hour: Boolean,
+        locale: Locale,
+    ): String = when (GameScorecardPolicy.classifyGameStatus(game)) {
+        GameStatusCategory.POSTPONED -> stringResource(Res.string.sports_status_postponed)
+        GameStatusCategory.CANCELED -> stringResource(Res.string.sports_status_canceled)
+        GameStatusCategory.LIVE -> {
+            val cleaned = game.statusDetail
+                .replace("•", "·")
+                .replace(LIVE_PREFIX_RE, "")
+                .trim()
+            val translated = localizedEspnStatusDetail(cleaned)
+            if (translated.isNotEmpty()) {
+                stringResource(Res.string.sports_status_live_detail, translated)
+            } else {
+                stringResource(Res.string.common_live)
+            }
+        }
+        GameStatusCategory.FINAL -> {
+            val det = game.statusDetail.replace("•", "·").trim()
+            if (det.equals("Final", ignoreCase = true) || !det.startsWith("Final", ignoreCase = true)) {
+                stringResource(Res.string.sports_status_final)
+            } else {
+                localizedEspnStatusDetail(det)
+            }
+        }
+        GameStatusCategory.SCHEDULED -> {
+            if (game.startTs > 0L) {
+                GameScorecardPolicy.formatScheduledStartTime(game.startTs, includeDateForScheduled, timeZone, use24Hour, locale)
+            } else {
+                val det = game.statusDetail.replace("•", "·").trim()
+                when {
+                    det.isEmpty() -> stringResource(Res.string.sports_status_scheduled)
+                    det.equals("Provider listing", ignoreCase = true) -> stringResource(Res.string.sports_status_provider_listing)
+                    else -> localizedEspnStatusDetail(det)
+                }
+            }
+        }
+    }
+
+    fun sourceTypeLabelRes(type: SourceType): StringResource = when (type) {
+        SourceType.STALKER -> Res.string.source_type_stalker
+        SourceType.XTREAM -> Res.string.source_type_xtream
+        SourceType.M3U_PLAYLIST -> Res.string.source_type_m3u
+        SourceType.HDHOMERUN -> Res.string.source_type_hdhomerun
+        SourceType.DISPATCHARR -> Res.string.source_type_dispatcharr
+    }
+
+    fun remoteKeyActionLabelRes(action: RemoteKeyAction): StringResource = when (action) {
+        RemoteKeyAction.DEFAULT -> Res.string.remote_action_default
+        RemoteKeyAction.NONE -> Res.string.remote_action_disabled
+        RemoteKeyAction.MINI_GUIDE -> Res.string.remote_action_mini_guide
+        RemoteKeyAction.RECENTS -> Res.string.remote_action_recents
+        RemoteKeyAction.AUDIO_CAPTIONS -> Res.string.remote_action_audio_captions
+        RemoteKeyAction.AUDIO_TRACK -> Res.string.remote_action_audio_track
+        RemoteKeyAction.SUBTITLE_TRACK -> Res.string.remote_action_subtitle_track
+        RemoteKeyAction.START_OVER -> Res.string.remote_action_start_over
+        RemoteKeyAction.RECORD -> Res.string.remote_action_record
+        RemoteKeyAction.MULTI_VIEW -> Res.string.remote_action_multi_view
+        RemoteKeyAction.STATS_FOR_NERDS -> Res.string.remote_action_stats
+        RemoteKeyAction.SLEEP_TIMER -> Res.string.remote_action_sleep_timer
+        RemoteKeyAction.ASPECT_RATIO -> Res.string.remote_action_aspect_ratio
+        RemoteKeyAction.LAST_CHANNEL -> Res.string.remote_action_last_channel
+        RemoteKeyAction.TV_GUIDE -> Res.string.remote_action_tv_guide
+    }
+
+    fun recordingStatusLabelRes(item: Recording): StringResource {
+        if (RecordingDetailCodes.isAfterBoot(item)) return Res.string.recordings_status_waiting_resume
+        return when (item.status) {
+            Recording.SCHEDULED -> Res.string.recordings_status_scheduled
+            Recording.ACTIVE -> Res.string.recordings_status_recording
+            Recording.COMPLETE -> Res.string.recordings_status_saved
+            Recording.PARTIAL -> Res.string.recordings_status_partial
+            Recording.FAILED -> Res.string.recordings_status_failed
+            Recording.SKIPPED -> Res.string.recordings_status_skipped
+            else -> Res.string.recordings_status_failed
+        }
+    }
+
+    @Composable
+    fun localizedRecordingDetail(item: Recording): String = when (item.detailCode) {
+        RecordingDetailCodes.AFTER_BOOT -> stringResource(Res.string.recordings_detail_after_boot)
+        RecordingDetailCodes.STOPPED_BY_USER -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_stopped_by_user) }
+        RecordingDetailCodes.STORAGE_FALLBACK -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_storage_fallback) }
+        RecordingDetailCodes.STREAM_ERROR -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_stream_error) }
+        RecordingDetailCodes.NO_SPACE -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_no_space) }
+        RecordingDetailCodes.COMPLETED -> item.detail
+        RecordingDetailCodes.PARTIAL -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_partial) }
+        RecordingDetailCodes.SCHEDULED, RecordingDetailCodes.ACTIVE -> item.detail
+        RecordingDetailCodes.ANDROID_LIMIT -> stringResource(Res.string.recordings_detail_android_limit)
+        RecordingDetailCodes.MISSED_WINDOW -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_missed_window) }
+        RecordingDetailCodes.INTERRUPTED -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_interrupted) }
+        RecordingDetailCodes.SOURCE_DISABLED -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_source_disabled) }
+        RecordingDetailCodes.PROTECTED_STREAM -> item.detail.ifBlank { stringResource(Res.string.recordings_detail_protected_stream) }
+        RecordingDetailCodes.FAILOVER_RECOVERED -> item.detail.ifBlank {
+            stringResource(Res.string.recordings_detail_failover_recovered, item.failoverCount.coerceAtLeast(1))
+        }
+        else -> item.detail
+    }
+}
+
+fun NavSection.titleRes(): StringResource = when (this) {
+    NavSection.HOME -> Res.string.nav_home
+    NavSection.TV_GUIDE -> Res.string.nav_tv_guide
+    NavSection.SPORTS -> Res.string.nav_events
+    NavSection.FAVORITES -> Res.string.nav_favorites
+    NavSection.ALL_CHANNELS -> Res.string.nav_all_channels
+    NavSection.MULTI_VIEW -> Res.string.nav_multi_view
+    NavSection.RECORDINGS -> Res.string.nav_recordings
+    NavSection.VOD_LIBRARY -> Res.string.nav_on_demand
+    NavSection.SETTINGS -> Res.string.nav_settings
+}
+
+fun NavSection.shortTitleRes(): StringResource = when (this) {
+    NavSection.TV_GUIDE -> Res.string.nav_guide_short
+    NavSection.ALL_CHANNELS -> Res.string.nav_channels_short
+    NavSection.VOD_LIBRARY -> Res.string.nav_on_demand_short
+    else -> titleRes()
+}
+
+fun SportsSubTab.labelRes(): StringResource = when (this) {
+    SportsSubTab.MY_TEAMS -> Res.string.nav_sports_my_teams
+    SportsSubTab.GAME_HUB -> Res.string.nav_sports_event_guide
+    SportsSubTab.REPLAYS -> Res.string.nav_sports_game_replays
+}
+
+fun SportsSubTab.shortLabelRes(): StringResource = when (this) {
+    SportsSubTab.REPLAYS -> Res.string.nav_sports_replays_short
+    else -> labelRes()
+}
+
+fun AppThemeMode.labelRes(): StringResource = when (this) {
+    AppThemeMode.LIGHT -> Res.string.theme_clubhouse_light
+    AppThemeMode.DARK_OLED -> Res.string.theme_dark_oled
+    AppThemeMode.DARK_CHARCOAL -> Res.string.theme_dark_charcoal
+    AppThemeMode.SYSTEM -> Res.string.theme_follow_system
+    AppThemeMode.SCHEDULED -> Res.string.theme_scheduled
+}
+
+fun VideoAspectMode.labelRes(): StringResource = when (this) {
+    VideoAspectMode.FIT -> Res.string.player_aspect_fit
+    VideoAspectMode.FILL -> Res.string.player_aspect_fill
+    VideoAspectMode.RATIO_16_9 -> Res.string.player_aspect_16_9
+    VideoAspectMode.RATIO_4_3 -> Res.string.player_aspect_4_3
+}
+
+fun LiveBufferProfile.labelRes(): StringResource = when (this) {
+    LiveBufferProfile.FAST_ZAP -> Res.string.player_buffer_fast_zap
+    LiveBufferProfile.NORMAL -> Res.string.player_buffer_normal
+    LiveBufferProfile.LARGE -> Res.string.player_buffer_large
+    LiveBufferProfile.EXTRA_LARGE -> Res.string.player_buffer_extra_large
+}
+
+fun AfrMode.labelRes(): StringResource = when (this) {
+    AfrMode.OFF -> Res.string.player_afr_off
+    AfrMode.SEAMLESS_ONLY -> Res.string.player_afr_seamless_only
+    AfrMode.ALWAYS_MATCH -> Res.string.player_afr_always_match
+}
+
+fun AfrScope.labelRes(): StringResource = when (this) {
+    AfrScope.ALL -> Res.string.settings_afr_scope_all
+    AfrScope.VOD_ONLY -> Res.string.settings_afr_scope_vod_only
+    AfrScope.LIVE_ONLY -> Res.string.settings_afr_scope_live_only
+}
+
+fun AudioOutputMode.labelRes(): StringResource = when (this) {
+    AudioOutputMode.AUTO -> Res.string.player_audio_auto
+    AudioOutputMode.HDMI_PASSTHROUGH -> Res.string.player_audio_hdmi_passthrough
+    AudioOutputMode.SOFTWARE_PCM -> Res.string.player_audio_software_pcm
+}
+
+fun VideoDecoderMode.labelRes(): StringResource = when (this) {
+    VideoDecoderMode.HARDWARE -> Res.string.player_decoder_hardware
+    VideoDecoderMode.SOFTWARE -> Res.string.player_decoder_software
+}
+
+fun AbrPolicy.labelRes(): StringResource = when (this) {
+    AbrPolicy.AUTO_ABR -> Res.string.player_abr_auto
+    AbrPolicy.FORCE_MAX -> Res.string.player_abr_force_max
+}
+
+fun BroadcastLoudnessMode.labelRes(): StringResource = when (this) {
+    BroadcastLoudnessMode.OFF -> Res.string.player_loudness_off
+    BroadcastLoudnessMode.STANDARD -> Res.string.player_loudness_standard
+    BroadcastLoudnessMode.SPEECH -> Res.string.player_loudness_speech
+    BroadcastLoudnessMode.NIGHT -> Res.string.player_loudness_night
+}
