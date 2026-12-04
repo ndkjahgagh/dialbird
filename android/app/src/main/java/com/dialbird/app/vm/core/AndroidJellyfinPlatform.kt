@@ -7,14 +7,14 @@ import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
-import okhttp3.HttpUrl
+import com.dialbird.app.data.net.ParsedHttpUrl
 
 /** Production [JellyfinPlatform]: Android artwork loader shutdown, Build.MODEL, elapsedRealtime. */
 class AndroidJellyfinPlatform(private val app: Application) : JellyfinPlatform {
     override fun shutdownJellyfinImageLoader() = AndroidArtworkLoaders.shutdownJellyfinImageLoader(app)
     override fun clearJellyfinArtworkAuth() = IptvHttpClient.clearJellyfinArtworkAuth()
-    override fun setJellyfinArtworkAuth(origin: HttpUrl, authHeader: String) =
-        IptvHttpClient.setJellyfinArtworkAuth(origin, authHeader)
+    override fun setJellyfinArtworkAuth(origin: ParsedHttpUrl, authHeader: String) =
+        IptvHttpClient.setJellyfinArtworkAuth(origin.toString(), authHeader)
     override fun deviceModel(): String? = Build.MODEL
     override fun elapsedRealtime(): Long = SystemClock.elapsedRealtime()
 }

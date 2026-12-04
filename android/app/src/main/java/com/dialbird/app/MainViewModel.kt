@@ -84,6 +84,7 @@ import com.dialbird.app.vm.core.CredentialJellyfinSecretStore
 import com.dialbird.app.vm.core.CredentialSmbDvrSecretStore
 import com.dialbird.app.vm.core.DialbirdCastDevice
 import com.dialbird.app.vm.core.LazyRoomReminderStore
+import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
 import com.dialbird.app.vm.core.RoomMultiViewStore
 import com.dialbird.app.vm.core.SharedPrefsCastPrefs
 import com.dialbird.app.vm.core.SharedPrefsSportsPrefs
@@ -785,7 +786,7 @@ class MainViewModel(
         store.onBackgroundStop(keepLiveAudioAlive, bgHandoffAttemptId)
     internal fun onBackgroundFgsPromotionFailed(failedAttemptId: Long) =
         store.onBackgroundFgsPromotionFailed(failedAttemptId)
-    fun jellyfinServerOrigin(): HttpUrl? = store.jellyfinServerOrigin()
+    fun jellyfinServerOrigin(): HttpUrl? = store.jellyfinServerHttpOrigin()
     fun setIptvVodEnabled(enabled: Boolean) = store.setIptvVodEnabled(enabled)
     fun selectOnDemandSource(sourceKey: String) = store.selectOnDemandSource(sourceKey)
     fun ensureOnDemandTabLoaded() = store.ensureOnDemandTabLoaded()

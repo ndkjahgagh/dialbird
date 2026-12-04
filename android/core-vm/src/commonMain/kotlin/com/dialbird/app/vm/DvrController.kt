@@ -8,6 +8,7 @@ import com.dialbird.app.data.config.CommercialSkipPolicy
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.WebSmbSubmission
@@ -18,6 +19,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.ingest.DispatcharrChannelMatcher
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrDvrClient
@@ -37,19 +39,17 @@ import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicBoolean
+import com.dialbird.app.vm.core.vmCurrentTimeMs
+import com.dialbird.app.vm.core.vmIoDispatcher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /** What the DVR domain needs from the rest of MainViewModel. Never called from construction. */
@@ -84,16 +84,16 @@ class DvrController(
     private val configMutex: Mutex,
     private val toasts: ToastController,
     private val strings: Strings,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
+    private val mainImmediate: CoroutineDispatcher = kotlinx.coroutines.Dispatchers.Main.immediate,
+    private val nowMs: () -> Long = { vmCurrentTimeMs() },
     private val sourceSecretProvider: SourceSecretProvider? = null,
     private val dispatcharrDvrClient: DispatcharrDvrClient = DispatcharrDvrClient(),
 ) : DomainController(parent) {
     private var autoDvrEvalJob: Job? = null
     private var smbTestJob: Job? = null
-    private val nasSyncing = AtomicBoolean(false)
-    private val dispatcharrSyncing = AtomicBoolean(false)
+    private val nasSyncing = VmAtomicBoolean(false)
+    private val dispatcharrSyncing = VmAtomicBoolean(false)
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val db: DialbirdDatabase get() = dbProvider()
@@ -440,7 +440,7 @@ class DvrController(
         }
         val cleanLabel = label.trim().take(80).ifBlank { cleanQuery.take(80) }
         val rule = AutoDvrRuleEntity(
-            id = "autodvr_${UUID.randomUUID().toString().take(8)}",
+            id = "autodvr_${PlatformCrypto.generateUuid().take(8)}",
             label = cleanLabel,
             ruleType = normalizedType,
             matchQuery = cleanQuery,
@@ -485,19 +485,19 @@ class DvrController(
                     if (remainingCapacity == 0) return@runInWriteTransaction true
                     val existingTeamQueries = existingRules
                         .filter { AutoDvrRuleTypes.normalize(it.ruleType) == AutoDvrRuleTypes.TEAM }
-                        .map { it.matchQuery.trim().lowercase(Locale.US) }
+                        .map { it.matchQuery.trim().lowercase() }
                         .toHashSet()
                     val nowMs = nowMs()
                     val toInsert = enabledTeams.mapNotNull { team ->
                         val display = team.displayName.trim()
                         val short = team.shortName.trim()
-                        val keyLow = team.teamKey.trim().lowercase(Locale.US)
+                        val keyLow = team.teamKey.trim().lowercase()
                         if (display.isEmpty()) return@mapNotNull null
-                        val alreadyExists = display.lowercase(Locale.US) in existingTeamQueries ||
-                            (short.isNotEmpty() && short.lowercase(Locale.US) in existingTeamQueries) ||
+                        val alreadyExists = display.lowercase() in existingTeamQueries ||
+                            (short.isNotEmpty() && short.lowercase() in existingTeamQueries) ||
                             keyLow in existingTeamQueries
                         if (alreadyExists) return@mapNotNull null
-                        existingTeamQueries.add(display.lowercase(Locale.US))
+                        existingTeamQueries.add(display.lowercase())
                         AutoDvrRuleEntity(
                             id = "autodvr_team_${team.teamKey}",
                             label = display.take(80),
@@ -576,11 +576,11 @@ class DvrController(
                     .filter { it.length >= 2 }
                     .distinct()
                 if (allNames.isNotEmpty()) {
-                    teamAliases[team.displayName.trim().lowercase(Locale.US)] = allNames
+                    teamAliases[team.displayName.trim().lowercase()] = allNames
                     if (team.shortName.isNotBlank()) {
-                        teamAliases[team.shortName.trim().lowercase(Locale.US)] = allNames
+                        teamAliases[team.shortName.trim().lowercase()] = allNames
                     }
-                    teamAliases[team.teamKey.trim().lowercase(Locale.US)] = allNames
+                    teamAliases[team.teamKey.trim().lowercase()] = allNames
                 }
             }
             val (shiftedPrograms, winningSourceByChannelId) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
@@ -1094,7 +1094,7 @@ class DvrController(
                 effectiveSecrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrDefault(effectiveSecrets)
             }
             val headers = DispatcharrDvrClient.buildAuthorizedPlaybackHeaders(cfg, rec.fileUrl, effectiveSecrets)
-            val url = rec.fileUrl.trim().takeIf { it.toHttpUrlOrNull() != null } ?: return@withContext null
+            val url = rec.fileUrl.trim().takeIf { it.toParsedHttpUrlOrNull() != null } ?: return@withContext null
             Triple(url, headers, cfg.baseUrl)
         }
     }

@@ -59,6 +59,7 @@ import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSec
 import com.dialbird.app.ui.vod.JellyfinPosterCard
+import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 
@@ -103,7 +104,7 @@ fun WatchNowHomeScreen(
     val session = state.jellyfin.sessionRevision
     val server = state.jellyfin.serverUrl
     val imageLoader = remember(artworkHost, server, canShowJellyfin, session) {
-        if (canShowJellyfin) artworkHost.getOrCreateJellyfinImageLoader(viewModel.jellyfinServerOrigin()) else null
+        if (canShowJellyfin) artworkHost.getOrCreateJellyfinImageLoader(viewModel.jellyfinServerHttpOrigin()) else null
     }
     LaunchedEffect(canShowJellyfin, session) {
         if (canShowJellyfin && state.jellyfin.views.isEmpty()) viewModel.loadJellyfinHome()

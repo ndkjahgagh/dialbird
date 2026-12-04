@@ -22,8 +22,7 @@ import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.SportsConfigBundle
 import com.dialbird.app.sports.SportsConfigLoader
 import com.dialbird.app.vod.IptvVodRepository
-import java.time.ZoneId
-import java.util.Locale
+import kotlinx.datetime.TimeZone
 
 /** Narrow host hooks for background foreground-service audio (Android handhelds). */
 interface PlaybackServiceHook {
@@ -97,14 +96,14 @@ interface LocaleHost {
     fun readStoredLanguageTag(): String = ""
     fun writeStoredLanguageTag(normalizedTag: String) {}
     fun normalizeLanguageTag(tag: String): String = tag.trim()
-    fun activeLocaleTag(): String = Locale.getDefault().toLanguageTag()
+    fun activeLocaleTag(): String = platformActiveLocaleTag()
     fun applyApplicationLocale(normalizedTag: String) {}
-    fun systemZoneId(): ZoneId = ZoneId.systemDefault()
-    fun displayZoneId(useDeviceLocal: Boolean, manualTimezoneId: String): ZoneId =
+    fun systemTimeZone(): TimeZone = TimeZone.currentSystemDefault()
+    fun displayTimeZone(useDeviceLocal: Boolean, manualTimezoneId: String): TimeZone =
         if (useDeviceLocal || manualTimezoneId.isBlank()) {
-            systemZoneId()
+            systemTimeZone()
         } else {
-            java.util.TimeZone.getTimeZone(manualTimezoneId.trim()).toZoneId()
+            runCatching { TimeZone.of(manualTimezoneId.trim()) }.getOrElse { TimeZone.UTC }
         }
 
     companion object {
@@ -115,14 +114,14 @@ interface LocaleHost {
 private object DefaultLocaleHost : LocaleHost
 
 /**
- * Platform adapter implemented by Android (`AndroidStorePlatformHost`) and defaulted for JVM/Desktop.
+ * Platform adapter implemented by Android (`AndroidStorePlatformHost`) and defaulted for JVM/Desktop/Apple.
  */
 interface StorePlatformHost {
     fun isTvDevice(): Boolean = false
     fun supportsHandheldPip(): Boolean = false
-    fun appVersionName(): String = "jvm"
-    fun elapsedRealtimeMs(): Long = System.currentTimeMillis()
-    fun currentTimeMs(): Long = System.currentTimeMillis()
+    fun appVersionName(): String = "kmp"
+    fun elapsedRealtimeMs(): Long = vmElapsedRealtimeMs()
+    fun currentTimeMs(): Long = vmCurrentTimeMs()
 
     fun savedStateGetString(key: String): String? = null
     fun savedStateSetString(key: String, value: String?) {}
@@ -204,6 +203,9 @@ interface StorePlatformHost {
         IptvVodRepository(httpClient = httpClient)
 
     fun loadSportsConfigBundle(): SportsConfigBundle = SportsConfigLoader().loadBundledConfig()
+
+    fun createSportsConfigLoader(prefs: com.dialbird.app.data.config.PreferencesStore): SportsConfigLoader =
+        SportsConfigLoader(prefs = prefs)
 }
 
 class JvmStorePlatformHost : StorePlatformHost

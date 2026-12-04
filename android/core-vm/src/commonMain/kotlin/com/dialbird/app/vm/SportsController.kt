@@ -17,7 +17,12 @@ import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.SportsPrefs
 import com.dialbird.app.vm.core.SportsTeamStore
+import com.dialbird.app.vm.core.SynchronizedVmMap
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.VmAtomicReference
+import com.dialbird.app.vm.core.vmCurrentTimeMs
+import com.dialbird.app.vm.core.vmIoDispatcher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,9 +32,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.Volatile
 
 /** What the sports controller needs from MainViewModel. Never called during construction. */
 interface SportsHost {
@@ -66,10 +69,10 @@ class SportsController(
     private val store: SportsTeamStore,
     private val prefs: SportsPrefs,
     private val espnClient: EspnFetcher,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val clock: () -> Long = System::currentTimeMillis,
+    private val clock: () -> Long = { vmCurrentTimeMs() },
     private val epgRevision: () -> Long = { SyncRepository.epgRevision.value },
 ) : DomainController(parent) {
     private data class SportsMatchEnv(
@@ -92,8 +95,8 @@ class SportsController(
         val awayName: String,
         val broadcasts: List<String>,
     )
-    private val sportsReplaysGen = AtomicLong(0L)
-    private val sportsMatchCacheRef = AtomicReference<Pair<SportsMatchEnv, ConcurrentHashMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>>?>(null)
+    private val sportsReplaysGen = VmAtomicLong(0L)
+    private val sportsMatchCacheRef = VmAtomicReference<Pair<SportsMatchEnv, SynchronizedVmMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>>?>(null)
     @Volatile private var cachedEffectiveDmaDirectory: Map<String, Map<String, List<String>>> = emptyMap()
     @Volatile private var cachedSportsMatcherKey: Int = 0
     @Volatile private var cachedSportsMatcher: SportsChannelMatcher? = null
@@ -389,7 +392,7 @@ class SportsController(
             val activeCache = if (cachePair != null && cachePair.first == env) {
                 cachePair.second
             } else {
-                ConcurrentHashMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>().also {
+                SynchronizedVmMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>().also {
                     sportsMatchCacheRef.set(env to it)
                 }
             }

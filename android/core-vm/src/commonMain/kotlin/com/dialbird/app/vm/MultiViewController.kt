@@ -5,6 +5,7 @@ import com.dialbird.app.MultiViewUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.db.ChannelEntity
@@ -32,6 +33,9 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.core.TilePlayback
 import com.dialbird.app.vm.core.TileSlot
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.vmCurrentTimeMs
+import com.dialbird.app.vm.core.vmIoDispatcher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -43,8 +47,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
 
 /** What the multi-view controller needs from the parts of MainViewModel that stay there. */
 interface MultiViewHost {
@@ -86,10 +88,10 @@ class MultiViewController(
     private val toasts: ToastController,
     private val strings: Strings,
     initialDecoderCap: Int,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val nowMs: () -> Long = { vmCurrentTimeMs() },
 ) : DomainController(parent) {
     private companion object {
         const val RECORDING_HANDOFF_LEGACY = "Watching paused for recording. You can watch again when a connection is free."
@@ -98,7 +100,7 @@ class MultiViewController(
 
     private var multiViewHydrateJob: Job? = null
     private var budgetRefreshJob: Job? = null
-    private val budgetRefreshGen = AtomicLong(0L)
+    private val budgetRefreshGen = VmAtomicLong(0L)
     private var multiViewStaggerJob: Job? = null
     private val multiViewRecoveryJobs = HashMap<Int, Job>()
     private var pendingRestoredMultiViewIds: List<String>? = platform.readSavedTileIds()
@@ -992,7 +994,7 @@ class MultiViewController(
         val cleanName = name.trim().take(60).ifBlank { strings.str(VmStringKey.MULTIVIEW_DEFAULT_PRESET_NAME, mv.tileChannels.size) }
         val idsJson = prefJson.encodeToString(mv.tileChannels.map { it.channelId })
         val entity = MultiViewPresetEntity(
-            id = "mvp_${UUID.randomUUID().toString().take(8)}",
+            id = "mvp_${PlatformCrypto.generateUuid().take(8)}",
             name = cleanName,
             layoutMode = mv.layout,
             channelIdsJson = idsJson,

@@ -33,6 +33,7 @@ import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.ParentalUserMessageException
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
@@ -77,6 +78,8 @@ import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.data.ingest.XtreamClient
+import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.mapping.CatalogSortPolicy
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterConfig
@@ -199,15 +202,20 @@ import com.dialbird.app.vm.core.SyncPrefs
 import com.dialbird.app.vm.core.TilePlayback
 import com.dialbird.app.vm.core.TvHomeHook
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.aspectLabel
 import com.dialbird.app.vm.core.audioOutputLabel
 import com.dialbird.app.vm.core.decoderLabel
+import com.dialbird.app.vm.core.vmIoDispatcher
 import com.dialbird.app.vod.IptvVodRepository
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -234,13 +242,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.time.ZoneId
-import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.Volatile
 import kotlin.math.abs
 
 object DialbirdStoreKeys {
@@ -286,7 +288,7 @@ class DialbirdStore(
     val strings: Strings = KeyTokenStrings,
     val httpClient: IptvHttpClient = IptvHttpClient(),
     castBridgeFactory: (CastStoreOps) -> CastBridge = { CastBridge.NoOp },
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
     dispatcharrChangeCheckerOverride: DispatcharrChangeChecker? = null,
@@ -301,7 +303,7 @@ class DialbirdStore(
     private val feedHealthStore = FeedHealthStore()
 
     private var sportsConfigBundleCache = storePlatform.loadSportsConfigBundle()
-    private val sportsConfigLoader = SportsConfigLoader()
+    private val sportsConfigLoader = storePlatform.createSportsConfigLoader(prefs)
     private val syncRepository: SyncRepository by lazy {
         storePlatform.createSyncRepository(db, secretStore, httpClient)
     }
@@ -328,9 +330,9 @@ class DialbirdStore(
     @Volatile private var hasLoadedFavoritesFromRoom = false
     @Volatile private var hasLoadedRecentsFromRoom = false
 
-    private val catalogProjectionGen = AtomicLong(0L)
-    private val epgIndexGen = AtomicLong(0L)
-    private val latestRawEnabledChannels = AtomicReference<List<ChannelEntity>>(emptyList())
+    private val catalogProjectionGen = VmAtomicLong(0L)
+    private val epgIndexGen = VmAtomicLong(0L)
+    private val latestRawEnabledChannels = VmAtomicReference<List<ChannelEntity>>(emptyList())
     private var parentFilterJob: Job? = null
     @Volatile private var parentSession = 0L
 
@@ -370,9 +372,8 @@ class DialbirdStore(
     private var dbObserverJobs: List<Job> = emptyList()
 
     private val shortEpgXtreamClient by lazy { XtreamClient(httpClient) }
-    private val shortEpgLastFetchMs = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 64
-    }
+    private val shortEpgLock = SynchronizedObject()
+    private val shortEpgLastFetchMs = LinkedHashMap<String, Long>(64)
 
     @Volatile var isHostForeground = false
         private set
@@ -818,9 +819,9 @@ class DialbirdStore(
             override suspend fun configureJellyfin(serverUrl: String, username: String, password: String): String =
                 jellyfin.configureJellyfinFromLan(serverUrl, username, password)
             override suspend fun configureSmb(sub: WebSmbSubmission): String = dvr.configureSmbFromLan(sub)
-            override fun zoneId(): ZoneId {
+            override fun timeZone(): kotlinx.datetime.TimeZone {
                 val cur = _uiState.value
-                return localeHost.displayZoneId(cur.useDeviceLocalTimezone, cur.manualTimezoneId)
+                return localeHost.displayTimeZone(cur.useDeviceLocalTimezone, cur.manualTimezoneId)
             }
         },
         platform = resolvedLanPlatform,
@@ -2332,7 +2333,7 @@ class DialbirdStore(
         var mutated = false
         val sanitized = HashMap<String, ChannelPrefEntity>(chPrefs.size)
         for ((chId, pref) in chPrefs) {
-            val rawCustomTvg = pref.customEpgTvgId.trim().lowercase(Locale.US)
+            val rawCustomTvg = pref.customEpgTvgId.trim().lowercase()
             if (rawCustomTvg.isNotEmpty() && rawCustomTvg in blockedCustomTvgs && rawCustomTvg !in allowedNativeTvgs) {
                 sanitized[chId] = pref.copy(customEpgTvgId = "")
                 mutated = true
@@ -2361,7 +2362,7 @@ class DialbirdStore(
         val tvgs = LinkedHashSet<String>(channels.size)
         for (ch in channels) {
             val pref = safeChPrefs[ch.channelId]
-            val effTvg = pref?.customEpgTvgId?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val effTvg = pref?.customEpgTvgId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
                 ?: ch.tvgIdLower
             if (effTvg.isNotEmpty()) tvgs.add(effTvg)
             val off = abs(pref?.epgOffsetMinutes ?: 0)
@@ -3106,7 +3107,7 @@ class DialbirdStore(
             return null
         }
         val terms = raw.split(searchTokenSplitRe)
-            .map { it.lowercase(Locale.ROOT) }
+            .map { it.lowercase() }
             .filter { it.isNotEmpty() }
         if (terms.isEmpty() || terms.any { it.length < 2 }) return null
         return terms.joinToString(" AND ") { "$it*" }
@@ -3116,7 +3117,7 @@ class DialbirdStore(
         if (candidate.isNullOrEmpty()) return false
         if (candidate.contains(rawTrimmed, ignoreCase = true)) return true
         if (normTrimmed.isEmpty()) return false
-        return SmartChannelMapper.normalizeProviderText(candidate).uppercase(Locale.US).contains(normTrimmed)
+        return SmartChannelMapper.normalizeProviderText(candidate).uppercase().contains(normTrimmed)
     }
 
     fun setDirectorySearchQuery(q: String) {
@@ -3138,7 +3139,7 @@ class DialbirdStore(
                 runCatching { db.channelDao().searchVisibleFts(ftsExpr, limit = 300).map { it.channelId }.toSet() }.getOrNull()
             } else null
             ensureActive()
-            val normTrimmed = SmartChannelMapper.normalizeProviderText(trimmed).uppercase(Locale.US)
+            val normTrimmed = SmartChannelMapper.normalizeProviderText(trimmed).uppercase()
             val customPrefHits = HashSet<String>()
             for ((chId, pref) in chPrefs) {
                 if (matchesQueryTerm(pref.customTitle, trimmed, normTrimmed) || matchesQueryTerm(pref.customGroup, trimmed, normTrimmed)) {
@@ -3219,7 +3220,7 @@ class DialbirdStore(
     ): Map<String, List<ChannelEntity>> {
         val chByTvg = HashMap<String, MutableList<ChannelEntity>>()
         for (ch in channels) {
-            val customTvg = safeChPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase(Locale.US).orEmpty()
+            val customTvg = safeChPrefs[ch.channelId]?.customEpgTvgId?.trim()?.lowercase().orEmpty()
             val effTvg = customTvg.ifEmpty { ch.tvgIdLower }
             if (effTvg.isNotEmpty()) chByTvg.getOrPut(effTvg) { mutableListOf() }.add(ch)
         }
@@ -4408,7 +4409,7 @@ class DialbirdStore(
 
     fun canPromoteHomeResume(item: PlaybackProgressEntity): Boolean {
         val state = _uiState.value
-        return when (item.itemType.lowercase(Locale.ROOT)) {
+        return when (item.itemType.lowercase()) {
             "iptv_vod" -> state.iptvVodEnabled && findResidentIptvVodMatch(state, item.itemId) != null
             "replay" -> state.sportsReplays.any { it.replayId == item.itemId }
             "vod" -> state.sportsReplays.any { it.replayId == item.itemId } ||
@@ -4424,7 +4425,7 @@ class DialbirdStore(
 
     fun openContinueWatchingItem(item: PlaybackProgressEntity, startOver: Boolean = false) {
         val st = _uiState.value
-        when (item.itemType.lowercase(Locale.ROOT)) {
+        when (item.itemType.lowercase()) {
             "replay" -> {
                 val replay = st.sportsReplays.firstOrNull { it.replayId == item.itemId }
                 if (replay != null) openSportsReplay(replay, startOver = startOver)
@@ -4627,9 +4628,13 @@ class DialbirdStore(
         val streamId = channel.streamRef.removePrefix("xtream:live:").substringBefore('.').trim()
         if (streamId.isEmpty()) return
         val nowMs = storePlatform.elapsedRealtimeMs()
-        synchronized(shortEpgLastFetchMs) {
+        synchronized(shortEpgLock) {
             val prev = shortEpgLastFetchMs[channel.channelId]
             if (prev != null && (nowMs - prev) < 15 * 60_000L) return
+            shortEpgLastFetchMs.remove(channel.channelId)
+            if (shortEpgLastFetchMs.size >= 64) {
+                shortEpgLastFetchMs.keys.firstOrNull()?.let { shortEpgLastFetchMs.remove(it) }
+            }
             shortEpgLastFetchMs[channel.channelId] = nowMs - (14 * 60_000L)
         }
         val ua = source.userAgent.ifBlank { _uiState.value.defaultUserAgent }
@@ -4639,7 +4644,7 @@ class DialbirdStore(
                 runCatching {
                     val secrets = secretStore.getSecrets(source.id)
                     if (secrets.xtreamBaseUrl.isBlank() || secrets.xtreamUsername.isBlank()) return@runCatching emptyList()
-                    val fetched = SyncRequests.run { shortEpgXtreamClient.fetchShortEpg(source.id, secrets, streamId, ua) }
+                    val fetched = SyncRequests.run { shortEpgXtreamClient.fetchShortEpgAsync(source.id, secrets, streamId, ua) }
                     val normalized = fetched.map { prog ->
                         if (prog.tvgIdLower == targetTvgLower) prog else prog.copy(tvgIdLower = targetTvgLower)
                     }
@@ -4650,7 +4655,11 @@ class DialbirdStore(
                 }.getOrDefault(emptyList())
             }
             if (programs.isEmpty()) return@launch
-            synchronized(shortEpgLastFetchMs) {
+            synchronized(shortEpgLock) {
+                shortEpgLastFetchMs.remove(channel.channelId)
+                if (shortEpgLastFetchMs.size >= 64) {
+                    shortEpgLastFetchMs.keys.firstOrNull()?.let { shortEpgLastFetchMs.remove(it) }
+                }
                 shortEpgLastFetchMs[channel.channelId] = storePlatform.elapsedRealtimeMs()
             }
             val nowSec = storePlatform.currentTimeMs() / 1000L
@@ -4869,7 +4878,7 @@ class DialbirdStore(
         } else {
             list.indexOfFirst { it.channelId == cursor }
         }
-        val nextIdx = if (curIdx < 0) 0 else Math.floorMod(curIdx + effectiveDelta, list.size)
+        val nextIdx = if (curIdx < 0) 0 else ((curIdx + effectiveDelta) % list.size + list.size) % list.size
         val target = list[nextIdx]
         zapDebounceJob?.cancel()
         if (target.channelId == sp.activeChannelId) {
@@ -6023,7 +6032,7 @@ class DialbirdStore(
                     withContext(ioDispatcher) {
                         val caps = storePlatform.deviceCapabilities()
                         SyncRequests.run {
-                            jfClient.fetchPlaybackPlan(
+                            jfClient.fetchPlaybackPlanAsync(
                                 config = cfg,
                                 itemId = curTarget.item.id,
                                 forceTranscode = true,
@@ -6576,7 +6585,7 @@ class DialbirdStore(
     }
 
     fun toggleAllowedCountry(code: String) {
-        val norm = code.trim().uppercase(Locale.US)
+        val norm = code.trim().uppercase()
         if (norm.isEmpty()) return
         val cur = _uiState.value.allowedCountries
         val next = if (norm in cur) cur - norm else cur + norm
@@ -6672,7 +6681,7 @@ class DialbirdStore(
                     val gk = ch.customGroup.ifBlank { ch.bucket.ifBlank { ch.rawGroup } }
                     if (gk.isNotBlank()) groupCounts[gk] = (groupCounts[gk] ?: 0) + 1
                 }
-                val allGroupKeys = (groupCounts.keys + groupPrefsByKey.keys).toSortedSet()
+                val allGroupKeys = (groupCounts.keys + groupPrefsByKey.keys).sorted()
                 val editorGroups = allGroupKeys.map { gk ->
                     val gp = groupPrefsByKey[gk]
                     EditorGroupItem(
@@ -6765,10 +6774,10 @@ class DialbirdStore(
                 val cleanUrl = url.trim()
                 require(StreamUrlResolver.isSafeHttpUrl(cleanUrl)) { str(VmStringKey.ERR_EPG_URL_INVALID) }
                 val cleanName = name.trim().take(64).ifBlank {
-                    cleanUrl.toHttpUrlOrNull()?.host ?: str(VmStringKey.SETTINGS_EXTRA_EPG_DEFAULT_NAME)
+                    cleanUrl.toParsedHttpUrlOrNull()?.host ?: str(VmStringKey.SETTINGS_EXTRA_EPG_DEFAULT_NAME)
                 }
                 val entity = ExtraEpgSourceEntity(
-                    id = "xepg_${UUID.randomUUID().toString().take(8)}",
+                    id = "xepg_${PlatformCrypto.generateUuid().take(8)}",
                     name = cleanName,
                     epgUrl = "",
                     enabled = true,
@@ -7098,7 +7107,7 @@ class DialbirdStore(
                     if (sec.xtreamBackupBaseUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(sec.xtreamBackupBaseUrl)) {
                         failBackupValidation(str(VmStringKey.ERR_BACKUP_UNSAFE_XTREAM_BACKUP_URL))
                     }
-                    if (sec.portalUrl.isNotBlank() && runCatching { StalkerPortal.endpoints(sec.portalUrl) }.isFailure) {
+                    if (sec.portalUrl.isNotBlank() && runCatching { StalkerPortal.endpointsParsed(sec.portalUrl) }.isFailure) {
                         failBackupValidation(str(VmStringKey.ERR_BACKUP_UNSAFE_PORTAL_URL))
                     }
                     if (sec.portalMac.isNotBlank() && !StalkerPortal.validMac(sec.portalMac)) {
@@ -7934,7 +7943,7 @@ class DialbirdStore(
     private fun jellyfinConfigToUiState(cfg: JellyfinConfig, prev: JellyfinUiState = JellyfinUiState()): JellyfinUiState =
         jellyfin.jellyfinConfigToUiState(cfg, prev)
     private fun syncJellyfinArtworkAuth(cfg: JellyfinConfig) = jellyfin.syncJellyfinArtworkAuth(cfg)
-    fun jellyfinServerOrigin(): HttpUrl? = jellyfin.jellyfinServerOrigin()
+    fun jellyfinServerOrigin(): ParsedHttpUrl? = jellyfin.jellyfinServerOrigin()
     fun setIptvVodEnabled(enabled: Boolean) = vod.setIptvVodEnabled(enabled)
 
     fun selectOnDemandSource(sourceKey: String) {
@@ -8215,13 +8224,13 @@ class DialbirdStore(
                     SyncRequests.run {
                         if (resolvedQueue.isEmpty() && normalizedItem.type.equals("Episode", true) && normalizedItem.seriesId.isNotBlank()) {
                             val seasonEps = runCatching {
-                                client.fetchEpisodes(cfg, normalizedItem.seriesId, normalizedItem.seasonId, jellyfinDeviceName()).map { ep ->
+                                client.fetchEpisodesAsync(cfg, normalizedItem.seriesId, normalizedItem.seasonId, jellyfinDeviceName()).map { ep ->
                                     if (ep.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ep.copy(libraryViewName = resolvedViewName) else ep
                                 }
                             }.getOrDefault(emptyList())
                             if (seasonEps.isNotEmpty()) resolvedQueue = seasonEps
                         }
-                        client.fetchPlaybackPlan(
+                        client.fetchPlaybackPlanAsync(
                             config = cfg,
                             itemId = normalizedItem.id,
                             forceTranscode = forceTranscode,
@@ -8406,9 +8415,10 @@ class DialbirdStore(
         if (!cfg.isConfigured) return null
         val txUrl = target.plan.transcodeHlsUrl
         val baseUrl = if (target.usingTranscode && !txUrl.isNullOrBlank()) txUrl else target.plan.directPlayUrl
-        val parsed = baseUrl.toHttpUrlOrNull() ?: return null
+        val parsed = baseUrl.toParsedHttpUrlOrNull() ?: return null
         val castUrl = parsed.newBuilder()
-            .setQueryParameter("api_key", cfg.accessToken)
+            .removeAllQueryParameters("api_key")
+            .addQueryParameter("api_key", cfg.accessToken)
             .build()
             .toString()
         return ResolvedPlaybackRequest(
@@ -8471,7 +8481,7 @@ class DialbirdStore(
                 if (!jfCfg.isConfigured || jellyfin.jellyfinSessionGen.get() != sessionGen) return@launch
                 jellyfin.jellyfinReportMutex.withLock {
                     SyncRequests.run {
-                        jfClient.reportPlaybackStart(
+                        jfClient.reportPlaybackStartAsync(
                             config = jfCfg,
                             plan = target.plan,
                             positionMs = initialStartPositionMs.coerceAtLeast(0L),

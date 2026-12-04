@@ -36,21 +36,21 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import org.junit.After
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Test
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SportsControllerTest {
     private val dispatcher = StandardTestDispatcher()
 
-    @Before fun setUp() { Dispatchers.setMain(dispatcher) }
-    @After fun tearDown() { Dispatchers.resetMain() }
+    @BeforeTest fun setUp() { Dispatchers.setMain(dispatcher) }
+    @AfterTest fun tearDown() { Dispatchers.resetMain() }
 
     private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
         val flow = MutableStateFlow(initial)
@@ -255,7 +255,7 @@ class SportsControllerTest {
         assertEquals(setOf("nba"), e.prefs.leagues)
         assertEquals(setOf("nba"), e.ui.value.enabledLeagues)
         assertEquals("nba", e.ui.value.selectedLeague)
-        assertTrue("no fetch outside the Sports section", e.espn.calls.isEmpty())
+        assertTrue(e.espn.calls.isEmpty(), "no fetch outside the Sports section")
 
         e.ui.update { it.copy(activeSection = NavSection.SPORTS) }
         e.controller.setEnabledLeagues(setOf("nba", "nfl"))
@@ -308,12 +308,12 @@ class SportsControllerTest {
         runCurrent()
         val call = e.espn.calls.single()
         assertEquals(listOf("t1"), call.myTeams.map { it.key })
-        assertNull("all leagues fetches no single scoreboard", call.target)
+        assertNull(call.target, "all leagues fetches no single scoreboard")
         assertTrue(call.force)
         assertEquals(setOf("nfl"), call.enabledLeagues)
 
         val st = e.ui.value
-        assertEquals("enabled leagues only", listOf("g1"), st.games.map { it.gameId })
+        assertEquals(listOf("g1"), st.games.map { it.gameId }, "enabled leagues only")
         val card = st.myTeams.single()
         assertEquals("t1", card.key)
         assertEquals("g1", card.liveGame?.gameId)
@@ -368,7 +368,7 @@ class SportsControllerTest {
         e.espn.snapshot = snap(allEvents = listOf(game("g1", "nfl", live = true, myTeams = listOf("t1"), home = "0", away = "0")))
         e.controller.refreshSportsData()
         runCurrent()
-        assertNull("first evaluation only seeds", e.ui.value.activeScoreAlert)
+        assertNull(e.ui.value.activeScoreAlert, "first evaluation only seeds")
 
         e.espn.snapshot = snap(allEvents = listOf(game("g1", "nfl", live = true, myTeams = listOf("t1"), home = "7", away = "0")))
         e.controller.refreshSportsData()
@@ -423,13 +423,13 @@ class SportsControllerTest {
         e.controller.updateScoreAlertPolling()
         runCurrent()
         assertEquals(1, e.espn.calls.size)
-        assertNull("eligible polling fetches all scoreboards", e.espn.calls.single().target)
+        assertNull(e.espn.calls.single().target, "eligible polling fetches all scoreboards")
         advanceTimeBy(45_001L)
         runCurrent()
         assertEquals(2, e.espn.calls.size)
         e.controller.updateScoreAlertPolling()
         runCurrent()
-        assertEquals("an active poll is not restarted", 2, e.espn.calls.size)
+        assertEquals(2, e.espn.calls.size, "an active poll is not restarted")
 
         val sample = LiveScoreAlert(gameId = "g", leagueLabel = "NFL", headline = "h", detail = "d")
         e.ui.update { it.copy(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = false), activeScoreAlert = sample) }
@@ -469,7 +469,7 @@ class SportsControllerTest {
         e.controller.startLiveSportsTicker()
         advanceTimeBy(180_000L)
         runCurrent()
-        assertEquals("ticker does not start while backgrounded", 2, e.espn.calls.size)
+        assertEquals(2, e.espn.calls.size, "ticker does not start while backgrounded")
         e.close()
     }
 
@@ -546,7 +546,7 @@ class SportsControllerTest {
         e.ui.update { it.copy(parent = ParentRules(enabled = true)) }
         advanceTimeBy(45_001L)
         runCurrent()
-        assertEquals("the poll loop re-checks eligibility and exits while locked", 1, e.espn.calls.size)
+        assertEquals(1, e.espn.calls.size, "the poll loop re-checks eligibility and exits while locked")
         advanceTimeBy(200_000L)
         runCurrent()
         assertEquals(1, e.espn.calls.size)
@@ -554,7 +554,7 @@ class SportsControllerTest {
         e.ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = true)) }
         e.controller.updateScoreAlertPolling()
         runCurrent()
-        assertEquals("unlocking restarts polling with an immediate fetch", 2, e.espn.calls.size)
+        assertEquals(2, e.espn.calls.size, "unlocking restarts polling with an immediate fetch")
         advanceTimeBy(45_001L)
         runCurrent()
         assertEquals(3, e.espn.calls.size)
@@ -567,19 +567,19 @@ class SportsControllerTest {
         e.espn.snapshot = snap(allEvents = listOf(game("g1", "nfl", live = true, myTeams = listOf("t1"), home = "0", away = "0")))
         e.controller.refreshSportsData()
         runCurrent()
-        assertNull("first evaluation only seeds", e.ui.value.activeScoreAlert)
+        assertNull(e.ui.value.activeScoreAlert, "first evaluation only seeds")
 
         e.ui.update { it.copy(parent = ParentRules(enabled = true)) }
         e.espn.snapshot = snap(allEvents = listOf(game("g1", "nfl", live = true, myTeams = listOf("t1"), home = "3", away = "0")))
         e.controller.refreshSportsData()
         runCurrent()
-        assertNull("no alert while locked", e.ui.value.activeScoreAlert)
+        assertNull(e.ui.value.activeScoreAlert, "no alert while locked")
 
         e.ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = true)) }
         e.espn.snapshot = snap(allEvents = listOf(game("g1", "nfl", live = true, myTeams = listOf("t1"), home = "10", away = "0")))
         e.controller.refreshSportsData()
         runCurrent()
-        assertNull("the first poll after unlocking re-seeds silently", e.ui.value.activeScoreAlert)
+        assertNull(e.ui.value.activeScoreAlert, "the first poll after unlocking re-seeds silently")
 
         e.espn.snapshot = snap(allEvents = listOf(game("g1", "nfl", live = true, myTeams = listOf("t1"), home = "17", away = "0")))
         e.controller.refreshSportsData()
@@ -607,7 +607,7 @@ class SportsControllerTest {
         e.controller.updateScoreAlertPolling()
         runCurrent()
         assertTrue(e.espn.calls.size >= 2)
-        assertNull("a change made while restricted must not alert after unlock", e.ui.value.activeScoreAlert)
+        assertNull(e.ui.value.activeScoreAlert, "a change made while restricted must not alert after unlock")
         e.close()
     }
 
@@ -633,12 +633,12 @@ class SportsControllerTest {
         e.espn.snapshot = snap(allEvents = listOf(game("g1", "nfl", live = true, myTeams = listOf("t1"), home = "3", away = "0")))
         e.controller.refreshSportsData()
         runCurrent()
-        assertNull("no alert is shown while restricted", e.ui.value.activeScoreAlert)
+        assertNull(e.ui.value.activeScoreAlert, "no alert is shown while restricted")
 
         e.ui.update { it.copy(parent = ParentRules(enabled = true, unlocked = true)) }
         e.controller.refreshSportsData()
         runCurrent()
-        assertNull("unchanged-since-lock score re-seeds, no alert", e.ui.value.activeScoreAlert)
+        assertNull(e.ui.value.activeScoreAlert, "unchanged-since-lock score re-seeds, no alert")
         e.close()
     }
 

@@ -15,7 +15,6 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Opaque slot handle representing one multi-view playback tile in [TilePlayback], free of
@@ -117,8 +116,8 @@ class PlaybackEngineTilePlayback(
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : TilePlayback {
 
-    private val slotConfigs = ConcurrentHashMap<Int, PlayerEngineConfig>()
-    private val preferExtAudioMap = ConcurrentHashMap<Int, Boolean>()
+    private val slotConfigs = SynchronizedVmMap<Int, PlayerEngineConfig>()
+    private val preferExtAudioMap = SynchronizedVmMap<Int, Boolean>()
 
     private inner class EngineTileSlot(
         override val slotIndex: Int,

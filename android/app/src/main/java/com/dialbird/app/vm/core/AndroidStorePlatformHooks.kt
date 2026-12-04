@@ -54,7 +54,7 @@ import com.dialbird.app.vod.IptvVodRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.time.ZoneId
+import kotlinx.datetime.TimeZone
 
 class AndroidPlaybackServiceHook(
     private val app: Application,
@@ -168,7 +168,7 @@ class AndroidLocaleHost(
         }
     }
 
-    override fun systemZoneId(): ZoneId = ZoneId.systemDefault()
+    override fun systemTimeZone(): TimeZone = TimeZone.currentSystemDefault()
 }
 
 @OptIn(UnstableApi::class)

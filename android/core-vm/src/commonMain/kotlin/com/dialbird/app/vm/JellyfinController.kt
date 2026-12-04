@@ -10,6 +10,8 @@ import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.JellyfinPlatform
 import com.dialbird.app.vm.core.JellyfinSecretStore
@@ -19,6 +21,10 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.vmIoDispatcher
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,8 +36,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.Volatile
 
 /** What the Jellyfin domain needs from the rest of MainViewModel. Never called from construction. */
 interface JellyfinHost {
@@ -77,9 +82,10 @@ class JellyfinController(
     private val toasts: ToastController,
     private val strings: Strings,
     private val clientFactory: () -> JellyfinClient = { JellyfinClient() },
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : DomainController(parent) {
+    private val clientLock = SynchronizedObject()
     @Volatile var jellyfinHomeStale: Boolean = false
     private var jellyfinQuickConnectJob: Job? = null
     private var jellyfinPasswordAuthJob: Job? = null
@@ -94,10 +100,10 @@ class JellyfinController(
 
     /** The scope openJellyfinPlayback launches [jellyfinPlaybackPlanJob] on. */
     val playbackPlanScope: CoroutineScope get() = scope
-    val jellyfinPlaybackPlanGen = AtomicLong(0L)
-    val jellyfinSessionGen = AtomicLong(0L)
-    val jellyfinCredentialGen = AtomicLong(0L)
-    val jellyfinAuthAttemptGen = AtomicLong(0L)
+    val jellyfinPlaybackPlanGen = VmAtomicLong(0L)
+    val jellyfinSessionGen = VmAtomicLong(0L)
+    val jellyfinCredentialGen = VmAtomicLong(0L)
+    val jellyfinAuthAttemptGen = VmAtomicLong(0L)
     private var jellyfinProgressJob: Job? = null
     val jellyfinReportMutex = Mutex()
     private val stoppedJellyfinSessions = LinkedHashSet<String>()
@@ -186,7 +192,7 @@ class JellyfinController(
                     }
                     stoppedJellyfinSessions.add(prevJfTarget.plan.playSessionId)
                     runCatching {
-                        oldJfClient.reportPlaybackStopped(
+                        oldJfClient.reportPlaybackStoppedAsync(
                             config = previousJellyfinForStop,
                             plan = prevJfTarget.plan,
                             positionMs = prevJfPosMs,
@@ -202,7 +208,7 @@ class JellyfinController(
 
 
     fun getOrCreateJellyfinClient(): JellyfinClient {
-        return jellyfinClientInstance ?: synchronized(this) {
+        return jellyfinClientInstance ?: synchronized(clientLock) {
             jellyfinClientInstance ?: clientFactory().also { jellyfinClientInstance = it }
         }
     }
@@ -228,7 +234,7 @@ class JellyfinController(
             platform.clearJellyfinArtworkAuth()
             return
         }
-        val origin = cfg.serverUrl.trim().toHttpUrlOrNull() ?: run {
+        val origin = cfg.serverUrl.trim().toParsedHttpUrlOrNull() ?: run {
             platform.clearJellyfinArtworkAuth()
             return
         }
@@ -240,10 +246,10 @@ class JellyfinController(
         platform.setJellyfinArtworkAuth(origin, authHeader)
     }
 
-    fun jellyfinServerOrigin(): okhttp3.HttpUrl? {
+    fun jellyfinServerOrigin(): ParsedHttpUrl? {
         val url = ui.value.jellyfin.serverUrl.trim()
         if (!ui.value.jellyfin.isConfigured || url.isEmpty()) return null
-        return url.toHttpUrlOrNull()
+        return url.toParsedHttpUrlOrNull()
     }
 
     // ---- Optional Jellyfin Media Server ----
@@ -276,10 +282,10 @@ class JellyfinController(
             val client = getOrCreateJellyfinClient()
             val initResult = withContext(ioDispatcher) {
                 runCatching {
-                    val (info, canonicalUrl) = client.probeServerCanonical(normalizedUrl)
-                    val enabled = client.isQuickConnectEnabled(canonicalUrl)
+                    val (info, canonicalUrl) = client.probeServerCanonicalAsync(normalizedUrl)
+                    val enabled = client.isQuickConnectEnabledAsync(canonicalUrl)
                     if (!enabled) throw IllegalStateException(str(VmStringKey.JELLYFIN_ERR_QUICK_CONNECT_DISABLED))
-                    val qc = client.initiateQuickConnect(canonicalUrl, existingDeviceId, devName)
+                    val qc = client.initiateQuickConnectAsync(canonicalUrl, existingDeviceId, devName)
                     Triple(info, canonicalUrl, qc)
                 }
             }
@@ -307,11 +313,11 @@ class JellyfinController(
             while (isActive && platform.elapsedRealtime() < deadlineMs) {
                 delay(3_000L)
                 val poll = withContext(ioDispatcher) {
-                    runCatching { client.pollQuickConnect(canonicalUrl, qcState.secret, existingDeviceId, devName) }
+                    runCatching { client.pollQuickConnectAsync(canonicalUrl, qcState.secret, existingDeviceId, devName) }
                 }.getOrNull() ?: continue
                 if (poll.authenticated) {
                     val authRes = withContext(ioDispatcher) {
-                        runCatching { client.authenticateWithQuickConnect(canonicalUrl, qcState.secret, existingDeviceId, devName) }
+                        runCatching { client.authenticateWithQuickConnectAsync(canonicalUrl, qcState.secret, existingDeviceId, devName) }
                     }
                     authRes.onSuccess { auth ->
                         try {
@@ -415,8 +421,8 @@ class JellyfinController(
         val devName = jellyfinDeviceName()
         val client = getOrCreateJellyfinClient()
         val (serverInfo, canonicalUrl, auth) = withContext(ioDispatcher) {
-            val (info, resolvedUrl) = client.probeServerCanonical(normalizedUrl)
-            val a = client.authenticateByName(resolvedUrl, cleanUser, password, existingDeviceId, devName)
+            val (info, resolvedUrl) = client.probeServerCanonicalAsync(normalizedUrl)
+            val a = client.authenticateByNameAsync(resolvedUrl, cleanUser, password, existingDeviceId, devName)
             Triple(info, resolvedUrl, a)
         }
         saveJellyfinSession(
@@ -585,7 +591,7 @@ class JellyfinController(
                         }
                         stoppedJellyfinSessions.add(activeJfTarget.plan.playSessionId)
                         runCatching {
-                            logoutClient.reportPlaybackStopped(
+                            logoutClient.reportPlaybackStoppedAsync(
                                 config = prevCfg,
                                 plan = activeJfTarget.plan,
                                 positionMs = activeJfPosMs,
@@ -594,7 +600,7 @@ class JellyfinController(
                             )
                         }
                     }
-                    runCatching { logoutClient.logout(prevCfg, devName) }
+                    runCatching { logoutClient.logoutAsync(prevCfg, devName) }
                     runCatching { logoutClient.clearCache() }
                 } else {
                     runCatching { clientToClear?.clearCache() }
@@ -641,7 +647,7 @@ class JellyfinController(
                     }
                     if (forceRefresh) client.clearCache()
                     SyncRequests.run {
-                        client.fetchHomeFeed(
+                        client.fetchHomeFeedAsync(
                             config = cfg,
                             deviceName = jellyfinDeviceName(),
                             allowedViewPredicate = { view ->
@@ -844,7 +850,7 @@ class JellyfinController(
                                 allowedViews.isEmpty() -> com.dialbird.app.jellyfin.JellyfinItemsPage(emptyList(), 0, 0)
                                 allowedViews.size == 1 -> {
                                     val onlyView = allowedViews[0]
-                                    val p = client.fetchLibraryItems(
+                                    val p = client.fetchLibraryItemsAsync(
                                         config = cfg,
                                         parentId = onlyView.id,
                                         startIndex = startIndex,
@@ -860,7 +866,7 @@ class JellyfinController(
                                     val perViewLimit = (60 / scopedViews.size).coerceIn(10, 40)
                                     val combined = scopedViews.flatMap { view ->
                                         runCatching {
-                                            client.fetchLibraryItems(
+                                            client.fetchLibraryItemsAsync(
                                                 config = cfg,
                                                 parentId = view.id,
                                                 startIndex = 0,
@@ -888,7 +894,7 @@ class JellyfinController(
                             ) {
                                 com.dialbird.app.jellyfin.JellyfinItemsPage(emptyList(), 0, 0)
                             } else {
-                                val p = client.fetchLibraryItems(
+                                val p = client.fetchLibraryItemsAsync(
                                     config = cfg,
                                     parentId = parentId,
                                     startIndex = startIndex,
@@ -965,16 +971,16 @@ class JellyfinController(
                         syncJellyfinArtworkAuth(cfg)
                     }
                     SyncRequests.run {
-                        val rawFullItem = runCatching { client.fetchItemDetail(cfg, item.id, jellyfinDeviceName()) }.getOrDefault(normalizedItem)
+                        val rawFullItem = runCatching { client.fetchItemDetailAsync(cfg, item.id, jellyfinDeviceName()) }.getOrDefault(normalizedItem)
                         val fullItem = if (rawFullItem.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) {
                             rawFullItem.copy(libraryViewName = resolvedViewName)
                         } else {
                             rawFullItem
                         }
                         if (fullItem.type.equals("Series", ignoreCase = true)) {
-                            val seasons = client.fetchSeasons(cfg, fullItem.id, jellyfinDeviceName())
+                            val seasons = client.fetchSeasonsAsync(cfg, fullItem.id, jellyfinDeviceName())
                             val firstSeasonId = seasons.firstOrNull()?.id.orEmpty()
-                            val episodes = client.fetchEpisodes(cfg, fullItem.id, firstSeasonId, jellyfinDeviceName()).map { ep ->
+                            val episodes = client.fetchEpisodesAsync(cfg, fullItem.id, firstSeasonId, jellyfinDeviceName()).map { ep ->
                                 if (ep.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ep.copy(libraryViewName = resolvedViewName) else ep
                             }
                             Triple(fullItem, seasons, episodes)
@@ -1029,7 +1035,7 @@ class JellyfinController(
                 runCatching {
                     val cfg = secretStore.getJellyfinConfig()
                     SyncRequests.run {
-                        client.fetchEpisodes(cfg, series.id, seasonId, jellyfinDeviceName()).map { ep ->
+                        client.fetchEpisodesAsync(cfg, series.id, seasonId, jellyfinDeviceName()).map { ep ->
                             if (ep.libraryViewName.isBlank() && resolvedViewName.isNotBlank()) ep.copy(libraryViewName = resolvedViewName) else ep
                         }
                     }
@@ -1136,10 +1142,10 @@ class JellyfinController(
                         stoppedJellyfinSessions.iterator().let { it.next(); it.remove() }
                     }
                     stoppedJellyfinSessions.add(plan.playSessionId)
-                    client.reportPlaybackStopped(cfg, plan, positionMs, isTranscoding, devName)
+                    client.reportPlaybackStoppedAsync(cfg, plan, positionMs, isTranscoding, devName)
                     jellyfinHomeStale = true
                 } else {
-                    client.reportPlaybackProgress(cfg, plan, positionMs, isPaused, isTranscoding, devName)
+                    client.reportPlaybackProgressAsync(cfg, plan, positionMs, isPaused, isTranscoding, devName)
                 }
             }
         }
@@ -1180,7 +1186,7 @@ class JellyfinController(
                         val cfg = runCatching { secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
                         if (cfg.isConfigured) {
                             runCatching {
-                                existingJfClient.reportPlaybackStopped(
+                                existingJfClient.reportPlaybackStoppedAsync(
                                     config = cfg,
                                     plan = activeJfTarget.plan,
                                     positionMs = activeJfPosMs,

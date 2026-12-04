@@ -26,20 +26,20 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import org.junit.After
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Test
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReminderControllerTest {
     private val dispatcher = StandardTestDispatcher()
 
-    @Before fun setUp() { Dispatchers.setMain(dispatcher) }
-    @After fun tearDown() { Dispatchers.resetMain() }
+    @BeforeTest fun setUp() { Dispatchers.setMain(dispatcher) }
+    @AfterTest fun tearDown() { Dispatchers.resetMain() }
 
     private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
         val flow = MutableStateFlow(initial)
@@ -225,7 +225,7 @@ class ReminderControllerTest {
         advanceTimeBy(14_000); runCurrent()
         assertNull(e.ui.value.activeReminderBanner)
         assertNull(e.c.countdown.value)
-        assertEquals(listOf("ch1" to "g9"), e.host.tuned)
+        assertEquals(listOf<Pair<String, String?>>("ch1" to "g9"), e.host.tuned)
         assertTrue(e.store.rows.getValue("r1").fired)
         assertEquals(listOf("r1"), e.alarms.cancelled)
         assertNull(e.alarms.activeBannerReminderId)
@@ -382,9 +382,9 @@ class ReminderControllerTest {
             val r = reminder("soon", trigger = NOW_BASE_MS / 1000L + 30L)
             e.ui.update { it.copy(reminders = listOf(r)) }
             e.c.startReminderWatcher(); runCurrent()
-            assertNull("30 s out is too early", e.ui.value.activeReminderBanner)
+            assertNull(e.ui.value.activeReminderBanner, "30 s out is too early")
             advanceTimeBy(10_001); runCurrent()
-            assertNull("20 s out is still outside the 15 s lead", e.ui.value.activeReminderBanner)
+            assertNull(e.ui.value.activeReminderBanner, "20 s out is still outside the 15 s lead")
             advanceTimeBy(10_000); runCurrent()
             val banner = e.ui.value.activeReminderBanner
             assertEquals("soon", banner?.reminder?.reminderId)
@@ -434,7 +434,7 @@ class ReminderControllerTest {
             // The dismissed banner's countdown never fires a tune.
             assertTrue(e.host.tuned.isEmpty())
             advanceTimeBy(15_000); runCurrent()
-            assertEquals(listOf("ch2" to null), e.host.tuned)
+            assertEquals(listOf<Pair<String, String?>>("ch2" to null), e.host.tuned)
         } finally {
             e.parent.cancel()
         }
@@ -448,7 +448,7 @@ class ReminderControllerTest {
             e.ui.update { it.copy(reminders = listOf(r), parent = locked) }
             e.c.startReminderWatcher(); runCurrent()
             advanceTimeBy(10_001); runCurrent()
-            assertNull("locked: the channel is not in the enabled lineup", e.ui.value.activeReminderBanner)
+            assertNull(e.ui.value.activeReminderBanner, "locked: the channel is not in the enabled lineup")
 
             // PIN unlock: the next tick shows it, titled by the reminder subtitle because the channel is unknown.
             e.ui.update { it.copy(parent = locked.copy(unlocked = true)) }
@@ -476,7 +476,7 @@ class ReminderControllerTest {
             advanceTimeBy(10_001); runCurrent() // the loop sees PiP and exits
             e.ui.update { it.copy(reminders = listOf(reminder("r1", trigger = NOW_BASE_MS / 1000L + 20L)), isInPictureInPictureMode = false) }
             advanceTimeBy(30_000); runCurrent()
-            assertNull("the watcher ended while in PiP", e.ui.value.activeReminderBanner)
+            assertNull(e.ui.value.activeReminderBanner, "the watcher ended while in PiP")
 
             e.c.startReminderWatcher(); runCurrent()
             assertEquals("r1", e.ui.value.activeReminderBanner?.reminder?.reminderId)

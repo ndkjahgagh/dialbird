@@ -43,21 +43,21 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import org.junit.After
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
-import org.junit.Before
-import org.junit.Test
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MultiViewControllerTest {
     private val dispatcher = StandardTestDispatcher()
 
-    @Before fun setUp() { Dispatchers.setMain(dispatcher) }
-    @After fun tearDown() { Dispatchers.resetMain() }
+    @BeforeTest fun setUp() { Dispatchers.setMain(dispatcher) }
+    @AfterTest fun tearDown() { Dispatchers.resetMain() }
 
     private class FakeUi(initial: MainUiState) : UiStateAccess {
         val flow = MutableStateFlow(initial)
@@ -669,7 +669,7 @@ class MultiViewControllerTest {
         val e = env(start)
         e.c.fallbackToSingleView()
         runCurrent()
-        assertEquals(listOf(channel("b") to null), e.playback.opened)
+        assertEquals(listOf<Pair<ChannelEntity, String?>>(channel("b") to null), e.playback.opened)
         assertEquals(1, e.tiles.multiViewReleases)
         assertEquals("${VmStringKey.ERR_TV_DECODER_LIMIT_FALLBACK}", e.lastToast())
     }
@@ -731,7 +731,7 @@ class MultiViewControllerTest {
         assertEquals(listOf("a", "b"), mv.tileChannels.map { it.channelId })
         assertEquals(1, mv.audioPlayingTileIndex)
         assertEquals(1, mv.focusedTileIndex)
-        assertEquals("no tile restarts or releases", 0, e.tiles.multiViewReleases)
+        assertEquals(0, e.tiles.multiViewReleases, "no tile restarts or releases")
         assertTrue(e.host.liveRequests.isEmpty())
     }
 
@@ -760,9 +760,9 @@ class MultiViewControllerTest {
         e.c.enforceMultiViewBudgetOnActiveSlots(budget4)
         val mv = e.ui.value.multiView
         assertEquals(listOf("a", "b"), mv.tileChannels.map { it.channelId })
-        assertEquals("focus clamps to the last surviving tile", 1, mv.focusedTileIndex)
-        assertEquals("audio follows focus", 1, mv.audioPlayingTileIndex)
-        assertTrue("a reshuffle clears per-index tile errors", mv.tileErrors.isEmpty())
+        assertEquals(1, mv.focusedTileIndex, "focus clamps to the last surviving tile")
+        assertEquals(1, mv.audioPlayingTileIndex, "audio follows focus")
+        assertTrue(mv.tileErrors.isEmpty(), "a reshuffle clears per-index tile errors")
     }
 
     @Test
@@ -793,7 +793,7 @@ class MultiViewControllerTest {
         assertEquals(0, mv.focusedTileIndex)
         assertEquals(0, mv.audioPlayingTileIndex)
         assertTrue(mv.tileErrors.isEmpty())
-        assertEquals("the section is left alone", NavSection.MULTI_VIEW, e.ui.value.activeSection)
+        assertEquals(NavSection.MULTI_VIEW, e.ui.value.activeSection, "the section is left alone")
     }
 
     @Test

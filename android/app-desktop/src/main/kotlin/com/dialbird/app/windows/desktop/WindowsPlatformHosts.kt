@@ -1,6 +1,7 @@
 package com.dialbird.app.windows.desktop
 
 import com.dialbird.app.data.config.DiscoveredCloneTv
+import com.dialbird.app.data.config.LanOnboardingEndpoint
 import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.QrMatrix
@@ -12,19 +13,21 @@ import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
 import com.dialbird.app.vm.core.JvmStorePlatformHost
+import com.dialbird.app.vm.core.LanOnboardingCallbacks
 import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vm.core.LocaleHost
 import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
+import com.dialbird.app.vm.core.buildJvmLanOnboardingEndpoint
 import com.dialbird.app.windows.agent.WindowsDvrExecutor
 import com.dialbird.app.windows.agent.WindowsTaskScheduler
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.datetime.TimeZone
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import java.time.ZoneId
 import java.util.Locale
 
 class WindowsLocaleHost(
@@ -50,7 +53,7 @@ class WindowsLocaleHost(
         onLanguageChanged(normalizedTag)
     }
 
-    override fun systemZoneId(): ZoneId = ZoneId.systemDefault()
+    override fun systemTimeZone(): TimeZone = TimeZone.currentSystemDefault()
 
     companion object {
         const val PREF_APP_LANGUAGE = "app_language_tag"
@@ -199,4 +202,7 @@ class WindowsLanPlatform(
         pin = pin,
         expectedFingerprintPrefix = expectedFingerprintPrefix,
     )
+
+    override fun createOnboardingEndpoint(callbacks: LanOnboardingCallbacks): LanOnboardingEndpoint =
+        buildJvmLanOnboardingEndpoint(callbacks)
 }

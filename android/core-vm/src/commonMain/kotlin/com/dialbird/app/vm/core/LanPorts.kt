@@ -1,11 +1,28 @@
 package com.dialbird.app.vm.core
 
 import com.dialbird.app.data.config.DiscoveredCloneTv
+import com.dialbird.app.data.config.LanOnboardingEndpoint
+import com.dialbird.app.data.config.LanPlaylistEditorHandler
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.WebSmbSubmission
 import com.dialbird.app.data.db.PlaylistSourceEntity
-import java.time.ZoneId
+import kotlinx.datetime.TimeZone
+
+class LanOnboardingCallbacks(
+    val onAddSource: suspend (PlaylistSourceEntity, SourceSecrets) -> String,
+    val onImportBackupJson: suspend (String) -> String,
+    val onImportBackupJsonWithPassphrase: suspend (String, String?) -> String,
+    val onTimeoutStop: () -> Unit,
+    val defaultLangTag: String,
+    val onExportBackupJson: suspend (Boolean) -> String,
+    val onLockoutStop: () -> Unit,
+    val timeZoneProvider: () -> TimeZone,
+    val onConfigureJellyfin: suspend (String, String, String) -> String,
+    val onConfigureSmb: suspend (WebSmbSubmission) -> String,
+    val editorHandler: LanPlaylistEditorHandler?,
+    val editorHtmlProvider: () -> String,
+)
 
 /** What the LAN onboarding domain needs from DialbirdStore. Never called from construction. */
 interface LanHost {
@@ -17,10 +34,10 @@ interface LanHost {
     suspend fun exportQuickClonePayload(includeCredentials: Boolean): String
     suspend fun configureJellyfin(serverUrl: String, username: String, password: String): String
     suspend fun configureSmb(sub: WebSmbSubmission): String
-    fun zoneId(): ZoneId
+    fun timeZone(): TimeZone
 }
 
-/** Platform statics used by the LAN domain, behind a port so the controller runs in KMP/JVM. */
+/** Platform statics used by the LAN domain, behind a port so the controller runs in KMP/JVM/Apple. */
 interface LanPlatform {
     fun resolveLocalLanIp(): String
     fun generateQrMatrix(url: String, sizePx: Int): QrMatrix?
@@ -30,4 +47,5 @@ interface LanPlatform {
     fun discoverSharingTvs(): List<DiscoveredCloneTv>
     fun probeServerCertificateFingerprint(host: String, port: Int): String
     fun pullBackupJson(host: String, port: Int, pin: String, expectedFingerprintPrefix: String): String
+    fun createOnboardingEndpoint(callbacks: LanOnboardingCallbacks): LanOnboardingEndpoint? = null
 }

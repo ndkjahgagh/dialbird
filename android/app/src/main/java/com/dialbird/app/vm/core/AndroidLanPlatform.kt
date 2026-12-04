@@ -2,6 +2,7 @@ package com.dialbird.app.vm.core
 
 import android.app.Application
 import com.dialbird.app.data.config.DiscoveredCloneTv
+import com.dialbird.app.data.config.LanOnboardingEndpoint
 import com.dialbird.app.data.config.LanOnboardingServer
 import com.dialbird.app.data.config.LanTvCloneClient
 import com.dialbird.app.data.config.QrMatrix
@@ -27,4 +28,6 @@ class AndroidLanPlatform(private val app: Application) : LanPlatform {
             pin = pin,
             expectedFingerprintPrefix = expectedFingerprintPrefix,
         )
+    override fun createOnboardingEndpoint(callbacks: LanOnboardingCallbacks): LanOnboardingEndpoint =
+        buildJvmLanOnboardingEndpoint(callbacks)
 }

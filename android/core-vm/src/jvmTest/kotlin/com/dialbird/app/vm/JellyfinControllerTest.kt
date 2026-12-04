@@ -110,10 +110,10 @@ class JellyfinControllerTest {
         var model: String? = "Shield"
         var loaderShutdowns = 0
         var artworkCleared = 0
-        var artworkAuth: Pair<HttpUrl, String>? = null
+        var artworkAuth: Pair<com.dialbird.app.data.net.ParsedHttpUrl, String>? = null
         override fun shutdownJellyfinImageLoader() { loaderShutdowns++ }
         override fun clearJellyfinArtworkAuth() { artworkCleared++; artworkAuth = null }
-        override fun setJellyfinArtworkAuth(origin: HttpUrl, authHeader: String) { artworkAuth = origin to authHeader }
+        override fun setJellyfinArtworkAuth(origin: com.dialbird.app.data.net.ParsedHttpUrl, authHeader: String) { artworkAuth = origin to authHeader }
         override fun deviceModel() = model
         override fun elapsedRealtime() = 0L
     }

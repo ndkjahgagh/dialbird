@@ -88,6 +88,7 @@ import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.NonImageArtworkResponseException
 import com.dialbird.app.jellyfin.JellyfinClient
+import com.dialbird.app.vm.core.jellyfinServerHttpOrigin
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.PlatformLogging
@@ -248,7 +249,7 @@ fun OnDemandScreen(
     }
 
     val jfOrigin: okhttp3.HttpUrl? = remember(state.jellyfin.serverUrl, state.jellyfin.isConfigured, state.jellyfin.sessionRevision, showJellyfin) {
-        if (showJellyfin) viewModel.jellyfinServerOrigin() else null
+        if (showJellyfin) viewModel.jellyfinServerHttpOrigin() else null
     }
     val jfImageLoader = remember(artworkHost, jfOrigin, state.jellyfin.sessionRevision, showJellyfin) {
         if (showJellyfin) artworkHost.getOrCreateJellyfinImageLoader(jfOrigin) else null

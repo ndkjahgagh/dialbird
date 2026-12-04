@@ -1,10 +1,12 @@
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.plugin.mpp.apple.XCFramework
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.skie)
 }
 
 kotlin {
@@ -32,6 +34,23 @@ kotlin {
         }
     }
 
+    val xcf = XCFramework("DialbirdCore")
+    listOf(
+        iosArm64(),
+        iosSimulatorArm64(),
+        tvosArm64(),
+        tvosSimulatorArm64(),
+    ).forEach { target ->
+        target.binaries.framework {
+            baseName = "DialbirdCore"
+            isStatic = false
+            xcf.add(this)
+            export(project(":core-model"))
+            export(project(":core-player-api"))
+            export(project(":core-data"))
+        }
+    }
+
     sourceSets {
         commonMain.dependencies {
             api(project(":core-model"))
@@ -39,9 +58,17 @@ kotlin {
             api(project(":core-data"))
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.serialization.json)
+            implementation(libs.kotlinx.datetime)
+            implementation(libs.kotlinx.atomicfu)
+        }
+        val jvmAndAndroidMain by getting {
+            dependencies {
+                api(libs.okhttp)
+            }
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
+            implementation(libs.kotlinx.coroutines.test)
         }
         jvmTest.dependencies {
             implementation(libs.junit)

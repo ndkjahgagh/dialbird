@@ -9,6 +9,8 @@ import com.dialbird.app.vm.core.ReminderStore
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.vmCurrentTimeMs
+import com.dialbird.app.vm.core.vmIoDispatcher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,9 +50,9 @@ class ReminderController(
     private val alarms: ReminderAlarms,
     private val toasts: ToastController,
     private val strings: Strings,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val nowMs: () -> Long = { vmCurrentTimeMs() },
 ) : DomainController(parent) {
     private var exactAlarmReminderWarned = false
     private var reminderTickerJob: Job? = null

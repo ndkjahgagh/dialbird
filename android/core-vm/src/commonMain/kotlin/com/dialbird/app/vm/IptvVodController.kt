@@ -16,12 +16,15 @@ import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.vmIoDispatcher
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 
 /**
  * IPTV provider VOD catalogue (Xtream, Stalker, M3U): the lazy repository instance, the enabled
@@ -41,8 +44,9 @@ class IptvVodController(
     private val persistEnabled: (Boolean) -> Unit,
     /** IptvVodRepository(getApplication(), httpClient) */
     private val repoFactory: () -> IptvVodRepository,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
 ) : DomainController(parent) {
+    private val repoLock = SynchronizedObject()
     private var iptvVodLoadJob: Job? = null
     private var iptvVodDetailJob: Job? = null
     @Volatile private var iptvVodRepoInstance: IptvVodRepository? = null
@@ -86,7 +90,7 @@ class IptvVodController(
     }
 
     fun getOrCreateIptvVodRepo(): IptvVodRepository {
-        return iptvVodRepoInstance ?: synchronized(this) {
+        return iptvVodRepoInstance ?: synchronized(repoLock) {
             iptvVodRepoInstance ?: repoFactory().also { iptvVodRepoInstance = it }
         }
     }
@@ -173,7 +177,7 @@ class IptvVodController(
                 runCatching {
                     val secrets = secretStore.getSecrets(source.id)
                     SyncRequests.run {
-                        repo.getCategories(source, secrets, kind, defaultUa, forceRefresh = forceRefresh)
+                        repo.getCategoriesAsync(source, secrets, kind, defaultUa, forceRefresh = forceRefresh)
                     }
                 }
             }
@@ -284,7 +288,7 @@ class IptvVodController(
                 runCatching {
                     val secrets = secretStore.getSecrets(source.id)
                     SyncRequests.run {
-                        repo.getItems(
+                        repo.getItemsAsync(
                             source = source,
                             secrets = secrets,
                             kind = kind,
@@ -357,7 +361,7 @@ class IptvVodController(
                 try {
                     val secrets = secretStore.getSecrets(source.id)
                     SyncRequests.run {
-                        repo.getDetail(source, secrets, normalizedItem, defaultUa)
+                        repo.getDetailAsync(source, secrets, normalizedItem, defaultUa)
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e

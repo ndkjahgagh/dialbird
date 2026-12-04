@@ -65,7 +65,7 @@ class LanOnboardingControllerTest {
         override suspend fun exportQuickClonePayload(includeCredentials: Boolean) = "{}"
         override suspend fun configureJellyfin(serverUrl: String, username: String, password: String) = "jf"
         override suspend fun configureSmb(sub: WebSmbSubmission) = "smb"
-        override fun zoneId(): java.time.ZoneId = java.time.ZoneId.of("UTC")
+        override fun timeZone(): kotlinx.datetime.TimeZone = kotlinx.datetime.TimeZone.UTC
     }
 
     private class FakePlatform : LanPlatform {

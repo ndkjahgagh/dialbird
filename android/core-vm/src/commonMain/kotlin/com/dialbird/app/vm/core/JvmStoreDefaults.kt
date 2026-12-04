@@ -17,13 +17,13 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.recording.SmbTestResult
-import okhttp3.HttpUrl
-import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.Volatile
 
 class PreferencesSyncPrefs(private val prefs: PreferencesStore) : SyncPrefs {
     override fun remove(key: String) {
@@ -160,8 +160,8 @@ class JvmJellyfinPlatform(
 ) : JellyfinPlatform {
     override fun shutdownJellyfinImageLoader() = storePlatform.shutdownJellyfinImageLoader()
     override fun clearJellyfinArtworkAuth() = IptvHttpClient.clearJellyfinArtworkAuth()
-    override fun setJellyfinArtworkAuth(origin: HttpUrl, authHeader: String) =
-        IptvHttpClient.setJellyfinArtworkAuth(origin, authHeader)
+    override fun setJellyfinArtworkAuth(origin: ParsedHttpUrl, authHeader: String) =
+        IptvHttpClient.setJellyfinArtworkAuth(origin.toString(), authHeader)
     override fun deviceModel(): String? = "JVM"
     override fun elapsedRealtime(): Long = storePlatform.elapsedRealtimeMs()
 }
@@ -209,9 +209,9 @@ class InMemorySecretStore : SourceSecretProvider, SmbDvrSecretStore, JellyfinSec
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
-    private val secrets = ConcurrentHashMap<String, SourceSecrets>()
-    private val extraEpgUrls = ConcurrentHashMap<String, String>()
-    private val pendingDelete = ConcurrentHashMap.newKeySet<String>()
+    private val secrets = SynchronizedVmMap<String, SourceSecrets>()
+    private val extraEpgUrls = SynchronizedVmMap<String, String>()
+    private val pendingDelete = SynchronizedVmSet<String>()
     @Volatile private var smbConfig = SmbDvrConfig()
     @Volatile private var jellyfinConfig = JellyfinConfig()
 
@@ -229,13 +229,13 @@ class InMemorySecretStore : SourceSecretProvider, SmbDvrSecretStore, JellyfinSec
         }
     }
     override fun deleteSecrets(sourceId: String) { secrets.remove(sourceId) }
-    override fun allSecrets(): Map<String, SourceSecrets> = HashMap(secrets)
+    override fun allSecrets(): Map<String, SourceSecrets> = secrets.snapshot()
     override fun getExtraEpgUrl(id: String): String = extraEpgUrls[id].orEmpty()
     override fun setExtraEpgUrl(id: String, url: String) { extraEpgUrls[id] = url }
     override fun deleteExtraEpgUrl(id: String) { extraEpgUrls.remove(id) }
-    override fun allExtraEpgUrls(): Map<String, String> = HashMap(extraEpgUrls)
+    override fun allExtraEpgUrls(): Map<String, String> = extraEpgUrls.snapshot()
     override fun markPendingDeletion(id: String) { pendingDelete.add(id) }
-    override fun pendingDeletions(): Set<String> = HashSet(pendingDelete)
+    override fun pendingDeletions(): Set<String> = pendingDelete.snapshot()
     override fun clearPendingDeletion(id: String) { pendingDelete.remove(id) }
     override fun getSmbDvrConfig(): SmbDvrConfig = smbConfig
     override fun setSmbDvrConfig(config: SmbDvrConfig) { smbConfig = config }

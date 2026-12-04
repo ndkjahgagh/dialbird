@@ -5,6 +5,7 @@ import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.ConfigBackupCodec
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StartupCacheStats
@@ -35,6 +36,7 @@ import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.sports.UserMarketPrefs
 import com.dialbird.app.vm.core.DispatcharrChangeChecker
@@ -47,6 +49,8 @@ import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.SyncPrefs
 import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.vmCurrentTimeMs
+import com.dialbird.app.vm.core.vmIoDispatcher
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,8 +67,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.util.UUID
+import kotlin.concurrent.Volatile
 
 /** What the source/sync domain needs from the rest of MainViewModel. Never called from construction. */
 interface SourceSyncHost {
@@ -109,9 +112,9 @@ class SourceSyncController(
     private val configMutex: Mutex,
     private val toasts: ToastController,
     private val strings: Strings,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val nowMs: () -> Long = System::currentTimeMillis,
+    private val nowMs: () -> Long = { vmCurrentTimeMs() },
     dispatcharrChangeCheckerOverride: DispatcharrChangeChecker? = null,
 ) : DomainController(parent) {
     val syncRepository by lazy { syncRepositoryFactory() }
@@ -191,7 +194,7 @@ class SourceSyncController(
     }
 
     fun extractDisplayOrigin(rawUrl: String): String {
-        val parsed = rawUrl.trim().toHttpUrlOrNull() ?: return ""
+        val parsed = rawUrl.trim().toParsedHttpUrlOrNull() ?: return ""
         return "${parsed.scheme}://${parsed.host}"
     }
 
@@ -259,7 +262,7 @@ class SourceSyncController(
     }
 
     suspend fun discoverHdHomeRunTuners(): List<DiscoveredHdHomeRunTuner> = withContext(ioDispatcher) {
-        runCatching { HdHomeRunClient().discoverLanTuners() }.getOrDefault(emptyList())
+        runCatching { HdHomeRunClient().discoverLanTunersAsync() }.getOrDefault(emptyList())
     }
 
     /** Source editor "Test connection" for a Dispatcharr server (never throws except cancellation). */
@@ -272,7 +275,7 @@ class SourceSyncController(
         apiPassword: String = "",
         apiToken: String = "",
     ): DispatcharrProbeResult = withContext(ioDispatcher) {
-        val baseProbe = DispatcharrClient(IptvHttpClient()).probe(rawUrl, profile, username, password, ui.value.defaultUserAgent)
+        val baseProbe = DispatcharrClient(IptvHttpClient()).probeAsync(rawUrl, profile, username, password, ui.value.defaultUserAgent)
         if (!baseProbe.ok) return@withContext baseProbe
         val cleanApiUser = apiUsername.trim()
         val cleanApiPass = apiPassword.trim()
@@ -328,7 +331,7 @@ class SourceSyncController(
             if (pin.port == LanArtworkOriginPolicy.DEFAULT_WEB_PORT_KEY) pin.host else HdHomeRunClient.formatAuthority(pin.host, pin.port)
         }
         try {
-            DispatcharrClient(IptvHttpClient()).discoverOnLan(candidates, ui.value.defaultUserAgent)
+            DispatcharrClient(IptvHttpClient()).discoverOnLanAsync(candidates, ui.value.defaultUserAgent)
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (_: Exception) {
@@ -344,7 +347,7 @@ class SourceSyncController(
         // Runs when the user presses Save on an HDHomeRun source: keep it short so an offline tuner never stalls Save.
         return try {
             withTimeoutOrNull(4_000L) {
-                kotlinx.coroutines.runInterruptible(ioDispatcher) { HdHomeRunClient().fetchDiscoverInfo(base, ua) }
+                withContext(ioDispatcher) { HdHomeRunClient().fetchDiscoverInfoAsync(base, ua) }
             }
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
@@ -398,10 +401,10 @@ class SourceSyncController(
             return str(VmStringKey.ERR_EPG_URL_INVALID)
         }
         val cleanName = name.trim().take(64).ifBlank {
-            cleanUrl.toHttpUrlOrNull()?.host ?: str(VmStringKey.SETTINGS_EXTRA_EPG_DEFAULT_NAME)
+            cleanUrl.toParsedHttpUrlOrNull()?.host ?: str(VmStringKey.SETTINGS_EXTRA_EPG_DEFAULT_NAME)
         }
         val entity = ExtraEpgSourceEntity(
-            id = "xepg_${UUID.randomUUID().toString().take(8)}",
+            id = "xepg_${PlatformCrypto.generateUuid().take(8)}",
             name = cleanName,
             epgUrl = "",
             enabled = true,
