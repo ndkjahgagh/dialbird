@@ -1,6 +1,6 @@
-﻿package com.dialbird.app.vod
+package com.dialbird.app.vod
 
-import java.io.InputStream
+import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -10,7 +10,22 @@ import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.ingest.XtreamClient
-import java.io.IOException
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import okio.BufferedSource
+import okio.IOException
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class IptvVodRepositoryBase() {
+    internal fun resolveVodPortalBlocking(
+        sourceId: String,
+        secrets: SourceSecrets,
+        ua: String,
+        cmd: String,
+        seriesEp: String,
+    ): ResolvedPlaybackRequest
+}
 
 /**
  * Strictly lazy, on-demand IPTV VOD facade (Xtream, Stalker, M3U).
@@ -18,23 +33,22 @@ import java.io.IOException
  * and allocates zero network calls until explicitly queried from the On-Demand tab).
  */
 class IptvVodRepository(
-    private val localStreamOpener: ((String) -> InputStream?)? = null,
-    private val httpClient: IptvHttpClient = IptvHttpClient(),
-) {
+    internal val httpClient: IptvHttpClient = IptvHttpClient(),
+) : IptvVodRepositoryBase() {
+    internal var localSourceOpenerInternal: ((String) -> BufferedSource?)? = null
+
     private val xtreamClient by lazy { XtreamClient(httpClient) }
-    private val lock = Any()
+    private val lock = SynchronizedObject()
 
-    private val categoriesCache = com.dialbird.app.data.BoundedLruCache<String, List<VodCategory>>(16, MAX_CATEGORY_CACHE_ENTRIES)
-
-    private val itemsCache = com.dialbird.app.data.BoundedLruCache<String, VodCategoryPageResult>(8, MAX_ITEMS_CACHE_ENTRIES)
-
-    private val detailCache = com.dialbird.app.data.BoundedLruCache<String, VodDetailInfo>(32, MAX_DETAIL_CACHE_ENTRIES)
+    private val categoriesCache = BoundedLruCache<String, List<VodCategory>>(16, MAX_CATEGORY_CACHE_ENTRIES)
+    private val itemsCache = BoundedLruCache<String, VodCategoryPageResult>(8, MAX_ITEMS_CACHE_ENTRIES)
+    private val detailCache = BoundedLruCache<String, VodDetailInfo>(32, MAX_DETAIL_CACHE_ENTRIES)
 
     private var cachedM3uSourceId: String? = null
     private var cachedM3uCatalog: M3uVodCatalog? = null
     private val stalkerPortals = HashMap<String, Pair<String, StalkerPortal>>()
 
-    private fun stalkerSessionFor(
+    internal suspend fun stalkerSessionAsync(
         sourceId: String,
         secrets: SourceSecrets,
         ua: String,
@@ -46,12 +60,12 @@ class IptvVodRepository(
             if (!forceReconnect && existing != null && existing.first == signature) {
                 existing.second
             } else {
-                StalkerPortal(secrets, ua, httpClient.client).also { created ->
+                StalkerPortal(secrets, ua, httpClient).also { created ->
                     stalkerPortals[sourceId] = signature to created
                 }
             }
         }
-        return if (forceReconnect) portal.connect() else portal.ensureConnected()
+        return if (forceReconnect) portal.connectAsync() else portal.ensureConnectedAsync()
     }
 
     fun clearAll() {
@@ -68,9 +82,9 @@ class IptvVodRepository(
     fun clearSource(sourceId: String) {
         synchronized(lock) {
             val prefix = "$sourceId|"
-            categoriesCache.keys.removeIf { it.startsWith(prefix) }
-            itemsCache.keys.removeIf { it.startsWith(prefix) }
-            detailCache.keys.removeIf { it.startsWith(prefix) }
+            categoriesCache.keys.removeAll { it.startsWith(prefix) }
+            itemsCache.keys.removeAll { it.startsWith(prefix) }
+            detailCache.keys.removeAll { it.startsWith(prefix) }
             stalkerPortals.remove(sourceId)
             if (cachedM3uSourceId == sourceId) {
                 cachedM3uSourceId = null
@@ -79,7 +93,7 @@ class IptvVodRepository(
         }
     }
 
-    fun getCategories(
+    suspend fun getCategoriesAsync(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,
         kind: VodKind,
@@ -87,7 +101,6 @@ class IptvVodRepository(
         forceRefresh: Boolean = false,
     ): List<VodCategory> {
         val sType = SourceType.fromString(source.sourceType)
-        // Stalker get_categories returns the same portal list regardless of VodKind; share one cache key.
         val cacheKey = if (sType == SourceType.STALKER) "${source.id}|STALKER" else "${source.id}|${kind.name}"
         if (!forceRefresh) {
             synchronized(lock) { categoriesCache[cacheKey] }?.let { cached ->
@@ -98,15 +111,15 @@ class IptvVodRepository(
         val result: List<VodCategory> = when (sType) {
             SourceType.XTREAM -> {
                 tryWithXtreamBackup(secrets) { useBackup ->
-                    xtreamClient.fetchVodCategories(secrets, ua, kind, useBackupDns = useBackup)
+                    xtreamClient.fetchVodCategoriesAsync(secrets, ua, kind, useBackupDns = useBackup)
                 }
             }
             SourceType.STALKER -> {
-                val cats = stalkerSessionFor(source.id, secrets, ua, forceReconnect = forceRefresh).vodCategories()
+                val cats = stalkerSessionAsync(source.id, secrets, ua, forceReconnect = forceRefresh).vodCategoriesAsync()
                 cats.map { it.copy(kind = kind) }
             }
             SourceType.M3U_PLAYLIST -> {
-                val catalog = loadM3uVodCatalog(source, secrets, ua, forceRefresh)
+                val catalog = loadM3uVodCatalogAsync(source, secrets, ua, forceRefresh)
                 if (kind == VodKind.MOVIE) catalog.movieCategories else catalog.seriesCategories
             }
             SourceType.HDHOMERUN, SourceType.DISPATCHARR -> emptyList()
@@ -115,7 +128,7 @@ class IptvVodRepository(
         return result
     }
 
-    fun getItems(
+    suspend fun getItemsAsync(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,
         kind: VodKind,
@@ -130,15 +143,13 @@ class IptvVodRepository(
         val ua = effectiveUserAgent(source, globalDefaultUserAgent)
         return when (SourceType.fromString(source.sourceType)) {
             SourceType.XTREAM -> {
-                // Cache unfiltered Xtream category under source|kind|categoryId so changing search queries
-                // filters the resident list in memory instead of re-downloading and re-parsing JSON.
                 val rawCacheKey = "${source.id}|${kind.name}|$categoryId"
                 val raw = if (!forceRefresh) {
                     synchronized(lock) { itemsCache[rawCacheKey] }
                 } else {
                     null
                 } ?: tryWithXtreamBackup(secrets) { useBackup ->
-                    xtreamClient.fetchVodItemsByCategory(
+                    xtreamClient.fetchVodItemsByCategoryAsync(
                         sourceId = source.id,
                         secrets = secrets,
                         userAgent = ua,
@@ -150,16 +161,18 @@ class IptvVodRepository(
                 }.also { fetched ->
                     synchronized(lock) { itemsCache[rawCacheKey] = fetched }
                 }
-                if (cleanQuery.isEmpty()) raw else raw.copy(
-                    items = raw.items.filter { it.title.contains(cleanQuery, ignoreCase = true) },
-                )
+                if (cleanQuery.isEmpty()) {
+                    raw
+                } else {
+                    raw.copy(items = raw.items.filter { it.title.contains(cleanQuery, ignoreCase = true) })
+                }
             }
             SourceType.STALKER -> {
                 val cacheKey = "${source.id}|${kind.name}|$categoryId|$page|$cleanQuery"
                 if (!forceRefresh) {
                     synchronized(lock) { itemsCache[cacheKey] }?.let { return it }
                 }
-                stalkerSessionFor(source.id, secrets, ua, forceReconnect = false).vodItemsPage(
+                stalkerSessionAsync(source.id, secrets, ua, forceReconnect = false).vodItemsPageAsync(
                     sourceId = source.id,
                     categoryId = categoryId,
                     categoryName = categoryName,
@@ -170,7 +183,7 @@ class IptvVodRepository(
                 }
             }
             SourceType.M3U_PLAYLIST -> {
-                val catalog = loadM3uVodCatalog(source, secrets, ua, forceRefresh = forceRefresh)
+                val catalog = loadM3uVodCatalogAsync(source, secrets, ua, forceRefresh = forceRefresh)
                 val map = if (kind == VodKind.MOVIE) catalog.moviesByCategory else catalog.seriesByCategory
                 val filtered = if (categoryId == "*" || categoryId.isBlank()) {
                     ArrayList<VodCatalogItem>().also { out ->
@@ -192,7 +205,7 @@ class IptvVodRepository(
         }
     }
 
-    fun getDetail(
+    suspend fun getDetailAsync(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,
         item: VodCatalogItem,
@@ -208,21 +221,21 @@ class IptvVodRepository(
             SourceType.XTREAM -> {
                 tryWithXtreamBackup(secrets) { useBackup ->
                     if (item.kind == VodKind.SERIES) {
-                        xtreamClient.fetchSeriesInfo(item, secrets, ua, useBackupDns = useBackup)
+                        xtreamClient.fetchSeriesInfoAsync(item, secrets, ua, useBackupDns = useBackup)
                     } else {
-                        xtreamClient.fetchMovieInfo(item, secrets, ua, useBackupDns = useBackup)
+                        xtreamClient.fetchMovieInfoAsync(item, secrets, ua, useBackupDns = useBackup)
                     }
                 }
             }
             SourceType.STALKER -> {
                 if (item.kind == VodKind.SERIES) {
-                    stalkerSessionFor(source.id, secrets, ua, forceReconnect = false).vodSeriesEpisodes(item)
+                    stalkerSessionAsync(source.id, secrets, ua, forceReconnect = false).vodSeriesEpisodesAsync(item)
                 } else {
                     VodDetailInfo(item = item)
                 }
             }
             SourceType.M3U_PLAYLIST -> {
-                val catalog = loadM3uVodCatalog(source, secrets, ua, forceRefresh = forceRefresh)
+                val catalog = loadM3uVodCatalogAsync(source, secrets, ua, forceRefresh = forceRefresh)
                 val seasons = if (item.kind == VodKind.SERIES) {
                     catalog.seriesEpisodesById[item.id].orEmpty()
                 } else {
@@ -258,10 +271,13 @@ class IptvVodRepository(
                 url = "stalker:${episode?.id ?: item.id}",
                 userAgent = ua,
                 resolvePortalLink = {
-                    stalkerSessionFor(source.id, secrets, ua, forceReconnect = false)
-                        .tune(cmd, replay = true, seriesEpisode = seriesEp)
+                    resolveVodPortalBlocking(source.id, secrets, ua, cmd, seriesEp)
                 },
                 allowPrivateLan = allowPrivateLan,
+                resolvePortalLinkSuspend = {
+                    stalkerSessionAsync(source.id, secrets, ua, forceReconnect = false)
+                        .tuneAsync(cmd, replay = true, seriesEpisode = seriesEp)
+                },
             )
         }
 
@@ -281,7 +297,7 @@ class IptvVodRepository(
         )
     }
 
-    private fun loadM3uVodCatalog(
+    private suspend fun loadM3uVodCatalogAsync(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,
         userAgent: String,
@@ -301,29 +317,28 @@ class IptvVodRepository(
         val redactionCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets)
         val allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
         val parsed = if (playlistUrl.startsWith("content://", ignoreCase = true)) {
-            val opener = localStreamOpener ?: throw IOException("Local M3U playlist requires an Android Context")
+            val opener = localSourceOpenerInternal ?: throw IOException("Local M3U playlist requires an Android Context")
             val stream = opener(playlistUrl)
                 ?: throw IOException("Could not open local M3U playlist")
             stream.use { M3uStreamParser.parseVodOnDemand(it, redactionCtx, allowPrivateLan = allowPrivateLan) }
         } else {
             val headers = StreamUrlResolver.safeCustomHeadersForUrl(playlistUrl, secrets)
-            httpClient.openStream(
+            httpClient.openStreamBufferedAsync(
                 url = playlistUrl,
                 userAgent = userAgent,
                 headers = headers,
                 longCatalogImport = true,
                 allowPrivateLan = allowPrivateLan,
             ).use { resp ->
-                val body = resp.body?.byteStream() ?: throw IOException("Empty M3U playlist response")
-                M3uStreamParser.parseVodOnDemand(body, redactionCtx, allowPrivateLan = allowPrivateLan)
+                M3uStreamParser.parseVodOnDemand(resp.source, redactionCtx, allowPrivateLan = allowPrivateLan)
             }
         }
         synchronized(lock) {
             if (forceRefresh) {
                 val prefix = "${source.id}|"
-                categoriesCache.keys.removeIf { it.startsWith(prefix) }
-                itemsCache.keys.removeIf { it.startsWith(prefix) }
-                detailCache.keys.removeIf { it.startsWith(prefix) }
+                categoriesCache.keys.removeAll { it.startsWith(prefix) }
+                itemsCache.keys.removeAll { it.startsWith(prefix) }
+                detailCache.keys.removeAll { it.startsWith(prefix) }
             }
             cachedM3uSourceId = source.id
             cachedM3uCatalog = parsed
@@ -331,11 +346,11 @@ class IptvVodRepository(
         return parsed
     }
 
-    private fun <T> tryWithXtreamBackup(secrets: SourceSecrets, block: (useBackupDns: Boolean) -> T): T {
+    private suspend fun <T> tryWithXtreamBackup(secrets: SourceSecrets, block: suspend (useBackupDns: Boolean) -> T): T {
         return try {
             block(false)
         } catch (primaryErr: Exception) {
-            if (primaryErr is kotlinx.coroutines.CancellationException) throw primaryErr
+            if (primaryErr is CancellationException) throw primaryErr
             if (secrets.xtreamBackupBaseUrl.isBlank()) throw primaryErr
             block(true)
         }
@@ -349,5 +364,12 @@ class IptvVodRepository(
         private const val MAX_CATEGORY_CACHE_ENTRIES = 16
         private const val MAX_ITEMS_CACHE_ENTRIES = 4
         private const val MAX_DETAIL_CACHE_ENTRIES = 64
+
+        fun withLocalSourceOpener(
+            httpClient: IptvHttpClient = IptvHttpClient(),
+            localSourceOpener: ((String) -> BufferedSource?)? = null,
+        ): IptvVodRepository = IptvVodRepository(httpClient = httpClient).apply {
+            localSourceOpenerInternal = localSourceOpener
+        }
     }
 }

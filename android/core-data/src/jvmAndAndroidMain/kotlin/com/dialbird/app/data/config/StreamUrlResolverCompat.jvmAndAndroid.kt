@@ -11,7 +11,7 @@ private val NUMERIC_TZ_JVM_RE = Regex("""^(?:UTC|GMT)?\s*([+-])\s*(\d{1,2})(?::?
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class StreamUrlResolverBase : StreamUrlResolverPlatformBase() {
-    internal actual fun tuneStalker(
+    internal actual fun resolveStalkerBlocking(
         secrets: SourceSecrets,
         userAgent: String,
         command: String,

@@ -1,10 +1,18 @@
-﻿package com.dialbird.app.jellyfin
+package com.dialbird.app.jellyfin
 
+import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IptvHttpClient
-import com.dialbird.app.data.ingest.SyncRequests
+import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.data.net.urlEncodeFormUtf8
 import com.dialbird.app.player.DeviceCapabilitySnapshot
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -17,46 +25,34 @@ import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.IOException
-import java.net.URLEncoder
-import java.util.Locale
-import java.util.UUID
-import java.util.concurrent.TimeUnit
+import okio.IOException
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class JellyfinClientBase()
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class JellyfinClientCompanionBase()
 
 /**
- * Lightweight, zero-dependency Jellyfin REST client backed by Dialbird's shared SSRF-guarded OkHttpClient.
+ * Lightweight, zero-dependency Jellyfin REST client backed by Dialbird's SSRF-guarded [IptvHttpClient].
  * Keeps strictly bounded in-memory caches (<= 200 items) and zero persistence outside CredentialStore.
  */
 class JellyfinClient(
-    baseClient: OkHttpClient = IptvHttpClient.sharedBaseClient,
-) {
-    private val http: OkHttpClient = baseClient.newBuilder()
-        .connectionPool(okhttp3.ConnectionPool(6, 30, TimeUnit.SECONDS))
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(35, TimeUnit.SECONDS)
-        .build()
-
-    private val cacheLock = Any()
-    private val itemCache = com.dialbird.app.data.BoundedLruCache<String, JellyfinItem>(64, MAX_CACHED_ITEMS)
+    internal val httpClient: IptvHttpClient = IptvHttpClient(),
+) : JellyfinClientBase() {
+    private val cacheLock = SynchronizedObject()
+    private val itemCache = BoundedLruCache<String, JellyfinItem>(64, MAX_CACHED_ITEMS)
 
     fun clearCache() {
         synchronized(cacheLock) { itemCache.clear() }
     }
 
-    fun probeServer(rawServerUrl: String): JellyfinPublicSystemInfo =
-        probeServerCanonical(rawServerUrl).first
+    suspend fun probeServerAsync(rawServerUrl: String): JellyfinPublicSystemInfo =
+        probeServerCanonicalAsync(rawServerUrl).first
 
-    fun probeServerCanonical(rawServerUrl: String): Pair<JellyfinPublicSystemInfo, String> {
+    suspend fun probeServerCanonicalAsync(rawServerUrl: String): Pair<JellyfinPublicSystemInfo, String> {
         val base = normalizeServerUrl(rawServerUrl)
-        val (raw, finalUrl) = executeJsonWithFinalUrl(
+        val (raw, finalUrl) = executeJsonWithFinalUrlAsync(
             method = "GET",
             url = "$base/System/Info/Public",
             serverBase = base,
@@ -69,17 +65,21 @@ class JellyfinClient(
         return info to canonicalBase
     }
 
-    fun isQuickConnectEnabled(rawServerUrl: String): Boolean {
+    suspend fun isQuickConnectEnabledAsync(rawServerUrl: String): Boolean {
         val base = normalizeServerUrl(rawServerUrl)
         val raw = runCatching {
-            executeJson("GET", "$base/QuickConnect/Enabled", base, token = "", deviceId = "", deviceName = "Dialbird")
-        }.getOrNull()?.trim().orEmpty()
+            executeJsonAsync("GET", "$base/QuickConnect/Enabled", base, token = "", deviceId = "", deviceName = "Dialbird")
+        }.let { res ->
+            val err = res.exceptionOrNull()
+            if (err is CancellationException) throw err
+            res.getOrNull()?.trim().orEmpty()
+        }
         return raw.equals("true", ignoreCase = true)
     }
 
-    fun initiateQuickConnect(rawServerUrl: String, deviceId: String, deviceName: String): JellyfinQuickConnectState {
+    suspend fun initiateQuickConnectAsync(rawServerUrl: String, deviceId: String, deviceName: String): JellyfinQuickConnectState {
         val base = normalizeServerUrl(rawServerUrl)
-        val raw = executeJson(
+        val raw = executeJsonAsync(
             method = "POST",
             url = "$base/QuickConnect/Initiate",
             serverBase = base,
@@ -91,10 +91,10 @@ class JellyfinClient(
         return json.decodeFromString(raw)
     }
 
-    fun pollQuickConnect(rawServerUrl: String, secret: String, deviceId: String, deviceName: String): JellyfinQuickConnectState {
+    suspend fun pollQuickConnectAsync(rawServerUrl: String, secret: String, deviceId: String, deviceName: String): JellyfinQuickConnectState {
         val base = normalizeServerUrl(rawServerUrl)
-        val encSecret = URLEncoder.encode(secret, "UTF-8")
-        val raw = executeJson(
+        val encSecret = urlEncodeFormUtf8(secret)
+        val raw = executeJsonAsync(
             method = "GET",
             url = "$base/QuickConnect/Connect?secret=$encSecret",
             serverBase = base,
@@ -105,10 +105,10 @@ class JellyfinClient(
         return json.decodeFromString(raw)
     }
 
-    fun authenticateWithQuickConnect(rawServerUrl: String, secret: String, deviceId: String, deviceName: String): JellyfinAuthResult {
+    suspend fun authenticateWithQuickConnectAsync(rawServerUrl: String, secret: String, deviceId: String, deviceName: String): JellyfinAuthResult {
         val base = normalizeServerUrl(rawServerUrl)
         val body = buildJsonObject { put("Secret", secret) }.toString()
-        val raw = executeJson(
+        val raw = executeJsonAsync(
             method = "POST",
             url = "$base/Users/AuthenticateWithQuickConnect",
             serverBase = base,
@@ -120,7 +120,7 @@ class JellyfinClient(
         return json.decodeFromString(raw)
     }
 
-    fun authenticateByName(
+    suspend fun authenticateByNameAsync(
         rawServerUrl: String,
         username: String,
         password: String,
@@ -132,7 +132,7 @@ class JellyfinClient(
             put("Username", username)
             put("Pw", password)
         }.toString()
-        val raw = executeJson(
+        val raw = executeJsonAsync(
             method = "POST",
             url = "$base/Users/AuthenticateByName",
             serverBase = base,
@@ -144,11 +144,11 @@ class JellyfinClient(
         return json.decodeFromString(raw)
     }
 
-    fun logout(config: JellyfinConfig, deviceName: String = "Dialbird") {
+    suspend fun logoutAsync(config: JellyfinConfig, deviceName: String = "Dialbird") {
         if (!config.isConfigured) return
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
         runCatching {
-            executeJson(
+            executeJsonAsync(
                 method = "POST",
                 url = "$base/Sessions/Logout",
                 serverBase = base,
@@ -160,19 +160,18 @@ class JellyfinClient(
         }
     }
 
-    fun fetchHomeFeed(
+    suspend fun fetchHomeFeedAsync(
         config: JellyfinConfig,
         deviceName: String = "Dialbird",
         allowedViewPredicate: (JellyfinLibraryView) -> Boolean = { true },
         tagMultiViewHomeItems: Boolean = false,
     ): JellyfinHomeFeed {
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = URLEncoder.encode(config.userId, "UTF-8")
-        val viewsRaw = executeJson("GET", "$base/Users/$uid/Views", base, config.accessToken, config.deviceId, deviceName)
+        val uid = urlEncodeFormUtf8(config.userId)
+        val viewsRaw = executeJsonAsync("GET", "$base/Users/$uid/Views", base, config.accessToken, config.deviceId, deviceName)
         val allViews = parseLibraryViews(viewsRaw)
         val views = allViews.filter(allowedViewPredicate)
         if (views.size < allViews.size) {
-            // Parental rules excluded at least one library; do not leak unscoped cross-library rails.
             return JellyfinHomeFeed(views = views)
         }
         val homeScopeTag = when {
@@ -181,9 +180,8 @@ class JellyfinClient(
             else -> ""
         }
 
-        // Parse and cache each rail sequentially so we never retain three raw JSON payloads simultaneously.
         val resume = runCatching {
-            executeJson(
+            executeJsonAsync(
                 "GET",
                 "$base/Users/$uid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                 base,
@@ -197,7 +195,7 @@ class JellyfinClient(
         cacheItems(config, resume)
 
         val nextUp = runCatching {
-            executeJson(
+            executeJsonAsync(
                 "GET",
                 "$base/Shows/NextUp?UserId=$uid&Limit=20&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                 base,
@@ -211,7 +209,7 @@ class JellyfinClient(
         cacheItems(config, nextUp)
 
         val latest = runCatching {
-            executeJson(
+            executeJsonAsync(
                 "GET",
                 "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
                 base,
@@ -232,7 +230,7 @@ class JellyfinClient(
         )
     }
 
-    fun fetchLibraryItems(
+    suspend fun fetchLibraryItemsAsync(
         config: JellyfinConfig,
         parentId: String,
         startIndex: Int = 0,
@@ -241,30 +239,30 @@ class JellyfinClient(
         deviceName: String = "Dialbird",
     ): JellyfinItemsPage {
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = URLEncoder.encode(config.userId, "UTF-8")
+        val uid = urlEncodeFormUtf8(config.userId)
         val qs = buildString {
             append("IncludeItemTypes=Movie,Series&Recursive=true&SortBy=SortName&SortOrder=Ascending")
             append("&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb")
             append("&StartIndex=").append(startIndex.coerceAtLeast(0))
             append("&Limit=").append(limit.coerceIn(1, 100))
             if (parentId.isNotBlank() && parentId != "*") {
-                append("&ParentId=").append(URLEncoder.encode(parentId, "UTF-8"))
+                append("&ParentId=").append(urlEncodeFormUtf8(parentId))
             }
             if (searchTerm.isNotBlank()) {
-                append("&SearchTerm=").append(URLEncoder.encode(searchTerm.trim(), "UTF-8"))
+                append("&SearchTerm=").append(urlEncodeFormUtf8(searchTerm.trim()))
             }
         }
-        val raw = executeJson("GET", "$base/Users/$uid/Items?$qs", base, config.accessToken, config.deviceId, deviceName)
+        val raw = executeJsonAsync("GET", "$base/Users/$uid/Items?$qs", base, config.accessToken, config.deviceId, deviceName)
         val page = parseItemsEnvelopePage(raw)
         cacheItems(config, page.items)
         return page
     }
 
-    fun fetchSeasons(config: JellyfinConfig, seriesId: String, deviceName: String = "Dialbird"): List<JellyfinItem> {
+    suspend fun fetchSeasonsAsync(config: JellyfinConfig, seriesId: String, deviceName: String = "Dialbird"): List<JellyfinItem> {
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = URLEncoder.encode(config.userId, "UTF-8")
-        val sid = URLEncoder.encode(seriesId, "UTF-8")
-        val raw = executeJson(
+        val uid = urlEncodeFormUtf8(config.userId)
+        val sid = urlEncodeFormUtf8(seriesId)
+        val raw = executeJsonAsync(
             "GET",
             "$base/Shows/$sid/Seasons?UserId=$uid&Fields=Overview&EnableUserData=true",
             base,
@@ -275,17 +273,17 @@ class JellyfinClient(
         return parseItemsEnvelopePage(raw).items
     }
 
-    fun fetchEpisodes(
+    suspend fun fetchEpisodesAsync(
         config: JellyfinConfig,
         seriesId: String,
         seasonId: String = "",
         deviceName: String = "Dialbird",
     ): List<JellyfinItem> {
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = URLEncoder.encode(config.userId, "UTF-8")
-        val sid = URLEncoder.encode(seriesId, "UTF-8")
-        val seasonParam = if (seasonId.isNotBlank()) "&SeasonId=${URLEncoder.encode(seasonId, "UTF-8")}" else ""
-        val raw = executeJson(
+        val uid = urlEncodeFormUtf8(config.userId)
+        val sid = urlEncodeFormUtf8(seriesId)
+        val seasonParam = if (seasonId.isNotBlank()) "&SeasonId=${urlEncodeFormUtf8(seasonId)}" else ""
+        val raw = executeJsonAsync(
             "GET",
             "$base/Shows/$sid/Episodes?UserId=$uid$seasonParam&Fields=Overview&EnableUserData=true",
             base,
@@ -298,22 +296,22 @@ class JellyfinClient(
         return eps
     }
 
-    fun fetchItemDetail(config: JellyfinConfig, itemId: String, deviceName: String = "Dialbird"): JellyfinItem {
+    suspend fun fetchItemDetailAsync(config: JellyfinConfig, itemId: String, deviceName: String = "Dialbird"): JellyfinItem {
         val cacheKey = itemCacheKey(config, itemId)
         synchronized(cacheLock) { itemCache[cacheKey] }?.takeIf { it.overview.isNotBlank() || it.runTimeTicks > 0L }?.let {
             return it
         }
         val base = normalizeServerUrl(config.serverUrl)
-        val uid = URLEncoder.encode(config.userId, "UTF-8")
-        val iid = URLEncoder.encode(itemId, "UTF-8")
-        val raw = executeJson("GET", "$base/Users/$uid/Items/$iid", base, config.accessToken, config.deviceId, deviceName)
+        val uid = urlEncodeFormUtf8(config.userId)
+        val iid = urlEncodeFormUtf8(itemId)
+        val raw = executeJsonAsync("GET", "$base/Users/$uid/Items/$iid", base, config.accessToken, config.deviceId, deviceName)
         val obj = json.parseToJsonElement(raw) as? JsonObject ?: throw IOException("Invalid Jellyfin item response")
         val item = parseItemObject(obj) ?: throw IOException("Empty Jellyfin item")
         cacheItems(config, listOf(item))
         return item
     }
 
-    fun fetchPlaybackPlan(
+    suspend fun fetchPlaybackPlanAsync(
         config: JellyfinConfig,
         itemId: String,
         forceTranscode: Boolean = false,
@@ -323,19 +321,19 @@ class JellyfinClient(
         ffmpegAudioAvailable: Boolean = true,
     ): JellyfinPlaybackPlan {
         val base = normalizeServerUrl(config.serverUrl)
-        val parsedBase = base.toHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin server URL")
+        val parsedBase = base.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin server URL")
         val allowLan = StreamUrlResolver.isPrivateLanHostString(parsedBase.host)
         val effectiveBitrate = maxBitrateOverrideBps ?: config.maxStreamingBitrateBps
         val allowDirect = !forceTranscode && effectiveBitrate <= 0
         val effectiveCapBps = resolveEffectivePlaybackBitrateCapBps(effectiveBitrate, forceTranscode)
-        val uid = URLEncoder.encode(config.userId, "UTF-8")
-        val iid = URLEncoder.encode(itemId, "UTF-8")
+        val uid = urlEncodeFormUtf8(config.userId)
+        val iid = urlEncodeFormUtf8(itemId)
         val authHeader = buildAuthorizationHeader(
             deviceName = deviceName,
             deviceId = config.deviceId.ifBlank { "dialbird" },
             token = config.accessToken,
         )
-        fun requestPlan(capBps: Int, forceTx: Boolean): JellyfinPlaybackPlan {
+        suspend fun requestPlan(capBps: Int, forceTx: Boolean): JellyfinPlaybackPlan {
             val payload = buildPlaybackInfoPayload(
                 userId = config.userId,
                 maxStreamingBitrateBps = capBps,
@@ -343,7 +341,7 @@ class JellyfinClient(
                 deviceCapabilities = deviceCapabilities,
                 ffmpegAudioAvailable = ffmpegAudioAvailable,
             )
-            val raw = executeJson(
+            val raw = executeJsonAsync(
                 method = "POST",
                 url = "$base/Items/$iid/PlaybackInfo?UserId=$uid",
                 serverBase = base,
@@ -389,7 +387,7 @@ class JellyfinClient(
         put("PositionTicks", (positionMs.coerceAtLeast(0L)) * 10_000L)
     }.toString()
 
-    fun reportPlaybackStart(
+    suspend fun reportPlaybackStartAsync(
         config: JellyfinConfig,
         plan: JellyfinPlaybackPlan,
         positionMs: Long,
@@ -400,11 +398,11 @@ class JellyfinClient(
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
         val body = buildPlaybackReportJson(plan, positionMs, isTranscoding = isTranscoding)
         runCatching {
-            executeJson("POST", "$base/Sessions/Playing", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
+            executeJsonAsync("POST", "$base/Sessions/Playing", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
         }
     }
 
-    fun reportPlaybackProgress(
+    suspend fun reportPlaybackProgressAsync(
         config: JellyfinConfig,
         plan: JellyfinPlaybackPlan,
         positionMs: Long,
@@ -416,11 +414,11 @@ class JellyfinClient(
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
         val body = buildPlaybackReportJson(plan, positionMs, isTranscoding = isTranscoding, isPaused = isPaused)
         runCatching {
-            executeJson("POST", "$base/Sessions/Playing/Progress", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
+            executeJsonAsync("POST", "$base/Sessions/Playing/Progress", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
         }
     }
 
-    fun reportPlaybackStopped(
+    suspend fun reportPlaybackStoppedAsync(
         config: JellyfinConfig,
         plan: JellyfinPlaybackPlan,
         positionMs: Long,
@@ -432,24 +430,24 @@ class JellyfinClient(
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
         val body = buildPlaybackReportJson(plan, positionMs)
         runCatching {
-            executeJson("POST", "$base/Sessions/Playing/Stopped", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
+            executeJsonAsync("POST", "$base/Sessions/Playing/Stopped", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
         }
         if (isTranscoding && plan.playSessionId.isNotBlank()) {
-            stopActiveTranscode(config, plan.playSessionId, deviceName)
+            stopActiveTranscodeAsync(config, plan.playSessionId, deviceName)
         }
     }
 
-    fun stopActiveTranscode(
+    suspend fun stopActiveTranscodeAsync(
         config: JellyfinConfig,
         playSessionId: String,
         deviceName: String = "Dialbird",
     ) {
         if (!config.isConfigured || playSessionId.isBlank()) return
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
-        val devEnc = URLEncoder.encode(config.deviceId.ifBlank { "dialbird" }, "UTF-8")
-        val sessEnc = URLEncoder.encode(playSessionId, "UTF-8")
+        val devEnc = urlEncodeFormUtf8(config.deviceId.ifBlank { "dialbird" })
+        val sessEnc = urlEncodeFormUtf8(playSessionId)
         runCatching {
-            executeJson(
+            executeJsonAsync(
                 method = "DELETE",
                 url = "$base/Videos/ActiveEncodings?deviceId=$devEnc&playSessionId=$sessEnc",
                 serverBase = base,
@@ -470,7 +468,7 @@ class JellyfinClient(
         }
     }
 
-    private fun executeJson(
+    private suspend fun executeJsonAsync(
         method: String,
         url: String,
         serverBase: String,
@@ -478,7 +476,7 @@ class JellyfinClient(
         deviceId: String,
         deviceName: String,
         bodyJson: String? = null,
-    ): String = executeJsonWithFinalUrl(
+    ): String = executeJsonWithFinalUrlAsync(
         method = method,
         url = url,
         serverBase = serverBase,
@@ -488,7 +486,7 @@ class JellyfinClient(
         bodyJson = bodyJson,
     ).first
 
-    private fun executeJsonWithFinalUrl(
+    private suspend fun executeJsonWithFinalUrlAsync(
         method: String,
         url: String,
         serverBase: String,
@@ -496,89 +494,77 @@ class JellyfinClient(
         deviceId: String,
         deviceName: String,
         bodyJson: String? = null,
-    ): Pair<String, HttpUrl> {
-        val parsedBase = serverBase.toHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin URL")
+    ): Pair<String, ParsedHttpUrl> {
+        val parsedBase = serverBase.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin URL")
         val allowLan = StreamUrlResolver.isPrivateLanHostString(parsedBase.host)
         val authHeader = buildAuthorizationHeader(
             deviceName = deviceName,
             deviceId = deviceId.ifBlank { "dialbird" },
             token = token,
         )
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .header("Accept", "application/json")
-            .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
-            .header("Authorization", authHeader)
-            .tag(
-                IptvHttpClient.OriginZonePolicy::class.java,
-                IptvHttpClient.OriginZonePolicy(
-                    allowPrivateLan = allowLan,
-                    rootOriginHost = parsedBase.host,
-                ),
-            )
-        when (method) {
-            "POST" -> reqBuilder.post((bodyJson ?: "").toRequestBody(JSON_MEDIA_TYPE))
-            "DELETE" -> reqBuilder.delete()
-            else -> reqBuilder.get()
-        }
         val maxAttempts = if (method.equals("GET", ignoreCase = true)) 2 else 1
         var lastError: IOException? = null
         for (attempt in 0 until maxAttempts) {
-            val req = if (attempt == 0) {
-                reqBuilder.build()
-            } else {
-                reqBuilder.build().newBuilder().header("Connection", "close").build()
+            val hdrs = LinkedHashMap<String, String>().apply {
+                put("Accept", "application/json")
+                put("Authorization", authHeader)
             }
-            val call = http.newCall(req)
-            SyncRequests.register(call)
+            val rawBodyBytes = if (method.equals("POST", ignoreCase = true)) {
+                (bodyJson ?: "").encodeToByteArray()
+            } else {
+                null
+            }
             try {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val code = resp.code
-                        val msg = when (code) {
-                            401 -> "Jellyfin authentication failed (401)"
-                            403 -> "Jellyfin access denied (403)"
-                            404 -> "Jellyfin endpoint not found (404)"
-                            else -> "Jellyfin HTTP $code"
-                        }
-                        throw IOException(msg)
+                val resp = httpClient.executeRawAsync(
+                    HttpRequestSpec(
+                        url = url,
+                        method = method,
+                        headers = hdrs,
+                        userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                        rawBody = rawBodyBytes,
+                        contentType = if (rawBodyBytes != null) JSON_MEDIA_TYPE else null,
+                        zonePolicy = IptvHttpClient.OriginZonePolicy(
+                            allowPrivateLan = allowLan,
+                            rootOriginHost = parsedBase.host,
+                        ),
+                        connectTimeoutMs = 10_000L,
+                        readTimeoutMs = 25_000L,
+                        callTimeoutMs = 35_000L,
+                        maxResponseBytes = MAX_JSON_BYTES,
+                        forceCloseConnection = attempt > 0,
+                    ),
+                )
+                if (resp.code !in 200..299) {
+                    val code = resp.code
+                    val msg = when (code) {
+                        401 -> "Jellyfin authentication failed (401)"
+                        403 -> "Jellyfin access denied (403)"
+                        404 -> "Jellyfin endpoint not found (404)"
+                        else -> "Jellyfin HTTP $code"
                     }
-                    val src = resp.body?.source() ?: return "" to resp.request.url
-                    if (src.request(MAX_JSON_BYTES + 1)) throw IOException("Jellyfin response exceeds 16 MiB")
-                    return src.readUtf8() to resp.request.url
+                    throw IOException(msg)
                 }
+                val finalParsed = resp.finalUrl.toParsedHttpUrlOrNull() ?: parsedBase
+                return resp.bodyText to finalParsed
             } catch (e: IOException) {
                 lastError = e
-                val canRetry = attempt + 1 < maxAttempts &&
-                    !call.isCanceled() &&
-                    IptvHttpClient.isRetryableStaleStreamIo(e)
+                val canRetry = attempt + 1 < maxAttempts && IptvHttpClient.isRetryableStaleStreamIo(e)
                 if (!canRetry) throw e
-            } finally {
-                SyncRequests.unregister(call)
             }
         }
         throw lastError ?: IOException("Jellyfin request failed")
     }
 
-    companion object {
+    companion object : JellyfinClientCompanionBase() {
         const val CLIENT_VERSION = "3.1.0"
         private const val MAX_CACHED_ITEMS = 200
         private const val MAX_JSON_BYTES = 16L * 1024L * 1024L
         private const val AUTO_DIRECT_PLAY_CAP_BPS = 120_000_000
         private const val DEFAULT_TRANSCODE_FALLBACK_BITRATE_BPS = 20_000_000
+        private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
 
-        // Matches Media3 PlaybackException decoder/format error codes (4001, 4003, 4005, 4004).
-        private val JELLYFIN_TRANSCODE_ERROR_CODES = setOf(
-            4001,
-            4003,
-            4005,
-            4004,
-        )
+        private val JELLYFIN_TRANSCODE_ERROR_CODES = setOf(4001, 4003, 4005, 4004)
 
-        /**
-         * P2-JF-02: Restrict server-side transcode fallback to decode/container/format errors.
-         * Transient IO, HTTP 5xx/429, or codec exhaustion errors retry Direct Play instead.
-         */
         fun shouldFallbackToTranscode(
             errorCode: Int,
             httpCode: Int?,
@@ -600,14 +586,14 @@ class JellyfinClient(
             !forceTranscode -> AUTO_DIRECT_PLAY_CAP_BPS
             else -> DEFAULT_TRANSCODE_FALLBACK_BITRATE_BPS
         }
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
         private val json = Json {
             ignoreUnknownKeys = true
             isLenient = true
             coerceInputValues = true
         }
 
-        fun generateDeviceId(): String = "dialbird-" + UUID.randomUUID().toString().replace("-", "").take(16)
+        fun generateDeviceId(): String = "dialbird-" + PlatformCrypto.generateUuid().replace("-", "").take(16)
 
         fun normalizeServerUrl(
             raw: String,
@@ -621,7 +607,7 @@ class JellyfinClient(
             if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
                 trimmed = "http://$trimmed"
             }
-            val parsed = trimmed.toHttpUrlOrNull() ?: throw IllegalArgumentException("Invalid Jellyfin server URL")
+            val parsed = trimmed.toParsedHttpUrlOrNull() ?: throw IllegalArgumentException("Invalid Jellyfin server URL")
             if (parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) {
                 throw IllegalArgumentException("Do not include credentials in the Jellyfin server URL")
             }
@@ -641,10 +627,10 @@ class JellyfinClient(
 
         fun extractCanonicalBaseUrl(
             initialBase: String,
-            finalProbeUrl: HttpUrl,
+            finalProbeUrl: ParsedHttpUrl,
             requireHttps: Boolean = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
         ): String {
-            val initialParsed = initialBase.toHttpUrlOrNull() ?: return initialBase
+            val initialParsed = initialBase.toParsedHttpUrlOrNull() ?: return initialBase
             if (initialParsed.isHttps && !finalProbeUrl.isHttps) return initialBase
             if (!StreamUrlResolver.isPrivateLanHostString(initialParsed.host) &&
                 StreamUrlResolver.isPrivateLanHostString(finalProbeUrl.host)
@@ -653,7 +639,7 @@ class JellyfinClient(
             }
             val trimmedPath = finalProbeUrl.encodedPath.trimEnd('/')
             val suffix = "/system/info/public"
-            if (!trimmedPath.lowercase(Locale.US).endsWith(suffix)) return initialBase
+            if (!trimmedPath.lowercase().endsWith(suffix)) return initialBase
             val basePath = trimmedPath.substring(0, trimmedPath.length - suffix.length)
             val candidate = finalProbeUrl.newBuilder()
                 .encodedPath(if (basePath.isEmpty()) "/" else basePath)
@@ -684,8 +670,8 @@ class JellyfinClient(
 
         fun isSameOriginUrl(serverUrl: String, candidateUrl: String): Boolean {
             if (!StreamUrlResolver.isSafeHttpUrl(candidateUrl)) return false
-            val base = serverUrl.trim().toHttpUrlOrNull() ?: return false
-            val cand = candidateUrl.trim().toHttpUrlOrNull() ?: return false
+            val base = serverUrl.trim().toParsedHttpUrlOrNull() ?: return false
+            val cand = candidateUrl.trim().toParsedHttpUrlOrNull() ?: return false
             return base.scheme.equals(cand.scheme, ignoreCase = true) &&
                 base.host.equals(cand.host, ignoreCase = true) &&
                 base.port == cand.port
@@ -694,9 +680,9 @@ class JellyfinClient(
         fun resolveSafeSameOriginPath(serverUrl: String, relativeOrAbsolute: String, stripApiKey: Boolean = true): String? {
             val clean = relativeOrAbsolute.trim()
             if (clean.isEmpty()) return null
-            val base = serverUrl.trim().trimEnd('/').toHttpUrlOrNull() ?: return null
-            val resolved: HttpUrl = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) {
-                clean.toHttpUrlOrNull() ?: return null
+            val base = serverUrl.trim().trimEnd('/').toParsedHttpUrlOrNull() ?: return null
+            val resolved: ParsedHttpUrl = if (clean.startsWith("http://", true) || clean.startsWith("https://", true)) {
+                clean.toParsedHttpUrlOrNull() ?: return null
             } else {
                 val basePath = base.encodedPath.trimEnd('/')
                 val adjustedRelative = if (
@@ -715,13 +701,13 @@ class JellyfinClient(
             }
             if (!isSameOriginUrl(serverUrl, resolved.toString())) return null
             if (!stripApiKey) return resolved.toString()
-            val builder = resolved.newBuilder()
-            builder.removeAllQueryParameters("api_key")
-            builder.removeAllQueryParameters("ApiKey")
-            return builder.build().toString()
+            return resolved.newBuilder()
+                .removeAllQueryParameters("api_key")
+                .removeAllQueryParameters("ApiKey")
+                .build()
+                .toString()
         }
 
-        /** Builds an unauthenticated Jellyfin artwork URL (NEVER embeds accessToken or api_key). */
         fun buildItemImageUrl(
             serverUrl: String,
             itemId: String,
@@ -741,18 +727,17 @@ class JellyfinClient(
                 else -> "Primary"
             }
             val cleanBase = serverUrl.trim().trimEnd('/')
-            val encId = URLEncoder.encode(itemId, "UTF-8")
+            val encId = urlEncodeFormUtf8(itemId)
             if (rawOriginal) {
-                val query = if (tag.isNotBlank()) "?tag=${URLEncoder.encode(tag, "UTF-8")}" else ""
+                val query = if (tag.isNotBlank()) "?tag=${urlEncodeFormUtf8(tag)}" else ""
                 return "$cleanBase/Items/$encId/Images/$safeType$query"
             }
             val clampedWidth = if (safeType.startsWith("Backdrop")) maxWidth.coerceIn(360, 1920) else maxWidth.coerceIn(120, 1280)
-            val tagPart = if (tag.isNotBlank()) "tag=${URLEncoder.encode(tag, "UTF-8")}&" else ""
+            val tagPart = if (tag.isNotBlank()) "tag=${urlEncodeFormUtf8(tag)}&" else ""
             val formatPart = if (forceJpg) "&format=jpg" else ""
             return "$cleanBase/Items/$encId/Images/$safeType?${tagPart}maxWidth=$clampedWidth&quality=85$formatPart"
         }
 
-        /** Builds an unauthenticated Jellyfin primary artwork URL (NEVER embeds accessToken or api_key). */
         fun buildPrimaryImageUrl(
             serverUrl: String,
             itemId: String,
@@ -773,8 +758,8 @@ class JellyfinClient(
         fun buildBackdropImageUrl(serverUrl: String, itemId: String, tag: String, maxWidth: Int = 1280): String {
             if (serverUrl.isBlank() || itemId.isBlank() || tag.isBlank()) return ""
             val cleanBase = serverUrl.trim().trimEnd('/')
-            val encId = URLEncoder.encode(itemId, "UTF-8")
-            val encTag = URLEncoder.encode(tag, "UTF-8")
+            val encId = urlEncodeFormUtf8(itemId)
+            val encTag = urlEncodeFormUtf8(tag)
             return "$cleanBase/Items/$encId/Images/Backdrop/0?tag=$encTag&maxWidth=${maxWidth.coerceIn(360, 1920)}&quality=80&format=jpg"
         }
 
@@ -800,7 +785,7 @@ class JellyfinClient(
                 put(
                     "DeviceProfile",
                     buildJsonObject {
-                        put("Name", "Dialbird Android Media3")
+                        put("Name", "Dialbird")
                         put("MaxStreamingBitrate", maxStreamingBitrateBps.coerceAtLeast(1_000_000))
                         put(
                             "DirectPlayProfiles",
@@ -868,8 +853,8 @@ class JellyfinClient(
             val container = source.str("Container")
             val bitrate = source.int("Bitrate")
             val supportsDirect = !forceTranscode && maxBitrateBps <= 0 && (source.bool("SupportsDirectPlay") != false)
-            val encItem = URLEncoder.encode(itemId, "UTF-8")
-            val encMs = URLEncoder.encode(mediaSourceId, "UTF-8")
+            val encItem = urlEncodeFormUtf8(itemId)
+            val encMs = urlEncodeFormUtf8(mediaSourceId)
             val directUrl = "$cleanBase/Videos/$encItem/stream?static=true&mediaSourceId=$encMs"
             val rawTranscode = source.str("TranscodingUrl")
             val safeTranscodeUrl = if (rawTranscode.isNotBlank()) {
@@ -883,7 +868,7 @@ class JellyfinClient(
                 if (!st.str("Type").equals("Subtitle", ignoreCase = true)) continue
                 val isExternal = st.bool("IsExternal") == true || st.str("DeliveryMethod").equals("External", ignoreCase = true)
                 if (!isExternal) continue
-                val codec = st.str("Codec").lowercase(Locale.US)
+                val codec = st.str("Codec").lowercase()
                 val mimeType = when (codec) {
                     "vtt", "webvtt" -> "text/vtt"
                     "srt", "subrip" -> "application/x-subrip"
@@ -897,7 +882,7 @@ class JellyfinClient(
                     JellyfinExternalSubtitle(
                         index = st.int("Index"),
                         language = st.str("Language"),
-                        displayTitle = st.str("DisplayTitle").ifBlank { st.str("Language").ifBlank { codec.uppercase(Locale.US) } },
+                        displayTitle = st.str("DisplayTitle").ifBlank { st.str("Language").ifBlank { codec.uppercase() } },
                         codec = codec,
                         mimeType = mimeType,
                         deliveryUrl = safeDelivery,
@@ -927,7 +912,7 @@ class JellyfinClient(
             return arr.mapNotNull { obj ->
                 val id = obj.str("Id")
                 val name = obj.str("Name")
-                val ctype = obj.str("CollectionType").lowercase(Locale.US)
+                val ctype = obj.str("CollectionType").lowercase()
                 if (id.isBlank() || name.isBlank()) return@mapNotNull null
                 if (ctype in setOf("music", "books", "photos", "livetv", "playlists", "boxsets")) return@mapNotNull null
                 val imageTags = obj["ImageTags"] as? JsonObject

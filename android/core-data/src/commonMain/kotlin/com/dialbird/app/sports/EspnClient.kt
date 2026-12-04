@@ -1,13 +1,26 @@
-﻿package com.dialbird.app.sports
+package com.dialbird.app.sports
 
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.SyncRequests
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import com.dialbird.app.data.net.urlEncodeFormUtf8
+import kotlinx.atomicfu.atomic
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.datetime.Clock
+import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.Instant
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.UtcOffset
+import kotlinx.datetime.plus
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -15,18 +28,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import java.net.URLEncoder
-import java.text.SimpleDateFormat
-import java.time.OffsetDateTime
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 
 data class EspnFetchSnapshot(
     val scoreboardEventsByLeague: Map<String, List<GameEventItem>>,
@@ -38,7 +40,7 @@ data class EspnFetchSnapshot(
 
 class EspnClient(
     private val httpClient: IptvHttpClient = IptvHttpClient(),
-    private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val nowMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -48,8 +50,9 @@ class EspnClient(
     )
 
     private val requestSlots = Semaphore(4)
-    private val scoreboardCache = ConcurrentHashMap<String, CachedDay>()
-    private val teamScheduleCache = ConcurrentHashMap<String, CachedDay>()
+    private val cacheLock = SynchronizedObject()
+    private val scoreboardCache = HashMap<String, CachedDay>()
+    private val teamScheduleCache = HashMap<String, CachedDay>()
 
     suspend fun fetchMyTeamsAndLeague(
         myTeams: List<MyTeamConfig>,
@@ -58,20 +61,23 @@ class EspnClient(
         forceRefresh: Boolean = false,
         enabledLeagues: Set<String> = emptySet(),
     ): EspnFetchSnapshot = SyncRequests.run {
-        val localTz = TimeZone.getDefault()
+        val localTz = TimeZone.currentSystemDefault()
         val nowMs = nowMillis()
         val staleCutoffMs = nowMs - CACHE_MAX_AGE_MS
-        scoreboardCache.entries.removeIf { it.value.fetchedAtMs < staleCutoffMs }
-        teamScheduleCache.entries.removeIf { it.value.fetchedAtMs < staleCutoffMs }
-
-        val cal = Calendar.getInstance(localTz, Locale.US).apply { timeInMillis = nowMs }
-        val dayFmt = SimpleDateFormat("yyyyMMdd", Locale.US).apply { timeZone = localTz }
-        val daysWindow = listOf(-1, 0, 1).map { offset ->
-            (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, offset) }.let { dayFmt.format(it.time) }
+        synchronized(cacheLock) {
+            scoreboardCache.entries.removeAll { it.value.fetchedAtMs < staleCutoffMs }
+            teamScheduleCache.entries.removeAll { it.value.fetchedAtMs < staleCutoffMs }
         }
-        val todayHour = cal.get(Calendar.HOUR_OF_DAY)
 
-        val failCount = AtomicInteger(0)
+        val localDt = Instant.fromEpochMilliseconds(nowMs).toLocalDateTime(localTz)
+        val todayDate = localDt.date
+        val todayHour = localDt.hour
+        val daysWindow = listOf(-1, 0, 1).map { offset ->
+            val d = todayDate.plus(offset, DateTimeUnit.DAY)
+            "${d.year.toString().padStart(4, '0')}${d.monthNumber.toString().padStart(2, '0')}${d.dayOfMonth.toString().padStart(2, '0')}"
+        }
+
+        val failCount = atomic(0)
 
         val sbToFetch = if (targetScoreboard != null) {
             listOf(targetScoreboard)
@@ -83,9 +89,9 @@ class EspnClient(
             prioritized.distinctBy { it.key }.take(if (enabledLeagues.isNotEmpty()) 16 else 13)
         }
 
-        val teamSchedules = ConcurrentHashMap<String, List<GameEventItem>>()
-        val sbEventsByLeague = ConcurrentHashMap<String, List<GameEventItem>>()
-        val mergedByGameId = ConcurrentHashMap<String, GameEventItem>()
+        val teamSchedules = HashMap<String, List<GameEventItem>>()
+        val sbEventsByLeague = HashMap<String, List<GameEventItem>>()
+        val mergedByGameId = HashMap<String, GameEventItem>()
 
         coroutineScope {
             val sbJobs = sbToFetch.map { sb ->
@@ -93,7 +99,7 @@ class EspnClient(
                     val dayLists = daysWindow.mapIndexed { dayIdx, dayStr ->
                         async {
                             val key = "${sb.key}:$dayStr"
-                            val cached = scoreboardCache[key]
+                            val cached = synchronized(cacheLock) { scoreboardCache[key] }
                             val hasActiveWindow = cached?.events?.let { hasImminentOrLiveEvent(it, nowMs) } == true
                             val ttlMs = when {
                                 forceRefresh -> 0L
@@ -111,18 +117,20 @@ class EspnClient(
                                 putAll(sb.extraParams)
                             }
                             val qs = params.entries.joinToString("&") { (k, v) ->
-                                "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+                                "${urlEncodeFormUtf8(k)}=${urlEncodeFormUtf8(v)}"
                             }
                             val url = "$ESPN_SITE_BASE/${sb.sportPath}/scoreboard?$qs"
                             val fetched = runCatching {
-                                val text = requestSlots.withPermit { httpClient.fetchText(url, maxBytes = 12 * 1024 * 1024) }
+                                val text = requestSlots.withPermit {
+                                    httpClient.fetchTextAsync(url, maxBytes = 12 * 1024 * 1024)
+                                }
                                 coroutineContext.ensureActive()
                                 parseScoreboardJson(text, sb.key, sb.label, myTeams)
                             }
                             coroutineContext.ensureActive()
                             val list = fetched.getOrNull()
                             if (list != null) {
-                                scoreboardCache[key] = CachedDay(nowMs, list)
+                                synchronized(cacheLock) { scoreboardCache[key] = CachedDay(nowMs, list) }
                                 list
                             } else {
                                 failCount.incrementAndGet()
@@ -130,13 +138,9 @@ class EspnClient(
                             }
                         }
                     }.awaitAll().flatten().groupBy { it.gameId }.values.map { copies ->
-                        // A rescheduled game may occur in two daily feeds with different statuses.
                         copies.maxWith(compareBy<GameEventItem> { it.isCompleted }.thenBy { it.isLive }.thenBy { it.period }.thenBy { it.startTs })
                     }.sortedBy { it.startTs }
-                    sbEventsByLeague[sb.key] = dayLists
-                    for (g in dayLists) {
-                        mergedByGameId[g.gameId] = g
-                    }
+                    sb.key to dayLists
                 }
             }
 
@@ -144,7 +148,7 @@ class EspnClient(
                 mt.leagues.map { lg ->
                     async {
                         val key = "${mt.key}:${lg.leagueKey}:${lg.espnId}"
-                        val cached = teamScheduleCache[key]
+                        val cached = synchronized(cacheLock) { teamScheduleCache[key] }
                         val ttlMs = when {
                             forceRefresh -> 0L
                             cached?.events?.let { hasImminentOrLiveEvent(it, nowMs) } == true -> 60_000L
@@ -157,11 +161,13 @@ class EspnClient(
                         } else {
                             val url = "$ESPN_SITE_BASE/${lg.sportPath}/teams/${lg.espnId}/schedule"
                             val fetched = runCatching {
-                                val text = requestSlots.withPermit { httpClient.fetchText(url, maxBytes = 8 * 1024 * 1024) }
+                                val text = requestSlots.withPermit {
+                                    httpClient.fetchTextAsync(url, maxBytes = 8 * 1024 * 1024)
+                                }
                                 coroutineContext.ensureActive()
                                 val minSec = (nowMs / 1000L) - (7L * 86_400L)
                                 val maxSec = (nowMs / 1000L) + (14L * 86_400L)
-                                parseScoreboardJson(text, lg.leagueKey, lg.leagueKey.uppercase(Locale.US), myTeams)
+                                parseScoreboardJson(text, lg.leagueKey, lg.leagueKey.uppercase(), myTeams)
                                     .filter { g ->
                                         if (g.startTs !in minSec..maxSec) return@filter false
                                         val haystack = buildString {
@@ -169,8 +175,8 @@ class EspnClient(
                                             append(g.shortTitle).append(' ')
                                             append(g.homeTeam.name).append(' ')
                                             append(g.awayTeam.name)
-                                        }.lowercase(Locale.US)
-                                        if (lg.expectedSubstr.isNotBlank() && lg.expectedSubstr.lowercase(Locale.US) !in haystack) {
+                                        }.lowercase()
+                                        if (lg.expectedSubstr.isNotBlank() && lg.expectedSubstr.lowercase() !in haystack) {
                                             return@filter false
                                         }
                                         val ownTeam = when {
@@ -184,11 +190,11 @@ class EspnClient(
                                                 append(ownTeam.shortName).append(' ')
                                                 append(ownTeam.location).append(' ')
                                                 append(ownTeam.nickname)
-                                            }.lowercase(Locale.US)
+                                            }.lowercase()
                                         } else {
                                             haystack
                                         }
-                                        if (lg.forbiddenSubstrs.any { it.isNotBlank() && it.lowercase(Locale.US) in forbiddenTarget }) {
+                                        if (lg.forbiddenSubstrs.any { it.isNotBlank() && it.lowercase() in forbiddenTarget }) {
                                             return@filter false
                                         }
                                         true
@@ -200,7 +206,7 @@ class EspnClient(
                             coroutineContext.ensureActive()
                             val parsed = fetched.getOrNull()
                             if (parsed != null) {
-                                teamScheduleCache[key] = CachedDay(nowMs, parsed)
+                                synchronized(cacheLock) { teamScheduleCache[key] = CachedDay(nowMs, parsed) }
                                 parsed
                             } else {
                                 failCount.incrementAndGet()
@@ -212,7 +218,13 @@ class EspnClient(
                 }
             }
 
-            sbJobs.awaitAll()
+            for ((sbKey, dayLists) in sbJobs.awaitAll()) {
+                sbEventsByLeague[sbKey] = dayLists
+                for (g in dayLists) {
+                    mergedByGameId[g.gameId] = g
+                }
+            }
+
             val schedResults = schedJobs.awaitAll()
             val teamAccum = HashMap<String, MutableMap<String, GameEventItem>>()
             for (mt in myTeams) teamAccum[mt.key] = LinkedHashMap()
@@ -237,22 +249,26 @@ class EspnClient(
             }
         }
 
-        val scoreTimes = sbToFetch.flatMap { league ->
-            daysWindow.mapNotNull { date -> scoreboardCache["${league.key}:$date"]?.fetchedAtMs }
+        val scoreTimes = synchronized(cacheLock) {
+            sbToFetch.flatMap { league ->
+                daysWindow.mapNotNull { date -> scoreboardCache["${league.key}:$date"]?.fetchedAtMs }
+            }
         }
-        val scheduleTimes = myTeams.flatMap { team ->
-            team.leagues.mapNotNull { league -> teamScheduleCache["${team.key}:${league.leagueKey}:${league.espnId}"]?.fetchedAtMs }
+        val scheduleTimes = synchronized(cacheLock) {
+            myTeams.flatMap { team ->
+                team.leagues.mapNotNull { league -> teamScheduleCache["${team.key}:${league.leagueKey}:${league.espnId}"]?.fetchedAtMs }
+            }
         }
         val lastSuccessEpochSec = ((scoreTimes + scheduleTimes).minOrNull() ?: 0L) / 1000.0
         val allSorted = mergedByGameId.values.sortedWith(
-            compareBy<GameEventItem> { !it.isLive }.thenBy { it.startTs }.thenBy { it.gameId }
+            compareBy<GameEventItem> { !it.isLive }.thenBy { it.startTs }.thenBy { it.gameId },
         )
 
         EspnFetchSnapshot(
             scoreboardEventsByLeague = sbEventsByLeague,
             teamSchedules = teamSchedules,
             allEvents = allSorted,
-            scoresStale = failCount.get() > 0,
+            scoresStale = failCount.value > 0,
             lastSuccessEpochSec = lastSuccessEpochSec,
         )
     }
@@ -318,7 +334,7 @@ class EspnClient(
                     name = tObj?.str("displayName")?.ifBlank { tObj.str("shortDisplayName") }
                         ?.ifBlank { ev.str("name") }.orEmpty(),
                     shortName = tObj?.str("shortDisplayName")?.ifBlank { tObj.str("name") }.orEmpty(),
-                    abbreviation = tObj?.str("abbreviation").orEmpty().uppercase(Locale.US),
+                    abbreviation = tObj?.str("abbreviation").orEmpty().uppercase(),
                     location = tObj?.str("location").orEmpty(),
                     nickname = tObj?.str("name")?.ifBlank { tObj.str("nickname") }.orEmpty(),
                     score = scoreStr,
@@ -368,8 +384,8 @@ class EspnClient(
             }
         }
 
-        val stateUp = stateName.uppercase(Locale.US)
-        val detailUp = shortDetail.uppercase(Locale.US)
+        val stateUp = stateName.uppercase()
+        val detailUp = shortDetail.uppercase()
         val isPostponedOrCanceled = "POSTPONED" in stateUp || "CANCEL" in stateUp ||
             "POSTPONED" in detailUp || "CANCEL" in detailUp
         val isDelayedOrSuspended = "DELAY" in stateUp || "SUSPEND" in stateUp ||
@@ -406,19 +422,25 @@ class EspnClient(
     private fun parseIsoTimestampSec(raw: String): Long {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return 0L
-        runCatching { OffsetDateTime.parse(trimmed).toEpochSecond() }.getOrNull()?.let { return it }
-
-        val zNorm = TRAILING_Z_RE.replace(trimmed, "+0000")
-        val offsetNorm = TZ_OFFSET_COLON_RE.replace(zNorm, "$1$2")
-        val normalized = FRAC_SEC_RE.replace(offsetNorm) { m ->
-            "." + m.groupValues[1].padEnd(3, '0').take(3)
+        runCatching { Instant.parse(trimmed).epochSeconds }.getOrNull()?.let { return it }
+        val m = ISO_FALLBACK_RE.matchEntire(trimmed) ?: return 0L
+        val y = m.groupValues[1].toIntOrNull() ?: return 0L
+        val mo = m.groupValues[2].toIntOrNull() ?: return 0L
+        val d = m.groupValues[3].toIntOrNull() ?: return 0L
+        val hh = m.groupValues[4].toIntOrNull() ?: return 0L
+        val mm = m.groupValues[5].toIntOrNull() ?: return 0L
+        val ss = m.groupValues[6].toIntOrNull() ?: 0
+        val offset = if (m.groupValues[8].isNotEmpty()) {
+            val sign = if (m.groupValues[8] == "-") -1 else 1
+            val oh = m.groupValues[9].toIntOrNull() ?: return 0L
+            val om = m.groupValues[10].toIntOrNull() ?: return 0L
+            UtcOffset(hours = sign * oh, minutes = sign * om)
+        } else {
+            UtcOffset.ZERO
         }
-        val formatters = ISO_FORMATS.get() ?: return 0L
-        for (fmt in formatters) {
-            val parsed = runCatching { fmt.parse(normalized)?.time }.getOrNull()
-            if (parsed != null) return parsed / 1000L
-        }
-        return 0L
+        return runCatching {
+            LocalDateTime(y, mo, d, hh, mm, ss).toInstant(offset).epochSeconds
+        }.getOrDefault(0L)
     }
 
     private fun hasImminentOrLiveEvent(events: List<GameEventItem>, nowMs: Long): Boolean {
@@ -428,7 +450,7 @@ class EspnClient(
         return events.any { g ->
             if (g.isLive) return@any true
             if (g.isCompleted) return@any false
-            val statusUp = "${g.statusName} ${g.statusDetail}".uppercase(Locale.US)
+            val statusUp = "${g.statusName} ${g.statusDetail}".uppercase()
             if ("POSTPONED" in statusUp || "CANCEL" in statusUp) return@any false
             g.startTs in winStart..winEnd
         }
@@ -442,17 +464,8 @@ class EspnClient(
         val SAFE_SPORT_PATH_RE = Regex("""^[a-z0-9-]+/[a-z0-9.-]+$""")
         val SAFE_ESPN_ID_RE = Regex("""^[A-Za-z0-9_-]{1,32}$""")
         private const val CACHE_MAX_AGE_MS = 3L * 3_600_000L
-        private val TRAILING_Z_RE = Regex("""[zZ]$""")
-        private val TZ_OFFSET_COLON_RE = Regex("""([+-]\d{2}):(\d{2})$""")
-        private val FRAC_SEC_RE = Regex("""\.(\d+)(?=[+-]|$)""")
-        private val ISO_FORMATS = object : ThreadLocal<List<SimpleDateFormat>>() {
-            override fun initialValue(): List<SimpleDateFormat> {
-                val utc = TimeZone.getTimeZone("UTC")
-                return listOf("yyyy-MM-dd'T'HH:mm:ssZ", "yyyy-MM-dd'T'HH:mmZ", "yyyy-MM-dd'T'HH:mm:ss.SSSZ")
-                    .map { pattern ->
-                        SimpleDateFormat(pattern, Locale.US).apply { timeZone = utc }
-                    }
-            }
-        }
+        private val ISO_FALLBACK_RE = Regex(
+            """^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:([zZ])|([+-])(\d{2}):?(\d{2}))?$""",
+        )
     }
 }

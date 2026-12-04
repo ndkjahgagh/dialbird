@@ -8,6 +8,7 @@ import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrUrls
 import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
+import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.ingest.fromSecrets
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
@@ -40,7 +41,7 @@ expect open class StreamUrlResolverPlatformBase()
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class StreamUrlResolverBase() : StreamUrlResolverPlatformBase {
-    internal fun tuneStalker(
+    internal fun resolveStalkerBlocking(
         secrets: SourceSecrets,
         userAgent: String,
         command: String,
@@ -1294,9 +1295,13 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 ua,
                 resolvePortalLink = {
                     val command = StreamFieldCipher.open(channel.streamRef, secrets)
-                    tuneStalker(secrets, ua, command, replay = false)
+                    resolveStalkerBlocking(secrets, ua, command, replay = false)
                 },
                 allowPrivateLan = allowPrivateLan,
+                resolvePortalLinkSuspend = {
+                    val command = StreamFieldCipher.open(channel.streamRef, secrets)
+                    StalkerPortal(secrets, ua).connectAsync().tuneAsync(command, replay = false)
+                },
             )
         }
         val url = resolveStreamRef(channel.streamRef, secrets, useBackupDns)
@@ -1327,9 +1332,13 @@ object StreamUrlResolver : StreamUrlResolverBase() {
                 "stalker:${replay.replayId}",
                 ua,
                 resolvePortalLink = {
-                    tuneStalker(secrets, ua, StreamFieldCipher.open(replay.streamRef, secrets), replay = true)
+                    resolveStalkerBlocking(secrets, ua, StreamFieldCipher.open(replay.streamRef, secrets), replay = true)
                 },
                 allowPrivateLan = allowPrivateLan,
+                resolvePortalLinkSuspend = {
+                    val command = StreamFieldCipher.open(replay.streamRef, secrets)
+                    StalkerPortal(secrets, ua).connectAsync().tuneAsync(command, replay = true)
+                },
             )
         }
         val url = resolveStreamRef(replay.streamRef, secrets, useBackupDns)

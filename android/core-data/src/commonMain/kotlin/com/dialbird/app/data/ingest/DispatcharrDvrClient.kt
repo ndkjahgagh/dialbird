@@ -1,10 +1,16 @@
-﻿package com.dialbird.app.data.ingest
+package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.runInterruptible
+import kotlinx.datetime.Instant
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.UtcOffset
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -15,17 +21,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.ByteArrayOutputStream
-import java.io.IOException
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
-import java.util.concurrent.TimeUnit
+import okio.IOException
 import kotlin.math.abs
 
 /** Pure permission/status parser for Dispatcharr `/api/accounts/users/me/` and recording payloads. */
@@ -41,7 +37,7 @@ object DispatcharrDvrPermissionPolicy {
             ?: (root["permissions"] as? JsonObject)?.stringOrNull("dvr")
             ?: (root["permissions"] as? JsonObject)?.stringOrNull("dvr_permission")
 
-        val priv = when (explicitPerm?.trim()?.lowercase(Locale.US)) {
+        val priv = when (explicitPerm?.trim()?.lowercase()) {
             "manage", "admin", "write", "read_write", "full" -> DispatcharrDvrPrivilege.MANAGE
             "view", "read", "readonly", "read_only" -> DispatcharrDvrPrivilege.VIEW
             "none", "deny", "disabled" -> DispatcharrDvrPrivilege.NONE
@@ -52,7 +48,7 @@ object DispatcharrDvrPermissionPolicy {
                 val boolView = root.booleanOrNull("can_view_dvr")
                     ?: (root["permissions"] as? JsonObject)?.booleanOrNull("can_view_dvr")
                 val permList = (root["permissions"] as? JsonArray)
-                    ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.lowercase(Locale.US) }
+                    ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.lowercase() }
                     ?.toSet()
                     .orEmpty()
                 when {
@@ -76,7 +72,7 @@ object DispatcharrDvrPermissionPolicy {
     }
 
     fun parseRecordingStatus(raw: String?): DispatcharrRecordingStatus =
-        when (raw?.trim()?.lowercase(Locale.US)) {
+        when (raw?.trim()?.lowercase()) {
             "scheduled", "pending", "queued" -> DispatcharrRecordingStatus.SCHEDULED
             "recording", "active", "in_progress", "running" -> DispatcharrRecordingStatus.RECORDING
             "completed", "finished", "done", "ready", "success" -> DispatcharrRecordingStatus.COMPLETED
@@ -104,24 +100,24 @@ object DispatcharrChannelMatcher {
                 serverChannels.firstOrNull { it.uuid.equals(key, ignoreCase = true) }?.let { return it.id }
             }
         }
-        val normTitle = channel.title.trim().lowercase(Locale.US)
-        val normTvg = channel.tvgId.trim().lowercase(Locale.US)
+        val normTitle = channel.title.trim().lowercase()
+        val normTvg = channel.tvgId.trim().lowercase()
         val normNum = channel.channelNumber?.toString()?.trim().orEmpty()
 
         if (normNum.isNotEmpty() && normTitle.isNotEmpty()) {
             serverChannels.firstOrNull {
-                it.channelNumber.trim() == normNum && it.name.trim().lowercase(Locale.US) == normTitle
+                it.channelNumber.trim() == normNum && it.name.trim().lowercase() == normTitle
             }?.let { return it.id }
         }
         if (normTvg.isNotEmpty()) {
-            serverChannels.firstOrNull { it.tvgId.trim().lowercase(Locale.US) == normTvg }?.let { return it.id }
+            serverChannels.firstOrNull { it.tvgId.trim().lowercase() == normTvg }?.let { return it.id }
         }
         if (normNum.isNotEmpty()) {
             val numberMatches = serverChannels.filter { it.channelNumber.trim() == normNum }
             if (numberMatches.size == 1) return numberMatches.first().id
         }
         if (normTitle.isNotEmpty()) {
-            val nameMatches = serverChannels.filter { it.name.trim().lowercase(Locale.US) == normTitle }
+            val nameMatches = serverChannels.filter { it.name.trim().lowercase() == normTitle }
             if (nameMatches.size == 1) return nameMatches.first().id
         }
         return null
@@ -140,7 +136,7 @@ object DispatcharrDvrReconciler {
         endEpochSec: Long,
         title: String,
     ): DispatcharrServerRecording? {
-        val cleanTitle = title.trim().lowercase(Locale.US)
+        val cleanTitle = title.trim().lowercase()
         return existing.firstOrNull { rec ->
             if (rec.channelId != channelId) return@firstOrNull false
             if (rec.status != DispatcharrRecordingStatus.SCHEDULED &&
@@ -152,7 +148,7 @@ object DispatcharrDvrReconciler {
             val endDiff = abs(rec.endEpochSec - endEpochSec)
             if (startDiff <= 120L && endDiff <= 120L) return@firstOrNull true
             cleanTitle.isNotEmpty() &&
-                rec.title.trim().lowercase(Locale.US) == cleanTitle &&
+                rec.title.trim().lowercase() == cleanTitle &&
                 startDiff <= 600L
         }
     }
@@ -164,13 +160,20 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
     companion object {
         private const val MAX_JSON_BYTES: Long = 2L * 1024L * 1024L
         private const val TIMEOUT_MS: Long = 15_000L
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
+        private val ISO_FLEX_RE = Regex(
+            """^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:([zZ])|([+-])(\d{2}):?(\d{2}))?$""",
+        )
 
         fun formatIsoUtc(epochSec: Long): String {
-            val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }
-            return sdf.format(Date(epochSec * 1000L))
+            val dt = Instant.fromEpochSeconds(epochSec).toLocalDateTime(TimeZone.UTC)
+            val y = dt.year.toString().padStart(4, '0')
+            val mo = dt.monthNumber.toString().padStart(2, '0')
+            val d = dt.dayOfMonth.toString().padStart(2, '0')
+            val h = dt.hour.toString().padStart(2, '0')
+            val mi = dt.minute.toString().padStart(2, '0')
+            val s = dt.second.toString().padStart(2, '0')
+            return "$y-$mo-${d}T$h:$mi:${s}Z"
         }
 
         fun parseIsoEpochSec(raw: String?): Long {
@@ -179,23 +182,25 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             s.toLongOrNull()?.let { numeric ->
                 return if (numeric > 10_000_000_000L) numeric / 1000L else numeric
             }
-            val normalized = s.replaceFirst(Regex("""([+-]\d{2}):(\d{2})$"""), "$1$2")
-            val patterns = listOf(
-                "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-                "yyyy-MM-dd'T'HH:mm:ss'Z'",
-                "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
-                "yyyy-MM-dd'T'HH:mm:ssZ",
-                "yyyy-MM-dd HH:mm:ss",
-            )
-            for (pat in patterns) {
-                val parsed = runCatching {
-                    SimpleDateFormat(pat, Locale.US).apply {
-                        timeZone = TimeZone.getTimeZone("UTC")
-                    }.parse(normalized)
-                }.getOrNull()
-                if (parsed != null) return parsed.time / 1000L
+            runCatching { Instant.parse(s).epochSeconds }.getOrNull()?.let { return it }
+            val m = ISO_FLEX_RE.matchEntire(s) ?: return 0L
+            val y = m.groupValues[1].toIntOrNull() ?: return 0L
+            val mo = m.groupValues[2].toIntOrNull() ?: return 0L
+            val d = m.groupValues[3].toIntOrNull() ?: return 0L
+            val hh = m.groupValues[4].toIntOrNull() ?: return 0L
+            val mm = m.groupValues[5].toIntOrNull() ?: return 0L
+            val ss = m.groupValues[6].toIntOrNull() ?: return 0L
+            val offset = if (m.groupValues[9].isNotEmpty()) {
+                val sign = if (m.groupValues[9] == "-") -1 else 1
+                val oh = m.groupValues[10].toIntOrNull() ?: return 0L
+                val om = m.groupValues[11].toIntOrNull() ?: return 0L
+                UtcOffset(hours = sign * oh, minutes = sign * om)
+            } else {
+                UtcOffset.ZERO
             }
-            return 0L
+            return runCatching {
+                LocalDateTime(y, mo, d, hh, mm, ss).toInstant(offset).epochSeconds
+            }.getOrDefault(0L)
         }
 
         fun hasDvrCredentials(secrets: SourceSecrets): Boolean =
@@ -318,7 +323,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             val obj = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
             val rawNext = obj?.stringOrNull("next")
             val resolvedNext = if (!rawNext.isNullOrBlank()) {
-                cur.toHttpUrlOrNull()?.resolve(rawNext)?.toString()
+                cur.toParsedHttpUrlOrNull()?.resolve(rawNext)?.toString()
             } else {
                 null
             }
@@ -330,11 +335,6 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         }
     }
 
-    /**
-     * Schedules a server-side DVR recording with idempotent reconciliation:
-     * queries existing jobs first, then attempts POST, and if the POST response is lost/5xx/times out
-     * checks GET `/api/channels/recordings/` before surfacing an error.
-     */
     suspend fun scheduleRecording(
         cfg: DispatcharrConfig,
         secrets: SourceSecrets,
@@ -388,7 +388,6 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             if (e is DispatcharrHttpException && e.code in setOf(400, 401, 403, 404)) {
                 throw e
             }
-            // Uncertain failure (timeout, 5xx, reset): reconcile before declaring failure or retrying.
             runCatching { findExisting() }.getOrNull()?.let { return it }
             throw e
         }
@@ -448,16 +447,12 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         }
         if (token.isEmpty()) throw DispatcharrHttpException(401)
         try {
-            return runInterruptible {
-                executeRaw(cfg, url, method, jsonBody, token, userAgent)
-            }
+            return executeRaw(cfg, url, method, jsonBody, token, userAgent)
         } catch (e: DispatcharrHttpException) {
             if (e.code != 401 || !hasLogin) throw e
             val freshToken = loginJwt(cfg, secrets.dispatcharrApiUsername.trim(), secrets.dispatcharrApiPassword.trim(), userAgent)
             onTokenRefreshed(freshToken)
-            return runInterruptible {
-                executeRaw(cfg, url, method, jsonBody, freshToken, userAgent)
-            }
+            return executeRaw(cfg, url, method, jsonBody, freshToken, userAgent)
         }
     }
 
@@ -471,16 +466,14 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             put("username", username)
             put("password", password)
         }.toString()
-        val resp = runInterruptible {
-            executeRaw(
-                cfg = cfg,
-                url = DispatcharrUrls.tokenUrl(cfg),
-                method = "POST",
-                jsonBody = bodyJson,
-                bearerToken = null,
-                userAgent = userAgent,
-            )
-        }
+        val resp = executeRaw(
+            cfg = cfg,
+            url = DispatcharrUrls.tokenUrl(cfg),
+            method = "POST",
+            jsonBody = bodyJson,
+            bearerToken = null,
+            userAgent = userAgent,
+        )
         val obj = runCatching { json.parseToJsonElement(resp) as? JsonObject }.getOrNull()
             ?: throw IOException("Invalid token response")
         val access = obj.stringOrNull("access")
@@ -490,7 +483,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         return access
     }
 
-    private fun executeRaw(
+    private suspend fun executeRaw(
         cfg: DispatcharrConfig,
         url: String,
         method: String,
@@ -498,53 +491,35 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         bearerToken: String?,
         userAgent: String,
     ): String {
-        val parsed = url.toHttpUrlOrNull() ?: throw IOException("Invalid Dispatcharr URL")
+        val parsed = url.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Dispatcharr URL")
         val lan = StreamUrlResolver.isPrivateLanHostString(parsed.host)
-        val safeUa = StreamUrlResolver.sanitizeHeaderValue(userAgent).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-        val reqBuilder = Request.Builder()
-            .url(parsed)
-            .header("User-Agent", safeUa)
-            .header("Accept", "application/json")
-            .tag(
-                IptvHttpClient.OriginZonePolicy::class.java,
-                IptvHttpClient.OriginZonePolicy(allowPrivateLan = lan, lanOnly = lan, rootOriginHost = parsed.host),
-            )
-        if (!bearerToken.isNullOrBlank() && DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, url)) {
-            reqBuilder.header("Authorization", formatAuthHeaderValue(bearerToken))
-        }
-        when (method.uppercase(Locale.US)) {
-            "GET" -> reqBuilder.get()
-            "DELETE" -> reqBuilder.delete(jsonBody?.toRequestBody(JSON_MEDIA_TYPE))
-            "POST" -> reqBuilder.post((jsonBody ?: "{}").toRequestBody(JSON_MEDIA_TYPE))
-            else -> reqBuilder.method(method.uppercase(Locale.US), jsonBody?.toRequestBody(JSON_MEDIA_TYPE))
-        }
-        val call = http.client.newCall(reqBuilder.build())
-        call.timeout().timeout(TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        SyncRequests.register(call)
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) throw DispatcharrHttpException(resp.code)
-                if (resp.code == 204 || method.equals("DELETE", ignoreCase = true)) {
-                    val bodyBytes = resp.body?.bytes() ?: return ""
-                    return String(bodyBytes, Charsets.UTF_8)
-                }
-                val source = resp.body?.source() ?: return ""
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16_384)
-                var total = 0L
-                while (true) {
-                    SyncRequests.checkActive()
-                    val n = source.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > MAX_JSON_BYTES) throw IOException("Dispatcharr API response exceeded limit")
-                    out.write(buf, 0, n)
-                }
-                return out.toString(Charsets.UTF_8.name())
+        val hdrs = LinkedHashMap<String, String>().apply {
+            put("Accept", "application/json")
+            if (!bearerToken.isNullOrBlank() && DispatcharrUrls.isExactTokenOrigin(cfg.baseUrl, url)) {
+                put("Authorization", formatAuthHeaderValue(bearerToken))
             }
-        } finally {
-            SyncRequests.unregister(call)
         }
+        val methodUpper = method.uppercase()
+        val bodyBytes = when (methodUpper) {
+            "GET" -> null
+            "POST" -> (jsonBody ?: "{}").encodeToByteArray()
+            else -> jsonBody?.encodeToByteArray()
+        }
+        val resp = http.executeRawAsync(
+            HttpRequestSpec(
+                url = parsed.toString(),
+                method = methodUpper,
+                headers = hdrs,
+                userAgent = userAgent,
+                rawBody = bodyBytes,
+                contentType = if (bodyBytes != null) JSON_MEDIA_TYPE else null,
+                zonePolicy = IptvHttpClient.OriginZonePolicy(allowPrivateLan = lan, lanOnly = lan, rootOriginHost = parsed.host),
+                callTimeoutMs = TIMEOUT_MS,
+                maxResponseBytes = MAX_JSON_BYTES,
+            ),
+        )
+        if (resp.code !in 200..299) throw DispatcharrHttpException(resp.code)
+        return resp.bodyText
     }
 
     fun parseChannels(rawJson: String): List<DispatcharrServerChannel> {

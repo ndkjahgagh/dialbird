@@ -205,9 +205,21 @@ class ParsedHttpUrl private constructor(
             if (encodedPathSegments.isEmpty()) encodedPathSegments.add("")
         }
 
+        fun encodedPath(raw: String): Builder = apply {
+            require(raw.startsWith("/")) { "unexpected encodedPath: $raw" }
+            encodedPathSegments.clear()
+            encodedPathSegments.addAll(raw.substring(1).split('/'))
+        }
+
         fun addQueryParameter(name: String, value: String?): Builder = apply {
             queryEntries.add(name to value)
             rawEncodedQuery = serializeQueryEntries(queryEntries)
+        }
+
+        fun removeAllQueryParameters(name: String): Builder = apply {
+            if (queryEntries.removeAll { it.first == name }) {
+                rawEncodedQuery = if (queryEntries.isEmpty()) null else serializeQueryEntries(queryEntries)
+            }
         }
 
         fun build(): ParsedHttpUrl {

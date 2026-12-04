@@ -1,96 +1,107 @@
-﻿package com.dialbird.app.data.ingest
+package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.EpgProgramEntity
-import com.dialbird.app.data.mapping.MappedChannelCandidate
-import com.dialbird.app.data.mapping.SportsReplayFilter
-import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.db.SportsReplayEntity
+import com.dialbird.app.data.mapping.MappedChannelCandidate
+import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.mapping.SportsReplayFilter
+import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodCategoryPageResult
 import com.dialbird.app.vod.VodDetailInfo
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
-import kotlinx.serialization.json.*
-import okhttp3.FormBody
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.IOException
-import java.util.Locale
+import kotlinx.atomicfu.atomic
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import okio.IOException
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class StalkerPortalBase()
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class StalkerPortalCompanionBase()
 
 /** Calls use the provider-assigned device identity entered in the source editor. */
 class StalkerPortal(
     private val secrets: SourceSecrets,
     private val agent: String,
-    private val http: OkHttpClient = IptvHttpClient.sharedBaseClient,
-) {
-    private val connectLock = Any()
+    internal val httpClient: IptvHttpClient = IptvHttpClient(),
+) : StalkerPortalBase() {
+    private val connectMutex = Mutex()
+    private val endpointRef = atomic<ParsedHttpUrl?>(null)
+    private val tokenRef = atomic("")
+    private val connectedRef = atomic(false)
+    private val connectingRef = atomic(false)
 
-    @Volatile
-    private lateinit var endpoint: HttpUrl
+    suspend fun connectAsync(): StalkerPortal = connectMutex.withLock {
+        connectLocked()
+    }
 
-    @Volatile
-    private lateinit var token: String
-
-    @Volatile
-    private var connected: Boolean = false
-
-    @Volatile
-    private var connecting: Boolean = false
-
-    fun connect(): StalkerPortal {
-        synchronized(connectLock) {
-            if (connecting) throw IOException("Portal re-authentication aborted")
-            connecting = true
-            try {
-                require(validMac(secrets.portalMac)) { "Enter the MAC address assigned by your provider" }
-                val endpoints = endpoints(secrets.portalUrl)
-                for ((index, url) in endpoints.withIndex()) {
-                    endpoint = url
-                    try {
-                        token = call("stb", "handshake", mapOf("token" to ""), authenticated = false, allowReauth = false)
-                            .asObject().string("token").ifBlank { throw IOException("Portal did not issue a session token") }
-                        break
-                    } catch (e: MissingEndpoint) {
-                        if (index == endpoints.lastIndex) throw IOException("Portal API endpoint was not found")
-                    }
+    private suspend fun connectLocked(): StalkerPortal {
+        if (connectingRef.value) throw IOException("Portal re-authentication aborted")
+        connectingRef.value = true
+        try {
+            require(validMac(secrets.portalMac)) { "Enter the MAC address assigned by your provider" }
+            val endpoints = endpointsParsed(secrets.portalUrl)
+            for ((index, url) in endpoints.withIndex()) {
+                endpointRef.value = url
+                try {
+                    val tok = callAsync("stb", "handshake", mapOf("token" to ""), authenticated = false, allowReauth = false)
+                        .asObject().string("token").ifBlank { throw IOException("Portal did not issue a session token") }
+                    tokenRef.value = tok
+                    break
+                } catch (e: MissingEndpoint) {
+                    if (index == endpoints.lastIndex) throw IOException("Portal API endpoint was not found")
                 }
-                if (secrets.portalUser.isNotBlank()) {
-                    val result = call(
-                        "stb",
-                        "do_auth",
-                        mapOf("login" to secrets.portalUser, "password" to secrets.portalPassword),
-                        post = true,
-                        allowReauth = false,
-                    )
-                    val approval = (result as? JsonObject)?.get("status") ?: result
-                    if (approval is JsonPrimitive && approval.content in listOf("0", "false")) throw IOException("Portal sign-in was declined")
-                }
-                val profile = call("stb", "get_profile", mapOf("hd" to "1", "stb_type" to "MAG254"), allowReauth = false).asObject()
-                if (profile.isEmpty() || profile.string("blocked").lowercase(Locale.ROOT) in setOf("1", "true")) throw IOException("Portal did not authorize this device")
-                connected = true
-                return this
-            } finally {
-                connecting = false
             }
+            if (secrets.portalUser.isNotBlank()) {
+                val result = callAsync(
+                    "stb",
+                    "do_auth",
+                    mapOf("login" to secrets.portalUser, "password" to secrets.portalPassword),
+                    post = true,
+                    allowReauth = false,
+                )
+                val approval = (result as? JsonObject)?.get("status") ?: result
+                if (approval is JsonPrimitive && approval.content in listOf("0", "false")) {
+                    throw IOException("Portal sign-in was declined")
+                }
+            }
+            val profile = callAsync("stb", "get_profile", mapOf("hd" to "1", "stb_type" to "MAG254"), allowReauth = false).asObject()
+            if (profile.isEmpty() || profile.string("blocked").lowercase() in setOf("1", "true")) {
+                throw IOException("Portal did not authorize this device")
+            }
+            connectedRef.value = true
+            return this
+        } finally {
+            connectingRef.value = false
         }
     }
 
-    fun ensureConnected(): StalkerPortal {
-        if (connected) return this
-        return synchronized(connectLock) {
-            if (connected) this else connect()
+    suspend fun ensureConnectedAsync(): StalkerPortal {
+        if (connectedRef.value) return this
+        return connectMutex.withLock {
+            if (connectedRef.value) this else connectLocked()
         }
     }
 
-    fun channels(accept: (MappedChannelCandidate, String) -> Unit) {
-        val groups = call("itv", "get_genres").rows().associate { it.string("id") to it.string("title") }
-        val rows = call("itv", "get_all_channels").rows()
+    suspend fun channelsAsync(accept: (MappedChannelCandidate, String) -> Unit) {
+        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
+        val groups = callAsync("itv", "get_genres").rows().associate { it.string("id") to it.string("title") }
+        val rows = callAsync("itv", "get_all_channels").rows()
         if (rows.isEmpty()) throw IOException("Portal returned no live channels")
         for ((index, row) in rows.withIndex()) {
             val id = row.string("id")
@@ -98,18 +109,26 @@ class StalkerPortal(
             val title = row.string("name")
             if (id.isBlank() || command.isBlank() || title.isBlank()) continue
             val epgId = row.string("xmltv_id").ifBlank { id }
-            val logo = row.string("logo").takeIf { it.isNotBlank() }?.let { endpoint.resolve(it) }
+            val logo = row.string("logo").takeIf { it.isNotBlank() }?.let { currentEndpoint.resolve(it) }
                 ?.toString()?.let(StreamUrlResolver::sanitizePublicLogoUrl).orEmpty()
-            accept(MappedChannelCandidate(
-                streamRef = "stalker:$id", tvgId = epgId, tvgName = title, title = title,
-                rawGroup = groups[row.string("tv_genre_id")].orEmpty(), channelNumber = row.string("number").toIntOrNull(),
-                logoUrl = logo, sortOrder = index,
-            ), command)
+            accept(
+                MappedChannelCandidate(
+                    streamRef = "stalker:$id",
+                    tvgId = epgId,
+                    tvgName = title,
+                    title = title,
+                    rawGroup = groups[row.string("tv_genre_id")].orEmpty(),
+                    channelNumber = row.string("number").toIntOrNull(),
+                    logoUrl = logo,
+                    sortOrder = index,
+                ),
+                command,
+            )
         }
     }
 
-    fun guide(sourceId: String, channelIds: Map<String, String>): List<EpgProgramEntity> {
-        val guide = call("itv", "get_epg_info", mapOf("period" to "24")).asObject()
+    suspend fun guideAsync(sourceId: String, channelIds: Map<String, String>): List<EpgProgramEntity> {
+        val guide = callAsync("itv", "get_epg_info", mapOf("period" to "24")).asObject()
         val data = guide["data"] as? JsonObject ?: guide
         return buildList {
             for ((channelId, entries) in data) {
@@ -119,33 +138,35 @@ class StalkerPortal(
                     val end = row.string("stop_timestamp").toLongOrNull() ?: continue
                     val title = SmartChannelMapper.sanitizeMetadataField(row.string("name"))
                     val descr = SmartChannelMapper.sanitizeMetadataField(row.string("descr")).take(1200)
-                    if (end > start && title.isNotBlank()) add(
-                        EpgProgramEntity(
-                            sourceId = sourceId,
-                            tvgIdLower = epgId.lowercase(Locale.US),
-                            startEpochSec = start,
-                            endEpochSec = end,
-                            title = title,
-                            description = descr,
-                            normBlob = SmartChannelMapper.normalizeSearchBlob("$title $descr"),
-                            isSpecificMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn(title),
-                        ),
-                    )
+                    if (end > start && title.isNotBlank()) {
+                        add(
+                            EpgProgramEntity(
+                                sourceId = sourceId,
+                                tvgIdLower = epgId.lowercase(),
+                                startEpochSec = start,
+                                endEpochSec = end,
+                                title = title,
+                                description = descr,
+                                normBlob = SmartChannelMapper.normalizeSearchBlob("$title $descr"),
+                                isSpecificMatchup = IngestRegexes.MATCHUP_HINT_RE.containsMatchIn(title),
+                            ),
+                        )
+                    }
                 }
             }
         }
     }
 
-    fun sportsReplays(sourceId: String, seal: (String) -> String): List<SportsReplayEntity> {
+    suspend fun sportsReplaysAsync(sourceId: String, seal: (String) -> String): List<SportsReplayEntity> {
         val result = LinkedHashMap<String, SportsReplayEntity>()
-        for (group in call("vod", "get_categories").rows()) {
+        for (group in callAsync("vod", "get_categories").rows()) {
             val category = group.string("title")
             if (!SportsReplayFilter.isSportsReplayCategory(category)) continue
             val categoryId = group.string("id").takeIf { it.isNotBlank() && it != "*" } ?: continue
             var seen = 0
             val pageKeys = mutableSetOf<String>()
             for (page in 1..200) {
-                val reply = call("vod", "get_ordered_list", mapOf("category" to categoryId, "p" to page.toString()))
+                val reply = callAsync("vod", "get_ordered_list", mapOf("category" to categoryId, "p" to page.toString()))
                 val rows = reply.rows()
                 val pageInfo = reply as? JsonObject
                 val total = pageInfo?.string("total_items")?.toIntOrNull()
@@ -160,10 +181,20 @@ class StalkerPortal(
                     val title = row.string("name")
                     val command = row.string("cmd")
                     if (id.isBlank() || command.isBlank() || row.string("is_series") == "1" ||
-                        (row["series"] as? JsonArray)?.isNotEmpty() == true || !SportsReplayFilter.isReplayItem(category, title)) continue
+                        (row["series"] as? JsonArray)?.isNotEmpty() == true ||
+                        !SportsReplayFilter.isReplayItem(category, title)
+                    ) {
+                        continue
+                    }
                     val key = SmartChannelMapper.makeDeterministicChannelId(sourceId, "stalker-replay:$id")
-                    result[key] = SportsReplayEntity(replayId = key, sourceId = sourceId, title = title, categoryName = category,
-                        streamRef = seal(command), normBlob = SmartChannelMapper.normalizeSearchBlob(title))
+                    result[key] = SportsReplayEntity(
+                        replayId = key,
+                        sourceId = sourceId,
+                        title = title,
+                        categoryName = category,
+                        streamRef = seal(command),
+                        normBlob = SmartChannelMapper.normalizeSearchBlob(title),
+                    )
                 }
                 seen += rows.size
                 if (result.size > 2000) throw IOException("Portal replay catalog exceeds the import limit")
@@ -175,10 +206,10 @@ class StalkerPortal(
     }
 
     /** Strictly on-demand VOD category listing — NEVER called during Live TV sync. */
-    fun vodCategories(): List<VodCategory> {
+    suspend fun vodCategoriesAsync(): List<VodCategory> {
         val out = ArrayList<VodCategory>()
         val seenIds = HashSet<String>()
-        for (group in call("vod", "get_categories").rows()) {
+        for (group in callAsync("vod", "get_categories").rows()) {
             val id = group.string("id").trim()
             val title = SmartChannelMapper.sanitizeMetadataField(group.string("title")).trim()
             if (id.isNotEmpty() && id != "*" && title.isNotEmpty() && seenIds.add(id)) {
@@ -189,19 +220,20 @@ class StalkerPortal(
     }
 
     /** Strictly on-demand single-page Stalker VOD listing — never scans all pages up front. */
-    fun vodItemsPage(
+    suspend fun vodItemsPageAsync(
         sourceId: String,
         categoryId: String,
         categoryName: String,
         page: Int = 1,
         searchQuery: String = "",
     ): VodCategoryPageResult {
+        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
         val params = LinkedHashMap<String, String>().apply {
             put("category", categoryId.ifBlank { "*" })
             put("p", page.coerceAtLeast(1).toString())
             if (searchQuery.isNotBlank()) put("search", searchQuery.trim())
         }
-        val reply = call("vod", "get_ordered_list", params)
+        val reply = callAsync("vod", "get_ordered_list", params)
         val rows = reply.rows()
         val pageInfo = reply as? JsonObject
         val total = pageInfo?.string("total_items")?.toIntOrNull()
@@ -216,7 +248,7 @@ class StalkerPortal(
             val fullId = "st_vod:$sourceId:$id"
             if (!seenIds.add(fullId)) continue
             val isSeries = row.string("is_series") == "1" || (row["series"] as? JsonArray)?.isNotEmpty() == true
-            val poster = row.string("screenshot_uri").takeIf { it.isNotBlank() }?.let { endpoint.resolve(it) }
+            val poster = row.string("screenshot_uri").takeIf { it.isNotBlank() }?.let { currentEndpoint.resolve(it) }
                 ?.toString()?.let(StreamUrlResolver::sanitizePublicLogoUrl).orEmpty()
             val year = row.string("year").trim().take(4)
             val rating = row.string("rating_imdb").trim().takeIf { it.isNotEmpty() && it != "0" && it != "N/A" }.orEmpty()
@@ -242,9 +274,9 @@ class StalkerPortal(
     }
 
     /** Fetches Stalker series seasons/episodes lazily when a user opens a series item. */
-    fun vodSeriesEpisodes(item: VodCatalogItem): VodDetailInfo {
-        val seasonsMap = sortedMapOf<Int, MutableList<VodEpisodeItem>>()
-        val reply = call("vod", "get_ordered_list", mapOf("movie_id" to item.providerItemId, "season_id" to "0", "p" to "1"))
+    suspend fun vodSeriesEpisodesAsync(item: VodCatalogItem): VodDetailInfo {
+        val seasonsMap = LinkedHashMap<Int, MutableList<VodEpisodeItem>>()
+        val reply = callAsync("vod", "get_ordered_list", mapOf("movie_id" to item.providerItemId, "season_id" to "0", "p" to "1"))
         val rows = reply.rows()
         if (rows.isNotEmpty()) {
             var epCounter = 1
@@ -292,21 +324,29 @@ class StalkerPortal(
                 }
             }
         }
+        val sortedSeasons = LinkedHashMap<Int, List<VodEpisodeItem>>(seasonsMap.size)
+        for (seasonNum in seasonsMap.keys.sorted()) {
+            sortedSeasons[seasonNum] = seasonsMap[seasonNum]!!.sortedBy { it.episodeNumber }
+        }
         return VodDetailInfo(
             item = item,
-            seasons = seasonsMap.mapValues { (_, list) -> list.sortedBy { it.episodeNumber } },
+            seasons = sortedSeasons,
         )
     }
 
-    fun tune(command: String, replay: Boolean = false, seriesEpisode: String = ""): ResolvedPlaybackRequest {
-        val reply = call(if (replay) "vod" else "itv", "create_link", mapOf("cmd" to command, "series" to seriesEpisode, "forced_storage" to "0",
-            "disable_ad" to "0", "download" to "0")).asObject()
+    suspend fun tuneAsync(command: String, replay: Boolean = false, seriesEpisode: String = ""): ResolvedPlaybackRequest {
+        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
+        val reply = callAsync(
+            if (replay) "vod" else "itv",
+            "create_link",
+            mapOf("cmd" to command, "series" to seriesEpisode, "forced_storage" to "0", "disable_ad" to "0", "download" to "0"),
+        ).asObject()
         val link = reply.string("cmd").trim().removePrefix("ffmpeg ").removePrefix("ffrt ").removePrefix("auto ").trim()
-        val parsedLink = link.toHttpUrlOrNull()
+        val parsedLink = link.toParsedHttpUrlOrNull()
         if (parsedLink == null || !StreamUrlResolver.isSafeHttpUrl(link)) {
             throw IOException("Portal did not return a playable HTTP stream")
         }
-        val allowLan = StreamUrlResolver.isPrivateLanHostString(endpoint.host)
+        val allowLan = StreamUrlResolver.isPrivateLanHostString(currentEndpoint.host)
         if (!allowLan && StreamUrlResolver.isPrivateLanHostString(parsedLink.host)) {
             throw IOException("Portal returned a blocked cross-zone private network stream")
         }
@@ -314,7 +354,7 @@ class StalkerPortal(
         return ResolvedPlaybackRequest(link, agent, allowPrivateLan = allowLan)
     }
 
-    private fun call(
+    private suspend fun callAsync(
         type: String,
         action: String,
         params: Map<String, String> = emptyMap(),
@@ -322,51 +362,58 @@ class StalkerPortal(
         post: Boolean = false,
         allowReauth: Boolean = true,
     ): JsonElement {
+        val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
         val fields = mapOf("type" to type, "action" to action, "JsHttpRequest" to "1-xml") + params
-        val allowLan = StreamUrlResolver.isPrivateLanHostString(endpoint.host)
-        val builder = Request.Builder().header("User-Agent", agent)
-            .header("Cookie", "mac=" + secrets.portalMac.uppercase(Locale.US) + "; stb_lang=en; timezone=UTC")
-            .header("X-User-Agent", "Model: MAG254; Link: Ethernet")
-            .tag(IptvHttpClient.OriginZonePolicy::class.java, IptvHttpClient.OriginZonePolicy(allowPrivateLan = allowLan))
-        if (authenticated) builder.header("Authorization", "Bearer $token")
-        if (post) {
-            builder.url(endpoint).post(FormBody.Builder().apply { fields.forEach { (k,v) -> add(k,v) } }.build())
-        } else builder.url(endpoint.newBuilder().apply { fields.forEach { (k,v) -> addQueryParameter(k,v) } }.build())
-        val request = http.newCall(builder.build())
-        SyncRequests.register(request)
+        val allowLan = StreamUrlResolver.isPrivateLanHostString(currentEndpoint.host)
+        val hdrs = LinkedHashMap<String, String>().apply {
+            put("User-Agent", agent)
+            put("X-User-Agent", "Model: MAG254; Link: Ethernet")
+            if (authenticated) put("Authorization", "Bearer ${tokenRef.value}")
+        }
+        val targetUrl = if (post) {
+            currentEndpoint.toString()
+        } else {
+            currentEndpoint.newBuilder().apply {
+                fields.forEach { (k, v) -> addQueryParameter(k, v) }
+            }.build().toString()
+        }
+
+        val resp = httpClient.executeRawAsync(
+            HttpRequestSpec(
+                url = targetUrl,
+                method = if (post) "POST" else "GET",
+                headers = hdrs,
+                userAgent = null,
+                formBody = if (post) fields.entries.map { it.key to it.value } else null,
+                zonePolicy = IptvHttpClient.OriginZonePolicy(allowPrivateLan = allowLan),
+                maxResponseBytes = 32L * 1024L * 1024L,
+                cookieHeader = "mac=" + secrets.portalMac.uppercase() + "; stb_lang=en; timezone=UTC",
+            ),
+        )
+        val canReauth = authenticated && allowReauth && !connectingRef.value
         var needsReauth = false
-        val canReauth = authenticated && allowReauth && !connecting
-        try {
-            request.execute().use { response ->
-                if (response.code == 404 || response.code == 405) throw MissingEndpoint()
-                if ((response.code == 401 || response.code == 403) && canReauth) {
+        if (resp.code == 404 || resp.code == 405) throw MissingEndpoint()
+        if ((resp.code == 401 || resp.code == 403) && canReauth) {
+            needsReauth = true
+        } else {
+            if (resp.code !in 200..299) throw IOException("Portal $action failed (HTTP ${resp.code})")
+            if (resp.bodyBytes.isEmpty()) throw IOException("Empty portal reply")
+            val raw = resp.bodyText.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+            val root = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            if (root == null && !authenticated && raw.startsWith("<")) throw MissingEndpoint()
+            if (root == null && authenticated && raw.contains("Authorization failed", ignoreCase = true)) {
+                if (canReauth) {
                     needsReauth = true
-                    return@use
-                }
-                if (!response.isSuccessful) throw IOException("Portal $action failed (HTTP ${response.code})")
-                val stream = response.body?.source() ?: throw IOException("Empty portal reply")
-                if (stream.request(32L * 1024 * 1024 + 1)) throw IOException("Portal reply exceeds 32 MiB")
-                val raw = stream.readUtf8().trimStart('\uFEFF', ' ', '\r', '\n', '\t')
-                val root = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
-                if (root == null && !authenticated && raw.startsWith("<")) throw MissingEndpoint()
-                if (root == null && authenticated && raw.contains("Authorization failed", ignoreCase = true)) {
-                    if (canReauth) {
-                        needsReauth = true
-                        return@use
-                    }
+                } else {
                     throw IOException("Portal did not authorize this device")
                 }
+            } else {
                 return root?.get("js")?.takeUnless { it is JsonNull } ?: throw IOException("Invalid reply to portal $action")
             }
-        } finally {
-            SyncRequests.unregister(request)
         }
         if (needsReauth) {
-            synchronized(connectLock) {
-                if (connecting) throw IOException("Portal re-authentication aborted")
-                connect()
-            }
-            return call(type, action, params, authenticated = true, post = post, allowReauth = false)
+            connectAsync()
+            return callAsync(type, action, params, authenticated = true, post = post, allowReauth = false)
         }
         throw IOException("Invalid reply to portal $action")
     }
@@ -378,7 +425,7 @@ class StalkerPortal(
         ((this as? JsonObject)?.get("data") as? JsonArray ?: this as? JsonArray
             ?: throw IOException("Unexpected portal channel list")).filterIsInstance<JsonObject>()
 
-    companion object {
+    companion object : StalkerPortalCompanionBase() {
         fun validMac(mac: String) = StreamUrlResolver.isValidMacAddress(mac)
 
         fun computeVodHasMore(page: Int, rowCount: Int, pageSize: Int?, total: Int?): Boolean = when {
@@ -388,14 +435,26 @@ class StalkerPortal(
             page == 1 && total != null -> rowCount < total
             else -> false
         }
-        fun endpoints(raw: String): List<HttpUrl> {
-            val url = raw.trim().toHttpUrlOrNull()
-            require(url != null && url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
-                StreamUrlResolver.isSafeHttpUrl(url.toString())) { "Enter an HTTPS portal URL" }
+
+        fun endpointsParsed(raw: String): List<ParsedHttpUrl> {
+            val url = raw.trim().toParsedHttpUrlOrNull()
+            require(
+                url != null && url.isHttps && url.encodedUsername.isEmpty() && url.encodedPassword.isEmpty() &&
+                    StreamUrlResolver.isSafeHttpUrl(url.toString()),
+            ) { "Enter an HTTPS portal URL" }
             val path = url.encodedPath.trimEnd('/')
             if (path.endsWith(".php")) return listOf(url)
             val root = path.removeSuffix("/c")
-            return listOf("portal.php", "server/load.php").map { url.newBuilder().encodedPath("$root/$it").build() }
+            return listOf("portal.php", "server/load.php").map { leaf ->
+                val joined = "${root.trimEnd('/')}/$leaf"
+                val builder = url.newBuilder().query(null).fragment(null)
+                // Rebuild clean path matching OkHttp encodedPath("$root/$it")
+                val cleanUrl = url.toString().substringBefore('?').substringBefore('#')
+                val schemeEnd = cleanUrl.indexOf("://") + 3
+                val slashIdx = cleanUrl.indexOf('/', schemeEnd)
+                val authority = if (slashIdx >= 0) cleanUrl.substring(0, slashIdx) else cleanUrl
+                "$authority$joined".toParsedHttpUrlOrNull() ?: builder.build()
+            }
         }
     }
 }

@@ -1,14 +1,17 @@
-﻿package com.dialbird.app.data.ingest
+package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
 import com.dialbird.app.data.mapping.MappedChannelCandidate
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.io.InputStream
-import java.security.MessageDigest
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import okio.BufferedSource
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class DispatcharrIngestBase()
 
 /** Pure Dispatcharr playlist ingest helpers (no Android, no network). */
-object DispatcharrIngest {
+object DispatcharrIngest : DispatcharrIngestBase() {
     data class Stats(
         val parsedCount: Int,
         val skippedForeignOrigin: Int,
@@ -36,7 +39,7 @@ object DispatcharrIngest {
      * Each candidate's identityKey is "dsp:<channel uuid | xc:id>" so channel ids stay stable across syncs.
      */
     fun parsePlaylist(
-        stream: InputStream,
+        source: BufferedSource,
         cfg: DispatcharrConfig,
         redactionCtx: UrlRedactionContext,
         allowPrivateLan: Boolean,
@@ -45,11 +48,9 @@ object DispatcharrIngest {
     ): Stats {
         val lanPin = if (allowPrivateLan) DispatcharrUrls.originPin(cfg) else null
         var skippedForeign = 0
-        // XC mode: xmltv.php ids differ from get.php tvg-ids for decimal/unnumbered channels (see remapXcEpgChannelIds),
-        // which needs the whole lineup, so candidates are buffered (bounded by maxEntries).
         val xcBuffer: ArrayList<MappedChannelCandidate>? = if (cfg.usesXcAuth) ArrayList() else null
         val stats = M3uStreamParser.parseStreaming(
-            rawStream = stream,
+            source = source,
             redactionCtx = redactionCtx,
             maxEntries = maxEntries,
             includeSportsReplayVod = false,
@@ -57,7 +58,7 @@ object DispatcharrIngest {
             logoSanitizer = { StreamUrlResolver.sanitizeSourceScopedLogoUrl(it, lanPin) },
             channelNumberParser = ::parseChannelNumber,
             acceptStreamUrl = { url ->
-                val ok = url.toHttpUrlOrNull()?.let { DispatcharrUrls.isSameOrigin(cfg, it) } == true
+                val ok = url.toParsedHttpUrlOrNull()?.let { DispatcharrUrls.isSameOrigin(cfg, it) } == true
                 if (!ok) skippedForeign++
                 ok
             },
@@ -82,12 +83,7 @@ object DispatcharrIngest {
     private val DECIMAL_ID_RE = Regex("""^(\d{1,9})\.\d+$""")
 
     /**
-     * XC mode only. Dispatcharr's get.php writes tvg-id = the formatted channel number ("205.1"), or the internal
-     * channel id when the channel has no number, but xmltv.php for an XC user (apps/output/epg.py) writes ids
-     * from a collision-free integer map: integer numbers keep their value; decimal and unnumbered channels are
-     * deferred (in lineup order) and take int(number) (or 1 when unnumbered), bumped up to the next unused
-     * integer. This re-derives that map so those channels match their guide. Integer channels and any tvg-id
-     * that is not the default number-based id are left unchanged. Order is preserved.
+     * XC mode only. Re-derives xmltv.php integer channel id mapping for decimal/unnumbered channels.
      */
     fun remapXcEpgChannelIds(cands: List<MappedChannelCandidate>): List<MappedChannelCandidate> {
         val used = HashSet<Int>()
@@ -129,17 +125,19 @@ object DispatcharrIngest {
 
     /** "dsp1:" + sha256hex(fingerprintScope + '\u0000' + bytes). */
     fun fingerprint(cfg: DispatcharrConfig, playlistBytes: ByteArray): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        md.update(DispatcharrUrls.fingerprintScope(cfg).toByteArray(Charsets.UTF_8))
-        md.update(0.toByte())
-        md.update(playlistBytes)
-        val digest = md.digest()
-        val out = CharArray(digest.size * 2)
-        for (i in digest.indices) {
-            val v = digest[i].toInt() and 0xFF
-            out[i * 2] = HEX[v ushr 4]
-            out[i * 2 + 1] = HEX[v and 0x0F]
+        val prefix = DispatcharrUrls.fingerprintScope(cfg).encodeToByteArray()
+        val combined = ByteArray(prefix.size + 1 + playlistBytes.size)
+        prefix.copyInto(combined, destinationOffset = 0)
+        combined[prefix.size] = 0
+        playlistBytes.copyInto(combined, destinationOffset = prefix.size + 1)
+        val digest = PlatformCrypto.sha256(combined)
+        val hex = buildString(digest.size * 2) {
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                append(HEX[v ushr 4])
+                append(HEX[v and 0x0F])
+            }
         }
-        return "dsp1:" + String(out)
+        return "dsp1:$hex"
     }
 }

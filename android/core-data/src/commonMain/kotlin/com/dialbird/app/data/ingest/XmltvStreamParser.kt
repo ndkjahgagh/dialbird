@@ -1,25 +1,15 @@
-﻿package com.dialbird.app.data.ingest
+package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.mapping.CountryChannelFilter
+import com.dialbird.app.data.mapping.NormalizedEpgIdentity
 import com.dialbird.app.data.mapping.SmartChannelMapper
-import org.xml.sax.Attributes
-import org.xml.sax.EntityResolver
-import org.xml.sax.InputSource
-import org.xml.sax.helpers.DefaultHandler
-import java.io.BufferedInputStream
-import java.io.BufferedReader
-import java.io.FilterReader
-import java.io.InputStream
-import java.io.InputStreamReader
-import java.io.Reader
-import java.io.StringReader
-import java.nio.charset.Charset
-import java.util.Locale
-import java.util.zip.GZIPInputStream
-import javax.xml.XMLConstants
-import javax.xml.parsers.SAXParserFactory
+import okio.BufferedSource
+import okio.buffer
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class XmltvStreamParserBase()
 
 data class XmltvParseStats(
     val programsKept: Int,
@@ -38,22 +28,21 @@ data class XmltvFallbackTarget(
 )
 
 /**
- * Low-RAM, streaming XMLTV SAX parser:
- * - Auto-detects GZIP (.xml.gz) via magic bytes with bounded decompression
- * - Disables external entity resolution to prevent XXE / external DTD SSRF
- * - Preserves `<![CDATA[...]]>` and comments, strips illegal XML 1.0 chars/numeric refs, and repairs bare `&` / `&&`
+ * Low-RAM, streaming XMLTV parser (100% pure Kotlin across Android, Desktop, and Apple):
+ * - Auto-detects GZIP (`.xml.gz`) and XZ (`.xml.xz`) via magic bytes with bounded decompression
+ * - Sniffs BOM, XML declaration encoding, and HTTP Content-Type charset
+ * - Ignores DTD / external entities to prevent XXE / SSRF
+ * - Preserves `<![CDATA[...]]>` and comments, drops illegal XML 1.0 chars/numeric refs, and keeps bare `&` / `&&`
  * - Validates Gregorian calendar dates and timezone bounds via Howard Hinnant civil-day math
  */
-object XmltvStreamParser {
+object XmltvStreamParser : XmltvStreamParserBase() {
     private const val MAX_DECOMPRESSED_BYTES = 512L * 1024L * 1024L
-    private const val XZ_DICT_MEMORY_LIMIT_KB = 65_536
-    private const val PROLOG_SNIFF_BYTES = 1024
-    private val XML_ENCODING_RE = Regex("""\bencoding\s*=\s*(?:"([A-Za-z][A-Za-z0-9._+-]*)"|'([A-Za-z][A-Za-z0-9._+-]*)')""")
+    private const val XZ_DICT_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024
     private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z))?$""", RegexOption.IGNORE_CASE)
     private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category")
 
     fun parseAndStreamBatches(
-        rawStream: InputStream,
+        source: BufferedSource,
         sourceId: String,
         activeTvgIdsLower: Set<String>,
         windowStartEpochSec: Long,
@@ -61,102 +50,145 @@ object XmltvStreamParser {
         epgOffsetMinutes: Int = 0,
         displayNameToTvgIdLower: Map<String, String> = emptyMap(),
         batchSize: Int = 500,
-        fallbackCharset: Charset? = null,
+        fallbackCharsetName: String? = null,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
         onBatch: (List<EpgProgramEntity>) -> Unit,
     ): XmltvParseStats {
         if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
             return XmltvParseStats(programsKept = 0, programsSkipped = 0)
         }
-        val buffered = BufferedInputStream(rawStream, 32_768)
-        buffered.mark(8)
-        val b0 = buffered.read()
-        val b1 = buffered.read()
-        val b2 = buffered.read()
-        val b3 = buffered.read()
-        val b4 = buffered.read()
-        val b5 = buffered.read()
-        buffered.reset()
-        val isGzip = (b0 == 0x1F && b1 == 0x8B)
-        val isXz = (b0 == 0xFD && b1 == 0x37 && b2 == 0x7A && b3 == 0x58 && b4 == 0x5A && b5 == 0x00)
-        val rawEffective: InputStream = when {
-            isGzip -> GZIPInputStream(buffered, 32_768)
-            isXz -> org.tukaani.xz.XZInputStream(buffered, XZ_DICT_MEMORY_LIMIT_KB)
-            else -> buffered
+        val state = XmltvStreamState(
+            source = source,
+            sourceId = sourceId,
+            activeTvgIdsLower = activeTvgIdsLower,
+            windowStartEpochSec = windowStartEpochSec,
+            windowEndEpochSec = windowEndEpochSec,
+            epgOffsetMinutes = epgOffsetMinutes,
+            displayNameToTvgIdLower = displayNameToTvgIdLower,
+            batchSize = batchSize,
+            fallbackCharsetName = fallbackCharsetName,
+            fallbackTargets = fallbackTargets,
+        )
+        return state.parseAll { emitBatch -> onBatch(emitBatch) }
+    }
+
+    suspend fun parseAndStreamBatchesAsync(
+        source: BufferedSource,
+        sourceId: String,
+        activeTvgIdsLower: Set<String>,
+        windowStartEpochSec: Long,
+        windowEndEpochSec: Long,
+        epgOffsetMinutes: Int = 0,
+        displayNameToTvgIdLower: Map<String, String> = emptyMap(),
+        batchSize: Int = 500,
+        fallbackCharsetName: String? = null,
+        fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+        onBatch: suspend (List<EpgProgramEntity>) -> Unit,
+    ): XmltvParseStats {
+        if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
+            return XmltvParseStats(programsKept = 0, programsSkipped = 0)
         }
-        val effectiveStream = BoundedInputStream(rawEffective, MAX_DECOMPRESSED_BYTES)
-        val peekable = BufferedInputStream(effectiveStream, 65_536)
-        val resolvedCharset = detectCharsetAndSkipBom(peekable, fallbackCharset)
+        val state = XmltvStreamState(
+            source = source,
+            sourceId = sourceId,
+            activeTvgIdsLower = activeTvgIdsLower,
+            windowStartEpochSec = windowStartEpochSec,
+            windowEndEpochSec = windowEndEpochSec,
+            epgOffsetMinutes = epgOffsetMinutes,
+            displayNameToTvgIdLower = displayNameToTvgIdLower,
+            batchSize = batchSize,
+            fallbackCharsetName = fallbackCharsetName,
+            fallbackTargets = fallbackTargets,
+        )
+        return state.parseAllAsync { emitBatch -> onBatch(emitBatch) }
+    }
 
-        val factory = SAXParserFactory.newInstance().apply {
-            isNamespaceAware = false
-            isValidating = false
-            runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
-            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
-            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
-            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+    private class XmltvStreamState(
+        private val source: BufferedSource,
+        private val sourceId: String,
+        activeTvgIdsLower: Set<String>,
+        private val windowStartEpochSec: Long,
+        private val windowEndEpochSec: Long,
+        epgOffsetMinutes: Int,
+        displayNameToTvgIdLower: Map<String, String>,
+        private val batchSize: Int,
+        private val fallbackCharsetName: String?,
+        fallbackTargets: List<XmltvFallbackTarget>,
+    ) {
+        private val pendingBatches = ArrayDeque<List<EpgProgramEntity>>()
+        private val batch = ArrayList<EpgProgramEntity>(batchSize)
+        private var kept = 0
+        private var skipped = 0
+        private var parsedRaw = 0
+        private var unmatchedChannel = 0
+        private val offsetSec = epgOffsetMinutes.toLong() * 60L
+
+        private val aliasIndex = XmltvChannelAliasIndex(activeTvgIdsLower, displayNameToTvgIdLower, fallbackTargets)
+        private val pendingProgrammes = PendingProgrammeBuffer()
+
+        private var inChannelTag = false
+        private var curChanIdLower = ""
+        private var readingDisplayName = false
+        private val curChanDisplay = StringBuilder()
+
+        private var inWantedProgram = false
+        private var curTargetTvgIds: List<String> = emptyList()
+        private var curPendingChannelId = ""
+        private var curStartSec = 0L
+        private var curStopSec = 0L
+        private val curTitle = StringBuilder()
+        private val curSubTitle = StringBuilder()
+        private val curDesc = StringBuilder()
+        private val curCategory = StringBuilder()
+        private var hasLockedTitle = false
+        private var hasLockedSubTitle = false
+        private var hasLockedDesc = false
+        private var curIconUrl = ""
+        private var curIsLive = false
+        private var curIsNew = false
+        private var activeField: StringBuilder? = null
+        private var activeTag = ""
+
+        private fun prepareDecompressedCharReader(): Pair<BufferedSource, StreamingXmlCharReader> {
+            source.request(6)
+            val bufferedSize = minOf(source.buffer.size, 6L).toInt()
+            fun byteAt(i: Int): Int = if (i < bufferedSize) source.buffer[i.toLong()].toInt() and 0xFF else -1
+            val isGzip = bufferedSize >= 2 && byteAt(0) == 0x1F && byteAt(1) == 0x8B
+            val isXz = bufferedSize >= 6 &&
+                byteAt(0) == 0xFD && byteAt(1) == 0x37 && byteAt(2) == 0x7A &&
+                byteAt(3) == 0x58 && byteAt(4) == 0x5A && byteAt(5) == 0x00
+            val rawEffective: BufferedSource = when {
+                isGzip -> wrapGzipBufferedSource(source)
+                isXz -> wrapXzBufferedSource(source)
+                else -> source
+            }
+            val effective = BoundedBufferedSource(rawEffective, MAX_DECOMPRESSED_BYTES).buffer()
+            val encoding = XmlCharsetSniffer.sniffAndSkipBom(effective, fallbackCharsetName)
+            return effective to StreamingXmlCharReader(effective, encoding)
         }
-        val parser = factory.newSAXParser()
-        runCatching {
-            parser.xmlReader.entityResolver = EntityResolver { _, _ -> InputSource(StringReader("")) }
-        }
 
-        val batch = ArrayList<EpgProgramEntity>(batchSize)
-        var kept = 0
-        var skipped = 0
-        var parsedRaw = 0
-        var unmatchedChannel = 0
-        val offsetSec = epgOffsetMinutes.toLong() * 60L
-
-        val aliasIndex = XmltvChannelAliasIndex(activeTvgIdsLower, displayNameToTvgIdLower, fallbackTargets)
-        // Programmes whose channel id is not declared yet (interleaved / channels-after-programmes
-        // generators). Bounded so a feed full of orphan programmes cannot grow memory without limit.
-        val pendingProgrammes = PendingProgrammeBuffer()
-
-        fun emitProgramme(template: EpgProgramEntity, targets: List<String>) {
+        private fun queueProgramme(template: EpgProgramEntity, targets: List<String>) {
             for (targetTvg in targets) {
                 batch.add(template.copy(tvgIdLower = targetTvg))
                 kept++
                 if (batch.size >= batchSize) {
-                    onBatch(ArrayList(batch))
+                    pendingBatches.addLast(ArrayList(batch))
                     batch.clear()
                 }
             }
         }
 
-        val handler = object : DefaultHandler() {
-            var inChannelTag = false
-            var curChanIdLower = ""
-            var readingDisplayName = false
-            val curChanDisplay = StringBuilder()
-
-            var inWantedProgram = false
-            var curTargetTvgIds: List<String> = emptyList()
-            var curPendingChannelId = ""
-            var curStartSec = 0L
-            var curStopSec = 0L
-            val curTitle = StringBuilder()
-            val curSubTitle = StringBuilder()
-            val curDesc = StringBuilder()
-            val curCategory = StringBuilder()
-            var hasLockedTitle = false
-            var hasLockedSubTitle = false
-            var hasLockedDesc = false
-            var curIconUrl = ""
-            var curIsLive = false
-            var curIsNew = false
-            var activeField: StringBuilder? = null
-            var activeTag = ""
-
-            override fun startElement(
-                uri: String?,
-                localName: String?,
-                qName: String?,
-                attributes: Attributes?,
+        private fun buildCallbacks(): XmltvPullCallbacks = object : XmltvPullCallbacks {
+            override fun onStartElement(
+                tagLower: String,
+                attrId: String?,
+                attrChannel: String?,
+                attrStart: String?,
+                attrStop: String?,
+                attrSrc: String?,
             ) {
-                val tag = (qName ?: localName ?: "").lowercase(Locale.US)
-                if (tag == "channel") {
-                    val chId = attributes?.getValue("id")?.trim()?.lowercase(Locale.US).orEmpty()
+                if (tagLower == "channel") {
+                    val chId = attrId?.trim()?.lowercase().orEmpty()
                     if (chId.isNotEmpty()) aliasIndex.declareChannel(chId)
                     curChanIdLower = chId
                     inChannelTag = aliasIndex.hasAliasesOrFallbacks && chId.isNotEmpty()
@@ -164,18 +196,16 @@ object XmltvStreamParser {
                     curChanDisplay.setLength(0)
                     return
                 }
-                if (inChannelTag && tag == "display-name") {
+                if (inChannelTag && tagLower == "display-name") {
                     readingDisplayName = true
                     curChanDisplay.setLength(0)
                     return
                 }
-                if (tag == "programme") {
+                if (tagLower == "programme") {
                     parsedRaw++
                     aliasIndex.finalizeAliases()
-                    val chAttr = attributes?.getValue("channel")?.trim()?.lowercase(Locale.US).orEmpty()
+                    val chAttr = attrChannel?.trim()?.lowercase().orEmpty()
                     val targets = if (chAttr.isEmpty()) null else aliasIndex.targetsForProgramme(chAttr)
-                    // A channel id not declared yet may still be declared later in the file; hold the
-                    // programme (bounded) instead of dropping it, and resolve it when its <channel> ends.
                     val pendingChannelId = if (
                         targets.isNullOrEmpty() &&
                         aliasIndex.mayResolveLater(chAttr) &&
@@ -191,13 +221,13 @@ object XmltvStreamParser {
                         unmatchedChannel++
                         return
                     }
-                    val startRaw = parseXmltvTimestampOrNull(attributes?.getValue("start"))
+                    val startRaw = parseXmltvTimestampOrNull(attrStart)
                     if (startRaw == null) {
                         inWantedProgram = false
                         skipped++
                         return
                     }
-                    val rawStop = parseXmltvTimestampOrNull(attributes?.getValue("stop"))
+                    val rawStop = parseXmltvTimestampOrNull(attrStop)
                     val stopRaw = if (rawStop != null && rawStop > startRaw) rawStop else startRaw + 3600L
                     val startEff = startRaw + offsetSec
                     val stopEff = stopRaw + offsetSec
@@ -226,8 +256,8 @@ object XmltvStreamParser {
                     return
                 }
                 if (!inWantedProgram) return
-                activeTag = tag
-                when (tag) {
+                activeTag = tagLower
+                when (tagLower) {
                     "title" -> activeField = if (!hasLockedTitle) curTitle else null
                     "sub-title" -> activeField = if (!hasLockedSubTitle) curSubTitle else null
                     "desc" -> activeField = if (!hasLockedDesc) curDesc else null
@@ -237,7 +267,7 @@ object XmltvStreamParser {
                     }
                     "icon" -> {
                         if (curIconUrl.isEmpty()) {
-                            val src = attributes?.getValue("src")?.trim().orEmpty()
+                            val src = attrSrc?.trim().orEmpty()
                             val safeIcon = StreamUrlResolver.sanitizePublicLogoUrl(src)
                             if (safeIcon.isNotEmpty() && safeIcon.length <= 512) {
                                 curIconUrl = safeIcon
@@ -250,11 +280,11 @@ object XmltvStreamParser {
                 }
             }
 
-            override fun characters(ch: CharArray?, start: Int, length: Int) {
-                if (ch == null || length <= 0) return
+            override fun onCharacters(text: String) {
+                if (text.isEmpty()) return
                 if (inChannelTag && readingDisplayName) {
                     if (curChanDisplay.length < 256) {
-                        curChanDisplay.append(ch, start, minOf(length, 256 - curChanDisplay.length))
+                        curChanDisplay.append(text, 0, minOf(text.length, 256 - curChanDisplay.length))
                     }
                     return
                 }
@@ -262,17 +292,16 @@ object XmltvStreamParser {
                 if (!inWantedProgram) return
                 if (target.length < 4096) {
                     val remaining = 4096 - target.length
-                    target.append(ch, start, minOf(length, remaining))
+                    target.append(text, 0, minOf(text.length, remaining))
                 }
             }
 
-            override fun endElement(uri: String?, localName: String?, qName: String?) {
-                val tag = (qName ?: localName ?: "").lowercase(Locale.US)
+            override fun onEndElement(tagLower: String) {
                 if (inChannelTag) {
-                    if (tag == "display-name" && readingDisplayName) {
+                    if (tagLower == "display-name" && readingDisplayName) {
                         readingDisplayName = false
                         aliasIndex.addDisplayName(curChanIdLower, curChanDisplay.toString())
-                    } else if (tag == "channel") {
+                    } else if (tagLower == "channel") {
                         inChannelTag = false
                         readingDisplayName = false
                         val held = pendingProgrammes.drain(curChanIdLower)
@@ -281,13 +310,13 @@ object XmltvStreamParser {
                             if (targets.isNullOrEmpty()) {
                                 skipped += held.size
                             } else {
-                                for (template in held) emitProgramme(template, targets)
+                                for (template in held) queueProgramme(template, targets)
                             }
                         }
                     }
                     return
                 }
-                if (tag == "programme") {
+                if (tagLower == "programme") {
                     if (inWantedProgram) {
                         val title = SmartChannelMapper.sanitizeMetadataField(curTitle.toString())
                         if (title.isNotEmpty()) {
@@ -312,15 +341,13 @@ object XmltvStreamParser {
                                 isSpecificMatchup = isMatchup,
                             )
                             if (curTargetTvgIds.isNotEmpty()) {
-                                emitProgramme(template, curTargetTvgIds)
+                                queueProgramme(template, curTargetTvgIds)
                             } else if (curPendingChannelId.isEmpty() ||
                                 !pendingProgrammes.add(curPendingChannelId, template)
                             ) {
                                 skipped++
                             }
                         } else if (curTargetTvgIds.isEmpty()) {
-                            // An unresolved programme (held candidate) was always counted skipped
-                            // before buffering existed; keep that even when it has no title.
                             skipped++
                         }
                     }
@@ -330,13 +357,13 @@ object XmltvStreamParser {
                     activeTag = ""
                     return
                 }
-                if (tag in PROGRAMME_TEXT_TAGS) {
-                    when (tag) {
+                if (tagLower in PROGRAMME_TEXT_TAGS) {
+                    when (tagLower) {
                         "title" -> if (curTitle.isNotEmpty()) hasLockedTitle = true
                         "sub-title" -> if (curSubTitle.isNotEmpty()) hasLockedSubTitle = true
                         "desc" -> if (curDesc.isNotEmpty()) hasLockedDesc = true
                     }
-                    if (activeTag == tag) {
+                    if (activeTag == tagLower) {
                         activeField = null
                         activeTag = ""
                     }
@@ -344,122 +371,71 @@ object XmltvStreamParser {
             }
         }
 
-        val xmlReader = parser.xmlReader
-        xmlReader.contentHandler = handler
-        SanitizingXmlReader(BufferedReader(InputStreamReader(peekable, resolvedCharset), 32_768)).use { reader ->
-            xmlReader.parse(InputSource(reader))
-        }
-        // Programmes whose channel was never declared (or never resolved) stay unmatched.
-        val orphanedUnmatched = pendingProgrammes.clearAndCount()
-        skipped += orphanedUnmatched
-        unmatchedChannel += orphanedUnmatched
-        if (batch.isNotEmpty()) {
-            onBatch(ArrayList(batch))
-            batch.clear()
-        }
-        return XmltvParseStats(
-            programsKept = kept,
-            programsSkipped = skipped,
-            programsParsedRaw = parsedRaw,
-            programsUnmatchedChannel = unmatchedChannel,
-        )
-    }
-
-    private fun isAsciiXmlCompatible(cs: Charset): Boolean = runCatching {
-        "<".toByteArray(cs).contentEquals(byteArrayOf(0x3C))
-    }.getOrDefault(false)
-
-    private fun isXmlPrologLeadByte(v: Int): Boolean =
-        v == 0x3C || v == 0x3F || v == 0x20 || v == 0x09 || v == 0x0A || v == 0x0D
-
-    private fun skipExact(stream: BufferedInputStream, count: Int) {
-        var remaining = count
-        while (remaining > 0) {
-            val r = stream.read()
-            if (r < 0) break
-            remaining--
-        }
-    }
-
-    fun detectCharsetAndSkipBom(stream: BufferedInputStream, fallbackCharset: Charset? = null): Charset {
-        stream.mark(PROLOG_SNIFF_BYTES)
-        val buf = ByteArray(PROLOG_SNIFF_BYTES)
-        var n = 0
-        while (n < buf.size) {
-            val r = stream.read(buf, n, buf.size - n)
-            if (r <= 0) break
-            n += r
-        }
-        stream.reset()
-        if (n == 0) return fallbackCharset ?: Charsets.UTF_8
-
-        fun u(i: Int): Int = buf[i].toInt() and 0xFF
-        // 1. BOM checks (4-byte before 2-byte)
-        if (n >= 4 && u(0) == 0x00 && u(1) == 0x00 && u(2) == 0xFE && u(3) == 0xFF) {
-            val cs = runCatching { Charset.forName("UTF-32BE") }.getOrNull()
-            if (cs != null) {
-                skipExact(stream, 4)
-                return cs
+        private fun finishAndStats(): XmltvParseStats {
+            val orphanedUnmatched = pendingProgrammes.clearAndCount()
+            skipped += orphanedUnmatched
+            unmatchedChannel += orphanedUnmatched
+            if (batch.isNotEmpty()) {
+                pendingBatches.addLast(ArrayList(batch))
+                batch.clear()
             }
-        }
-        if (n >= 4 && u(0) == 0xFF && u(1) == 0xFE && u(2) == 0x00 && u(3) == 0x00) {
-            val cs = runCatching { Charset.forName("UTF-32LE") }.getOrNull()
-            if (cs != null) {
-                skipExact(stream, 4)
-                return cs
-            }
-        }
-        if (n >= 3 && u(0) == 0xEF && u(1) == 0xBB && u(2) == 0xBF) {
-            skipExact(stream, 3)
-            return Charsets.UTF_8
-        }
-        if (n >= 2 && u(0) == 0xFE && u(1) == 0xFF) {
-            skipExact(stream, 2)
-            return Charsets.UTF_16BE
-        }
-        if (n >= 2 && u(0) == 0xFF && u(1) == 0xFE) {
-            skipExact(stream, 2)
-            return Charsets.UTF_16LE
+            return XmltvParseStats(
+                programsKept = kept,
+                programsSkipped = skipped,
+                programsParsedRaw = parsedRaw,
+                programsUnmatchedChannel = unmatchedChannel,
+            )
         }
 
-        // 2. BOM-less UTF-32 / UTF-16 prolog sniff
-        if (n >= 4) {
-            if (u(0) == 0x00 && u(1) == 0x00 && u(2) == 0x00 && isXmlPrologLeadByte(u(3))) {
-                runCatching { Charset.forName("UTF-32BE") }.getOrNull()?.let { return it }
-            }
-            if (isXmlPrologLeadByte(u(0)) && u(1) == 0x00 && u(2) == 0x00 && u(3) == 0x00) {
-                runCatching { Charset.forName("UTF-32LE") }.getOrNull()?.let { return it }
-            }
-            if (u(0) == 0x00 && isXmlPrologLeadByte(u(1)) && u(2) == 0x00 && u(3) in 0x09..0x7E) {
-                return Charsets.UTF_16BE
-            }
-            if (isXmlPrologLeadByte(u(0)) && u(1) == 0x00 && u(2) in 0x09..0x7E && u(3) == 0x00) {
-                return Charsets.UTF_16LE
-            }
-        }
+        inline fun parseAll(crossinline onBatch: (List<EpgProgramEntity>) -> Unit): XmltvParseStats {
+            val (effective, charReader) = prepareDecompressedCharReader()
+            val innerCallbacks = buildCallbacks()
+            val streamingCallbacks = object : XmltvPullCallbacks {
+                override fun onStartElement(
+                    tagLower: String,
+                    attrId: String?,
+                    attrChannel: String?,
+                    attrStart: String?,
+                    attrStop: String?,
+                    attrSrc: String?,
+                ) = innerCallbacks.onStartElement(tagLower, attrId, attrChannel, attrStart, attrStop, attrSrc)
 
-        // 3. Single-byte XML declaration encoding="..."
-        val prolog = String(buf, 0, n, Charsets.ISO_8859_1).trimStart()
-        if (prolog.startsWith("<?xml") && prolog.length > 5 && prolog[5].isWhitespace()) {
-            val endDecl = prolog.indexOf("?>")
-            if (endDecl > 5) {
-                val decl = prolog.substring(0, endDecl)
-                val encMatch = XML_ENCODING_RE.find(decl)
-                val encName = encMatch?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
-                if (!encName.isNullOrBlank()) {
-                    val declared = runCatching { Charset.forName(encName) }.getOrNull()
-                    if (declared != null && isAsciiXmlCompatible(declared)) {
-                        return declared
+                override fun onCharacters(text: String) = innerCallbacks.onCharacters(text)
+
+                override fun onEndElement(tagLower: String) {
+                    innerCallbacks.onEndElement(tagLower)
+                    while (pendingBatches.isNotEmpty()) {
+                        onBatch(pendingBatches.removeFirst())
                     }
                 }
             }
+            effective.use {
+                PureXmltvPullParser(charReader).parse(streamingCallbacks)
+            }
+            val stats = finishAndStats()
+            while (pendingBatches.isNotEmpty()) {
+                onBatch(pendingBatches.removeFirst())
+            }
+            return stats
         }
 
-        // 4. HTTP Content-Type charset fallback (if single-byte ASCII-compatible)
-        if (fallbackCharset != null && isAsciiXmlCompatible(fallbackCharset)) {
-            return fallbackCharset
+        suspend fun parseAllAsync(onBatch: suspend (List<EpgProgramEntity>) -> Unit): XmltvParseStats {
+            val (effective, charReader) = prepareDecompressedCharReader()
+            val innerCallbacks = buildCallbacks()
+            val stats = effective.use {
+                val parser = PureXmltvPullParser(charReader)
+                while (parser.parseStep(innerCallbacks)) {
+                    while (pendingBatches.isNotEmpty()) {
+                        onBatch(pendingBatches.removeFirst())
+                    }
+                }
+                finishAndStats()
+            }
+            while (pendingBatches.isNotEmpty()) {
+                onBatch(pendingBatches.removeFirst())
+            }
+            return stats
         }
-        return Charsets.UTF_8
     }
 
     fun parseXmltvTimestampOrNull(raw: String?): Long? {
@@ -522,277 +498,10 @@ object XmltvStreamParser {
         val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
         return era * 146_097 + doe - 719_468
     }
-
-    /**
-     * Streaming FilterReader that:
-     * - Strips UTF-8 BOM, illegal XML 1.0 control chars, and 0xFFFE/0xFFFF non-chars
-     * - Tracks `<![CDATA[...]]>` and `<!--...-->` sections so literal `&` inside CDATA is preserved
-     * - Drops illegal XML 1.0 numeric character references (e.g. `&#0;`, `&#xD800;`)
-     * - Escapes unescaped bare `&` (including `&&`) using a dynamically sized pushback buffer
-     */
-    class SanitizingXmlReader(
-        delegate: Reader,
-    ) : FilterReader(delegate) {
-        private var pushback = CharArray(128)
-        private var pushCount = 0
-        private var pushIdx = 0
-        private var escapedAmpRemaining = 0
-        private var literalPassRemaining = 0
-        private var atStart = true
-        private var inCdata = false
-        private var inComment = false
-        // Reusable scratch buffers to avoid millions of per-tag/per-entity allocations during large XMLTV parses.
-        private val endMarkerScratch = CharArray(2)
-        private val tagLookahead = CharArray(8)
-        private val ampLookahead = CharArray(24)
-        private val ampFiltered = CharArray(28)
-
-        private fun prependSinglePushback(ch: Char) {
-            if (pushIdx > 0) {
-                pushback[--pushIdx] = ch
-                return
-            }
-            tagLookahead[0] = ch
-            prependPushback(tagLookahead, 1)
-        }
-
-        private fun matchesCdataOpen(buf: CharArray): Boolean =
-            buf[0] == '!' && buf[1] == '[' && buf[2] == 'C' && buf[3] == 'D' &&
-                buf[4] == 'A' && buf[5] == 'T' && buf[6] == 'A' && buf[7] == '['
-
-        private fun isStandardNamedEntity(buf: CharArray, len: Int): Boolean = when (len) {
-            3 -> buf[2] == ';' && ((buf[0] == 'l' && buf[1] == 't') || (buf[0] == 'g' && buf[1] == 't'))
-            4 -> buf[0] == 'a' && buf[1] == 'm' && buf[2] == 'p' && buf[3] == ';'
-            5 -> buf[4] == ';' && (
-                (buf[0] == 'q' && buf[1] == 'u' && buf[2] == 'o' && buf[3] == 't') ||
-                    (buf[0] == 'a' && buf[1] == 'p' && buf[2] == 'o' && buf[3] == 's')
-                )
-            else -> false
-        }
-
-        override fun read(): Int {
-            val one = CharArray(1)
-            val n = read(one, 0, 1)
-            return if (n <= 0) -1 else one[0].code
-        }
-
-        override fun read(cbuf: CharArray, off: Int, len: Int): Int {
-            if (len <= 0) return 0
-            var written = 0
-            while (written < len) {
-                val nextCh = nextSanitizedChar()
-                if (nextCh < 0) {
-                    return if (written == 0) -1 else written
-                }
-                cbuf[off + written] = nextCh.toChar()
-                written++
-            }
-            return written
-        }
-
-        private fun readRawChar(): Int {
-            if (pushIdx < pushCount) {
-                val ch = pushback[pushIdx++].code
-                if (pushIdx >= pushCount) {
-                    pushIdx = 0
-                    pushCount = 0
-                }
-                return ch
-            }
-            return `in`.read()
-        }
-
-        private fun prependPushback(prefix: CharArray, prefixLen: Int) {
-            val tailCount = pushCount - pushIdx
-            val total = prefixLen + tailCount
-            if (total > pushback.size) {
-                val grown = CharArray(maxOf(pushback.size * 2, total + 32))
-                System.arraycopy(prefix, 0, grown, 0, prefixLen)
-                if (tailCount > 0) {
-                    System.arraycopy(pushback, pushIdx, grown, prefixLen, tailCount)
-                }
-                pushback = grown
-            } else {
-                if (tailCount > 0) {
-                    System.arraycopy(pushback, pushIdx, pushback, prefixLen, tailCount)
-                }
-                System.arraycopy(prefix, 0, pushback, 0, prefixLen)
-            }
-            pushIdx = 0
-            pushCount = total
-        }
-
-        private fun isLegalXmlCharCode(c: Int): Boolean {
-            if (c < 0x20) return c == 0x09 || c == 0x0A || c == 0x0D
-            if (c == 0xFFFE || c == 0xFFFF) return false
-            return true
-        }
-
-        private fun isLegalNumericCodepoint(cp: Int): Boolean {
-            return cp == 0x09 || cp == 0x0A || cp == 0x0D ||
-                cp in 0x20..0xD7FF || cp in 0xE000..0xFFFD || cp in 0x10000..0x10FFFF
-        }
-
-        private fun nextSanitizedChar(): Int {
-            while (true) {
-                val c = readRawChar()
-                if (c < 0) return -1
-                if (atStart) {
-                    atStart = false
-                    if (c == 0xFEFF) continue
-                }
-                if (!isLegalXmlCharCode(c)) {
-                    continue
-                }
-
-                if (literalPassRemaining > 0) {
-                    literalPassRemaining--
-                    return c
-                }
-
-                val isInjectedEscapedTail = escapedAmpRemaining > 0
-                if (escapedAmpRemaining > 0) {
-                    escapedAmpRemaining--
-                }
-
-                if (inCdata) {
-                    if (c == ']'.code) {
-                        var n = 0
-                        while (n < 2) {
-                            val ch = readRawChar()
-                            if (ch < 0) break
-                            endMarkerScratch[n++] = ch.toChar()
-                        }
-                        if (n == 2 && endMarkerScratch[0] == ']' && endMarkerScratch[1] == '>') {
-                            inCdata = false
-                            literalPassRemaining = 2
-                        }
-                        if (n > 0) prependPushback(endMarkerScratch, n)
-                    }
-                    return c
-                }
-
-                if (inComment) {
-                    if (c == '-'.code) {
-                        var n = 0
-                        while (n < 2) {
-                            val ch = readRawChar()
-                            if (ch < 0) break
-                            endMarkerScratch[n++] = ch.toChar()
-                        }
-                        if (n == 2 && endMarkerScratch[0] == '-' && endMarkerScratch[1] == '>') {
-                            inComment = false
-                            literalPassRemaining = 2
-                        }
-                        if (n > 0) prependPushback(endMarkerScratch, n)
-                    }
-                    return c
-                }
-
-                if (c == '<'.code) {
-                    val first = readRawChar()
-                    if (first < 0) return c
-                    if (first != '!'.code) {
-                        prependSinglePushback(first.toChar())
-                        return c
-                    }
-                    tagLookahead[0] = '!'
-                    var n = 1
-                    while (n < 8) {
-                        val ch = readRawChar()
-                        if (ch < 0) break
-                        tagLookahead[n++] = ch.toChar()
-                        if (n == 3 && tagLookahead[1] == '-' && tagLookahead[2] == '-') {
-                            inComment = true
-                            literalPassRemaining = 3
-                            break
-                        }
-                        if (n == 8 && matchesCdataOpen(tagLookahead)) {
-                            inCdata = true
-                            literalPassRemaining = 8
-                            break
-                        }
-                    }
-                    prependPushback(tagLookahead, n)
-                    return c
-                }
-
-                if (c == '&'.code && !isInjectedEscapedTail) {
-                    var readAhead = 0
-                    while (readAhead < ampLookahead.size) {
-                        val lc = readRawChar()
-                        if (lc < 0) break
-                        ampLookahead[readAhead++] = lc.toChar()
-                        if (lc == ';'.code || lc == '<'.code || lc == '&'.code || lc <= ' '.code) break
-                    }
-                    // Fast zero-alloc path for standard XML named entities (&amp;, &lt;, &gt;, &quot;, &apos;)
-                    if (isStandardNamedEntity(ampLookahead, readAhead)) {
-                        prependPushback(ampLookahead, readAhead)
-                        return c
-                    }
-
-                    var fLen = 0
-                    for (i in 0 until readAhead) {
-                        val ch = ampLookahead[i]
-                        if (isLegalXmlCharCode(ch.code)) {
-                            ampFiltered[4 + fLen++] = ch
-                        }
-                    }
-
-                    if (readAhead >= 3 && ampLookahead[0] == '#' && ampLookahead[readAhead - 1] == ';') {
-                        val slice = String(ampLookahead, 0, readAhead)
-                        val numMatch = DECIMAL_ENTITY_RE.matchEntire(slice)
-                        val hexMatch = if (numMatch == null) HEX_ENTITY_RE.matchEntire(slice) else null
-                        if (numMatch != null || hexMatch != null) {
-                            val cp = if (numMatch != null) {
-                                numMatch.groupValues[1].toIntOrNull(10)
-                            } else {
-                                hexMatch!!.groupValues[1].toIntOrNull(16)
-                            }
-                            if (cp == null || !isLegalNumericCodepoint(cp)) {
-                                // Drop illegal XML 1.0 numeric character reference completely
-                                continue
-                            }
-                            System.arraycopy(ampFiltered, 4, ampFiltered, 0, fLen)
-                            prependPushback(ampFiltered, fLen)
-                            return c
-                        }
-                    }
-
-                    ampFiltered[0] = 'a'
-                    ampFiltered[1] = 'm'
-                    ampFiltered[2] = 'p'
-                    ampFiltered[3] = ';'
-                    escapedAmpRemaining = 4
-                    prependPushback(ampFiltered, 4 + fLen)
-                    return c
-                }
-                return c
-            }
-        }
-
-        companion object {
-            private val DECIMAL_ENTITY_RE = Regex("""^#(\d+);""")
-            private val HEX_ENTITY_RE = Regex("""^#x([0-9A-Fa-f]+);""")
-        }
-    }
 }
 
 /**
  * Incremental XMLTV channel-id -> playlist tvg-id alias resolution.
- *
- * XMLTV ids that are not playlist tvg-ids can still be matched through their `<display-name>`
- * (via [displayNameToTvgIdLower]). An alias X -> T is only granted when it is unambiguous:
- * exactly one XMLTV channel claims T, T itself is not a declared XMLTV channel id (the real
- * channel then carries the data), and no programme already owns T through the name fallback.
- *
- * Aliases collected before the first `<programme>` are granted in bulk by [finalizeAliases]
- * (the spec-compliant channels-first layout). Channels declared after that point are resolved
- * incrementally as they appear, so generators that interleave `<channel>` and `<programme>`
- * blocks (or append channels at the end) keep their aliases. When a later channel makes an
- * existing alias invalid (a second claimant for T, or T itself declared as a channel), the
- * alias is revoked for all following programmes, matching what the channels-first layout would
- * have decided; programmes already streamed out are not recalled.
  */
 class XmltvChannelAliasIndex(
     private val activeTvgIdsLower: Set<String>,
@@ -813,7 +522,6 @@ class XmltvChannelAliasIndex(
     private val fallbackOwnerByTarget = HashMap<String, String>()
     private val tier1GrantedTargets = HashSet<String>()
 
-    // Tier 2 normalized fallback index (O(playlist) keys only; ignores unrelated XMLTV channels).
     private val targetsByFallbackKey = HashMap<String, MutableList<FallbackBinding>>()
     private val bindingsByTarget = HashMap<String, List<FallbackBinding>>()
     private val xmltvClaimantsByKey = HashMap<String, MutableSet<String>>()
@@ -925,7 +633,6 @@ class XmltvChannelAliasIndex(
                 claimants.add(channelIdLower)
                 if (isFinalized) {
                     if (claimants.size > 1) {
-                        // Ambiguous display name: same outcome as channels-first (no alias for anyone).
                         revokeTarget(mappedId)
                     } else {
                         val fallbackOwner = fallbackOwnerByTarget[mappedId]
@@ -953,7 +660,7 @@ class XmltvChannelAliasIndex(
 
     private fun recordXmltvFallbackIdentity(
         xmltvIdLower: String,
-        identity: com.dialbird.app.data.mapping.NormalizedEpgIdentity,
+        identity: NormalizedEpgIdentity,
         affectedTargetsOut: MutableSet<String>,
     ) {
         fun recordKey(key: String?) {
@@ -1038,10 +745,6 @@ class XmltvChannelAliasIndex(
     /** Alias targets granted for a declared XMLTV id (or the id itself when it is a playlist tvg-id). */
     fun aliasTargets(xmltvIdLower: String): List<String>? = aliasMap[xmltvIdLower]?.takeIf { it.isNotEmpty() }
 
-    /**
-     * Targets for a programme's `channel` attribute: a granted alias, else (for undeclared ids)
-     * a programme that references its channel by display name or normalized fallback, owned by the first such id.
-     */
     fun targetsForProgramme(chAttrLower: String): List<String>? {
         aliasTargets(chAttrLower)?.let { return it }
         if (chAttrLower.isEmpty() || chAttrLower in declaredChannelIds) return null
@@ -1104,7 +807,6 @@ class XmltvChannelAliasIndex(
         val claimants = claimantsByTarget[target]
         if (claimants != null) {
             for (claimant in claimants) {
-                // Claimants are never playlist tvg-ids themselves, so this never touches a self mapping.
                 aliasMap[claimant]?.remove(target)
             }
         }
@@ -1114,8 +816,6 @@ class XmltvChannelAliasIndex(
 
 /**
  * Bounded holding area for in-window programmes whose `channel` id has not been declared yet.
- * Limits both the entry count and the retained text so a feed with many orphan programmes keeps
- * the parser's constant-memory profile.
  */
 class PendingProgrammeBuffer(
     private val maxEntries: Int = 2_000,
@@ -1127,7 +827,6 @@ class PendingProgrammeBuffer(
 
     fun isFull(): Boolean = entries >= maxEntries || chars >= maxChars
 
-    /** Holds [template] for [channelIdLower]; returns false (caller counts it skipped) when full. */
     fun add(channelIdLower: String, template: EpgProgramEntity): Boolean {
         val size = weight(template)
         if (entries + 1 > maxEntries || chars + size > maxChars) return false
@@ -1137,7 +836,6 @@ class PendingProgrammeBuffer(
         return true
     }
 
-    /** Removes and returns everything held for [channelIdLower], or null when nothing is held. */
     fun drain(channelIdLower: String): List<EpgProgramEntity>? {
         val held = byChannel.remove(channelIdLower) ?: return null
         entries -= held.size
@@ -1145,7 +843,6 @@ class PendingProgrammeBuffer(
         return held
     }
 
-    /** Drops everything still held and returns how many programmes were dropped. */
     fun clearAndCount(): Int {
         val n = entries
         byChannel.clear()

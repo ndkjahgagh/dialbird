@@ -1,69 +1,70 @@
-﻿package com.dialbird.app.data.ingest
+package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.net.LanHostAddressPolicy
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.Request
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
-import java.io.IOException
-import java.io.InterruptedIOException
-import java.net.ConnectException
-import java.net.NoRouteToHostException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
-import java.util.Locale
-import java.util.concurrent.TimeUnit
+import okio.Buffer
+import okio.IOException
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class DispatcharrClientBase()
+
+internal expect fun platformClassifyDispatcharrNetworkError(e: Throwable): DispatcharrProbeError
+
+internal expect suspend fun discoverHdhrResponderHostsAsync(timeoutMs: Long): List<String>
 
 /**
  * Minimal Dispatcharr HTTP client: version, HDHR discover (TunerCount), M3U output, connection probe and
  * best-effort LAN discovery. Every request is tagged with an [IptvHttpClient.OriginZonePolicy] derived from
  * the configured Dispatcharr host (LAN-only for a private-LAN server, public-only otherwise).
  */
-class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
+class DispatcharrClient(internal val http: IptvHttpClient = IptvHttpClient()) : DispatcharrClientBase() {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; isLenient = true }
 
     /** Thrown when the version endpoint answers 2xx but not with Dispatcharr's version JSON. */
     private class NotDispatcharrException : IOException("Not a Dispatcharr version response")
 
-    fun fetchVersion(cfg: DispatcharrConfig, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): String =
-        fetchVersion(cfg, userAgent, timeoutMs = 0L)
+    suspend fun fetchVersionAsync(cfg: DispatcharrConfig, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): String =
+        fetchVersionAsync(cfg, userAgent, timeoutMs = 0L)
 
-    private fun fetchVersion(cfg: DispatcharrConfig, userAgent: String, timeoutMs: Long): String {
-        val body = String(get(DispatcharrUrls.versionUrl(cfg), userAgent, MAX_JSON_BYTES, timeoutMs, json = true), Charsets.UTF_8)
+    private suspend fun fetchVersionAsync(cfg: DispatcharrConfig, userAgent: String, timeoutMs: Long): String {
+        val body = getAsync(DispatcharrUrls.versionUrl(cfg), userAgent, MAX_JSON_BYTES, timeoutMs, json = true).decodeToString()
         val obj = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
             ?: throw NotDispatcharrException()
         val v = obj["version"] as? JsonPrimitive ?: return ""
         return if (v.isString) v.content.trim().take(64) else ""
     }
 
-    fun fetchDiscover(cfg: DispatcharrConfig, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): HdHomeRunDiscoverInfo =
-        fetchDiscover(cfg, userAgent, timeoutMs = 0L)
+    suspend fun fetchDiscoverAsync(cfg: DispatcharrConfig, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): HdHomeRunDiscoverInfo =
+        fetchDiscoverAsync(cfg, userAgent, timeoutMs = 0L)
 
-    private fun fetchDiscover(cfg: DispatcharrConfig, userAgent: String, timeoutMs: Long): HdHomeRunDiscoverInfo {
-        val body = String(get(DispatcharrUrls.discoverUrl(cfg), userAgent, MAX_JSON_BYTES, timeoutMs, json = true), Charsets.UTF_8)
+    private suspend fun fetchDiscoverAsync(cfg: DispatcharrConfig, userAgent: String, timeoutMs: Long): HdHomeRunDiscoverInfo {
+        val body = getAsync(DispatcharrUrls.discoverUrl(cfg), userAgent, MAX_JSON_BYTES, timeoutMs, json = true).decodeToString()
         return runCatching { json.decodeFromString<HdHomeRunDiscoverInfo>(body) }
             .getOrElse { throw IOException("Invalid Dispatcharr discover.json response", it) }
     }
 
-    fun fetchPlaylistBytes(
+    suspend fun fetchPlaylistBytesAsync(
         cfg: DispatcharrConfig,
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         maxBytes: Int = MAX_PLAYLIST_BYTES,
-    ): ByteArray = get(DispatcharrUrls.playlistUrl(cfg), userAgent, maxBytes.toLong(), timeoutMs = 0L, json = false)
+    ): ByteArray = getAsync(DispatcharrUrls.playlistUrl(cfg), userAgent, maxBytes.toLong(), timeoutMs = 0L, json = false)
 
     /** Never throws (except [CancellationException]). */
-    fun probe(
+    suspend fun probeAsync(
         rawUrl: String,
         profile: String,
         username: String,
@@ -85,7 +86,7 @@ class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
         }
 
         val version = try {
-            fetchVersion(cfg, userAgent)
+            fetchVersionAsync(cfg, userAgent)
         } catch (c: CancellationException) {
             throw c
         } catch (e: DispatcharrHttpException) {
@@ -104,7 +105,7 @@ class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
         val withVersion = base.copy(version = version)
 
         val discover = try {
-            fetchDiscover(cfg, userAgent)
+            fetchDiscoverAsync(cfg, userAgent)
         } catch (c: CancellationException) {
             throw c
         } catch (_: Exception) {
@@ -116,7 +117,7 @@ class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
         )
 
         val bytes = try {
-            fetchPlaylistBytes(cfg, userAgent)
+            fetchPlaylistBytesAsync(cfg, userAgent)
         } catch (c: CancellationException) {
             throw c
         } catch (e: DispatcharrHttpException) {
@@ -140,7 +141,7 @@ class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
         val groups = HashSet<String>()
         val parsed = runCatching {
             DispatcharrIngest.parsePlaylist(
-                stream = ByteArrayInputStream(bytes),
+                source = Buffer().write(bytes),
                 cfg = cfg,
                 redactionCtx = UrlRedactionContext(
                     sourceId = "probe",
@@ -156,11 +157,13 @@ class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
         if (parsed.exceptionOrNull() is CancellationException) throw parsed.exceptionOrNull()!!
         val result = withDiscover.copy(channelCount = channels, groupCount = groups.size)
         return if (parsed.isFailure || channels == 0) {
-            result.copy(error = if (parsed.getOrNull()?.validHeader == false) {
-                DispatcharrProbeError.NOT_DISPATCHARR
-            } else {
-                DispatcharrProbeError.EMPTY_PLAYLIST
-            })
+            result.copy(
+                error = if (parsed.getOrNull()?.validHeader == false) {
+                    DispatcharrProbeError.NOT_DISPATCHARR
+                } else {
+                    DispatcharrProbeError.EMPTY_PLAYLIST
+                },
+            )
         } else {
             result.copy(ok = true)
         }
@@ -168,40 +171,41 @@ class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
 
     /**
      * UDP HDHR responders + [extraCandidateHosts] (bare hosts, optionally host:port) probed on port 9191 and any
-     * explicit port; <=16 probes, [timeoutMs] each, private-LAN hosts only. Dispatcharr's HDHR emulation does
-     * not answer SiliconDust UDP discovery, so this only finds servers on already-known LAN hosts.
+     * explicit port; <=16 probes, [timeoutMs] each, private-LAN hosts only.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun discoverOnLan(
+    suspend fun discoverOnLanAsync(
         extraCandidateHosts: Collection<String>,
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         timeoutMs: Long = 1_500L,
     ): List<DiscoveredDispatcharr> {
-        val udpHosts = runCatching { HdHomeRunClient().discoverLanTuners(1_200L).map { it.host } }.getOrDefault(emptyList())
+        val udpHosts = runCatching { discoverHdhrResponderHostsAsync(1_200L) }.getOrDefault(emptyList())
         val targets = buildDiscoveryTargets(udpHosts + extraCandidateHosts)
         if (targets.isEmpty()) return emptyList()
         val perCall = timeoutMs.coerceIn(300L, 5_000L)
-        val found = runBlocking(Dispatchers.IO.limitedParallelism(4)) {
-            targets.map { base ->
-                async {
-                    try {
-                        probeDiscoveryTarget(base, userAgent, perCall)
-                    } catch (c: CancellationException) {
-                        throw c
-                    } catch (_: Exception) {
-                        null
+        val found = withContext(Dispatchers.IO.limitedParallelism(4)) {
+            coroutineScope {
+                targets.map { base ->
+                    async {
+                        try {
+                            probeDiscoveryTargetAsync(base, userAgent, perCall)
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (_: Exception) {
+                            null
+                        }
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
         }
         return found.filterNotNull().distinctBy { it.baseUrl }
     }
 
-    private fun probeDiscoveryTarget(baseUrl: String, userAgent: String, timeoutMs: Long): DiscoveredDispatcharr? {
+    private suspend fun probeDiscoveryTargetAsync(baseUrl: String, userAgent: String, timeoutMs: Long): DiscoveredDispatcharr? {
         val cfg = DispatcharrConfig(baseUrl = baseUrl)
-        val version = runCatching { fetchVersion(cfg, userAgent, timeoutMs) }
+        val version = runCatching { fetchVersionAsync(cfg, userAgent, timeoutMs) }
         if (version.exceptionOrNull() is CancellationException) throw version.exceptionOrNull()!!
-        val info = runCatching { fetchDiscover(cfg, userAgent, timeoutMs) }.getOrNull()
+        val info = runCatching { fetchDiscoverAsync(cfg, userAgent, timeoutMs) }.getOrNull()
         val friendly = info?.friendlyName.orEmpty()
         if (version.isFailure && !DispatcharrUrls.looksLikeDispatcharr(friendly)) return null
         return DiscoveredDispatcharr(
@@ -212,47 +216,27 @@ class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
         )
     }
 
-    private fun get(url: String, userAgent: String, maxBytes: Long, timeoutMs: Long, json: Boolean): ByteArray {
-        val parsed = url.toHttpUrlOrNull() ?: throw IOException("Invalid Dispatcharr URL")
+    private suspend fun getAsync(url: String, userAgent: String, maxBytes: Long, timeoutMs: Long, json: Boolean): ByteArray {
+        val parsed = url.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Dispatcharr URL")
         val host = parsed.host
         val lan = StreamUrlResolver.isPrivateLanHostString(host)
-        val safeUa = StreamUrlResolver.sanitizeHeaderValue(userAgent).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-        val req = Request.Builder()
-            .url(parsed)
-            .header("User-Agent", safeUa)
-            .header("Accept", if (json) "application/json" else "*/*")
-            .tag(
-                IptvHttpClient.OriginZonePolicy::class.java,
-                IptvHttpClient.OriginZonePolicy(allowPrivateLan = lan, lanOnly = lan, rootOriginHost = host),
-            )
-            .build()
-        val call = http.client.newCall(req)
-        if (timeoutMs > 0L) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
-        SyncRequests.register(call)
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) throw DispatcharrHttpException(resp.code)
-                val source = resp.body?.source() ?: throw IOException("Empty Dispatcharr response")
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16_384)
-                var total = 0L
-                while (true) {
-                    SyncRequests.checkActive()
-                    val n = source.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > maxBytes) throw IOException("Dispatcharr response exceeded $maxBytes byte limit")
-                    out.write(buf, 0, n)
-                }
-                return out.toByteArray()
-            }
-        } finally {
-            SyncRequests.unregister(call)
-        }
+        val resp = http.executeRawAsync(
+            HttpRequestSpec(
+                url = parsed.toString(),
+                method = "GET",
+                headers = mapOf("Accept" to if (json) "application/json" else "*/*"),
+                userAgent = userAgent,
+                zonePolicy = IptvHttpClient.OriginZonePolicy(allowPrivateLan = lan, lanOnly = lan, rootOriginHost = host),
+                callTimeoutMs = timeoutMs.takeIf { it > 0L },
+                maxResponseBytes = maxBytes,
+            ),
+        )
+        if (resp.code !in 200..299) throw DispatcharrHttpException(resp.code)
+        return resp.bodyBytes
     }
 
     private fun isLanHost(cfg: DispatcharrConfig): Boolean {
-        val host = cfg.baseUrl.toHttpUrlOrNull()?.host ?: return false
+        val host = cfg.baseUrl.toParsedHttpUrlOrNull()?.host ?: return false
         return StreamUrlResolver.isSafeHostString(host) && StreamUrlResolver.isPrivateLanHostString(host)
     }
 
@@ -262,35 +246,23 @@ class DispatcharrClient(private val http: IptvHttpClient = IptvHttpClient()) {
         private const val MAX_DISCOVERY_PROBES = 16
 
         fun mapNetworkError(e: Throwable): DispatcharrProbeError {
-            // Requests Dialbird itself refused are not "unreachable": say why instead.
             if (CredentialTransportException.find(e) != null) return DispatcharrProbeError.HTTPS_REQUIRED
             if (PrivateLanResolutionBlocked.isIn(e)) return DispatcharrProbeError.LAN_ADDRESS_BLOCKED
-            var t: Throwable? = e
-            while (t != null) {
-                when (t) {
-                    is SocketTimeoutException -> return DispatcharrProbeError.TIMEOUT
-                    is UnknownHostException, is ConnectException, is NoRouteToHostException ->
-                        return DispatcharrProbeError.UNREACHABLE
-                    is InterruptedIOException ->
-                        if (t.message?.contains("timeout", ignoreCase = true) == true) return DispatcharrProbeError.TIMEOUT
-                }
-                t = t.cause
-            }
-            return DispatcharrProbeError.UNREACHABLE
+            return platformClassifyDispatcharrNetworkError(e)
         }
 
         /** Distinct "http://host:port" probe targets (private-LAN only, port 9191 + explicit ports), at most 16. */
         fun buildDiscoveryTargets(rawHosts: Collection<String>): List<String> {
             val out = LinkedHashSet<String>()
             for (raw in rawHosts) {
-                val (host, port) = HdHomeRunClient.parseAuthority(raw) ?: continue
+                val (host, port) = LanHostAddressPolicy.hdhomerunParseAuthority(raw) ?: continue
                 if (!StreamUrlResolver.isSafeHostString(host) || !StreamUrlResolver.isPrivateLanHostString(host)) continue
                 val ports = LinkedHashSet<Int>().apply {
                     add(DispatcharrUrls.DEFAULT_PORT)
                     if (port != null) add(port)
                 }
                 for (p in ports) {
-                    val base = "http://${HdHomeRunClient.formatAuthority(host.lowercase(Locale.US), p)}"
+                    val base = "http://${LanHostAddressPolicy.hdhomerunFormatAuthority(host.lowercase(), p)}"
                     val norm = DispatcharrUrls.normalizeBaseUrl(base)?.baseUrl ?: continue
                     out.add(norm)
                     if (out.size >= MAX_DISCOVERY_PROBES) return out.toList()

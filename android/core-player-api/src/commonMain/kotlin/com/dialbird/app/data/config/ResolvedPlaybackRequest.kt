@@ -9,7 +9,12 @@ data class ResolvedPlaybackRequest(
     val resolvePortalLink: (() -> ResolvedPlaybackRequest)? = null,
     val quota: ProviderQuota? = null,
     val allowPrivateLan: Boolean = true,
+    val resolvePortalLinkSuspend: (suspend () -> ResolvedPlaybackRequest)? = null,
 ) {
     /** Call on an IO dispatcher for providers that issue a fresh URL for each tune. */
     fun materialize(): ResolvedPlaybackRequest = resolvePortalLink?.invoke() ?: this
+
+    /** Cooperative coroutine variant preserving non-blocking Ktor execution on Apple targets. */
+    suspend fun materializeAsync(): ResolvedPlaybackRequest =
+        resolvePortalLinkSuspend?.invoke() ?: resolvePortalLink?.invoke() ?: this
 }

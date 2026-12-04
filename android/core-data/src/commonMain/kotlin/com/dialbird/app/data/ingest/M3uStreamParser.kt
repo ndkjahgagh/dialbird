@@ -1,4 +1,4 @@
-﻿package com.dialbird.app.data.ingest
+package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
@@ -11,46 +11,14 @@ import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
-import java.io.BufferedInputStream
-import java.io.FilterInputStream
-import java.io.IOException
-import java.io.InputStream
-import java.io.InputStreamReader
-import java.io.Reader
-import java.util.Locale
-import java.util.zip.GZIPInputStream
+import kotlinx.datetime.Clock
+import okio.Buffer
+import okio.BufferedSource
+import okio.IOException
+import okio.buffer
 
-class BoundedInputStream(
-    delegate: InputStream,
-    private val maxBytes: Long,
-) : FilterInputStream(delegate) {
-    private var bytesRead = 0L
-
-    override fun read(): Int {
-        SyncRequests.checkActive()
-        val b = super.read()
-        if (b >= 0) {
-            bytesRead++
-            if (bytesRead > maxBytes) {
-                throw IOException("Decompressed stream exceeded $maxBytes byte limit")
-            }
-        }
-        return b
-    }
-
-    override fun read(b: ByteArray, off: Int, len: Int): Int {
-        if (len <= 0) return 0
-        SyncRequests.checkActive()
-        val n = super.read(b, off, len)
-        if (n > 0) {
-            bytesRead += n
-            if (bytesRead > maxBytes) {
-                throw IOException("Decompressed stream exceeded $maxBytes byte limit")
-            }
-        }
-        return n
-    }
-}
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class M3uStreamParserBase()
 
 data class M3uParseResult(
     val candidates: List<MappedChannelCandidate>,
@@ -71,7 +39,7 @@ data class M3uStreamStats(
     val insecureLiveEntries: Int = 0,
 )
 
-object M3uStreamParser {
+object M3uStreamParser : M3uStreamParserBase() {
     const val DEFAULT_MAX_ENTRIES = 150_000
     const val MAX_REPLAYS = 15_000
     const val DEFAULT_MAX_M3U_VOD_ITEMS = 10_000
@@ -91,7 +59,21 @@ object M3uStreamParser {
     private val SERIES_EPISODE_RE = Regex("""(?:^|[\s\-_.|])S(\d{1,2})\s*E(\d{1,3})\b|(?:^|[\s\-_.|])Season\s*(\d{1,2})\s*(?:Episode|Ep\.?)\s*(\d{1,3})\b""", RegexOption.IGNORE_CASE)
 
     fun parse(
-        rawStream: InputStream,
+        text: String,
+        redactionCtx: UrlRedactionContext,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        includeSportsReplayVod: Boolean = false,
+        allowPrivateLan: Boolean = true,
+    ): M3uParseResult = parse(
+        source = Buffer().writeUtf8(text),
+        redactionCtx = redactionCtx,
+        maxEntries = maxEntries,
+        includeSportsReplayVod = includeSportsReplayVod,
+        allowPrivateLan = allowPrivateLan,
+    )
+
+    fun parse(
+        source: BufferedSource,
         redactionCtx: UrlRedactionContext,
         maxEntries: Int = DEFAULT_MAX_ENTRIES,
         includeSportsReplayVod: Boolean = false,
@@ -99,7 +81,7 @@ object M3uStreamParser {
     ): M3uParseResult {
         val candidates = ArrayList<MappedChannelCandidate>(512)
         val stats = parseStreaming(
-            rawStream = rawStream,
+            source = source,
             redactionCtx = redactionCtx,
             maxEntries = maxEntries,
             includeSportsReplayVod = includeSportsReplayVod,
@@ -116,7 +98,33 @@ object M3uStreamParser {
     }
 
     fun parseStreaming(
-        rawStream: InputStream,
+        text: String,
+        redactionCtx: UrlRedactionContext,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        includeSportsReplayVod: Boolean = false,
+        allowPrivateLan: Boolean = true,
+        logoSanitizer: (String?) -> String = StreamUrlResolver::sanitizePublicLogoUrl,
+        channelNumberParser: (String?) -> Int? = ::defaultChannelNumber,
+        acceptStreamUrl: ((String) -> Boolean)? = null,
+        rewriteStreamUrl: ((String) -> String)? = null,
+        detectVodEntries: Boolean = true,
+        onCandidate: (MappedChannelCandidate) -> Unit,
+    ): M3uStreamStats = parseStreaming(
+        source = Buffer().writeUtf8(text),
+        redactionCtx = redactionCtx,
+        maxEntries = maxEntries,
+        includeSportsReplayVod = includeSportsReplayVod,
+        allowPrivateLan = allowPrivateLan,
+        logoSanitizer = logoSanitizer,
+        channelNumberParser = channelNumberParser,
+        acceptStreamUrl = acceptStreamUrl,
+        rewriteStreamUrl = rewriteStreamUrl,
+        detectVodEntries = detectVodEntries,
+        onCandidate = onCandidate,
+    )
+
+    fun parseStreaming(
+        source: BufferedSource,
         redactionCtx: UrlRedactionContext,
         maxEntries: Int = DEFAULT_MAX_ENTRIES,
         includeSportsReplayVod: Boolean = false,
@@ -131,14 +139,12 @@ object M3uStreamParser {
         fun isAllowedUrl(candidateUrl: String): Boolean =
             if (allowPrivateLan) StreamUrlResolver.isSafeHttpUrl(candidateUrl)
             else StreamUrlResolver.isPublicNonLanHttpUrl(candidateUrl)
-        val buffered = BufferedInputStream(rawStream, 32_768)
-        buffered.mark(4)
-        val b0 = buffered.read()
-        val b1 = buffered.read()
-        buffered.reset()
-        val isGzip = (b0 == 0x1F && b1 == 0x8B)
-        val rawEffective: InputStream = if (isGzip) GZIPInputStream(buffered, 32_768) else buffered
-        val effectiveStream = BoundedInputStream(rawEffective, MAX_DECOMPRESSED_BYTES)
+
+        val isGzip = source.request(2) &&
+            (source.buffer[0].toInt() and 0xFF) == 0x1F &&
+            (source.buffer[1].toInt() and 0xFF) == 0x8B
+        val rawEffective: BufferedSource = if (isGzip) wrapGzipBufferedSource(source) else source
+        val effective = BoundedBufferedSource(rawEffective, MAX_DECOMPRESSED_BYTES).buffer()
 
         val discoveredEpgUrls = ArrayList<String>(4)
         val discoveredReplays = ArrayList<SportsReplayEntity>()
@@ -156,10 +162,10 @@ object M3uStreamParser {
         var orderIdx = 0
         var lineCount = 0
 
-        InputStreamReader(effectiveStream, Charsets.UTF_8).buffered(32_768).use { reader ->
+        effective.use { reader ->
             var firstLine = true
             while (lineCount < MAX_LINES) {
-                var line = readBoundedLine(reader) ?: break
+                var line = readBoundedUtf8Line(reader) ?: break
                 lineCount++
                 if (firstLine) {
                     firstLine = false
@@ -231,7 +237,7 @@ object M3uStreamParser {
                 val rawCatchupSource = attrs["catchup-source"].orEmpty().trim()
                 val rawLogo = attrs["tvg-logo"]
                 val rawChNo = attrs["tvg-chno"] ?: attrs["channel-number"]
-                val catchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase(Locale.US)
+                val catchupType = (attrs["catchup"] ?: attrs["catchup-type"] ?: "").trim().lowercase()
                 val rawCatchupDays = attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"]
                 val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pendingUserAgent }
                 val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pendingReferer }
@@ -262,7 +268,7 @@ object M3uStreamParser {
                         if (seenReplayIds.add(replayId)) {
                             val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(title))
                             val ext = pathBeforeQuery.substringAfterLast('.', "mp4")
-                                .lowercase(Locale.US)
+                                .lowercase()
                                 .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
                                 ?: "mp4"
                             val logoUrl = StreamUrlResolver.sanitizePublicLogoUrl(rawLogo)
@@ -274,7 +280,7 @@ object M3uStreamParser {
                                     title = cleanTitle,
                                     streamRef = tokenizedVod,
                                     containerExt = ext,
-                                    addedEpochSec = System.currentTimeMillis() / 1000L,
+                                    addedEpochSec = Clock.System.now().epochSeconds,
                                     iconUrl = logoUrl,
                                     normBlob = SmartChannelMapper.normalizeSearchBlob(cleanTitle),
                                 ),
@@ -332,7 +338,7 @@ object M3uStreamParser {
                     ),
                 )
             }
-            if (lineCount >= MAX_LINES && reader.read() >= 0) truncated = true
+            if (lineCount >= MAX_LINES && !reader.exhausted()) truncated = true
         }
 
         return M3uStreamStats(
@@ -353,24 +359,53 @@ object M3uStreamParser {
             ?.toIntOrNull()
             ?.takeIf { it >= 1 }
 
-    private fun readBoundedLine(reader: Reader): String? {
+    private fun readBoundedUtf8Line(source: BufferedSource): String? {
+        if (!source.request(1)) return null
         val sb = StringBuilder(256)
-        var anyRead = false
-        while (true) {
-            val ch = reader.read()
-            if (ch < 0) return if (anyRead) sb.toString() else null
-            anyRead = true
-            if (ch == '\n'.code) break
-            if (ch == '\r'.code) {
-                reader.mark(1)
-                val next = reader.read()
-                if (next != '\n'.code && next >= 0) {
-                    reader.reset()
-                }
-                break
+        while (source.request(1)) {
+            val buf = source.buffer
+            val first = buf[0].toInt() and 0xFF
+            if (first == '\n'.code) {
+                source.skip(1)
+                return sb.toString()
             }
-            if (sb.length >= MAX_LINE_CHARS) throw IOException("Playlist line exceeds $MAX_LINE_CHARS characters")
-            sb.append(ch.toChar())
+            if (first == '\r'.code) {
+                source.skip(1)
+                if (source.request(1) && source.buffer[0] == '\n'.code.toByte()) {
+                    source.skip(1)
+                }
+                return sb.toString()
+            }
+            if (first < 0x80) {
+                val room = MAX_LINE_CHARS - sb.length
+                if (room <= 0) throw IOException("Playlist line exceeds $MAX_LINE_CHARS characters")
+                val limit = minOf(buf.size, room.toLong()).toInt()
+                var asciiLen = 0
+                while (asciiLen < limit) {
+                    val b = buf[asciiLen.toLong()].toInt() and 0xFF
+                    if (b >= 0x80 || b == '\n'.code || b == '\r'.code) break
+                    asciiLen++
+                }
+                if (asciiLen > 0) {
+                    sb.append(source.readUtf8(asciiLen.toLong()))
+                } else {
+                    source.skip(1)
+                    sb.append(first.toChar())
+                }
+            } else {
+                val cp = source.readUtf8CodePoint()
+                val charCount = if (cp > 0xFFFF) 2 else 1
+                if (sb.length + charCount > MAX_LINE_CHARS) {
+                    throw IOException("Playlist line exceeds $MAX_LINE_CHARS characters")
+                }
+                if (cp <= 0xFFFF) {
+                    sb.append(cp.toChar())
+                } else {
+                    val offset = cp - 0x10000
+                    sb.append(((offset ushr 10) + 0xD800).toChar())
+                    sb.append(((offset and 0x3FF) + 0xDC00).toChar())
+                }
+            }
         }
         return sb.toString()
     }
@@ -410,7 +445,7 @@ object M3uStreamParser {
                     val q = attrSection[valPos]
                     val valStart = valPos + 1
                     val valEnd = attrSection.indexOf(q, valStart)
-                    val key = attrSection.substring(keyStart, keyEnd).lowercase(Locale.US)
+                    val key = attrSection.substring(keyStart, keyEnd).lowercase()
                     if (valEnd >= 0) {
                         val value = IngestRegexes.CR_LF_RE.replace(attrSection.substring(valStart, valEnd), " ").trim()
                         if (key.isNotEmpty()) attrs[key] = value
@@ -429,7 +464,7 @@ object M3uStreamParser {
                     while (valPos < len && attrSection[valPos] != ' ' && attrSection[valPos] != '\t' && attrSection[valPos] != ',') {
                         valPos++
                     }
-                    val key = attrSection.substring(keyStart, keyEnd).lowercase(Locale.US)
+                    val key = attrSection.substring(keyStart, keyEnd).lowercase()
                     val value = attrSection.substring(valStart, valPos).trim()
                     if (key.isNotEmpty() && value.isNotEmpty()) {
                         attrs[key] = value
@@ -482,10 +517,22 @@ object M3uStreamParser {
 
     /**
      * Strictly on-demand M3U VOD scanner — NEVER invoked during Live TV sync.
-     * Captures Movie and Series VOD lines up to [maxItems] in memory without touching Room.
+     * Captures Movie and Series VOD lines up to [maxItems] in memory without touching storage.
      */
     fun parseVodOnDemand(
-        rawStream: InputStream,
+        text: String,
+        redactionCtx: UrlRedactionContext,
+        allowPrivateLan: Boolean = true,
+        maxItems: Int = DEFAULT_MAX_M3U_VOD_ITEMS,
+    ): M3uVodCatalog = parseVodOnDemand(
+        source = Buffer().writeUtf8(text),
+        redactionCtx = redactionCtx,
+        allowPrivateLan = allowPrivateLan,
+        maxItems = maxItems,
+    )
+
+    fun parseVodOnDemand(
+        source: BufferedSource,
         redactionCtx: UrlRedactionContext,
         allowPrivateLan: Boolean = true,
         maxItems: Int = DEFAULT_MAX_M3U_VOD_ITEMS,
@@ -494,18 +541,15 @@ object M3uStreamParser {
             if (allowPrivateLan) StreamUrlResolver.isSafeHttpUrl(candidateUrl)
             else StreamUrlResolver.isPublicNonLanHttpUrl(candidateUrl)
 
-        val buffered = BufferedInputStream(rawStream, 32_768)
-        buffered.mark(4)
-        val b0 = buffered.read()
-        val b1 = buffered.read()
-        buffered.reset()
-        val isGzip = (b0 == 0x1F && b1 == 0x8B)
-        val rawEffective: InputStream = if (isGzip) GZIPInputStream(buffered, 32_768) else buffered
-        val effectiveStream = BoundedInputStream(rawEffective, MAX_DECOMPRESSED_BYTES)
+        val isGzip = source.request(2) &&
+            (source.buffer[0].toInt() and 0xFF) == 0x1F &&
+            (source.buffer[1].toInt() and 0xFF) == 0x8B
+        val rawEffective: BufferedSource = if (isGzip) wrapGzipBufferedSource(source) else source
+        val effective = BoundedBufferedSource(rawEffective, MAX_DECOMPRESSED_BYTES).buffer()
 
         val moviesByCat = LinkedHashMap<String, MutableList<VodCatalogItem>>()
         val seriesByCat = LinkedHashMap<String, LinkedHashMap<String, VodCatalogItem>>()
-        val seriesEpisodes = LinkedHashMap<String, MutableMap<Int, MutableList<VodEpisodeItem>>>()
+        val seriesEpisodes = LinkedHashMap<String, LinkedHashMap<Int, MutableList<VodEpisodeItem>>>()
         val seenMovieIds = HashSet<String>()
         val seenEpisodeIds = HashSet<String>()
 
@@ -519,10 +563,10 @@ object M3uStreamParser {
         var truncated = false
         var lineCount = 0
 
-        InputStreamReader(effectiveStream, Charsets.UTF_8).buffered(32_768).use { reader ->
+        effective.use { reader ->
             var firstLine = true
             while (lineCount < MAX_LINES) {
-                var line = readBoundedLine(reader) ?: break
+                var line = readBoundedUtf8Line(reader) ?: break
                 lineCount++
                 if (firstLine) {
                     firstLine = false
@@ -598,7 +642,7 @@ object M3uStreamParser {
                 val cleanTitle = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(rawTitle))
                 val tokenizedRef = StreamUrlResolver.tokenizeUrlForStorage(rawUrl, redactionCtx)
                 val ext = pathBeforeQuery.substringAfterLast('.', "mp4")
-                    .lowercase(Locale.US)
+                    .lowercase()
                     .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
                     ?: "mp4"
 
@@ -619,7 +663,7 @@ object M3uStreamParser {
                         cleanTitle
                     }
                     val catName = rawGrp.ifBlank { "Series" }
-                    val seriesKey = "${catName.lowercase(Locale.US)}|${seriesName.lowercase(Locale.US)}"
+                    val seriesKey = "${catName.lowercase()}|${seriesName.lowercase()}"
                     val seriesId = "m3u_ser_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, seriesKey)}"
                     val epId = "m3u_ep_${SmartChannelMapper.sha256Hex16(redactionCtx.sourceId, tokenizedRef)}"
                     if (!seenEpisodeIds.add(epId)) continue
@@ -637,7 +681,7 @@ object M3uStreamParser {
                             containerExt = ext,
                         )
                     }
-                    val epMap = seriesEpisodes.getOrPut(seriesId) { sortedMapOf() }
+                    val epMap = seriesEpisodes.getOrPut(seriesId) { LinkedHashMap() }
                     epMap.getOrPut(seasonNum) { ArrayList() }.add(
                         VodEpisodeItem(
                             id = epId,
@@ -682,7 +726,9 @@ object M3uStreamParser {
         val seriesCategories = seriesByCat.keys.map { VodCategory(id = it, name = it, kind = VodKind.SERIES) }
         val sortedSeriesByCat = seriesByCat.mapValues { (_, map) -> map.values.toList() }
         val sortedEpisodes = seriesEpisodes.mapValues { (_, seasons) ->
-            seasons.mapValues { (_, eps) -> eps.sortedWith(compareBy<VodEpisodeItem> { it.episodeNumber }.thenBy { it.title }) }
+            seasons.keys.sorted().associateWith { seasonKey ->
+                seasons[seasonKey]!!.sortedWith(compareBy<VodEpisodeItem> { it.episodeNumber }.thenBy { it.title })
+            }
         }
         return M3uVodCatalog(
             movieCategories = movieCategories,
