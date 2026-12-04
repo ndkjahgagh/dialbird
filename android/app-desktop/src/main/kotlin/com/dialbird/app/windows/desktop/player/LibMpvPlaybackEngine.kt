@@ -361,6 +361,7 @@ class LibMpvPlaybackEngine(
                 api.mpv_observe_property(handle, 10L, "estimated-vf-fps", LibMpvNative.MPV_FORMAT_DOUBLE)
                 api.mpv_observe_property(handle, 11L, "sub-text", LibMpvNative.MPV_FORMAT_STRING)
                 api.mpv_observe_property(handle, 12L, "track-list/count", LibMpvNative.MPV_FORMAT_INT64)
+                api.mpv_request_log_messages(handle, "warn")
 
                 mpvPtr = handle
                 startEventLoop(handle)
@@ -441,15 +442,27 @@ class LibMpvPlaybackEngine(
             latch.await(5, TimeUnit.SECONDS)
         }
 
+        private val handleLifecycleLock = Any()
+        private val lastObservedHttpError = java.util.concurrent.atomic.AtomicReference<Pair<Long, Int>?>(null)
+
         private fun startEventLoop(mpv: Pointer) {
             val thread = Thread {
                 val api = LibMpvNative.api
-                while (!released.get()) {
+                while (!released.get() && mpvPtr === mpv) {
                     val ev = api.mpv_wait_event(mpv, 0.25) ?: continue
                     val eid = ev.event_id
                     if (eid == LibMpvNative.MPV_EVENT_NONE) continue
                     when (eid) {
                         LibMpvNative.MPV_EVENT_SHUTDOWN -> break
+                        LibMpvNative.MPV_EVENT_LOG_MESSAGE -> {
+                            val log = ev.data?.let { MpvEventLogMessage(it) }
+                            val msgText = log?.text?.trim().orEmpty()
+                            if (msgText.isNotEmpty()) {
+                                parseHttpStatusFromMpvLog(msgText)?.let { code ->
+                                    lastObservedHttpError.set(openGeneration.get() to code)
+                                }
+                            }
+                        }
                         LibMpvNative.MPV_EVENT_FILE_LOADED -> {
                             refreshTracksFromMpv(mpv)
                             applyQueuedExternalSubtitles(mpv)
@@ -490,7 +503,10 @@ class LibMpvPlaybackEngine(
                             val reason = endFile?.reason ?: 0
                             val err = endFile?.error ?: 0
                             if (reason == LibMpvNative.MPV_END_FILE_REASON_ERROR || err < 0) {
-                                val errMsg = if (err < 0) api.mpv_error_string(err) else "Playback error"
+                                val gen = openGeneration.get()
+                                val httpCode = lastObservedHttpError.get()?.takeIf { it.first == gen }?.second
+                                val baseMsg = if (err < 0) api.mpv_error_string(err) else "Playback error"
+                                val errMsg = if (httpCode != null) "HTTP $httpCode ($baseMsg)" else baseMsg
                                 updateSlotState(slotId) { st ->
                                     st.copy(
                                         status = SlotPlaybackStatus.ERROR,
@@ -501,15 +517,17 @@ class LibMpvPlaybackEngine(
                                         errorMessage = errMsg,
                                     )
                                 }
+                                // Surface the underlying HTTP status without fabricating a TRANSPORT_BLOCKED block,
+                                // so DialbirdStore's failover circuit breaker and HTTP recovery hints run consistently.
                                 val evt = SlotErrorEvent(
                                     errorCode = PlaybackErrorCode.UNAVAILABLE,
                                     rawErrorCode = err,
                                     localizedMessage = errMsg,
-                                    transportErrorMessage = errMsg,
+                                    httpStatusCode = httpCode,
+                                    transportErrorMessage = null,
                                 )
                                 listeners.forEach {
                                     runCatching { it.onSlotError(slotId, evt) }
-                                    runCatching { it.onStreamUnavailable(slotId, PlaybackErrorCode.UNAVAILABLE, errMsg) }
                                     runCatching { it.onPlaybackStatusChanged(slotId, SlotPlaybackStatus.ERROR) }
                                 }
                             } else if (reason == LibMpvNative.MPV_END_FILE_REASON_EOF) {
@@ -812,7 +830,9 @@ class LibMpvPlaybackEngine(
         }
 
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+            if (released.get()) return
             val gen = openGeneration.incrementAndGet()
+            lastObservedHttpError.set(null)
             currentConfig = config
             val resolvedReq = if (request.resolvePortalLink != null) {
                 val materialized = withContext(Dispatchers.IO) {
@@ -878,29 +898,32 @@ class LibMpvPlaybackEngine(
             }
 
             withContext(Dispatchers.IO) {
-                val api = LibMpvNative.api
-                api.mpv_set_property_string(mpv, "user-agent", resolvedReq.userAgent)
-                if (resolvedReq.headers.isNotEmpty()) {
-                    val fields = resolvedReq.headers.entries.joinToString(",") { (k, v) -> "$k: $v" }
-                    api.mpv_set_property_string(mpv, "http-header-fields", fields)
-                } else {
-                    api.mpv_set_property_string(mpv, "http-header-fields", "")
-                }
-                applyDecoderModeLocked(mpv, config.videoDecoderOverride ?: config.engineConfig.videoDecoderMode)
-                applyEngineConfigLocked(mpv, config.engineConfig, config.isLive)
-                applyLoudnessModeLocked(mpv, config.loudnessMode)
-                applyAudioDelayLocked(mpv, config.engineConfig.audioSyncOffsetMs.toLong())
-                LibMpvNative.setFlagProp(mpv, "pause", !config.playWhenReady)
-                syncEffectiveAudioMuteLocked(mpv)
+                synchronized(handleLifecycleLock) {
+                    if (released.get() || mpvPtr !== mpv) return@synchronized
+                    val api = LibMpvNative.api
+                    api.mpv_set_property_string(mpv, "user-agent", resolvedReq.userAgent)
+                    if (resolvedReq.headers.isNotEmpty()) {
+                        val fields = resolvedReq.headers.entries.joinToString(",") { (k, v) -> "$k: $v" }
+                        api.mpv_set_property_string(mpv, "http-header-fields", fields)
+                    } else {
+                        api.mpv_set_property_string(mpv, "http-header-fields", "")
+                    }
+                    applyDecoderModeLocked(mpv, config.videoDecoderOverride ?: config.engineConfig.videoDecoderMode)
+                    applyEngineConfigLocked(mpv, config.engineConfig, config.isLive)
+                    applyLoudnessModeLocked(mpv, config.loudnessMode)
+                    applyAudioDelayLocked(mpv, config.engineConfig.audioSyncOffsetMs.toLong())
+                    LibMpvNative.setFlagProp(mpv, "pause", !config.playWhenReady)
+                    syncEffectiveAudioMuteLocked(mpv)
 
-                val startPos = config.startPositionMs
-                if (startPos != null && startPos > 0L && !config.isLive) {
-                    api.mpv_set_property_string(mpv, "start", String.format(Locale.US, "%.3f", startPos / 1000.0))
-                } else {
-                    api.mpv_set_property_string(mpv, "start", "none")
-                }
+                    val startPos = config.startPositionMs
+                    if (startPos != null && startPos > 0L && !config.isLive) {
+                        api.mpv_set_property_string(mpv, "start", String.format(Locale.US, "%.3f", startPos / 1000.0))
+                    } else {
+                        api.mpv_set_property_string(mpv, "start", "none")
+                    }
 
-                LibMpvNative.command(mpv, "loadfile", resolvedReq.url, "replace")
+                    LibMpvNative.command(mpv, "loadfile", resolvedReq.url, "replace")
+                }
             }
         }
 
@@ -984,15 +1007,24 @@ class LibMpvPlaybackEngine(
             engineScope.launch { syncEffectiveAudioMuteLocked(mpv) }
         }
 
-        fun applySubDelayMs(offsetMs: Long) {
+        private inline fun withLiveMpv(crossinline block: (Pointer) -> Unit) {
+            if (released.get()) return
             val mpv = mpvPtr ?: return
-            engineScope.launch { LibMpvNative.setDoubleProp(mpv, "sub-delay", offsetMs / 1000.0) }
+            engineScope.launch {
+                synchronized(handleLifecycleLock) {
+                    if (released.get() || mpvPtr !== mpv) return@synchronized
+                    block(mpv)
+                }
+            }
+        }
+
+        fun applySubDelayMs(offsetMs: Long) {
+            withLiveMpv { mpv -> LibMpvNative.setDoubleProp(mpv, "sub-delay", offsetMs / 1000.0) }
         }
 
         fun applyEngineConfig(config: PlayerEngineConfig) {
             currentConfig = currentConfig.copy(engineConfig = config)
-            val mpv = mpvPtr ?: return
-            engineScope.launch {
+            withLiveMpv { mpv ->
                 applyEngineConfigLocked(mpv, config, currentConfig.isLive)
                 applyDecoderModeLocked(mpv, decoderOverride ?: config.videoDecoderMode)
                 applyLoudnessModeLocked(mpv, config.broadcastLoudnessMode)
@@ -1001,13 +1033,11 @@ class LibMpvPlaybackEngine(
         }
 
         override fun play() {
-            val mpv = mpvPtr ?: return
-            engineScope.launch { LibMpvNative.setFlagProp(mpv, "pause", false) }
+            withLiveMpv { mpv -> LibMpvNative.setFlagProp(mpv, "pause", false) }
         }
 
         override fun pause() {
-            val mpv = mpvPtr ?: return
-            engineScope.launch { LibMpvNative.setFlagProp(mpv, "pause", true) }
+            withLiveMpv { mpv -> LibMpvNative.setFlagProp(mpv, "pause", true) }
         }
 
         override fun setPlayWhenReady(playWhenReady: Boolean) {
@@ -1015,15 +1045,13 @@ class LibMpvPlaybackEngine(
         }
 
         override fun seekTo(positionMs: Long) {
-            val mpv = mpvPtr ?: return
             val secs = String.format(Locale.US, "%.3f", positionMs.coerceAtLeast(0L) / 1000.0)
-            engineScope.launch { LibMpvNative.command(mpv, "seek", secs, "absolute") }
+            withLiveMpv { mpv -> LibMpvNative.command(mpv, "seek", secs, "absolute") }
         }
 
         override fun stop() {
-            val mpv = mpvPtr ?: return
             openGeneration.incrementAndGet()
-            engineScope.launch { LibMpvNative.command(mpv, "stop") }
+            withLiveMpv { mpv -> LibMpvNative.command(mpv, "stop") }
             updateSlotState(slotId) { st ->
                 st.copy(
                     status = SlotPlaybackStatus.IDLE,
@@ -1047,29 +1075,25 @@ class LibMpvPlaybackEngine(
         override fun setPlaybackSpeed(speed: Float) {
             val clamped = speed.coerceIn(0.25f, 4.0f)
             currentSpeed = clamped
-            val mpv = mpvPtr ?: return
-            engineScope.launch { LibMpvNative.setDoubleProp(mpv, "speed", clamped.toDouble()) }
+            withLiveMpv { mpv -> LibMpvNative.setDoubleProp(mpv, "speed", clamped.toDouble()) }
         }
 
         override fun setAudioDelayMs(delayMs: Long) {
-            val mpv = mpvPtr ?: return
-            engineScope.launch { applyAudioDelayLocked(mpv, delayMs) }
+            withLiveMpv { mpv -> applyAudioDelayLocked(mpv, delayMs) }
         }
 
         override fun setLoudnessMode(mode: BroadcastLoudnessMode) {
-            val mpv = mpvPtr ?: return
-            engineScope.launch { applyLoudnessModeLocked(mpv, mode) }
+            withLiveMpv { mpv -> applyLoudnessModeLocked(mpv, mode) }
         }
 
         override fun selectTrack(type: TrackType, trackId: String?) {
-            val mpv = mpvPtr ?: return
             val prop = when (type) {
                 TrackType.AUDIO -> "aid"
                 TrackType.TEXT -> "sid"
                 TrackType.VIDEO -> "vid"
             }
             val value = trackId?.takeIf { it.isNotBlank() } ?: "no"
-            engineScope.launch {
+            withLiveMpv { mpv ->
                 LibMpvNative.api.mpv_set_property_string(mpv, prop, value)
                 refreshTracksFromMpv(mpv)
             }
@@ -1077,8 +1101,7 @@ class LibMpvPlaybackEngine(
 
         override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {
             decoderOverride = mode
-            val mpv = mpvPtr ?: return
-            engineScope.launch {
+            withLiveMpv { mpv ->
                 applyDecoderModeLocked(mpv, mode ?: currentConfig.engineConfig.videoDecoderMode)
             }
         }
@@ -1132,13 +1155,24 @@ class LibMpvPlaybackEngine(
 
         fun releaseInternal() {
             if (!released.compareAndSet(false, true)) return
+            val ptr = mpvPtr
+            // Wake and join the event thread before destroying the native render context or mpv_handle
+            // so mpv_wait_event cannot dereference a freed handle during teardown.
+            if (ptr != null) {
+                runCatching { LibMpvNative.api.mpv_wakeup(ptr) }
+            }
+            val evThread = eventThread
+            if (evThread != null && Thread.currentThread() !== evThread) {
+                runCatching { evThread.join(2_000L) }
+            }
+            eventThread = null
             val latch = CountDownLatch(1)
             renderThreadExecutor.execute {
                 try {
                     clearRasterPool()
-                    renderCtxPtr?.let { ptr ->
-                        runCatching { LibMpvNative.api.mpv_render_context_set_update_callback(ptr, null, null) }
-                        runCatching { LibMpvNative.api.mpv_render_context_free(ptr) }
+                    renderCtxPtr?.let { rPtr ->
+                        runCatching { LibMpvNative.api.mpv_render_context_set_update_callback(rPtr, null, null) }
+                        runCatching { LibMpvNative.api.mpv_render_context_free(rPtr) }
                     }
                     renderCtxPtr = null
                     offscreenGl?.close()
@@ -1149,11 +1183,28 @@ class LibMpvPlaybackEngine(
             }
             latch.await(3, TimeUnit.SECONDS)
             renderThreadExecutor.shutdownNow()
-            mpvPtr?.let { ptr ->
-                runCatching { LibMpvNative.api.mpv_terminate_destroy(ptr) }
+            synchronized(handleLifecycleLock) {
+                mpvPtr = null
+                if (ptr != null && (evThread == null || !evThread.isAlive || Thread.currentThread() === evThread)) {
+                    runCatching { LibMpvNative.api.mpv_terminate_destroy(ptr) }
+                }
             }
-            mpvPtr = null
-            runCatching { eventThread?.join(1_000L) }
         }
     }
+}
+
+private val MPV_HTTP_STATUS_PATTERNS = listOf(
+    Regex("""\bHTTP\s+error\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
+    Regex("""\bServer\s+returned\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
+    Regex("""\bHTTP/\d(?:\.\d)?\s+(\d{3})\b""", RegexOption.IGNORE_CASE),
+    Regex("""\bhttp[_ ]?(?:status|code)\s*[:= ]\s*(\d{3})\b""", RegexOption.IGNORE_CASE),
+)
+
+/** Extracts an HTTP 4xx/5xx error code reported by libmpv/FFmpeg log messages. */
+internal fun parseHttpStatusFromMpvLog(text: String): Int? {
+    for (pattern in MPV_HTTP_STATUS_PATTERNS) {
+        val code = pattern.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (code != null && code in 400..599) return code
+    }
+    return null
 }

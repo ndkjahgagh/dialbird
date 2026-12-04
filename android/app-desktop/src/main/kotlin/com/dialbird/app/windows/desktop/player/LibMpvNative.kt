@@ -82,6 +82,7 @@ internal interface LibMpvApi : Library {
     fun mpv_get_property(ctx: Pointer, name: String, format: Int, data: Pointer): Int
     fun mpv_set_property(ctx: Pointer, name: String, format: Int, data: Pointer): Int
     fun mpv_observe_property(ctx: Pointer, replyUserdata: Long, name: String, format: Int): Int
+    fun mpv_request_log_messages(ctx: Pointer, minLevel: String): Int
     fun mpv_command(ctx: Pointer, args: StringArray): Int
     fun mpv_command_async(ctx: Pointer, replyUserdata: Long, args: StringArray): Int
     fun mpv_wait_event(ctx: Pointer, timeout: Double): MpvEvent.ByReference?

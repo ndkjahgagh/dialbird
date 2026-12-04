@@ -483,7 +483,8 @@ fun main(args: Array<String>) {
                         palette = activePalette,
                         locale = activeLocale,
                     ) {
-                        Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0A110E))) {
+                        val rootBg = if (uiState.singlePlayer.isSinglePlayerOpen) Color.Black else activePalette.canvas
+                        Box(modifier = Modifier.fillMaxSize().background(rootBg)) {
                             DialbirdRootApp(viewModel = store)
                         }
                     }
