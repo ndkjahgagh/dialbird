@@ -1,8 +1,11 @@
 package com.dialbird.app.data.config
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+
 /**
  * Platform-neutral key/value preferences abstraction so configuration, parental controls,
- * and catalog sync modules run identically on Android SharedPreferences and headless JVM.
+ * and catalog sync modules run identically on Android, Desktop/JVM, and Apple.
  */
 interface PreferencesStore {
     fun getBoolean(key: String, defaultValue: Boolean = false): Boolean
@@ -24,9 +27,9 @@ interface PreferencesEditor {
     fun clear(): PreferencesEditor
 }
 
-/** Thread-safe in-memory [PreferencesStore] suitable for unit tests and ephemeral JVM sessions. */
+/** Thread-safe in-memory [PreferencesStore] suitable for unit tests and ephemeral sessions. */
 class InMemoryPreferencesStore : PreferencesStore {
-    private val lock = Any()
+    private val lock = SynchronizedObject()
     private val values = LinkedHashMap<String, Any?>()
 
     override fun getBoolean(key: String, defaultValue: Boolean): Boolean = synchronized(lock) {

@@ -279,8 +279,8 @@ private fun MyTeamsTab(
         MyTeamsSchedulePolicy.buildSchedule(
             state.myTeams,
             nowSec,
-            activeTimeZone,
-            locale = activeLocale,
+            activeTimeZone.id,
+            localeTag = activeLocale.toLanguageTag(),
             tomorrowLabel = tomorrowLabel,
         )
     }

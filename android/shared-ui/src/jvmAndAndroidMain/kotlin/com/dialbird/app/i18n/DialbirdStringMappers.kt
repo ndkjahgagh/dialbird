@@ -245,7 +245,7 @@ object DialbirdStringMappers {
         }
         GameStatusCategory.SCHEDULED -> {
             if (game.startTs > 0L) {
-                GameScorecardPolicy.formatScheduledStartTime(game.startTs, includeDateForScheduled, timeZone, use24Hour, locale)
+                GameScorecardPolicy.formatScheduledStartTime(game.startTs, includeDateForScheduled, timeZone.id, use24Hour, locale.toLanguageTag())
             } else {
                 val det = game.statusDetail.replace("•", "·").trim()
                 when {

@@ -38,17 +38,27 @@ kotlin {
         }
     }
 
+    iosArm64()
+    iosSimulatorArm64()
+    tvosArm64()
+    tvosSimulatorArm64()
+
     sourceSets {
         commonMain.dependencies {
             api(project(":core-model"))
             api(project(":core-player-api"))
             api(libs.androidx.room.runtime)
+            api(libs.ktor.client.core)
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.serialization.json)
+            implementation(libs.kotlinx.datetime)
+            implementation(libs.okio)
+            implementation(libs.kotlinx.atomicfu)
         }
         val jvmAndAndroidMain by getting {
             dependencies {
                 api(libs.okhttp)
+                implementation(libs.ktor.client.okhttp)
                 implementation(libs.gson)
                 implementation(libs.smbj)
                 implementation(libs.slf4j.nop)
@@ -66,12 +76,18 @@ kotlin {
             implementation(libs.jna)
             implementation(libs.jna.platform)
         }
+        appleMain.dependencies {
+            implementation(libs.ktor.client.darwin)
+            implementation(libs.androidx.sqlite.bundled)
+        }
         commonTest.dependencies {
             implementation(kotlin("test"))
+            implementation(libs.kotlinx.coroutines.test)
+            implementation(libs.ktor.client.mock)
+            implementation(libs.okio.fakefilesystem)
         }
         jvmTest.dependencies {
             implementation(libs.junit)
-            implementation(libs.kotlinx.coroutines.test)
             implementation(libs.androidx.sqlite.bundled)
         }
     }
@@ -99,4 +115,8 @@ dependencies {
     }
     add("kspAndroid", libs.androidx.room.compiler)
     add("kspJvm", libs.androidx.room.compiler)
+    add("kspIosArm64", libs.androidx.room.compiler)
+    add("kspIosSimulatorArm64", libs.androidx.room.compiler)
+    add("kspTvosArm64", libs.androidx.room.compiler)
+    add("kspTvosSimulatorArm64", libs.androidx.room.compiler)
 }

@@ -1,11 +1,16 @@
 package com.dialbird.app
 
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PureAes256Gcm
+import com.dialbird.app.data.config.PureSha256Pbkdf2
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamFieldCipher
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.security.MessageDigest
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -32,5 +37,21 @@ class CoreModelJvmTest {
         // PureAes256Gcm output opens cleanly under javax.crypto StreamFieldCipher.open.
         val pureEnvelope = StreamFieldCipher.PREFIX + Base64.Default.encode(jcaIv + pureBody)
         assertEquals(plainText, StreamFieldCipher.open(pureEnvelope, secrets))
+    }
+
+    @Test
+    fun pureSha256AndPbkdf2MatchJavaJcaBitForBit() {
+        val sample = "Dialbird-KMP-SHA256-Test-Vector".encodeToByteArray()
+        assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(sample), PureSha256Pbkdf2.sha256(sample))
+        assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(sample), PlatformCrypto.sha256(sample))
+
+        val salt = ByteArray(16) { (it * 11 + 3).toByte() }
+        for (pw in listOf("1234", "Pässwörd-1234!")) {
+            val jca = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(PBEKeySpec(pw.toCharArray(), salt, 2000, 256)).encoded
+            val pure = PureSha256Pbkdf2.pbkdf2HmacSha256(pw.toCharArray(), salt, 2000, 256)
+            assertArrayEquals("Mismatch for PBKDF2 password", jca, pure)
+            assertArrayEquals(jca, PlatformCrypto.pbkdf2HmacSha256(pw.toCharArray(), salt, 2000, 256))
+        }
     }
 }

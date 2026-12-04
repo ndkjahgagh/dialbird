@@ -10,14 +10,25 @@ internal expect object PlatformAesGcm {
     fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray
 }
 
+expect object PlatformCrypto {
+    fun randomBytes(count: Int): ByteArray
+    fun sealAesGcm(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray): ByteArray
+    fun openAesGcm(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray
+    fun sha256(data: ByteArray): ByteArray
+    fun pbkdf2HmacSha256(password: CharArray, salt: ByteArray, iterations: Int, keyBitLen: Int): ByteArray
+    fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean
+    fun generateUuid(): String
+}
+
 /**
- * Optional native CryptoKit AES-256-GCM hook populated by the Apple host application at startup.
- * Falls back to [PureAes256Gcm] when unset (such as inside standalone Apple Kotlin/Native tests).
+ * Optional native CryptoKit / CommonCrypto hook populated by the Apple host application at startup.
+ * Falls back to [PureAes256Gcm] / [PureSha256Pbkdf2] when unset (such as inside standalone Apple tests).
  */
 interface AppleAesGcmDelegate {
     fun randomBytes(count: Int): ByteArray
     fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray): ByteArray
     fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray
+    fun pbkdf2HmacSha256(password: String, salt: ByteArray, iterations: Int, keyBitLen: Int): ByteArray? = null
 }
 
 object AppleAesGcmBridge {

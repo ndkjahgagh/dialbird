@@ -390,7 +390,7 @@ class GoogleMaxAuditRegressionTest {
         val schedule = MyTeamsSchedulePolicy.buildSchedule(
             teams = listOf(team),
             nowEpochSec = nowSec,
-            timeZone = tz,
+            timeZoneId = tz.id,
         )
         assertEquals(1, schedule.gamesToday.size)
         assertEquals("g_late", schedule.gamesToday.single().game.gameId)
