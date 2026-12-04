@@ -1504,12 +1504,14 @@ class SavedRecordingDataSourceFactory(
     private val context: Context,
     private val smbDataSourceFactory: DataSource.Factory? = null,
     private val isGrowingProvider: () -> Boolean = { false },
+    private val httpDataSourceFactory: DataSource.Factory? = null,
 ) : DataSource.Factory {
     override fun createDataSource(): DataSource = RoutingDataSource(
         appContext = context.applicationContext,
         defaultSource = DefaultDataSource.Factory(context.applicationContext).createDataSource(),
         smbSourceFactory = smbDataSourceFactory,
         isGrowingProvider = isGrowingProvider,
+        httpSourceFactory = httpDataSourceFactory,
     )
 
     private class RoutingDataSource(
@@ -1517,9 +1519,11 @@ class SavedRecordingDataSourceFactory(
         private val defaultSource: DataSource,
         private val smbSourceFactory: DataSource.Factory?,
         private val isGrowingProvider: () -> Boolean,
+        private val httpSourceFactory: DataSource.Factory?,
     ) : DataSource {
         private val transferListeners = mutableListOf<TransferListener>()
         private var smbSource: DataSource? = null
+        private var httpSource: DataSource? = null
         private var growingFileSource: DataSource? = null
         private var growingSafSource: DataSource? = null
         private var activeSource: DataSource? = null
@@ -1528,6 +1532,7 @@ class SavedRecordingDataSourceFactory(
             transferListeners.add(transferListener)
             defaultSource.addTransferListener(transferListener)
             smbSource?.addTransferListener(transferListener)
+            httpSource?.addTransferListener(transferListener)
             growingFileSource?.addTransferListener(transferListener)
             growingSafSource?.addTransferListener(transferListener)
         }
@@ -1540,6 +1545,13 @@ class SavedRecordingDataSourceFactory(
                     smbSource ?: factory.createDataSource().also { created ->
                         transferListeners.forEach(created::addTransferListener)
                         smbSource = created
+                    }
+                }
+                (scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true)) &&
+                    httpSourceFactory != null -> {
+                    httpSource ?: httpSourceFactory.createDataSource().also { created ->
+                        transferListeners.forEach(created::addTransferListener)
+                        httpSource = created
                     }
                 }
                 isGrowingProvider() &&

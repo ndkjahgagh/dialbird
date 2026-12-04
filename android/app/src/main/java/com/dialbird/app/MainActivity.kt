@@ -335,6 +335,12 @@ class MainActivity : AppCompatActivity() {
             val afrMode by remember(viewModel) {
                 viewModel.uiState.map { it.afrMode }.distinctUntilChanged()
             }.collectAsState(initial = initialState.afrMode)
+            val afrScope by remember(viewModel) {
+                viewModel.uiState.map { it.afrScope }.distinctUntilChanged()
+            }.collectAsState(initial = initialState.afrScope)
+            val isLivePlayback by remember(viewModel) {
+                viewModel.uiState.map { it.singlePlayer.isLiveStream }.distinctUntilChanged()
+            }.collectAsState(initial = initialState.singlePlayer.isLiveStream)
             val afrSwitchDelayMs by remember(viewModel) {
                 viewModel.uiState.map { it.afrSwitchDelayMs }.distinctUntilChanged()
             }.collectAsState(initial = initialState.afrSwitchDelayMs)
@@ -369,7 +375,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            LaunchedEffect(videoActive, isSingleOpen, isInPip, isCasting, afrMode, videoFpsFloat, afrSwitchDelayMs) {
+            LaunchedEffect(videoActive, isSingleOpen, isInPip, isCasting, afrMode, afrScope, isLivePlayback, videoFpsFloat, afrSwitchDelayMs) {
                 if (isTvDevice) {
                     hideSystemBars()
                 } else {
@@ -382,10 +388,11 @@ class MainActivity : AppCompatActivity() {
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     }
                 }
+                val afrActiveForStream = isSingleOpen && !isInPip && !isCasting && afrScope.appliesTo(isLivePlayback)
                 applyTrueAfrMode(
                     afrMode = afrMode,
-                    videoFpsFloat = if (isSingleOpen && !isCasting) videoFpsFloat else 0f,
-                    videoActive = isSingleOpen && !isInPip && !isCasting,
+                    videoFpsFloat = if (afrActiveForStream) videoFpsFloat else 0f,
+                    videoActive = afrActiveForStream,
                     afrSwitchDelayMs = afrSwitchDelayMs,
                 )
             }
@@ -451,6 +458,7 @@ class MainActivity : AppCompatActivity() {
                         timeZone = activeThemeTz,
                         lightStartMin = themeLightStartMin,
                         darkStartMin = themeDarkStartMin,
+                        isTv = isTvDevice,
                     )
                 }
             }
@@ -717,13 +725,13 @@ class MainActivity : AppCompatActivity() {
                 viewModel.shouldContinueBackgroundLiveAudio()
             if (keepBgAudio) {
                 val sp = viewModel.uiState.value.singlePlayer
-                val started = MediaPlaybackService.start(
+                val attemptId = MediaPlaybackService.startTracked(
                     context = this,
                     title = sp.title,
                     subtitle = sp.currentProgramTitle.ifBlank { sp.subtitle },
                     isPlaying = true,
                 )
-                viewModel.onBackgroundStop(keepLiveAudioAlive = started)
+                viewModel.onBackgroundStop(keepLiveAudioAlive = attemptId > 0L, bgHandoffAttemptId = attemptId)
             } else {
                 if (!isTvDevice) {
                     MediaPlaybackService.stop(this)
@@ -735,6 +743,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            com.dialbird.app.data.ingest.CalmWorkGate.recordUserInput(
+                event.eventTime.takeIf { it > 0L } ?: android.os.SystemClock.uptimeMillis(),
+            )
+        }
         if (!isTvDevice && viewModel.handleCastVolumeKeyEvent(event)) {
             return true
         }

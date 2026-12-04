@@ -108,6 +108,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.DiscoveredDispatcharr
@@ -234,6 +235,9 @@ data class SourceEditorDraft(
     val dispatcharrProfile: String = "",
     val dispatcharrUser: String = "",
     val dispatcharrPass: String = "",
+    val dispatcharrApiUser: String = "",
+    val dispatcharrApiPass: String = "",
+    val dispatcharrApiToken: String = "",
     val dispatcharrAutoConnections: Boolean = true,
 )
 
@@ -247,7 +251,7 @@ fun SourceEditorDialog(
     initialDraft: SourceEditorDraft? = null,
     onDraftChanged: ((SourceEditorDraft) -> Unit)? = null,
     onDiscoverHdHomeRun: (suspend () -> List<DiscoveredHdHomeRunTuner>)? = null,
-    onTestDispatcharr: (suspend (url: String, profile: String, user: String, pass: String) -> DispatcharrProbeResult)? = null,
+    onTestDispatcharr: (suspend (url: String, profile: String, user: String, pass: String, apiUser: String, apiPass: String, apiToken: String) -> DispatcharrProbeResult)? = null,
     onDiscoverDispatcharr: (suspend () -> List<DiscoveredDispatcharr>)? = null,
     onProbeHdHomeRun: (suspend (String) -> HdHomeRunDiscoverInfo?)? = null,
     activeTimeZone: TimeZone = TimeZone.getDefault(),
@@ -262,6 +266,7 @@ fun SourceEditorDialog(
     val headerNameFocus = remember { FocusRequester() }
     val headerValueFocus = remember { FocusRequester() }
     val showAuthHeaderFocus = remember { FocusRequester() }
+    val uaPresetFocus = remember { FocusRequester() }
     val userAgentFocus = remember { FocusRequester() }
     val epgOffsetFocus = remember { FocusRequester() }
     val catchupOffsetFocus = remember { FocusRequester() }
@@ -359,6 +364,9 @@ fun SourceEditorDialog(
     val existingXtreamPass = if (existingIsDispatcharr) "" else existingSecrets.xtreamPassword
     val existingDispatcharrUser = if (existingIsDispatcharr) existingSecrets.xtreamUsername else ""
     val existingDispatcharrPass = if (existingIsDispatcharr) existingSecrets.xtreamPassword else ""
+    val existingDispatcharrApiUser = if (existingIsDispatcharr) existingSecrets.dispatcharrApiUsername else ""
+    val existingDispatcharrApiPass = if (existingIsDispatcharr) existingSecrets.dispatcharrApiPassword else ""
+    val existingDispatcharrApiToken = if (existingIsDispatcharr) existingSecrets.dispatcharrApiToken else ""
     val existingDispatcharrAuto = !existingIsDispatcharr || existingSecrets.configuredMaxConnections == null
     var xtreamUser by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamUser ?: existingXtreamUser) }
     var xtreamPass by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamPass ?: existingXtreamPass) }
@@ -370,6 +378,10 @@ fun SourceEditorDialog(
     }
     var dispatcharrUser by remember(existingId, presetType) { mutableStateOf(initialDraft?.dispatcharrUser ?: existingDispatcharrUser) }
     var dispatcharrPass by remember(existingId, presetType) { mutableStateOf(initialDraft?.dispatcharrPass ?: existingDispatcharrPass) }
+    var dispatcharrApiUser by remember(existingId, presetType) { mutableStateOf(initialDraft?.dispatcharrApiUser ?: existingDispatcharrApiUser) }
+    var dispatcharrApiPass by remember(existingId, presetType) { mutableStateOf(initialDraft?.dispatcharrApiPass ?: existingDispatcharrApiPass) }
+    var dispatcharrApiToken by remember(existingId, presetType) { mutableStateOf(initialDraft?.dispatcharrApiToken ?: existingDispatcharrApiToken) }
+    var showDispatcharrApiSecrets by remember(existingId, presetType) { mutableStateOf(false) }
     var dispatcharrAutoConnections by remember(existingId, presetType) {
         mutableStateOf(initialDraft?.dispatcharrAutoConnections ?: existingDispatcharrAuto)
     }
@@ -443,6 +455,9 @@ fun SourceEditorDialog(
             dispatcharrProfile = dispatcharrProfile,
             dispatcharrUser = dispatcharrUser,
             dispatcharrPass = dispatcharrPass,
+            dispatcharrApiUser = dispatcharrApiUser,
+            dispatcharrApiPass = dispatcharrApiPass,
+            dispatcharrApiToken = dispatcharrApiToken,
             dispatcharrAutoConnections = dispatcharrAutoConnections,
         )
         SideEffect {
@@ -469,6 +484,9 @@ fun SourceEditorDialog(
             dispatcharrProfile.isNotBlank() ||
             dispatcharrUser.isNotBlank() ||
             dispatcharrPass.isNotBlank() ||
+            dispatcharrApiUser.isNotBlank() ||
+            dispatcharrApiPass.isNotBlank() ||
+            dispatcharrApiToken.isNotBlank() ||
             manualExpiryDate.isNotBlank() ||
             sharedConnectionAccount.isNotBlank() ||
             userAgent.isNotBlank() ||
@@ -502,6 +520,9 @@ fun SourceEditorDialog(
             dispatcharrProfile != existingSecrets.dispatcharrProfile ||
             dispatcharrUser != existingDispatcharrUser ||
             dispatcharrPass != existingDispatcharrPass ||
+            dispatcharrApiUser != existingDispatcharrApiUser ||
+            dispatcharrApiPass != existingDispatcharrApiPass ||
+            dispatcharrApiToken != existingDispatcharrApiToken ||
             dispatcharrAutoConnections != existingDispatcharrAuto ||
             manualExpiryDate.trim() != initialManualExpiryDate ||
             sharedConnectionAccount != existingSecrets.sharedConnectionAccount
@@ -757,11 +778,67 @@ fun SourceEditorDialog(
                         )
                     }
                     Text(stringResource(R.string.source_dispatcharr_xc_hint), color = DialbirdTextSubtle, fontSize = 12.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = stringResource(R.string.source_dispatcharr_dvr_section_title),
+                        color = DialbirdWhite,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SourceTextField(
+                            value = dispatcharrApiUser,
+                            onValueChange = {
+                                dispatcharrApiUser = it
+                                dispatcharrTestMessage = null
+                                validationError = null
+                            },
+                            label = { Text(stringResource(R.string.source_dispatcharr_api_user_label)) },
+                            singleLine = true,
+                            forceLtr = true,
+                            colors = editorFieldColors(),
+                            modifier = Modifier.fillMaxWidth(fieldWidth).followEditorFocus(viewportWidth, viewportHeight),
+                        )
+                        SourceTextField(
+                            value = dispatcharrApiPass,
+                            onValueChange = {
+                                dispatcharrApiPass = it
+                                dispatcharrTestMessage = null
+                                validationError = null
+                            },
+                            label = { Text(stringResource(R.string.source_dispatcharr_api_pass_label)) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            singleLine = true,
+                            forceLtr = true,
+                            visualTransformation = if (showDispatcharrApiSecrets) VisualTransformation.None else PasswordVisualTransformation(),
+                            colors = editorFieldColors(),
+                            modifier = Modifier.fillMaxWidth(fieldWidth).followEditorFocus(viewportWidth, viewportHeight),
+                        )
+                    }
+                    SourceTextField(
+                        value = dispatcharrApiToken,
+                        onValueChange = {
+                            dispatcharrApiToken = it
+                            dispatcharrTestMessage = null
+                            validationError = null
+                        },
+                        label = { Text(stringResource(R.string.source_dispatcharr_api_token_label)) },
+                        supportingText = { Text(stringResource(R.string.source_dispatcharr_dvr_hint)) },
+                        singleLine = true,
+                        forceLtr = true,
+                        visualTransformation = if (showDispatcharrApiSecrets) VisualTransformation.None else PasswordVisualTransformation(),
+                        colors = editorFieldColors(),
+                        modifier = field,
+                    )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         DialbirdActionPill(
                             label = stringResource(if (showDispatcharrPass) R.string.source_hide_password else R.string.source_show_password),
                             selected = showDispatcharrPass,
                         ) { showDispatcharrPass = !showDispatcharrPass }
+                        DialbirdActionPill(
+                            label = stringResource(if (showDispatcharrApiSecrets) R.string.source_dispatcharr_hide_api_creds else R.string.source_dispatcharr_show_api_creds),
+                            selected = showDispatcharrApiSecrets,
+                        ) { showDispatcharrApiSecrets = !showDispatcharrApiSecrets }
                         if (onTestDispatcharr != null) {
                             DialbirdActionPill(
                                 label = stringResource(if (testingDispatcharr) R.string.source_dispatcharr_testing else R.string.source_dispatcharr_test),
@@ -771,11 +848,14 @@ fun SourceEditorDialog(
                             ) {
                                 val loc = AppLocaleContext.wrap(context)
                                 val inputError = DispatcharrEditorValidation.validate(
-                            dispatcharrUrl,
-                            dispatcharrUser,
-                            dispatcharrPass,
-                            strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
-                        )
+                                    dispatcharrUrl,
+                                    dispatcharrUser,
+                                    dispatcharrPass,
+                                    strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
+                                    apiUser = dispatcharrApiUser,
+                                    apiPass = dispatcharrApiPass,
+                                    apiToken = dispatcharrApiToken,
+                                )
                                 if (inputError != null) {
                                     dispatcharrTestOk = false
                                     dispatcharrTestMessage = loc.getString(inputError)
@@ -787,9 +867,12 @@ fun SourceEditorDialog(
                                 val profile = dispatcharrProfile
                                 val user = dispatcharrUser
                                 val pass = dispatcharrPass
+                                val apiUser = dispatcharrApiUser
+                                val apiPass = dispatcharrApiPass
+                                val apiToken = dispatcharrApiToken
                                 editorScope.launch {
                                     val result = try {
-                                        onTestDispatcharr(url, profile, user, pass)
+                                        onTestDispatcharr(url, profile, user, pass, apiUser, apiPass, apiToken)
                                     } catch (c: kotlinx.coroutines.CancellationException) {
                                         throw c
                                     } catch (_: Exception) {
@@ -800,11 +883,22 @@ fun SourceEditorDialog(
                                     dispatcharrTestMessage = if (result.ok) {
                                         val version = result.version.ifBlank { "?" }
                                         val tuners = result.tunerCount
-                                        if (tuners != null) {
+                                        val baseMsg = if (tuners != null) {
                                             loc.getString(R.string.source_dispatcharr_test_ok, version, tuners, result.channelCount)
                                         } else {
                                             loc.getString(R.string.source_dispatcharr_test_ok_no_tuners, version, result.channelCount)
                                         }
+                                        val dvrSuffix = when {
+                                            !result.dvrError.isNullOrBlank() -> " · ${loc.getString(R.string.source_dispatcharr_dvr_status_err, result.dvrError)}"
+                                            result.dvrPrivilege == com.dialbird.app.data.ingest.DispatcharrDvrPrivilege.MANAGE ->
+                                                " · ${loc.getString(R.string.source_dispatcharr_dvr_status_manage)}"
+                                            result.dvrPrivilege == com.dialbird.app.data.ingest.DispatcharrDvrPrivilege.VIEW ->
+                                                " · ${loc.getString(R.string.source_dispatcharr_dvr_status_view)}"
+                                            result.dvrPrivilege == com.dialbird.app.data.ingest.DispatcharrDvrPrivilege.NONE ->
+                                                " · ${loc.getString(R.string.source_dispatcharr_dvr_status_none)}"
+                                            else -> ""
+                                        }
+                                        baseMsg + dvrSuffix
                                     } else {
                                         loc.getString(DispatcharrEditorValidation.probeErrorRes(result.error))
                                     }
@@ -1160,7 +1254,7 @@ fun SourceEditorDialog(
                                 .fillMaxWidth()
                                 .followEditorFocus(viewportWidth, viewportHeight)
                                 .focusProperties {
-                                    down = if (sourceType == SourceType.M3U_PLAYLIST) headerNameFocus else userAgentFocus
+                                    down = if (sourceType == SourceType.M3U_PLAYLIST) headerNameFocus else uaPresetFocus
                                 },
                         )
                         if (sourceType == SourceType.M3U_PLAYLIST) {
@@ -1199,9 +1293,22 @@ fun SourceEditorDialog(
                                 label = stringResource(if (showAuthHeaderVal) R.string.source_hide_header_value else R.string.source_show_header_value),
                                 selected = showAuthHeaderVal,
                                 focusRequester = showAuthHeaderFocus,
-                                modifier = Modifier.focusProperties { down = userAgentFocus },
+                                modifier = Modifier.focusProperties { down = uaPresetFocus },
                             ) { showAuthHeaderVal = !showAuthHeaderVal }
                         }
+                        Text(
+                            text = stringResource(R.string.ua_presets_label),
+                            color = DialbirdTextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        UserAgentPresetRow(
+                            currentUserAgent = userAgent,
+                            includeDefaultOption = true,
+                            firstChipFocusRequester = uaPresetFocus,
+                            chipFocusModifier = Modifier.focusProperties { down = userAgentFocus },
+                            onSelectUserAgent = { userAgent = it },
+                        )
                         // UI-P0-03: Preserve linear 1-column TV D-pad Down chain (userAgent -> epgOffset -> Save).
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             SourceTextField(
@@ -1216,6 +1323,7 @@ fun SourceEditorDialog(
                                     .focusRequester(userAgentFocus)
                                     .followEditorFocus(viewportWidth, viewportHeight)
                                     .focusProperties {
+                                        up = uaPresetFocus
                                         down = when {
                                             isSingleColumn -> epgOffsetFocus
                                             hasCatchupOffset -> catchupOffsetFocus
@@ -1389,6 +1497,9 @@ fun SourceEditorDialog(
                             dispatcharrUser,
                             dispatcharrPass,
                             strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
+                            apiUser = dispatcharrApiUser,
+                            apiPass = dispatcharrApiPass,
+                            apiToken = dispatcharrApiToken,
                         )
                         if (dspError != null) {
                             validationError = loc.getString(dspError)
@@ -1482,6 +1593,9 @@ fun SourceEditorDialog(
                             autoConnections = dispatcharrAutoConnections,
                             selectedConnections = maxConnections,
                             sharedConnectionAccount = sharedConnectionAccount,
+                            apiUser = dispatcharrApiUser,
+                            apiPass = dispatcharrApiPass,
+                            apiToken = dispatcharrApiToken,
                         ) ?: run {
                             validationError = loc.getString(R.string.source_dispatcharr_err_url)
                             return
@@ -1705,6 +1819,45 @@ private fun SourceExpirySection(
                     accentTint = DialbirdRose,
                 ) { onManualExpiryDateChange("") }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun UserAgentPresetRow(
+    currentUserAgent: String,
+    includeDefaultOption: Boolean,
+    firstChipFocusRequester: FocusRequester? = null,
+    chipFocusModifier: Modifier = Modifier,
+    onSelectUserAgent: (String) -> Unit,
+) {
+    val trimmed = currentUserAgent.trim()
+    FlowRow(
+        modifier = Modifier.selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (includeDefaultOption) {
+            DialbirdActionPill(
+                label = stringResource(R.string.source_ua_preset_default),
+                selected = trimmed.isEmpty(),
+                selectable = true,
+                accentTint = DialbirdGold,
+                focusRequester = firstChipFocusRequester,
+                modifier = chipFocusModifier,
+            ) { onSelectUserAgent("") }
+        }
+        UserAgentPresets.PRESETS.forEachIndexed { idx, preset ->
+            val requester = if (!includeDefaultOption && idx == 0) firstChipFocusRequester else null
+            DialbirdActionPill(
+                label = preset.label,
+                selected = trimmed == preset.userAgent,
+                selectable = true,
+                accentTint = DialbirdGold,
+                focusRequester = requester,
+                modifier = chipFocusModifier,
+            ) { onSelectUserAgent(preset.userAgent) }
         }
     }
 }

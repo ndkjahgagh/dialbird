@@ -82,6 +82,17 @@ object BackgroundPlaybackPolicy {
         dpadNavigation: Boolean,
     ): Boolean = uiModeTelevision || hasLeanback || hasLegacyTelevision || (!hasTouchscreen && dpadNavigation)
 
+    /** Whether a failed FGS promotion callback belongs to the current active handoff. */
+    fun shouldFallbackOnPromotionFailure(
+        failedAttemptId: Long,
+        activeAttemptId: Long,
+        isHostForeground: Boolean,
+        backgroundLiveAudioActive: Boolean,
+    ): Boolean = failedAttemptId > 0L &&
+        failedAttemptId == activeAttemptId &&
+        !isHostForeground &&
+        backgroundLiveAudioActive
+
     /** The session is only handed to the service (and thus the media notification) while it is active. */
     fun shouldExposeSession(serviceActive: Boolean, hasSession: Boolean): Boolean = serviceActive && hasSession
 
@@ -260,6 +271,7 @@ class MediaPlaybackService : MediaSessionService() {
     }
 
     private fun handleStart(intent: Intent, startId: Int) {
+        val attemptId = intent.getLongExtra(EXTRA_ATTEMPT_ID, 0L)
         currentTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         currentSubtitle = intent.getStringExtra(EXTRA_SUBTITLE).orEmpty()
         val session = BackgroundSessionRegistry.current
@@ -270,6 +282,9 @@ class MediaPlaybackService : MediaSessionService() {
         )
         if (decision != BackgroundPlaybackPolicy.StartDecision.START || session == null) {
             promoteThenExit()
+            if (attemptId > 0L) {
+                onStartPromotionFailed?.invoke(attemptId)
+            }
             return
         }
         try {
@@ -283,6 +298,9 @@ class MediaPlaybackService : MediaSessionService() {
             foregroundActive = false
             isRunning = false
             startRequested = false
+            if (attemptId > 0L) {
+                onStartPromotionFailed?.invoke(attemptId)
+            }
             stopSelfResult(startId)
             return
         }
@@ -451,11 +469,17 @@ class MediaPlaybackService : MediaSessionService() {
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE = "extra_subtitle"
         const val EXTRA_IS_PLAYING = "extra_is_playing"
+        const val EXTRA_ATTEMPT_ID = "extra_attempt_id"
 
         const val NOTIFICATION_CHANNEL_ID = "dialbird_background_live_audio"
         const val NOTIF_ID = 2810
 
         private const val REQ_OPEN = 2811
+
+        private val nextAttemptSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+        @Volatile
+        var onStartPromotionFailed: ((Long) -> Unit)? = null
 
         @Volatile
         var isRunning: Boolean = false
@@ -496,22 +520,35 @@ class MediaPlaybackService : MediaSessionService() {
             title: String,
             subtitle: String = "",
             isPlaying: Boolean = true,
-        ): Boolean {
+        ): Boolean = startTracked(context, title, subtitle, isPlaying) > 0L
+
+        /** Starts foreground handoff and returns a non-zero attempt token, or 0L if refused immediately. */
+        fun startTracked(
+            context: Context,
+            title: String,
+            subtitle: String = "",
+            isPlaying: Boolean = true,
+        ): Long {
             // No session to adopt (e.g. casting released slot 0) means no media notification: refuse
             // up front instead of starting a foreground service that would immediately exit.
-            if (BackgroundSessionRegistry.current == null) return false
+            if (BackgroundSessionRegistry.current == null) return 0L
+            val attemptId = nextAttemptSeq.incrementAndGet()
             startRequested = true
             val intent = Intent(context, MediaPlaybackService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_SUBTITLE, subtitle)
                 .putExtra(EXTRA_IS_PLAYING, isPlaying)
+                .putExtra(EXTRA_ATTEMPT_ID, attemptId)
             val started = runCatching {
                 ContextCompat.startForegroundService(context, intent)
                 true
             }.getOrDefault(false)
-            if (!started) startRequested = false
-            return started
+            if (!started) {
+                startRequested = false
+                return 0L
+            }
+            return attemptId
         }
 
         fun update(

@@ -8,6 +8,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.mapping.CatalogSortPolicy
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterConfig
+import com.dialbird.app.data.mapping.CountryFilterMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +37,9 @@ class TvHomeInitializeReceiver : BroadcastReceiver() {
                     prefs.getStringSet("allowed_countries", emptySet()).orEmpty(),
                 )
                 val includeUntagged = prefs.getBoolean("country_filter_include_untagged", true)
+                val filterMode = CountryFilterMode.fromString(
+                    prefs.getString("country_filter_mode", CountryFilterMode.INCLUDE_ONLY.name),
+                )
                 val (visibleChannels, _) = CatalogSortPolicy.filterAndSortVisible(
                     allEnabled = allEnabled,
                     hiddenGroups = hiddenGroups,
@@ -44,6 +48,7 @@ class TvHomeInitializeReceiver : BroadcastReceiver() {
                     countryFilter = CountryFilterConfig(
                         allowedCountries = allowedCountries,
                         includeUntagged = includeUntagged,
+                        mode = filterMode,
                     ),
                     sourceTypeBySourceId = sources.associate { it.id to it.sourceType },
                 )

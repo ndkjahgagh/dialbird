@@ -260,6 +260,17 @@ object RecordingStorage {
     }
 }
 
+enum class RecordingOrigin {
+    THIS_DEVICE,
+    SMB_NAS,
+    DISPATCHARR_SERVER,
+}
+
+enum class RecordingTarget {
+    THIS_DEVICE,
+    DISPATCHARR_SERVER,
+}
+
 @Entity(tableName = "recordings", indices = [Index(value = ["channelId", "startMs"], unique = true)])
 data class Recording(
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
@@ -291,6 +302,9 @@ data class Recording(
 
     val isSmbStored: Boolean
         get() = !smbRelativePath.isNullOrBlank()
+
+    val origin: RecordingOrigin
+        get() = if (isSmbStored) RecordingOrigin.SMB_NAS else RecordingOrigin.THIS_DEVICE
 
     fun matchesSmbConfig(config: com.dialbird.app.data.config.SmbDvrConfig): Boolean {
         if (smbRelativePath.isNullOrBlank() || smbTargetId.isNullOrBlank()) return false

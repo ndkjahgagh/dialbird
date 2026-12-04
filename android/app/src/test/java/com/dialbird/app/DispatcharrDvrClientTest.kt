@@ -1,0 +1,207 @@
+package com.dialbird.app
+
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.ingest.DispatcharrChannelMatcher
+import com.dialbird.app.data.ingest.DispatcharrConfig
+import com.dialbird.app.data.ingest.DispatcharrDvrClient
+import com.dialbird.app.data.ingest.DispatcharrDvrPermissionPolicy
+import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
+import com.dialbird.app.data.ingest.DispatcharrDvrReconciler
+import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
+import com.dialbird.app.data.ingest.DispatcharrServerChannel
+import com.dialbird.app.data.ingest.DispatcharrServerRecording
+import com.dialbird.app.data.ingest.DispatcharrUrls
+import com.dialbird.app.data.ingest.IptvHttpClient
+import kotlinx.coroutines.runBlocking
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
+
+class DispatcharrDvrClientTest {
+    private val cfg = DispatcharrConfig(baseUrl = "https://dvr.example.com:8443")
+
+    private fun jsonResponse(chain: Interceptor.Chain, code: Int, body: String): Response =
+        Response.Builder()
+            .request(chain.request())
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message(if (code in 200..299) "OK" else "Error")
+            .body(body.toResponseBody("application/json".toMediaType()))
+            .build()
+
+    @Test
+    fun permissionPolicyClassifiesNoneViewManageAndAdminUserLevel() {
+        assertEquals(
+            DispatcharrDvrPrivilege.MANAGE,
+            DispatcharrDvrPermissionPolicy.parseUserCapability("""{"id":1,"user_level":10}""").privilege,
+        )
+        assertEquals(
+            DispatcharrDvrPrivilege.MANAGE,
+            DispatcharrDvrPermissionPolicy.parseUserCapability("""{"id":2,"user_level":1,"dvr_permission":"manage"}""").privilege,
+        )
+        assertEquals(
+            DispatcharrDvrPrivilege.VIEW,
+            DispatcharrDvrPermissionPolicy.parseUserCapability("""{"id":3,"user_level":1,"permissions":{"dvr":"view"}}""").privilege,
+        )
+        assertEquals(
+            DispatcharrDvrPrivilege.NONE,
+            DispatcharrDvrPermissionPolicy.parseUserCapability("""{"id":4,"user_level":10,"dvr_permission":"none"}""").privilege,
+        )
+    }
+
+    @Test
+    fun channelMatcherResolvesByProxyUuidXcIdNumberAndTvgId() {
+        val serverChannels = listOf(
+            DispatcharrServerChannel(id = 42, uuid = "11111111-2222-3333-4444-555555555555", channelNumber = "5.1", name = "Fox 5", tvgId = "fox5.us"),
+            DispatcharrServerChannel(id = 99, uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", channelNumber = "9", name = "News 9", tvgId = "news9.us"),
+        )
+        val byUuid = ChannelEntity(
+            channelId = "dsp:1",
+            sourceId = "s1",
+            streamRef = "https://dvr.example.com:8443/proxy/ts/stream/11111111-2222-3333-4444-555555555555",
+            title = "FOX",
+        )
+        val byXc = ChannelEntity(
+            channelId = "dsp:2",
+            sourceId = "s1",
+            streamRef = "https://dvr.example.com:8443/live/u/p/99.ts",
+            title = "News",
+        )
+        val byTvg = ChannelEntity(
+            channelId = "dsp:3",
+            sourceId = "s1",
+            streamRef = "https://dvr.example.com:8443/other",
+            title = "Different Name",
+            tvgId = "FOX5.US",
+        )
+        assertEquals(42, DispatcharrChannelMatcher.resolveServerChannelId(byUuid, serverChannels))
+        assertEquals(99, DispatcharrChannelMatcher.resolveServerChannelId(byXc, serverChannels))
+        assertEquals(42, DispatcharrChannelMatcher.resolveServerChannelId(byTvg, serverChannels))
+    }
+
+    @Test
+    fun originScopedHeadersAndTokenOriginChecksRejectCrossPortAndCrossScheme() {
+        assertTrue(DispatcharrUrls.isExactTokenOrigin("https://dvr.example.com:8443", "https://dvr.example.com:8443/api/channels/recordings/5/file/"))
+        assertFalse(DispatcharrUrls.isExactTokenOrigin("https://dvr.example.com:8443", "https://dvr.example.com:9443/api/channels/recordings/5/file/"))
+        assertFalse(DispatcharrUrls.isExactTokenOrigin("https://dvr.example.com:8443", "http://dvr.example.com:8443/api/channels/recordings/5/file/"))
+
+        val secrets = SourceSecrets(dispatcharrUrl = cfg.baseUrl, dispatcharrApiToken = "jwt-secret-token")
+        assertEquals(
+            mapOf("Authorization" to "Bearer jwt-secret-token"),
+            DispatcharrDvrClient.buildAuthorizedPlaybackHeaders(cfg, "https://dvr.example.com:8443/api/channels/recordings/5/file/", secrets),
+        )
+        assertEquals(
+            emptyMap<String, String>(),
+            DispatcharrDvrClient.buildAuthorizedPlaybackHeaders(cfg, "https://other.example.com/file.ts", secrets),
+        )
+    }
+
+    @Test
+    fun clientRefreshesExpiredJwtOn401AndReconcilesTimeoutWithoutDuplicatePost() = runBlocking {
+        val tokenCalls = AtomicInteger(0)
+        val meCalls = AtomicInteger(0)
+        val postCalls = AtomicInteger(0)
+        val listCalls = AtomicInteger(0)
+        var jobCreatedOnServer = false
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val path = req.url.encodedPath
+            when {
+                path.endsWith("/api/accounts/token/") -> {
+                    val count = tokenCalls.incrementAndGet()
+                    jsonResponse(chain, 200, """{"access":"fresh_jwt_$count"}""")
+                }
+                path.endsWith("/api/accounts/users/me/") -> {
+                    val auth = req.header("Authorization")
+                    val c = meCalls.incrementAndGet()
+                    if (c == 1 && auth == "Bearer stale_jwt") {
+                        jsonResponse(chain, 401, """{"detail":"token expired"}""")
+                    } else if (auth == "Bearer fresh_jwt_1") {
+                        jsonResponse(chain, 200, """{"id":7,"user_level":10,"dvr_permission":"manage"}""")
+                    } else {
+                        jsonResponse(chain, 403, """{}""")
+                    }
+                }
+                path.endsWith("/api/channels/recordings/") && req.method == "GET" -> {
+                    listCalls.incrementAndGet()
+                    val body = if (jobCreatedOnServer) {
+                        """[{"id":501,"channel":42,"title":"Live Match","start_time":"2026-12-03T18:00:00Z","end_time":"2026-12-03T19:00:00Z","status":"scheduled"}]"""
+                    } else {
+                        "[]"
+                    }
+                    jsonResponse(chain, 200, body)
+                }
+                path.endsWith("/api/channels/recordings/") && req.method == "POST" -> {
+                    postCalls.incrementAndGet()
+                    // Server actually saved the job, then socket timed out before response returned!
+                    jobCreatedOnServer = true
+                    throw IOException("Simulated read timeout after commit")
+                }
+                else -> jsonResponse(chain, 404, "{}")
+            }
+        }
+
+        val http = IptvHttpClient(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val client = DispatcharrDvrClient(http)
+        var savedToken = ""
+        val secrets = SourceSecrets(
+            dispatcharrUrl = cfg.baseUrl,
+            dispatcharrApiUsername = "dvruser",
+            dispatcharrApiPassword = "dvrpass_value",
+            dispatcharrApiToken = "stale_jwt",
+        )
+
+        val cap = client.authenticateAndCheckCapability(cfg, secrets) { savedToken = it }
+        assertTrue(cap.authenticated)
+        assertEquals(DispatcharrDvrPrivilege.MANAGE, cap.privilege)
+        assertEquals("fresh_jwt_1", savedToken)
+        assertEquals(1, tokenCalls.get())
+
+        val refreshedSecrets = secrets.copy(dispatcharrApiToken = savedToken)
+        val rec = client.scheduleRecording(
+            cfg = cfg,
+            secrets = refreshedSecrets,
+            channelId = 42,
+            title = "Live Match",
+            startEpochSec = DispatcharrDvrClient.parseIsoEpochSec("2026-12-03T18:00:00Z"),
+            endEpochSec = DispatcharrDvrClient.parseIsoEpochSec("2026-12-03T19:00:00Z"),
+        )
+        assertEquals(501L, rec.id)
+        assertEquals(DispatcharrRecordingStatus.SCHEDULED, rec.status)
+        assertEquals(1, postCalls.get()) // Idempotently reconciled without second POST!
+        assertTrue(listCalls.get() >= 2)
+    }
+
+    @Test
+    fun reconcilerIgnoresCompletedOrDifferentChannelJobs() {
+        val candidate = DispatcharrServerRecording(
+            id = 10L,
+            channelId = 42,
+            title = "Show A",
+            startEpochSec = 1000L,
+            endEpochSec = 4600L,
+            status = DispatcharrRecordingStatus.COMPLETED,
+        )
+        assertNull(
+            DispatcharrDvrReconciler.findMatchingActiveRecording(
+                existing = listOf(candidate),
+                channelId = 42,
+                startEpochSec = 1000L,
+                endEpochSec = 4600L,
+                title = "Show A",
+            ),
+        )
+    }
+}

@@ -126,6 +126,7 @@ import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.LiveTimeshiftPolicy
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.mapping.CountryChannelFilter
+import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.data.mapping.TitleOptimizerConfig
 import com.dialbird.app.data.config.RemoteKeyAction
@@ -144,9 +145,12 @@ import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.player.AbrPolicy
 import com.dialbird.app.player.AfrMode
+import com.dialbird.app.player.AfrScope
 import com.dialbird.app.player.AudioOutputMode
+import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.ClubhouseTextField
@@ -462,13 +466,16 @@ fun SettingsScreen(
                                 SourceEntryCard(
                                     source = src,
                                     replayCount = state.replayCountsBySource[src.id] ?: 0,
+                                    guideHealthEntry = state.guideHealthBySource[src.id],
                                     activeTimeZone = activeTimeZone,
+                                    use24HourTime = state.use24HourTime,
                                     isSyncing = state.isSyncing,
                                     editFocusRequester = focusRestore.rememberRequester(srcEditKey),
                                     filterFocusRequester = focusRestore.rememberRequester(srcFilterKey),
                                     deleteFocusRequester = focusRestore.rememberRequester(srcDelKey),
                                     onToggleEnabled = { en -> viewModel.toggleSourceEnabled(src, en) },
                                     onSync = { viewModel.syncSingleSource(src.id) },
+                                    onRetryGuide = { viewModel.syncEpgOnlyNow() },
                                     onEdit = {
                                         openSourceEditor(SourceEditorTarget(src, SourceType.fromString(src.sourceType)), srcEditKey)
                                     },
@@ -675,7 +682,7 @@ fun SettingsScreen(
                 OptionChipGroup(title = stringResource(R.string.settings_theme_mode)) {
                     AppThemeMode.entries.forEach { mode ->
                         DialbirdActionPill(
-                            label = stringResource(mode.labelRes),
+                            label = stringResource(if (state.isTvDevice && mode == AppThemeMode.LIGHT) R.string.theme_daylight_tv else mode.labelRes),
                             selected = state.themeMode == mode,
                             accentTint = DialbirdGold,
                             selectable = true,
@@ -973,6 +980,24 @@ fun SettingsScreen(
                     }
                 }
 
+                if (state.afrMode != AfrMode.OFF) {
+                    OptionChipGroup(
+                        title = stringResource(R.string.settings_afr_scope_title),
+                        subtitle = stringResource(R.string.settings_afr_scope_subtitle),
+                    ) {
+                        AfrScope.entries.forEach { scope ->
+                            DialbirdActionPill(
+                                label = stringResource(scope.labelRes),
+                                selected = state.afrScope == scope,
+                                accentTint = DialbirdGold,
+                                selectable = true,
+                            ) {
+                                viewModel.setAfrScope(scope)
+                            }
+                        }
+                    }
+                }
+
                 OptionChipGroup(title = stringResource(R.string.settings_afr_delay_title), subtitle = stringResource(R.string.settings_afr_delay_subtitle)) {
                     SETTINGS_AFR_DELAY_OPTIONS_MS.forEach { ms ->
                         DialbirdActionPill(stringResource(R.string.common_seconds_short, ms / 1000), selected = state.afrSwitchDelayMs == ms, accentTint = DialbirdGold, selectable = true) {
@@ -1026,6 +1051,13 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_tunneled_subtitle),
                     checked = state.tunneledPlayback,
                     onCheckedChange = viewModel::setTunneledPlayback,
+                )
+
+                SettingToggleRow(
+                    title = stringResource(R.string.settings_auto_play_next_title),
+                    subtitle = stringResource(R.string.settings_auto_play_next_subtitle),
+                    checked = state.autoPlayNextEpisode,
+                    onCheckedChange = viewModel::setAutoPlayNextEpisode,
                 )
 
                 SettingToggleRow(
@@ -1104,11 +1136,69 @@ fun SettingsScreen(
                     checked = state.stereoDownmix,
                     onCheckedChange = viewModel::setStereoDownmix,
                 )
+                OptionChipGroup(
+                    title = stringResource(R.string.player_loudness_title),
+                    subtitle = stringResource(
+                        if (state.audioOutputMode == AudioOutputMode.HDMI_PASSTHROUGH) {
+                            R.string.player_loudness_passthrough_hint
+                        } else {
+                            R.string.settings_loudness_subtitle
+                        }
+                    ),
+                ) {
+                    BroadcastLoudnessMode.entries.forEach { mode ->
+                        DialbirdActionPill(
+                            label = stringResource(mode.labelRes),
+                            selected = state.broadcastLoudnessMode == mode,
+                            accentTint = DialbirdGold,
+                            enabled = state.audioOutputMode != AudioOutputMode.HDMI_PASSTHROUGH,
+                            selectable = true,
+                        ) {
+                            viewModel.setBroadcastLoudnessMode(mode)
+                        }
+                    }
+                }
                 OptionChipGroup(title = stringResource(R.string.settings_global_audio_offset, state.audioSyncOffsetMs)) {
                     SETTINGS_AUDIO_OFFSET_OPTIONS_MS.forEach { ms ->
                         val lbl = if (ms > 0) stringResource(R.string.common_ms_plus_short, ms) else stringResource(R.string.common_ms_short, ms)
                         DialbirdActionPill(lbl, selected = state.audioSyncOffsetMs == ms, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAudioSyncOffsetMs(ms)
+                        }
+                    }
+                }
+                OptionChipGroup(
+                    title = stringResource(R.string.settings_preferred_vod_audio_title),
+                    subtitle = stringResource(R.string.settings_preferred_vod_audio_subtitle),
+                ) {
+                    VodTrackMatcher.SUPPORTED_LANGUAGE_OPTIONS.forEach { code ->
+                        DialbirdActionPill(
+                            label = vodTrackLanguageLabel(code),
+                            selected = state.preferredVodAudioLang == code,
+                            accentTint = DialbirdGold,
+                            selectable = true,
+                        ) {
+                            viewModel.setPreferredVodAudioLang(code)
+                        }
+                    }
+                }
+                OptionChipGroup(
+                    title = stringResource(R.string.settings_preferred_vod_subtitle_title),
+                    subtitle = stringResource(R.string.settings_preferred_vod_subtitle_subtitle),
+                ) {
+                    val subOptions = remember {
+                        listOf(VodTrackMatcher.PREF_LANG_AUTO, VodTrackMatcher.PREF_LANG_OFF) +
+                            VodTrackMatcher.SUPPORTED_LANGUAGE_OPTIONS.filter {
+                                it != VodTrackMatcher.PREF_LANG_AUTO && it != VodTrackMatcher.PREF_LANG_OFF
+                            }
+                    }
+                    subOptions.forEach { code ->
+                        DialbirdActionPill(
+                            label = vodTrackLanguageLabel(code),
+                            selected = state.preferredVodSubtitleLang == code,
+                            accentTint = DialbirdGold,
+                            selectable = true,
+                        ) {
+                            viewModel.setPreferredVodSubtitleLang(code)
                         }
                     }
                 }
@@ -1120,6 +1210,10 @@ fun SettingsScreen(
             val activeCountriesSorted = remember(state.allowedCountries) { state.allowedCountries.sorted() }
             val countrySummary = when {
                 activeCountriesSorted.isEmpty() -> stringResource(R.string.settings_country_filter_all)
+                state.countryFilterMode == CountryFilterMode.EXCLUDE_SELECTED -> stringResource(
+                    R.string.settings_country_filter_excluded,
+                    activeCountriesSorted.joinToString(", "),
+                )
                 state.countryFilterIncludeUntagged -> stringResource(
                     R.string.settings_country_filter_active_with_untagged,
                     activeCountriesSorted.joinToString(", "),
@@ -1191,7 +1285,7 @@ fun SettingsScreen(
                         }
                     }
                 }
-                if (activeCountriesSorted.isNotEmpty()) {
+                if (activeCountriesSorted.isNotEmpty() && state.countryFilterMode == CountryFilterMode.INCLUDE_ONLY) {
                     SettingToggleRow(
                         title = stringResource(R.string.settings_country_filter_include_untagged_title),
                         subtitle = stringResource(R.string.settings_country_filter_include_untagged_subtitle),
@@ -1257,6 +1351,13 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_preview_in_guide_subtitle),
                     checked = state.previewInGuide,
                     onCheckedChange = viewModel::setPreviewInGuide,
+                )
+                SettingToggleRow(
+                    title = stringResource(R.string.settings_auto_preview_guide_title),
+                    subtitle = stringResource(R.string.settings_auto_preview_guide_subtitle),
+                    checked = state.autoPreviewInGuide,
+                    enabled = state.previewInGuide,
+                    onCheckedChange = viewModel::setAutoPreviewInGuide,
                 )
                 SettingToggleRow(
                     title = stringResource(R.string.settings_corner_clock_title),
@@ -1685,10 +1786,12 @@ fun SettingsScreen(
         CountryFilterDialog(
             selectedCountries = state.allowedCountries,
             includeUntagged = state.countryFilterIncludeUntagged,
+            mode = state.countryFilterMode,
             allEnabledChannels = state.allEnabledChannels,
             onToggleCountry = viewModel::toggleAllowedCountry,
             onClearAll = { viewModel.setAllowedCountries(emptySet()) },
             onIncludeUntaggedChanged = viewModel::setCountryFilterIncludeUntagged,
+            onModeChanged = viewModel::setCountryFilterMode,
             onDismiss = { showCountryFilterModal = false },
         )
     }
@@ -1742,6 +1845,20 @@ private fun DefaultUserAgentSection(
 ) {
     var userAgentDraft by remember(defaultUserAgent) { mutableStateOf(defaultUserAgent) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = stringResource(R.string.ua_presets_label),
+            color = DialbirdTextMuted,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        UserAgentPresetRow(
+            currentUserAgent = userAgentDraft,
+            includeDefaultOption = false,
+            onSelectUserAgent = { presetUa ->
+                userAgentDraft = presetUa
+                onSaveUserAgent(presetUa)
+            },
+        )
         ClubhouseTextField(
             value = userAgentDraft,
             onValueChange = { userAgentDraft = it },
@@ -1761,6 +1878,20 @@ private fun DefaultUserAgentSection(
                 userAgentDraft = StreamUrlResolver.DEFAULT_USER_AGENT
                 onSaveUserAgent(StreamUrlResolver.DEFAULT_USER_AGENT)
             }
+        }
+    }
+}
+
+@Composable
+private fun vodTrackLanguageLabel(code: String): String = when (code) {
+    VodTrackMatcher.PREF_LANG_AUTO -> stringResource(R.string.settings_vod_lang_auto)
+    VodTrackMatcher.PREF_LANG_OFF -> stringResource(R.string.common_off)
+    else -> remember(code) {
+        val loc = java.util.Locale.forLanguageTag(code)
+        val name = loc.getDisplayLanguage(java.util.Locale.getDefault())
+            .ifBlank { code.uppercase(java.util.Locale.US) }
+        name.replaceFirstChar { ch ->
+            if (ch.isLowerCase()) ch.titlecase(java.util.Locale.getDefault()) else ch.toString()
         }
     }
 }
@@ -1832,13 +1963,16 @@ private fun OptionChipGroup(
 private fun SourceEntryCard(
     source: PlaylistSourceEntity,
     replayCount: Int = 0,
+    guideHealthEntry: com.dialbird.app.data.ingest.SourceGuideHealthEntry? = null,
     activeTimeZone: TimeZone = TimeZone.getDefault(),
+    use24HourTime: Boolean = false,
     isSyncing: Boolean,
     editFocusRequester: FocusRequester? = null,
     filterFocusRequester: FocusRequester? = null,
     deleteFocusRequester: FocusRequester? = null,
     onToggleEnabled: (Boolean) -> Unit,
     onSync: () -> Unit,
+    onRetryGuide: () -> Unit = {},
     onEdit: () -> Unit,
     onFilterGroups: () -> Unit = {},
     onDelete: () -> Unit,
@@ -1914,6 +2048,23 @@ private fun SourceEntryCard(
                             tint = DialbirdAccentText,
                         )
                     }
+                    if (source.enabled && guideHealthEntry != null) {
+                        val healthBadge = when {
+                            guideHealthEntry.lastGuideError.isNotBlank() ->
+                                R.string.guide_health_badge_stale to DialbirdRose
+                            guideHealthEntry.programsParsedRaw > 0 && guideHealthEntry.programsKept == 0 ->
+                                R.string.guide_health_badge_unmatched to DialbirdGold
+                            !guideHealthEntry.epgConfigured && source.lastSyncEpochSec > 0L ->
+                                R.string.guide_health_badge_no_guide to DialbirdTextMuted
+                            else -> null
+                        }
+                        if (healthBadge != null) {
+                            DialbirdMetadataTag(
+                                text = stringResource(healthBadge.first),
+                                tint = healthBadge.second,
+                            )
+                        }
+                    }
                 }
                 val capacity = pluralStringResource(R.plurals.source_max_streams, source.maxConnections, source.maxConnections)
                 Text("$modeLabel · $capacity", color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
@@ -1926,6 +2077,26 @@ private fun SourceEntryCard(
                     style = TabularTextStyle,
                     fontSize = 12.sp,
                 )
+                val neverLabel = stringResource(R.string.guide_health_never)
+                val playlistSyncSec = guideHealthEntry?.lastPlaylistSyncEpochSec?.takeIf { it > 0L }
+                    ?: source.lastSyncEpochSec.takeIf { it > 0L } ?: 0L
+                val guideSyncSec = guideHealthEntry?.lastGuideSuccessEpochSec?.takeIf { it > 0L }
+                    ?: source.lastSyncEpochSec.takeIf { source.lastSyncEpgCount > 0 && it > 0L } ?: 0L
+                if (playlistSyncSec > 0L || guideSyncSec > 0L) {
+                    val zoneId = activeTimeZone.toZoneId()
+                    val plLabel = if (playlistSyncSec > 0L) {
+                        LocaleFormatters.formatDateTimeWithZone(playlistSyncSec * 1000L, zoneId, use24HourTime, activeLocale)
+                    } else neverLabel
+                    val gLabel = if (guideSyncSec > 0L) {
+                        LocaleFormatters.formatDateTimeWithZone(guideSyncSec * 1000L, zoneId, use24HourTime, activeLocale)
+                    } else neverLabel
+                    Text(
+                        text = stringResource(R.string.guide_health_times, plLabel, gLabel),
+                        color = DialbirdTextSubtle,
+                        style = TabularTextStyle,
+                        fontSize = 12.sp,
+                    )
+                }
                 effectiveExpirySec?.let { expirySec ->
                     val formattedDate = remember(expirySec, activeTimeZone, activeLocale) {
                         LocaleFormatters.formatFullDate(
@@ -1984,6 +2155,9 @@ private fun SourceEntryCard(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             DialbirdActionPill(stringResource(R.string.common_sync_now), enabled = !isSyncing, onClick = onSync)
+            if (source.enabled) {
+                DialbirdActionPill(stringResource(R.string.guide_health_retry_btn), enabled = !isSyncing, onClick = onRetryGuide)
+            }
             // Dispatcharr decides which groups/channels exist (group filter is ignored for it at sync).
             if (!isDispatcharr) {
                 DialbirdActionPill(
@@ -2455,6 +2629,8 @@ private fun BackupRestoreDialog(
                 scope.launch {
                     try {
                         statusText = viewModel.importBackupJson(raw, passphrase = pass)
+                    } catch (c: kotlinx.coroutines.CancellationException) {
+                        throw c
                     } catch (failure: com.dialbird.app.LocalizedBackupRestoreException) {
                         statusText = locStr(R.string.settings_backup_restore_failed, failure.message.orEmpty().take(160))
                     } catch (_: Exception) {
@@ -3419,10 +3595,12 @@ private fun CaptionStyleDialog(
 private fun CountryFilterDialog(
     selectedCountries: Set<String>,
     includeUntagged: Boolean,
+    mode: CountryFilterMode,
     allEnabledChannels: List<com.dialbird.app.data.db.ChannelEntity>,
     onToggleCountry: (String) -> Unit,
     onClearAll: () -> Unit,
     onIncludeUntaggedChanged: (Boolean) -> Unit,
+    onModeChanged: (CountryFilterMode) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var search by remember { mutableStateOf("") }
@@ -3460,8 +3638,37 @@ private fun CountryFilterDialog(
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            FlowRow(
+                modifier = Modifier.selectableGroup(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(R.string.settings_country_filter_mode_include),
+                    selected = mode == CountryFilterMode.INCLUDE_ONLY,
+                    accentTint = DialbirdGold,
+                    selectable = true,
+                    role = Role.RadioButton,
+                    focusRequester = firstFocus,
+                    onClick = { onModeChanged(CountryFilterMode.INCLUDE_ONLY) },
+                )
+                DialbirdActionPill(
+                    label = stringResource(R.string.settings_country_filter_mode_exclude),
+                    selected = mode == CountryFilterMode.EXCLUDE_SELECTED,
+                    accentTint = DialbirdGold,
+                    selectable = true,
+                    role = Role.RadioButton,
+                    onClick = { onModeChanged(CountryFilterMode.EXCLUDE_SELECTED) },
+                )
+            }
             Text(
-                text = stringResource(R.string.settings_country_filter_dialog_subtitle),
+                text = stringResource(
+                    if (mode == CountryFilterMode.EXCLUDE_SELECTED) {
+                        R.string.settings_country_filter_dialog_subtitle_exclude
+                    } else {
+                        R.string.settings_country_filter_dialog_subtitle
+                    },
+                ),
                 color = DialbirdTextMuted,
                 fontSize = 12.sp,
             )
@@ -3474,16 +3681,17 @@ private fun CountryFilterDialog(
                     selected = selectedCountries.isEmpty(),
                     accentTint = DialbirdGold,
                     selectable = true,
-                    focusRequester = firstFocus,
                     onClick = onClearAll,
                 )
             }
-            SettingToggleRow(
-                title = stringResource(R.string.settings_country_filter_include_untagged_title),
-                subtitle = stringResource(R.string.settings_country_filter_include_untagged_subtitle),
-                checked = includeUntagged,
-                onCheckedChange = onIncludeUntaggedChanged,
-            )
+            if (mode == CountryFilterMode.INCLUDE_ONLY) {
+                SettingToggleRow(
+                    title = stringResource(R.string.settings_country_filter_include_untagged_title),
+                    subtitle = stringResource(R.string.settings_country_filter_include_untagged_subtitle),
+                    checked = includeUntagged,
+                    onCheckedChange = onIncludeUntaggedChanged,
+                )
+            }
             ClubhouseTextField(
                 value = search,
                 onValueChange = { search = it },

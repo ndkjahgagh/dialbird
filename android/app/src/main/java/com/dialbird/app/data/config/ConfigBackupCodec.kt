@@ -212,6 +212,7 @@ data class BackupPlaybackSettings(
     val strictHttpsCredentials: Boolean? = null,
     val allowedCountries: List<String> = emptyList(),
     val countryFilterIncludeUntagged: Boolean = true,
+    val countryFilterMode: String = com.dialbird.app.data.mapping.CountryFilterMode.INCLUDE_ONLY.name,
     val titleOptimizerEnabled: Boolean = false,
     val titleOptimizerStripCountryPrefixes: Boolean = true,
     val titleOptimizerWords: List<String>? = null,
@@ -225,6 +226,12 @@ data class BackupPlaybackSettings(
     val jellyfinUsername: String = "",
     val jellyfinAccessToken: String = "",
     val jellyfinMaxStreamingBitrateBps: Int = 0,
+    val autoPreviewInGuide: Boolean = false,
+    val afrScope: String = "ALL",
+    val broadcastLoudnessMode: String = "OFF",
+    val autoPlayNextEpisode: Boolean = true,
+    val preferredVodAudioLang: String = "",
+    val preferredVodSubtitleLang: String = "",
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -704,7 +711,7 @@ object ConfigBackupCodec {
     internal fun isAcceptedSchemaVersion(v: Int): Boolean = v in 1..CURRENT_SCHEMA_VERSION
 
     private val sensitiveFieldRegex = Regex(
-        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl)"\s*:\s*("[^"]+"|\[[^\]]*"[^"]+")""",
+        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken)"\s*:\s*("[^"]+"|\[[^\]]*"[^"]+")""",
     )
     private val includesCredsRegex = Regex(""""includesCredentials"\s*:\s*true""")
 

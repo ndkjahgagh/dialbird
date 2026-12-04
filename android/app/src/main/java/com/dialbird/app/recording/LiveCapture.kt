@@ -78,6 +78,20 @@ internal object PlaylistWriteThrottle {
     }
 }
 
+internal object HlsPlaylistDurationPolicy {
+    fun initialTargetDurationSec(targetDurationUs: Long): Int =
+        if (targetDurationUs > 0L) ceil(targetDurationUs / 1_000_000.0).toInt().coerceAtLeast(1) else 1
+
+    fun effectiveSegmentDurationSec(segmentDurationUs: Long): Int =
+        if (segmentDurationUs > 0L) ceil(segmentDurationUs / 1_000_000.0).toInt().coerceAtLeast(1) else 1
+
+    fun requiresPlaylistRotationForLargerTarget(
+        publishedTargetDurationSec: Int,
+        writtenSegments: Int,
+        incomingDurationSec: Int,
+    ): Boolean = writtenSegments > 0 && publishedTargetDurationSec > 0 && incomingDurationSec > publishedTargetDurationSec
+}
+
 /** One writer per recording. Files referenced by the offline playlists have already been fully written. */
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class LiveCapture(
@@ -458,7 +472,15 @@ internal class LiveCapture(
         var lastProgressMs = android.os.SystemClock.elapsedRealtime()
         var sequenceResetDetected = false
         var stalled = false
+        var targetRotationNeeded = false
         val count: Int get() = state.count
+
+        init {
+            val upstreamTarget = HlsPlaylistDurationPolicy.initialTargetDurationSec(playlist.targetDurationUs)
+            if (state.writtenCount == 0 && upstreamTarget > state.maxDuration) {
+                state.maxDuration = upstreamTarget
+            }
+        }
 
         fun capture() {
             if (playlist.protectionSchemes != null) {
@@ -482,6 +504,15 @@ internal class LiveCapture(
                 playlist.segments.indexOfFirst { seg -> base.resolve(seg.url)?.toString() == lastUri }
             } else {
                 -1
+            }
+            val upstreamTargetSec = HlsPlaylistDurationPolicy.initialTargetDurationSec(playlist.targetDurationUs)
+            if (HlsPlaylistDurationPolicy.requiresPlaylistRotationForLargerTarget(state.maxDuration, state.writtenCount, upstreamTargetSec)) {
+                rotatedOnFailover = true
+                targetRotationNeeded = true
+                return
+            }
+            if (state.writtenCount == 0 && upstreamTargetSec > state.maxDuration) {
+                state.maxDuration = upstreamTargetSec
             }
             for ((index, segment) in playlist.segments.withIndex()) {
                 val seq = playlist.mediaSequence + index
@@ -557,7 +588,16 @@ internal class LiveCapture(
                 }
                 state.lastMap = map
                 val seconds = segment.durationUs / 1_000_000.0
-                state.maxDuration = maxOf(state.maxDuration, ceil(seconds).toInt())
+                val roundedSegSec = HlsPlaylistDurationPolicy.effectiveSegmentDurationSec(segment.durationUs)
+                if (HlsPlaylistDurationPolicy.requiresPlaylistRotationForLargerTarget(state.maxDuration, state.writtenCount, roundedSegSec)) {
+                    // RFC 8216 §6.2.1: never increase #EXT-X-TARGETDURATION after a playlist is published; rotate first.
+                    rotatedOnFailover = true
+                    targetRotationNeeded = true
+                    return
+                }
+                if (state.writtenCount == 0) {
+                    state.maxDuration = maxOf(state.maxDuration, roundedSegSec)
+                }
                 state.lines.append(String.format(Locale.US, "#EXTINF:%.6f,\n%s\n", seconds, name))
                 state.count++
                 state.lastCapturedUri = url.toString()
@@ -610,9 +650,10 @@ internal class LiveCapture(
                 try {
                     if (!firstPass && !track.playlist.hasEndTag) track.playlist = media(track.playlist.baseUri)
                     track.capture()
-                    if (track.sequenceResetDetected || track.stalled) {
+                    if (track.sequenceResetDetected || track.stalled || track.targetRotationNeeded) {
                         track.sequenceResetDetected = false
                         track.stalled = false
+                        track.targetRotationNeeded = false
                         return HlsCaptureOutcome.REOPEN_ORIGIN
                     }
                 } catch (e: IOException) {

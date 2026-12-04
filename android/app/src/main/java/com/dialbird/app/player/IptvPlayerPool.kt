@@ -30,7 +30,9 @@ import androidx.media3.common.util.TimestampAdjuster
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -51,6 +53,8 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -62,6 +66,7 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.extractor.ts.TsExtractor
@@ -91,6 +96,7 @@ import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -211,6 +217,7 @@ data class StreamDiagnosticsSnapshot(
     val videoMime: String,
     val videoCodec: String,
     val videoBitrateKbps: Int,
+    val bitrateEstimated: Boolean = false,
     val audioMime: String,
     val audioChannels: Int,
     val audioSampleRateHz: Int,
@@ -234,6 +241,7 @@ data class PlayerEngineConfig(
     val multiViewTileCount: Int = 1,
     val liveBackBufferMs: Int = 0,
     val liveTimeshiftSec: Int = 0,
+    val broadcastLoudnessMode: BroadcastLoudnessMode = BroadcastLoudnessMode.OFF,
 )
 
 data class MediaTrackOption(
@@ -243,6 +251,10 @@ data class MediaTrackOption(
     val language: String,
     val isSelected: Boolean,
     val trackType: Int,
+    val rawLabel: String = "",
+    val channelCount: Int = 0,
+    val mimeType: String = "",
+    val isDefault: Boolean = false,
 )
 
 @OptIn(UnstableApi::class)
@@ -310,6 +322,7 @@ class IptvPlayerPool(
 
     private val audioSyncOffsetUs = AtomicLong(0L)
     private val captionOffsetUs = AtomicLong(0L)
+    private val broadcastLoudnessModeRef = AtomicReference(BroadcastLoudnessMode.OFF)
 
     @Volatile
     private var latestAudioCapabilitiesSig: Int = 0
@@ -367,6 +380,7 @@ class IptvPlayerPool(
         val renderedChannel = androidx.compose.runtime.mutableStateOf<String?>(null)
         val displayAspectRatioState = androidx.compose.runtime.mutableFloatStateOf(16f / 9f)
         internal var audioConfirmed = false
+        internal val bitrateEstimator = StreamBitrateEstimator { android.os.SystemClock.elapsedRealtime() }
     }
 
     private val slots = LinkedHashMap<Int, ManagedSlot>()
@@ -401,6 +415,9 @@ class IptvPlayerPool(
     var onCuesChanged: ((Int, List<Cue>) -> Unit)? = null
 
     @Volatile
+    var onTracksChanged: ((Int) -> Unit)? = null
+
+    @Volatile
     var onExternalPlaybackCommand: ((Int, Boolean) -> Unit)? = null
 
     @Volatile
@@ -413,6 +430,10 @@ class IptvPlayerPool(
     var onPlayerError: ((Int, PlaybackException, Boolean) -> Unit)? = null
 
     val supportsJellyfinFfmpegAudio: Boolean by lazy { isFfmpegAudioAvailable() }
+
+    val supportsSoftwareVideoOrAudioDecoding: Boolean by lazy {
+        supportsJellyfinFfmpegAudio || hasSoftwareVideoDecoder()
+    }
 
     private fun ensureAudioCapabilitiesReceiver() {
         poolReleased = false
@@ -481,6 +502,7 @@ class IptvPlayerPool(
         }
         slot.transport?.retire()
         slot.transport = null
+        slot.bitrateEstimator.reset()
         slot.player.playWhenReady = false
         slot.player.stop()
         if (clearItems) slot.player.clearMediaItems()
@@ -548,6 +570,10 @@ class IptvPlayerPool(
 
     fun updateAudioSyncOffsetMs(offsetMs: Int) {
         audioSyncOffsetUs.set(offsetMs.coerceIn(-1000, 1000) * 1_000L)
+    }
+
+    fun updateBroadcastLoudnessMode(mode: BroadcastLoudnessMode) {
+        broadcastLoudnessModeRef.set(mode)
     }
 
     /** Updates subtitle timing offset in ms; negative offsets advance TextRenderer reads so earlier captions work (UI-P1-11). */
@@ -622,11 +648,14 @@ class IptvPlayerPool(
                 enableFloatOutput: Boolean,
                 enableAudioOutputPlaybackParameters: Boolean,
             ): AudioSink {
-                val processors: Array<AudioProcessor> = if (poolDownmix) {
-                    arrayOf(StereoDownmixAudioProcessor())
-                } else {
-                    emptyArray()
+                val processorList = ArrayList<AudioProcessor>(2)
+                if (poolDownmix) {
+                    processorList += StereoDownmixAudioProcessor()
                 }
+                if (!isMultiView && poolAudioMode != AudioOutputMode.HDMI_PASSTHROUGH) {
+                    processorList += BroadcastLoudnessAudioProcessor { broadcastLoudnessModeRef.get() }
+                }
+                val processors: Array<AudioProcessor> = processorList.toTypedArray()
                 val baseSink = DefaultAudioSink.Builder(context)
                     .setAudioProcessors(processors)
                     .setEnableFloatOutput(
@@ -706,11 +735,13 @@ class IptvPlayerPool(
         }
     }
 
-    /** Creates an ExoPlayer for saved recordings (local, SAF, or SMB/NAS) using the same FFmpeg audio/video pipeline. */
+    /** Creates an ExoPlayer for saved recordings (local, SAF, SMB/NAS, or Dispatcharr HTTP) using the same FFmpeg audio/video pipeline. */
     fun createSavedRecordingPlayer(
         config: PlayerEngineConfig,
         smbDataSourceFactory: DataSource.Factory? = null,
         isGrowingProvider: () -> Boolean = { false },
+        httpHeaders: Map<String, String> = emptyMap(),
+        allowedHttpOriginBaseUrl: String? = null,
     ): ExoPlayer {
         ensureAudioCapabilitiesReceiver()
         val isolatedOffsetUs = AtomicLong(config.audioSyncOffsetMs.coerceIn(-1000, 1000) * 1_000L)
@@ -733,6 +764,8 @@ class IptvPlayerPool(
         val routingFactory = createSavedRecordingDataSourceFactory(
             smbDataSourceFactory = smbDataSourceFactory,
             isGrowingProvider = isGrowingProvider,
+            httpHeaders = httpHeaders,
+            allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
         )
         val extractors = DefaultExtractorsFactory().setSubtitleParserFactory(DefaultSubtitleParserFactory())
         val builder = ExoPlayer.Builder(context, renderersFactory)
@@ -746,8 +779,40 @@ class IptvPlayerPool(
     fun createSavedRecordingDataSourceFactory(
         smbDataSourceFactory: DataSource.Factory? = null,
         isGrowingProvider: () -> Boolean = { false },
-    ): DataSource.Factory =
-        SavedRecordingDataSourceFactory(context, smbDataSourceFactory, isGrowingProvider)
+        httpHeaders: Map<String, String> = emptyMap(),
+        allowedHttpOriginBaseUrl: String? = null,
+    ): DataSource.Factory {
+        val origin = allowedHttpOriginBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val httpFactory = if (httpHeaders.isNotEmpty() && origin != null) {
+            val originScopedClient = sharedOkHttpClient.newBuilder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val urlStr = req.url.toString()
+                    val lan = StreamUrlResolver.isPrivateLanHostString(req.url.host)
+                    val next = req.newBuilder()
+                        .tag(
+                            IptvHttpClient.OriginZonePolicy::class.java,
+                            IptvHttpClient.OriginZonePolicy(
+                                allowPrivateLan = lan,
+                                lanOnly = lan,
+                                rootOriginHost = req.url.host,
+                            ),
+                        )
+                    if (com.dialbird.app.data.ingest.DispatcharrUrls.isExactTokenOrigin(origin, urlStr)) {
+                        httpHeaders.forEach { (k, v) -> next.header(k, v) }
+                    } else {
+                        next.removeHeader("Authorization")
+                    }
+                    chain.proceed(next.build())
+                }
+                .build()
+            OkHttpDataSource.Factory(originScopedClient)
+                .setUserAgent(StreamUrlResolver.DEFAULT_USER_AGENT)
+        } else {
+            null
+        }
+        return SavedRecordingDataSourceFactory(context, smbDataSourceFactory, isGrowingProvider, httpFactory)
+    }
 
     fun applyLiveSettings(
         slotIndex: Int,
@@ -755,6 +820,7 @@ class IptvPlayerPool(
         aspectMode: VideoAspectMode? = null,
     ) {
         updateAudioSyncOffsetMs(config.audioSyncOffsetMs)
+        updateBroadcastLoudnessMode(config.broadcastLoudnessMode)
         val slot = slots[slotIndex] ?: return
         val paramsBuilder = slot.trackSelector.buildUponParameters()
             .setTunnelingEnabled(config.tunneledPlayback && !slot.isMultiViewMode)
@@ -780,6 +846,7 @@ class IptvPlayerPool(
     ): ManagedSlot {
         ensureAudioCapabilitiesReceiver()
         updateAudioSyncOffsetMs(config.audioSyncOffsetMs)
+        updateBroadcastLoudnessMode(config.broadcastLoudnessMode)
 
         val poolDownmix = config.stereoDownmix && !isMultiView
         val poolAudioMode = config.audioOutputMode
@@ -939,6 +1006,20 @@ class IptvPlayerPool(
             player.volume = if (focusedAudioSlot == slotIndex) 1f else 0f
         }
         player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onLoadCompleted(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) {
+                if (!matchesGeneration(eventTime)) return
+                if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && loadEventInfo.bytesLoaded > 0L) {
+                    val durMs = mediaLoadData.mediaEndTimeMs - mediaLoadData.mediaStartTimeMs
+                    if (durMs in 100L..120_000L) {
+                        managed.bitrateEstimator.onMediaSegmentLoaded(loadEventInfo.bytesLoaded, durMs)
+                    }
+                }
+            }
+
             override fun onVideoDecoderInitialized(
                 eventTime: AnalyticsListener.EventTime,
                 decoderName: String,
@@ -1017,8 +1098,14 @@ class IptvPlayerPool(
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (slots[slotIndex] !== managed) return
+                managed.bitrateEstimator.setPaused(!playWhenReady)
                 managed.pausedSinceElapsedMs = if (playWhenReady) 0L else android.os.SystemClock.elapsedRealtime()
                 onPlayWhenReadyChanged?.invoke(slotIndex, playWhenReady)
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (slots[slotIndex] !== managed) return
+                onTracksChanged?.invoke(slotIndex)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1245,6 +1332,16 @@ class IptvPlayerPool(
         slot.player.setVideoFrameMetadataListener(listener)
     }
 
+    fun resetTrackOverrides(slotIndex: Int) {
+        val slot = slots[slotIndex] ?: return
+        if (slot.isMultiViewMode) return
+        slot.trackSelector.parameters = slot.trackSelector.buildUponParameters()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .build()
+    }
+
     fun playStream(
         slot: ManagedSlot,
         channelId: String,
@@ -1256,8 +1353,12 @@ class IptvPlayerPool(
         isVodReplay: Boolean = false,
         subtitleConfigurations: List<MediaItem.SubtitleConfiguration> = emptyList(),
         bypassVodDiskCache: Boolean = false,
+        preserveTrackOverrides: Boolean = false,
     ) {
         stopStream(slot)
+        if (!preserveTrackOverrides && !slot.isMultiViewMode) {
+            resetTrackOverrides(slot.slotIndex)
+        }
         val isNewChannel = channelId != slot.currentChannelId
         if (isNewChannel) {
             slot.codecRetryAttempted = false
@@ -1435,6 +1536,9 @@ class IptvPlayerPool(
             ?: vf?.averageBitrate?.takeIf { it > 0 }
             ?: vf?.peakBitrate?.takeIf { it > 0 }
             ?: 0
+        val measuredKbps = if (rawBitrateBps > 0) 0 else slot.bitrateEstimator.estimateKbps()
+        val effectiveBitrateKbps = if (rawBitrateBps > 0) rawBitrateBps / 1000 else measuredKbps
+        val bitrateEstimated = rawBitrateBps <= 0 && measuredKbps > 0
         val fps = slot.videoFpsFloat.takeIf { it > 0f }
             ?: vf?.frameRate?.takeIf { it > 0f }
             ?: 0f
@@ -1456,7 +1560,8 @@ class IptvPlayerPool(
             videoMime = vf?.sampleMimeType.orEmpty(),
             videoCodec = vf?.codecs?.takeIf { it.isNotBlank() }
                 ?: vf?.sampleMimeType?.substringAfter('/')?.uppercase(Locale.US).orEmpty(),
-            videoBitrateKbps = if (rawBitrateBps > 0) rawBitrateBps / 1000 else 0,
+            videoBitrateKbps = effectiveBitrateKbps,
+            bitrateEstimated = bitrateEstimated,
             audioMime = af?.sampleMimeType.orEmpty(),
             audioChannels = af?.channelCount?.takeIf { it > 0 } ?: 0,
             audioSampleRateHz = af?.sampleRate?.takeIf { it > 0 } ?: 0,
@@ -1492,6 +1597,17 @@ class IptvPlayerPool(
         val ua = request.userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val origin = request.url.toHttpUrlOrNull()
         val transport = checkNotNull(slot.transport)
+        val gen = slot.prepGen
+        val slotTransferListener = object : TransferListener {
+            override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+            override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                if (slots[slot.slotIndex] === slot && slot.prepGen == gen && bytesTransferred > 0) {
+                    slot.bitrateEstimator.onBytesTransferred(bytesTransferred.toLong())
+                }
+            }
+            override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+        }
         val baseDsFactory: DataSource.Factory = OkHttpDataSource.Factory(okhttp3.Call.Factory { mediaRequest ->
             val tagged = withOriginHeaders(mediaRequest, origin, request.headers).newBuilder()
                 .tag(ViewerTransport::class.java, transport)
@@ -1504,7 +1620,7 @@ class IptvPlayerPool(
                 )
                 .build()
             sharedOkHttpClient.newCall(tagged)
-        }).setUserAgent(ua)
+        }).setUserAgent(ua).setTransferListener(slotTransferListener)
         val useVodDiskCache = !isLive && isVodReplay && !bypassVodDiskCache && !slot.isMultiViewMode &&
             vodCache != null &&
             (effectiveFormat == StreamFormat.PROGRESSIVE_GENERIC || effectiveFormat == StreamFormat.PROGRESSIVE_TS) &&
@@ -1538,12 +1654,25 @@ class IptvPlayerPool(
             StreamFormat.DASH -> DashMediaSource.Factory(dsFactory)
                 .setLoadErrorHandlingPolicy(failFastHlsPolicy)
                 .createMediaSource(mediaItem)
-            StreamFormat.PROGRESSIVE_GENERIC -> ProgressiveMediaSource.Factory(
-                dsFactory,
-                DefaultExtractorsFactory().setSubtitleParserFactory(DefaultSubtitleParserFactory()),
-            )
-                .setLoadErrorHandlingPolicy(failFastLivePolicy)
-                .createMediaSource(mediaItem)
+            StreamFormat.PROGRESSIVE_GENERIC -> {
+                val baseExtractors = DefaultExtractorsFactory().setSubtitleParserFactory(DefaultSubtitleParserFactory())
+                val cuelessExtractorsFactory = object : ExtractorsFactory {
+                    private fun wrapMkv(list: Array<androidx.media3.extractor.Extractor>): Array<androidx.media3.extractor.Extractor> =
+                        list.map { ext -> if (ext is MatroskaExtractor) CuelessMkvExtractor(ext) else ext }.toTypedArray()
+
+                    override fun createExtractors(): Array<androidx.media3.extractor.Extractor> =
+                        wrapMkv(baseExtractors.createExtractors())
+
+                    override fun createExtractors(
+                        uri: android.net.Uri,
+                        responseHeaders: Map<String, List<String>>,
+                    ): Array<androidx.media3.extractor.Extractor> =
+                        wrapMkv(baseExtractors.createExtractors(uri, responseHeaders))
+                }
+                ProgressiveMediaSource.Factory(dsFactory, cuelessExtractorsFactory)
+                    .setLoadErrorHandlingPolicy(failFastLivePolicy)
+                    .createMediaSource(mediaItem)
+            }
             StreamFormat.PROGRESSIVE_TS, StreamFormat.AUTO -> {
                 val tsFactory = ExtractorsFactory {
                     arrayOf(
@@ -1665,6 +1794,10 @@ class IptvPlayerPool(
                         language = lang,
                         isSelected = group.isTrackSelected(trackIdx),
                         trackType = trackType,
+                        rawLabel = fmt.label.orEmpty(),
+                        channelCount = if (trackType == C.TRACK_TYPE_AUDIO && fmt.channelCount > 0) fmt.channelCount else 0,
+                        mimeType = fmt.sampleMimeType.orEmpty(),
+                        isDefault = (fmt.selectionFlags and C.SELECTION_FLAG_DEFAULT) != 0,
                     )
                 )
             }
@@ -2188,6 +2321,29 @@ class IptvPlayerPool(
                 }
             }
             return false
+        }
+
+        fun hasSoftwareVideoDecoder(): Boolean = runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            list.any { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.startsWith("video/", ignoreCase = true) } &&
+                    ((android.os.Build.VERSION.SDK_INT >= 29 && info.isSoftwareOnly) ||
+                        info.name.startsWith("OMX.google.", ignoreCase = true) ||
+                        info.name.startsWith("c2.android.", ignoreCase = true) ||
+                        info.name.contains(".sw.", ignoreCase = true))
+            }
+        }.getOrDefault(true)
+
+        fun isDecoderFailure(error: Throwable?): Boolean {
+            val pex = error as? PlaybackException ?: return false
+            return pex.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                pex.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+                pex.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                pex.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+                pex.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                isAudioDecoderError(pex) ||
+                isCodecResourceExhausted(pex)
         }
 
         fun isCodecResourceExhausted(error: Throwable?): Boolean {

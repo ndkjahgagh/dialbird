@@ -2,6 +2,7 @@ package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import org.xml.sax.Attributes
 import org.xml.sax.EntityResolver
@@ -23,6 +24,17 @@ import javax.xml.parsers.SAXParserFactory
 data class XmltvParseStats(
     val programsKept: Int,
     val programsSkipped: Int,
+    val programsParsedRaw: Int = programsKept + programsSkipped,
+    val programsUnmatchedChannel: Int = 0,
+)
+
+/** Channel metadata for normalized XMLTV `<channel id>` / `<display-name>` fallback matching. */
+data class XmltvFallbackTarget(
+    val tvgIdLower: String,
+    val rawTvgId: String = "",
+    val title: String = "",
+    val tvgName: String = "",
+    val rawGroup: String = "",
 )
 
 /**
@@ -50,9 +62,10 @@ object XmltvStreamParser {
         displayNameToTvgIdLower: Map<String, String> = emptyMap(),
         batchSize: Int = 500,
         fallbackCharset: Charset? = null,
+        fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
         onBatch: (List<EpgProgramEntity>) -> Unit,
     ): XmltvParseStats {
-        if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty()) {
+        if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
             return XmltvParseStats(programsKept = 0, programsSkipped = 0)
         }
         val buffered = BufferedInputStream(rawStream, 32_768)
@@ -91,9 +104,11 @@ object XmltvStreamParser {
         val batch = ArrayList<EpgProgramEntity>(batchSize)
         var kept = 0
         var skipped = 0
+        var parsedRaw = 0
+        var unmatchedChannel = 0
         val offsetSec = epgOffsetMinutes.toLong() * 60L
 
-        val aliasIndex = XmltvChannelAliasIndex(activeTvgIdsLower, displayNameToTvgIdLower)
+        val aliasIndex = XmltvChannelAliasIndex(activeTvgIdsLower, displayNameToTvgIdLower, fallbackTargets)
         // Programmes whose channel id is not declared yet (interleaved / channels-after-programmes
         // generators). Bounded so a feed full of orphan programmes cannot grow memory without limit.
         val pendingProgrammes = PendingProgrammeBuffer()
@@ -144,7 +159,7 @@ object XmltvStreamParser {
                     val chId = attributes?.getValue("id")?.trim()?.lowercase(Locale.US).orEmpty()
                     if (chId.isNotEmpty()) aliasIndex.declareChannel(chId)
                     curChanIdLower = chId
-                    inChannelTag = displayNameToTvgIdLower.isNotEmpty() && chId.isNotEmpty()
+                    inChannelTag = aliasIndex.hasAliasesOrFallbacks && chId.isNotEmpty()
                     readingDisplayName = false
                     curChanDisplay.setLength(0)
                     return
@@ -155,6 +170,7 @@ object XmltvStreamParser {
                     return
                 }
                 if (tag == "programme") {
+                    parsedRaw++
                     aliasIndex.finalizeAliases()
                     val chAttr = attributes?.getValue("channel")?.trim()?.lowercase(Locale.US).orEmpty()
                     val targets = if (chAttr.isEmpty()) null else aliasIndex.targetsForProgramme(chAttr)
@@ -172,6 +188,7 @@ object XmltvStreamParser {
                     if (chAttr.isEmpty() || (targets.isNullOrEmpty() && pendingChannelId.isEmpty())) {
                         inWantedProgram = false
                         skipped++
+                        unmatchedChannel++
                         return
                     }
                     val startRaw = parseXmltvTimestampOrNull(attributes?.getValue("start"))
@@ -333,12 +350,19 @@ object XmltvStreamParser {
             xmlReader.parse(InputSource(reader))
         }
         // Programmes whose channel was never declared (or never resolved) stay unmatched.
-        skipped += pendingProgrammes.clearAndCount()
+        val orphanedUnmatched = pendingProgrammes.clearAndCount()
+        skipped += orphanedUnmatched
+        unmatchedChannel += orphanedUnmatched
         if (batch.isNotEmpty()) {
             onBatch(ArrayList(batch))
             batch.clear()
         }
-        return XmltvParseStats(programsKept = kept, programsSkipped = skipped)
+        return XmltvParseStats(
+            programsKept = kept,
+            programsSkipped = skipped,
+            programsParsedRaw = parsedRaw,
+            programsUnmatchedChannel = unmatchedChannel,
+        )
     }
 
     private fun isAsciiXmlCompatible(cs: Charset): Boolean = runCatching {
@@ -773,12 +797,32 @@ object XmltvStreamParser {
 internal class XmltvChannelAliasIndex(
     private val activeTvgIdsLower: Set<String>,
     private val displayNameToTvgIdLower: Map<String, String>,
+    fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
 ) {
+    private data class FallbackBinding(
+        val targetTvgIdLower: String,
+        val key: String,
+        val rank: Int,
+        val targetCountry: String?,
+    )
+
     private val aliasMap = HashMap<String, MutableList<String>>()
     private val declaredChannelIds = HashSet<String>()
     private val candidateAliasesByXmltvId = HashMap<String, MutableSet<String>>()
     private val claimantsByTarget = HashMap<String, MutableSet<String>>()
     private val fallbackOwnerByTarget = HashMap<String, String>()
+    private val tier1GrantedTargets = HashSet<String>()
+
+    // Tier 2 normalized fallback index (O(playlist) keys only; ignores unrelated XMLTV channels).
+    private val targetsByFallbackKey = HashMap<String, MutableList<FallbackBinding>>()
+    private val bindingsByTarget = HashMap<String, List<FallbackBinding>>()
+    private val xmltvClaimantsByKey = HashMap<String, MutableSet<String>>()
+    private val xmltvCountryByClaimantKey = HashMap<Pair<String, String>, String?>()
+    private val xmltvDeclaredCountryById = HashMap<String, String?>()
+    private val tier2GrantByTarget = HashMap<String, String>()
+
+    val hasAliasesOrFallbacks: Boolean
+        get() = displayNameToTvgIdLower.isNotEmpty() || targetsByFallbackKey.isNotEmpty()
 
     var isFinalized: Boolean = false
         private set
@@ -787,35 +831,147 @@ internal class XmltvChannelAliasIndex(
         for (id in activeTvgIdsLower) {
             aliasMap[id] = mutableListOf(id)
         }
+        val representedTargets = HashSet<String>(fallbackTargets.size + activeTvgIdsLower.size)
+        for (target in fallbackTargets) {
+            if (target.tvgIdLower.isNotBlank() && representedTargets.add(target.tvgIdLower)) {
+                registerFallbackTarget(target)
+            }
+        }
+        for (id in activeTvgIdsLower) {
+            if (id.isNotBlank() && !id.startsWith("dialbird-name:") && representedTargets.add(id)) {
+                registerFallbackTarget(XmltvFallbackTarget(tvgIdLower = id, rawTvgId = id))
+            }
+        }
+    }
+
+    private fun registerFallbackTarget(target: XmltvFallbackTarget) {
+        val groupCountry = CountryChannelFilter.detectFromGroup(target.rawGroup)
+        val hasRealTvgId = !target.tvgIdLower.startsWith("dialbird-name:") &&
+            !target.rawTvgId.startsWith("dialbird-name:", ignoreCase = true) &&
+            (target.rawTvgId.isNotBlank() || target.tvgIdLower.isNotBlank())
+        val rawIdSource = target.rawTvgId.ifBlank { target.tvgIdLower }
+        val idNorm = if (hasRealTvgId) SmartChannelMapper.normalizeEpgIdentity(rawIdSource, groupCountry) else null
+        val tvgNameNorm = if (target.tvgName.isNotBlank()) {
+            SmartChannelMapper.normalizeEpgIdentity(target.tvgName, idNorm?.countryCode ?: groupCountry)
+        } else {
+            null
+        }
+        val titleNorm = if (target.title.isNotBlank()) {
+            SmartChannelMapper.normalizeEpgIdentity(target.title, idNorm?.countryCode ?: tvgNameNorm?.countryCode ?: groupCountry)
+        } else {
+            null
+        }
+        val targetCountry = idNorm?.countryCode ?: tvgNameNorm?.countryCode ?: titleNorm?.countryCode ?: groupCountry
+
+        val bestRankByKey = LinkedHashMap<String, Int>(6)
+        fun recordKey(key: String?, rank: Int) {
+            if (key.isNullOrEmpty()) return
+            val prev = bestRankByKey[key]
+            if (prev == null || rank < prev) bestRankByKey[key] = rank
+        }
+        recordKey(idNorm?.qualifiedKey, 1)
+        recordKey(idNorm?.baseKey, 2)
+        recordKey(tvgNameNorm?.qualifiedKey, 3)
+        recordKey(titleNorm?.qualifiedKey, 3)
+        recordKey(tvgNameNorm?.baseKey, 4)
+        recordKey(titleNorm?.baseKey, 4)
+        if (bestRankByKey.isEmpty()) return
+
+        val list = bestRankByKey.entries
+            .sortedBy { it.value }
+            .map { (key, rank) ->
+                FallbackBinding(
+                    targetTvgIdLower = target.tvgIdLower,
+                    key = key,
+                    rank = rank,
+                    targetCountry = targetCountry,
+                )
+            }
+        bindingsByTarget[target.tvgIdLower] = list
+        for (binding in list) {
+            targetsByFallbackKey.getOrPut(binding.key) { ArrayList(2) }.add(binding)
+        }
     }
 
     /** Records a `<channel id>`; after finalization a newly declared id revokes aliases that pointed at it. */
     fun declareChannel(idLower: String) {
         if (idLower.isEmpty()) return
-        if (declaredChannelIds.add(idLower) && isFinalized) {
+        val newlyDeclared = declaredChannelIds.add(idLower)
+        if (isFinalized && newlyDeclared) {
             revokeTarget(idLower)
+        }
+        if (targetsByFallbackKey.isNotEmpty() && newlyDeclared) {
+            val idNorm = SmartChannelMapper.normalizeEpgIdentity(idLower)
+            xmltvDeclaredCountryById[idLower] = idNorm?.countryCode
+            if (idNorm != null) {
+                val affected = LinkedHashSet<String>()
+                recordXmltvFallbackIdentity(idLower, idNorm, affected)
+                if (isFinalized && affected.isNotEmpty()) {
+                    for (t in affected) reconcileFallbackTarget(t)
+                }
+            }
         }
     }
 
     /** Records one `<display-name>` of channel [channelIdLower]; resolves it immediately once finalized. */
     fun addDisplayName(channelIdLower: String, displayName: String) {
-        if (channelIdLower.isEmpty() || displayNameToTvgIdLower.isEmpty()) return
-        val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
-        val mappedId = displayNameToTvgIdLower[normDisp] ?: return
-        if (mappedId == channelIdLower || channelIdLower in activeTvgIdsLower) return
-        candidateAliasesByXmltvId.getOrPut(channelIdLower) { LinkedHashSet() }.add(mappedId)
-        val claimants = claimantsByTarget.getOrPut(mappedId) { HashSet() }
-        claimants.add(channelIdLower)
-        if (!isFinalized) return
-        if (claimants.size > 1) {
-            // Ambiguous display name: same outcome as channels-first (no alias for anyone).
-            revokeTarget(mappedId)
-            return
+        if (channelIdLower.isEmpty()) return
+        if (displayNameToTvgIdLower.isNotEmpty()) {
+            val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
+            val mappedId = displayNameToTvgIdLower[normDisp]
+            if (mappedId != null && mappedId != channelIdLower && channelIdLower !in activeTvgIdsLower) {
+                candidateAliasesByXmltvId.getOrPut(channelIdLower) { LinkedHashSet() }.add(mappedId)
+                val claimants = claimantsByTarget.getOrPut(mappedId) { HashSet() }
+                claimants.add(channelIdLower)
+                if (isFinalized) {
+                    if (claimants.size > 1) {
+                        // Ambiguous display name: same outcome as channels-first (no alias for anyone).
+                        revokeTarget(mappedId)
+                    } else {
+                        val fallbackOwner = fallbackOwnerByTarget[mappedId]
+                        if (mappedId !in declaredChannelIds && (fallbackOwner == null || fallbackOwner == channelIdLower)) {
+                            revokeTier2Target(mappedId)
+                            tier1GrantedTargets.add(mappedId)
+                            grant(channelIdLower, mappedId)
+                        }
+                    }
+                }
+            }
         }
-        val fallbackOwner = fallbackOwnerByTarget[mappedId]
-        if (mappedId !in declaredChannelIds && (fallbackOwner == null || fallbackOwner == channelIdLower)) {
-            grant(channelIdLower, mappedId)
+        if (targetsByFallbackKey.isNotEmpty()) {
+            val xmlIdCountry = xmltvDeclaredCountryById[channelIdLower]
+            val dispNorm = SmartChannelMapper.normalizeEpgIdentity(displayName, fallbackCountry = xmlIdCountry)
+            if (dispNorm != null) {
+                val affected = LinkedHashSet<String>()
+                recordXmltvFallbackIdentity(channelIdLower, dispNorm, affected)
+                if (isFinalized && affected.isNotEmpty()) {
+                    for (t in affected) reconcileFallbackTarget(t)
+                }
+            }
         }
+    }
+
+    private fun recordXmltvFallbackIdentity(
+        xmltvIdLower: String,
+        identity: com.dialbird.app.data.mapping.NormalizedEpgIdentity,
+        affectedTargetsOut: MutableSet<String>,
+    ) {
+        fun recordKey(key: String?) {
+            if (key.isNullOrEmpty()) return
+            val bindings = targetsByFallbackKey[key] ?: return
+            val claimants = xmltvClaimantsByKey.getOrPut(key) { HashSet(2) }
+            claimants.add(xmltvIdLower)
+            val pair = xmltvIdLower to key
+            val existingCountry = xmltvCountryByClaimantKey[pair]
+            if (existingCountry == null && identity.countryCode != null) {
+                xmltvCountryByClaimantKey[pair] = identity.countryCode
+            } else if (!xmltvCountryByClaimantKey.containsKey(pair)) {
+                xmltvCountryByClaimantKey[pair] = identity.countryCode
+            }
+            for (b in bindings) affectedTargetsOut.add(b.targetTvgIdLower)
+        }
+        recordKey(identity.qualifiedKey)
+        recordKey(identity.baseKey)
     }
 
     /** Grants every unambiguous alias collected so far. Idempotent; called at the first `<programme>`. */
@@ -825,10 +981,58 @@ internal class XmltvChannelAliasIndex(
         for ((xmltvId, targets) in candidateAliasesByXmltvId) {
             for (target in targets) {
                 if (target !in declaredChannelIds && claimantsByTarget[target]?.size == 1) {
+                    tier1GrantedTargets.add(target)
                     grant(xmltvId, target)
                 }
             }
         }
+        if (bindingsByTarget.isNotEmpty()) {
+            for (target in bindingsByTarget.keys) {
+                reconcileFallbackTarget(target)
+            }
+        }
+    }
+
+    private fun reconcileFallbackTarget(targetTvgIdLower: String) {
+        if (targetTvgIdLower in declaredChannelIds || targetTvgIdLower in tier1GrantedTargets) {
+            revokeTier2Target(targetTvgIdLower)
+            return
+        }
+        val existingFallbackOwner = fallbackOwnerByTarget[targetTvgIdLower]
+        val bindings = bindingsByTarget[targetTvgIdLower] ?: return
+
+        var i = 0
+        while (i < bindings.size) {
+            val rank = bindings[i].rank
+            val candidates = LinkedHashSet<String>(2)
+            while (i < bindings.size && bindings[i].rank == rank) {
+                val b = bindings[i]
+                i++
+                val claimants = xmltvClaimantsByKey[b.key] ?: continue
+                if (claimants.size != 1) continue
+                val xmltvId = claimants.first()
+                if (xmltvId == targetTvgIdLower) continue
+                val xmlCountry = xmltvCountryByClaimantKey[xmltvId to b.key]
+                if (xmlCountry != null && b.targetCountry != null && xmlCountry != b.targetCountry) continue
+                candidates.add(xmltvId)
+            }
+            if (candidates.size == 1) {
+                val winner = candidates.first()
+                if (existingFallbackOwner != null && existingFallbackOwner != winner) return
+                val prev = tier2GrantByTarget[targetTvgIdLower]
+                if (prev != winner) {
+                    revokeTier2Target(targetTvgIdLower)
+                    tier2GrantByTarget[targetTvgIdLower] = winner
+                    grant(winner, targetTvgIdLower)
+                }
+                return
+            }
+            if (candidates.size > 1) {
+                revokeTier2Target(targetTvgIdLower)
+                return
+            }
+        }
+        revokeTier2Target(targetTvgIdLower)
     }
 
     /** Alias targets granted for a declared XMLTV id (or the id itself when it is a playlist tvg-id). */
@@ -836,27 +1040,52 @@ internal class XmltvChannelAliasIndex(
 
     /**
      * Targets for a programme's `channel` attribute: a granted alias, else (for undeclared ids)
-     * a programme that references its channel by display name, owned by the first such id.
+     * a programme that references its channel by display name or normalized fallback, owned by the first such id.
      */
     fun targetsForProgramme(chAttrLower: String): List<String>? {
         aliasTargets(chAttrLower)?.let { return it }
         if (chAttrLower.isEmpty() || chAttrLower in declaredChannelIds) return null
         val candTarget = displayNameToTvgIdLower[chAttrLower]
             ?: displayNameToTvgIdLower[SmartChannelMapper.normalizeSearchBlob(chAttrLower)]
-            ?: return null
-        val owner = fallbackOwnerByTarget[candTarget]
-        if (owner == chAttrLower) return listOf(candTarget)
-        if (owner == null && claimantsByTarget[candTarget].isNullOrEmpty()) {
-            fallbackOwnerByTarget[candTarget] = chAttrLower
-            return listOf(candTarget)
+        if (candTarget != null) {
+            val owner = fallbackOwnerByTarget[candTarget]
+            if (owner == chAttrLower) return listOf(candTarget)
+            if (owner == null && claimantsByTarget[candTarget].isNullOrEmpty()) {
+                revokeTier2Target(candTarget)
+                fallbackOwnerByTarget[candTarget] = chAttrLower
+                return listOf(candTarget)
+            }
+            return null
         }
-        return null
+        if (targetsByFallbackKey.isEmpty()) return null
+        val chNorm = SmartChannelMapper.normalizeEpgIdentity(chAttrLower) ?: return null
+        val matched = ArrayList<String>(2)
+        val seen = HashSet<String>(4)
+        for (key in listOfNotNull(chNorm.qualifiedKey, chNorm.baseKey)) {
+            val bindings = targetsByFallbackKey[key] ?: continue
+            for (b in bindings) {
+                val t = b.targetTvgIdLower
+                if (!seen.add(t)) continue
+                if (t in declaredChannelIds || t in tier1GrantedTargets || t in tier2GrantByTarget) continue
+                if (chNorm.countryCode != null && b.targetCountry != null && chNorm.countryCode != b.targetCountry) continue
+                if (!claimantsByTarget[t].isNullOrEmpty()) continue
+                val owner = fallbackOwnerByTarget[t]
+                if (owner == chAttrLower) {
+                    matched.add(t)
+                } else if (owner == null) {
+                    fallbackOwnerByTarget[t] = chAttrLower
+                    matched.add(t)
+                }
+            }
+            if (matched.isNotEmpty()) break
+        }
+        return matched.takeIf { it.isNotEmpty() }
     }
 
     /** True when an unresolved programme channel id could still gain an alias from a later `<channel>`. */
     fun mayResolveLater(chAttrLower: String): Boolean =
         chAttrLower.isNotEmpty() &&
-            displayNameToTvgIdLower.isNotEmpty() &&
+            hasAliasesOrFallbacks &&
             chAttrLower !in declaredChannelIds &&
             chAttrLower !in activeTvgIdsLower
 
@@ -865,12 +1094,21 @@ internal class XmltvChannelAliasIndex(
         if (target !in list) list.add(target)
     }
 
+    private fun revokeTier2Target(target: String) {
+        val prevXmltvId = tier2GrantByTarget.remove(target) ?: return
+        aliasMap[prevXmltvId]?.remove(target)
+    }
+
     private fun revokeTarget(target: String) {
-        val claimants = claimantsByTarget[target] ?: return
-        for (claimant in claimants) {
-            // Claimants are never playlist tvg-ids themselves, so this never touches a self mapping.
-            aliasMap[claimant]?.remove(target)
+        tier1GrantedTargets.remove(target)
+        val claimants = claimantsByTarget[target]
+        if (claimants != null) {
+            for (claimant in claimants) {
+                // Claimants are never playlist tvg-ids themselves, so this never touches a self mapping.
+                aliasMap[claimant]?.remove(target)
+            }
         }
+        revokeTier2Target(target)
     }
 }
 

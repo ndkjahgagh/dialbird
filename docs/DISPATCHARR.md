@@ -2,7 +2,7 @@
 
 [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) is an open-source, self-hosted IPTV stream and EPG manager. It usually runs in Docker on a NAS or home server, on port `9191`. It lets you build a curated channel lineup from your own provider accounts: numbers, names, groups, logos, guide mapping and stream failover.
 
-Dialbird 3.1.0 and later can connect to Dispatcharr as a native **Dispatcharr** source. Dispatcharr stays the single source of truth for your lineup, and Dialbird follows it the same way Plex follows an HDHomeRun tuner.
+Dialbird 3.1.0 and later can connect to Dispatcharr as a native **Dispatcharr** source. Dispatcharr stays the single source of truth for your lineup, and Dialbird follows it automatically, much like an HDHomeRun network tuner.
 
 > Dialbird does not include or supply any channels. Dispatcharr and the provider accounts behind it are yours to configure and must be legally authorized.
 

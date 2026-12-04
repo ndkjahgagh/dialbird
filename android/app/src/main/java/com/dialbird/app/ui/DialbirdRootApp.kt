@@ -44,8 +44,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.withFrameNanos
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dialbird.app.ToastState
 import kotlinx.coroutines.flow.StateFlow
@@ -100,6 +103,7 @@ import com.dialbird.app.ui.player.PlayerScreen
 import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.sports.SportsScreen
 import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
 import com.dialbird.app.ui.theme.DialbirdCardSurface
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
@@ -123,7 +127,7 @@ fun DialbirdRootApp(
     val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
     }
-    val navSections = remember(state.multiViewBudget.isMultiViewSupported, state.showOnDemandTab) {
+    val handheldSections = remember(state.multiViewBudget.isMultiViewSupported, state.showOnDemandTab) {
         buildList {
             add(NavSection.TV_GUIDE)
             add(NavSection.SPORTS)
@@ -140,13 +144,28 @@ fun DialbirdRootApp(
         }
     }
 
+    val tvSections = remember(state.multiViewBudget.isMultiViewSupported, state.showOnDemandTab) {
+        buildList {
+            add(NavSection.HOME)
+            add(NavSection.TV_GUIDE)
+            add(NavSection.SPORTS)
+            if (state.showOnDemandTab) add(NavSection.VOD_LIBRARY)
+            add(NavSection.RECORDINGS)
+            if (state.multiViewBudget.isMultiViewSupported) add(NavSection.MULTI_VIEW)
+            add(NavSection.SETTINGS)
+        }
+    }
+    val tvSelected = if (state.activeSection in tvSections) state.activeSection else NavSection.TV_GUIDE
+    val rootSection = if (state.isTvDevice) NavSection.HOME else NavSection.TV_GUIDE
+
     var showPhoneMoreSheet by remember { mutableStateOf(false) }
-    var pendingGuideTabFocus by remember { mutableStateOf(false) }
+    var pendingRootRailFocus by remember { mutableStateOf(false) }
     var showPhoneBottomBarGlobal by remember { mutableStateOf(false) }
     val sectionStates = rememberSaveableStateHolder()
     val sectionRequesters = remember { NavSection.entries.associateWith { FocusRequester() } }
     val onDemandEntryRequester = remember { FocusRequester() }
-    val activeTabRequester = sectionRequesters.getValue(state.activeSection)
+    val homeEntryRequester = remember { FocusRequester() }
+    val activeTabRequester = sectionRequesters.getValue(if (state.isTvDevice) tvSelected else state.activeSection)
     val launchVoiceSearch = LocalLaunchVoiceSearch.current
     val isVoiceSearchAvailable = LocalIsVoiceSearchAvailable.current
     val showCastPicker = com.dialbird.app.LocalShowCastPicker.current
@@ -157,14 +176,13 @@ fun DialbirdRootApp(
         state.onboardingCompleted &&
         !state.showOnboardingOverlay
 
-    // UI-P0-08: Focus the TV_GUIDE tab AFTER recomposition settles on TV_GUIDE (fixes synchronous Back race).
-    LaunchedEffect(state.activeSection, pendingGuideTabFocus, state.isTvDevice) {
-        if (pendingGuideTabFocus && state.activeSection == NavSection.TV_GUIDE) {
-            pendingGuideTabFocus = false
+    LaunchedEffect(state.activeSection, pendingRootRailFocus, state.isTvDevice) {
+        if (pendingRootRailFocus && state.activeSection == rootSection) {
             if (state.isTvDevice) {
-                kotlinx.coroutines.delay(24L)
-                runCatching { sectionRequesters.getValue(NavSection.TV_GUIDE).requestFocus() }
+                withFrameNanos { }
+                runCatching { sectionRequesters.getValue(rootSection).requestFocus() }
             }
+            pendingRootRailFocus = false
         }
     }
 
@@ -227,18 +245,14 @@ fun DialbirdRootApp(
         if (!state.onboardingCompleted || state.showOnboardingOverlay) {
             OnboardingScreen(state = state, viewModel = viewModel)
         } else if (state.singlePlayer.isSinglePlayerOpen) {
-            androidx.compose.runtime.CompositionLocalProvider(
-                com.dialbird.app.ui.theme.LocalVideoOverlaySurface provides true,
-            ) {
-                PlayerScreen(
-                    viewModel = viewModel,
-                    state = state,
-                    activeTimeZone = activeTimeZone,
-                    onEnterPip = onEnterPip,
-                    onRotatePlayback = onRotatePlayback,
-                    onVideoBoundsChange = onVideoBoundsChange,
-                )
-            }
+            PlayerScreen(
+                viewModel = viewModel,
+                state = state,
+                activeTimeZone = activeTimeZone,
+                onEnterPip = onEnterPip,
+                onRotatePlayback = onRotatePlayback,
+                onVideoBoundsChange = onVideoBoundsChange,
+            )
         } else {
             BoxWithConstraints(
                 modifier = Modifier
@@ -269,90 +283,94 @@ fun DialbirdRootApp(
                     enabled = PlayQualityPolicies.shouldInterceptRootBack(
                         hasReminderBanner = state.activeReminderBanner != null,
                         tabletDrawerOpen = false,
-                        isRootSection = state.activeSection == NavSection.TV_GUIDE,
+                        isRootSection = state.activeSection == rootSection,
                     )
                 ) {
                     when {
                         state.activeReminderBanner != null -> viewModel.dismissReminderBanner()
-                        state.activeSection != NavSection.TV_GUIDE -> {
-                            pendingGuideTabFocus = true
-                            viewModel.selectSection(NavSection.TV_GUIDE)
+                        state.activeSection != rootSection -> {
+                            pendingRootRailFocus = true
+                            viewModel.selectSection(rootSection)
                         }
                     }
                 }
 
-                // Keep one content host in composition while navigation changes around it.
-                Row(Modifier.fillMaxSize().padding(horizontal = safeX, vertical = safeY)) {
-                    if (showRail) {
-                        DialbirdNavigationRail(
-                            sections = navSections,
-                            activeSection = state.activeSection,
-                            onSelectSection = viewModel::selectSection,
-                            compact = railCompact,
-                            modifier = Modifier.fillMaxHeight().width(railWidth),
-                        )
-                    }
-                    Column(Modifier.weight(1f).fillMaxHeight()) {
-                        if (state.isTvDevice && !immersive) {
-                            ClubhouseNavigation(
-                                sections = navSections,
-                                selected = state.activeSection,
-                                sectionRequesters = sectionRequesters,
-                                activeContentDownRequester = if (state.activeSection == NavSection.VOD_LIBRARY) onDemandEntryRequester else null,
-                                requestInitialFocus = !state.pendingContentFocusRestore && !state.pendingDirectoryFocusRestore,
-                                activeTimeZone = activeTimeZone,
-                                use24Hour = state.use24HourTime,
-                                isSyncing = state.isSyncing,
-                                hasSyncError = state.sources.any { it.enabled && it.lastSyncError.isNotBlank() },
-                                hasEnabledSources = state.sources.any { it.enabled },
-                                onSelect = viewModel::selectSection,
+                val showTvRail = state.isTvDevice && !immersive
+                Box(Modifier.fillMaxSize().padding(horizontal = safeX, vertical = safeY)) {
+                    Row(Modifier.fillMaxSize().padding(start = if (showTvRail) TvRailGutter else 0.dp)) {
+                        if (showRail) {
+                            DialbirdNavigationRail(
+                                sections = handheldSections,
+                                activeSection = state.activeSection,
+                                onSelectSection = viewModel::selectSection,
+                                compact = railCompact,
+                                modifier = Modifier.fillMaxHeight().width(railWidth),
                             )
                         }
-                        Column(
-                            Modifier.weight(1f).fillMaxWidth()
-                                .padding(horizontal = if (isPhoneCompact) 12.dp else 16.dp, vertical = if (shortWindow) 2.dp else 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(if (shortWindow) 2.dp else 8.dp),
-                        ) {
-                            // UI-P1-02: Render compact single-line top bar in short landscape windows instead of hiding all header chrome.
-                            if (!state.isTvDevice) {
-                                DialbirdTopUtilityRow(
-                                    state = state,
-                                    syncStatusTextFlow = viewModel.syncStatusText,
-                                    activeTimeZone = activeTimeZone,
-                                    isPhoneCompact = isPhoneCompact,
-                                    compactLandscape = shortWindow,
-                                    showMenuButton = false,
-                                    onRefresh = { viewModel.syncAllSources() },
-                                )
-                            }
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                sectionStates.SaveableStateProvider(state.activeSection.name) {
-                                    SectionContentHost(
+                        Column(Modifier.weight(1f).fillMaxHeight()) {
+                            Column(
+                                Modifier.weight(1f).fillMaxWidth()
+                                    .padding(horizontal = if (isPhoneCompact) 12.dp else 16.dp, vertical = if (shortWindow) 2.dp else 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(if (shortWindow) 2.dp else 8.dp),
+                            ) {
+                                // UI-P1-02: Render compact single-line top bar in short landscape windows instead of hiding all header chrome.
+                                if (!state.isTvDevice) {
+                                    DialbirdTopUtilityRow(
                                         state = state,
-                                        viewModel = viewModel,
+                                        syncStatusTextFlow = viewModel.syncStatusText,
                                         activeTimeZone = activeTimeZone,
                                         isPhoneCompact = isPhoneCompact,
-                                        onDemandEntryRequester = onDemandEntryRequester,
-                                        onDemandTabRequester = sectionRequesters[NavSection.VOD_LIBRARY],
+                                        compactLandscape = shortWindow,
+                                        showMenuButton = false,
+                                        onRefresh = { viewModel.syncAllSources() },
                                     )
                                 }
+                                Box(Modifier.weight(1f).fillMaxWidth()) {
+                                    sectionStates.SaveableStateProvider(state.activeSection.name) {
+                                        SectionContentHost(
+                                            state = state,
+                                            viewModel = viewModel,
+                                            activeTimeZone = activeTimeZone,
+                                            isPhoneCompact = isPhoneCompact,
+                                            homeEntryRequester = homeEntryRequester,
+                                            onDemandEntryRequester = onDemandEntryRequester,
+                                            onDemandNavigationRequester = if (showTvRail) activeTabRequester else null,
+                                        )
+                                    }
+                                }
+                            }
+                            if (showMiniCastBar && !immersive) {
+                                com.dialbird.app.cast.CastMiniControllerBar(
+                                    castState = state.cast,
+                                    onOpenRemote = { viewModel.openCastRemotePlayer() },
+                                    onTogglePlayPause = { viewModel.toggleCastPlayPause() },
+                                    onDisconnect = { viewModel.disconnectCast() },
+                                    modifier = Modifier.padding(
+                                        horizontal = if (isPhoneCompact) 10.dp else 16.dp,
+                                        vertical = 4.dp,
+                                    ),
+                                )
+                            }
+                            if (showPhoneBottomBar) {
+                                PhoneBottomNavBar(state.activeSection, viewModel::selectSection) { showPhoneMoreSheet = true }
                             }
                         }
-                        if (showMiniCastBar && !immersive) {
-                            com.dialbird.app.cast.CastMiniControllerBar(
-                                castState = state.cast,
-                                onOpenRemote = { viewModel.openCastRemotePlayer() },
-                                onTogglePlayPause = { viewModel.toggleCastPlayPause() },
-                                onDisconnect = { viewModel.disconnectCast() },
-                                modifier = Modifier.padding(
-                                    horizontal = if (isPhoneCompact) 10.dp else 16.dp,
-                                    vertical = 4.dp,
-                                ),
-                            )
-                        }
-                        if (showPhoneBottomBar) {
-                            PhoneBottomNavBar(state.activeSection, viewModel::selectSection) { showPhoneMoreSheet = true }
-                        }
+                    }
+                    if (showTvRail) {
+                        TvNavigationRail(
+                            sections = tvSections,
+                            selected = tvSelected,
+                            requesters = sectionRequesters,
+                            contentEntry = when (state.activeSection) {
+                                NavSection.HOME -> homeEntryRequester
+                                NavSection.VOD_LIBRARY -> onDemandEntryRequester
+                                else -> null
+                            },
+                            requestInitialFocus = !state.pendingContentFocusRestore && !state.pendingDirectoryFocusRestore,
+                            activeTimeZone = activeTimeZone,
+                            state = state,
+                            onSelect = viewModel::selectSection,
+                        )
                     }
                 }
             }
@@ -616,10 +634,12 @@ private fun SectionContentHost(
     viewModel: MainViewModel,
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
+    homeEntryRequester: FocusRequester,
     onDemandEntryRequester: FocusRequester? = null,
-    onDemandTabRequester: FocusRequester? = null,
+    onDemandNavigationRequester: FocusRequester? = null,
 ) {
     when (state.activeSection) {
+        NavSection.HOME -> WatchNowHomeScreen(state, viewModel, homeEntryRequester)
         NavSection.TV_GUIDE -> TvGuideScreen(
             state = state,
             viewModel = viewModel,
@@ -654,7 +674,7 @@ private fun SectionContentHost(
             viewModel = viewModel,
             isPhoneCompact = isPhoneCompact,
             contentEntryFocusRequester = onDemandEntryRequester,
-            topTabFocusRequester = onDemandTabRequester,
+            navigationFocusRequester = onDemandNavigationRequester,
         )
         NavSection.SETTINGS -> SettingsScreen(
             state = state,
@@ -664,152 +684,96 @@ private fun SectionContentHost(
     }
 }
 
+/** The expanded rail overlays a fixed gutter so the guide never reflows under focus. */
 @Composable
-private fun ClubhouseNavigation(
+private fun TvNavigationRail(
     sections: List<NavSection>,
     selected: NavSection,
-    sectionRequesters: Map<NavSection, FocusRequester>,
-    activeContentDownRequester: FocusRequester? = null,
+    requesters: Map<NavSection, FocusRequester>,
+    contentEntry: FocusRequester?,
     requestInitialFocus: Boolean,
     activeTimeZone: TimeZone,
-    use24Hour: Boolean,
-    isSyncing: Boolean,
-    hasSyncError: Boolean,
-    hasEnabledSources: Boolean,
+    state: MainUiState,
     onSelect: (NavSection) -> Unit,
 ) {
+    var expanded by remember { mutableStateOf(false) }
+    val palette = LocalDialbirdColors.current
     LaunchedEffect(Unit) {
         if (requestInitialFocus) {
-            runCatching { sectionRequesters[selected]?.requestFocus() }
+            withFrameNanos { }
+            val enteredHome = selected == NavSection.HOME &&
+                runCatching { contentEntry?.requestFocus() == true }.getOrDefault(false)
+            if (!enteredHome) requesters.getValue(selected).requestFocus()
         }
     }
-    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
-    val compactBar = sections.size >= 7
-    Row(
-        Modifier.fillMaxWidth().padding(bottom = 3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (compactBar) 6.dp else 8.dp),
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .width(if (expanded) 198.dp else TvRailGutter)
+            .background(palette.drawer, DialbirdShapeCard)
+            .onFocusChanged { expanded = it.hasFocus }
+            .focusGroup()
+            .verticalScroll(rememberScrollState())
+            .selectableGroup()
+            .padding(horizontal = 6.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
-            Modifier.weight(1f).horizontalScroll(rememberScrollState()).focusGroup().selectableGroup(),
+            Modifier.fillMaxWidth().padding(start = 9.dp, top = 4.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (compactBar) 2.dp else 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Image(painterResource(R.drawable.dialbird_mark), null, Modifier.size(if (compactBar) 28.dp else 35.dp))
-            Text(
-                stringResource(R.string.app_name),
-                color = com.dialbird.app.ui.theme.DialbirdAccentText,
-                fontSize = if (compactBar) 20.sp else 25.sp,
-                fontFamily = DialbirdWordmarkFontFamily,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.25).sp,
-                modifier = Modifier.padding(start = 3.dp, end = if (compactBar) 8.dp else 12.dp),
-            )
-            sections.forEach { section ->
-                androidx.compose.runtime.key(section) {
-                    ClubhouseNavTab(
-                        section = section,
-                        active = section == selected,
-                        tabRequester = sectionRequesters[section],
-                        activeContentDownRequester = if (section == selected) activeContentDownRequester else null,
-                        compact = compactBar,
-                        onSelect = onSelect,
-                    )
-                }
+            Image(painterResource(R.drawable.dialbird_mark), null, Modifier.size(30.dp))
+            if (expanded) {
+                Text(
+                    stringResource(R.string.app_name),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                )
             }
         }
-        ClubhouseStatusClock(
-            activeTimeZone = activeTimeZone,
-            use24Hour = use24Hour,
-            isSyncing = isSyncing,
-            hasSyncError = hasSyncError,
-            hasEnabledSources = hasEnabledSources,
-            compact = compactBar,
-        )
+        sections.forEach { section ->
+            key(section) {
+                val label = stringResource(
+                    when (section) {
+                        NavSection.TV_GUIDE -> R.string.nav_guide_short
+                        NavSection.VOD_LIBRARY -> R.string.nav_movies_shows
+                        NavSection.SPORTS -> R.string.nav_sports
+                        else -> section.titleRes
+                    },
+                )
+                NavigationItem(
+                    section = section,
+                    label = label,
+                    selected = selected == section,
+                    stacked = false,
+                    iconOnly = !expanded,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(requesters.getValue(section))
+                        .focusProperties {
+                            if (selected == section && contentEntry != null) end = contentEntry
+                        },
+                    onClick = { onSelect(section) },
+                )
+            }
+        }
+        if (expanded) {
+            Spacer(Modifier.height(4.dp))
+            ClubhouseStatusClock(
+                activeTimeZone = activeTimeZone,
+                use24Hour = state.use24HourTime,
+                isSyncing = state.isSyncing,
+                hasSyncError = state.sources.any { it.enabled && it.lastSyncError.isNotBlank() },
+                hasEnabledSources = state.sources.any { it.enabled },
+                compact = true,
+            )
+        }
     }
-    Spacer(Modifier.fillMaxWidth().height(1.dp).background(palette.accentText.copy(alpha = 0.35f)))
 }
 
-@Composable
-private fun ClubhouseNavTab(
-    section: NavSection,
-    active: Boolean,
-    tabRequester: FocusRequester?,
-    activeContentDownRequester: FocusRequester?,
-    compact: Boolean = false,
-    onSelect: (NavSection) -> Unit,
-) {
-    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
-    var focused by remember { mutableStateOf(false) }
-    val label = stringResource(section.shortTitleRes)
-    val tabBg = when {
-        focused -> palette.cardFocused
-        active -> palette.accentText.copy(alpha = 0.12f)
-        else -> Color.Transparent
-    }
-    val tabFg = when {
-        active -> palette.accentText
-        focused -> palette.textPrimary
-        else -> palette.textMuted
-    }
-    val interactionSource = remember { MutableInteractionSource() }
-    val indication = LocalIndication.current
-    Column(
-        Modifier
-            .then(if (tabRequester != null) Modifier.focusRequester(tabRequester) else Modifier)
-            .focusProperties {
-                down = activeContentDownRequester ?: FocusRequester.Default
-            }
-            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-            .clip(DialbirdShapeControl)
-            .drawWithCache {
-                val sw = 2.dp.toPx()
-                val half = sw / 2f
-                val r = 8.dp.toPx()
-                val cr = CornerRadius(r, r)
-                val insetCr = CornerRadius((r - half).coerceAtLeast(0f))
-                val insetSize = Size((size.width - sw).coerceAtLeast(0f), (size.height - sw).coerceAtLeast(0f))
-                val stroke = Stroke(width = sw)
-                val focusColor = palette.focusRing
-                onDrawBehind {
-                    if (tabBg != Color.Transparent) {
-                        drawRoundRect(tabBg, cornerRadius = cr)
-                    }
-                    if (focused) {
-                        drawRoundRect(focusColor, Offset(half, half), insetSize, insetCr, style = stroke)
-                    }
-                }
-            }
-            .onFocusChanged { focused = it.isFocused }
-            .selectable(
-                selected = active,
-                interactionSource = interactionSource,
-                indication = indication,
-                role = Role.Tab,
-                onClick = { onSelect(section) },
-            )
-            .padding(horizontal = if (compact) 7.dp else 10.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            text = label,
-            color = tabFg,
-            fontSize = if (compact) 13.sp else 14.sp,
-            fontWeight = if (active || focused) FontWeight.Bold else FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(3.dp))
-        Spacer(
-            Modifier
-                .width(24.dp)
-                .height(2.5.dp)
-                .clip(CircleShape)
-                .background(if (active) palette.accentText else Color.Transparent),
-        )
-    }
-}
+private val TvRailGutter = 60.dp
 
 @Composable
 private fun ClubhouseStatusClock(
@@ -928,7 +892,7 @@ private fun DialbirdNavigationRail(
 @Composable
 private fun NavigationItem(
     section: NavSection?, label: String, selected: Boolean, stacked: Boolean,
-    modifier: Modifier = Modifier, onClick: () -> Unit,
+    modifier: Modifier = Modifier, iconOnly: Boolean = false, onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
     val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
@@ -980,6 +944,7 @@ private fun NavigationItem(
             }
         }
         .onFocusChanged { focused = it.isFocused }
+        .then(if (iconOnly) Modifier.semantics { contentDescription = label } else Modifier)
         .selectable(
             selected = selected,
             interactionSource = interactionSource,
@@ -1027,10 +992,10 @@ private fun NavigationItem(
         Row(
             target.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = if (iconOnly) Arrangement.Center else Arrangement.spacedBy(10.dp),
         ) {
             icon()
-            text()
+            if (!iconOnly) text()
         }
     }
 }

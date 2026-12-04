@@ -13,12 +13,20 @@ import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.WebSmbSubmission
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.DispatcharrChannelMatcher
+import com.dialbird.app.data.ingest.DispatcharrConfig
+import com.dialbird.app.data.ingest.DispatcharrDvrClient
+import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
+import com.dialbird.app.data.ingest.DispatcharrHttpException
+import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
@@ -78,10 +86,13 @@ class DvrController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val nowMs: () -> Long = System::currentTimeMillis,
+    private val sourceSecretProvider: SourceSecretProvider? = null,
+    private val dispatcharrDvrClient: DispatcharrDvrClient = DispatcharrDvrClient(),
 ) : DomainController(parent) {
     private var autoDvrEvalJob: Job? = null
     private var smbTestJob: Job? = null
     private val nasSyncing = AtomicBoolean(false)
+    private val dispatcharrSyncing = AtomicBoolean(false)
     private val prefJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val db: DialbirdDatabase get() = dbProvider()
@@ -859,5 +870,231 @@ class DvrController(
             ui.update { it.copy(smbDvr = smbConfigToUiState(nextCfg, testing = false, testResultMessage = null, testResultOk = null)) }
         }
         return str(R.string.settings_smb_saved_toast)
+    }
+
+    // ==================== DISPATCHARR SERVER DVR ====================
+
+    private suspend fun persistRefreshedDispatcharrToken(sourceId: String, newToken: String) {
+        val provider = sourceSecretProvider ?: return
+        val existing = runCatching { provider.getSecrets(sourceId) }.getOrNull() ?: return
+        if (existing.dispatcharrApiToken == newToken) return
+        runCatching {
+            provider.setSecrets(sourceId, existing.copy(dispatcharrApiToken = newToken))
+            host.refreshActiveConfiguredSecrets()
+        }
+    }
+
+    fun hasDispatcharrDvrConfigured(sourceId: String): Boolean {
+        val provider = sourceSecretProvider ?: return false
+        val src = ui.value.sources.firstOrNull { it.id == sourceId && it.enabled } ?: return false
+        if (SourceType.fromString(src.sourceType) != SourceType.DISPATCHARR) return false
+        val secrets = runCatching { provider.getSecrets(sourceId) }.getOrNull() ?: return false
+        return DispatcharrDvrClient.hasDvrCredentials(secrets)
+    }
+
+    fun canRecordOnDispatcharr(channel: ChannelEntity): Boolean {
+        if (!hasDispatcharrDvrConfigured(channel.sourceId)) return false
+        val priv = ui.value.dispatcharrDvrPrivilegesBySource[channel.sourceId] ?: DispatcharrDvrPrivilege.UNKNOWN
+        return priv != DispatcharrDvrPrivilege.NONE && priv != DispatcharrDvrPrivilege.VIEW
+    }
+
+    fun refreshDispatcharrDvr(silent: Boolean = true) {
+        val provider = sourceSecretProvider ?: return
+        if (!dispatcharrSyncing.compareAndSet(false, true)) return
+        scope.launch(ioDispatcher) {
+            try {
+                ui.update { it.copy(isSyncingDispatcharrDvr = true) }
+                val sources = ui.value.sources.filter {
+                    it.enabled && SourceType.fromString(it.sourceType) == SourceType.DISPATCHARR
+                }
+                val privMap = LinkedHashMap<String, DispatcharrDvrPrivilege>()
+                val recs = ArrayList<DispatcharrServerRecording>()
+                var firstError: String? = null
+                for (src in sources) {
+                    val secrets = runCatching { provider.getSecrets(src.id) }.getOrNull() ?: continue
+                    val cfg = DispatcharrConfig.fromSecrets(secrets) ?: continue
+                    if (!DispatcharrDvrClient.hasDvrCredentials(secrets)) continue
+                    val cap = try {
+                        dispatcharrDvrClient.authenticateAndCheckCapability(cfg, secrets, ui.value.defaultUserAgent) { newTok ->
+                            persistRefreshedDispatcharrToken(src.id, newTok)
+                        }
+                    } catch (exc: Exception) {
+                        if (exc is kotlinx.coroutines.CancellationException) throw exc
+                        if (firstError == null) firstError = str(R.string.source_dispatcharr_dvr_err_unreachable)
+                        privMap[src.id] = DispatcharrDvrPrivilege.UNKNOWN
+                        null
+                    } ?: continue
+                    privMap[src.id] = cap.privilege
+                    if (cap.privilege == DispatcharrDvrPrivilege.VIEW || cap.privilege == DispatcharrDvrPrivilege.MANAGE) {
+                        val latestSecrets = runCatching { provider.getSecrets(src.id) }.getOrDefault(secrets)
+                        runCatching {
+                            dispatcharrDvrClient.listRecordings(
+                                cfg = cfg,
+                                secrets = latestSecrets,
+                                sourceId = src.id,
+                                sourceName = src.name,
+                                userAgent = ui.value.defaultUserAgent,
+                            ) { newTok -> persistRefreshedDispatcharrToken(src.id, newTok) }
+                        }.onSuccess { recs.addAll(it) }.onFailure { exc ->
+                            if (exc is kotlinx.coroutines.CancellationException) throw exc
+                            if (firstError == null) firstError = str(R.string.source_dispatcharr_dvr_err_unreachable)
+                        }
+                    }
+                }
+                val sorted = recs.sortedByDescending { it.startEpochSec }
+                withContext(mainImmediate) {
+                    ui.update {
+                        it.copy(
+                            dispatcharrDvrPrivilegesBySource = privMap,
+                            dispatcharrRecordings = sorted,
+                            isSyncingDispatcharrDvr = false,
+                        )
+                    }
+                    if (!silent && firstError != null) showToast(firstError!!)
+                }
+            } finally {
+                dispatcharrSyncing.set(false)
+                withContext(mainImmediate) {
+                    if (ui.value.isSyncingDispatcharrDvr) {
+                        ui.update { it.copy(isSyncingDispatcharrDvr = false) }
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun scheduleDispatcharrRecording(
+        channel: ChannelEntity,
+        title: String,
+        startMs: Long,
+        endMs: Long,
+        prePaddingMin: Int = ui.value.dvrPrePaddingMin,
+        postPaddingMin: Int = ui.value.dvrPostPaddingMin,
+    ): String? {
+        val state = ui.value
+        val rawChannel = host.resolveAuthoritativeChannel(channel)
+        if (!host.allowsChannelWithPrefs(rawChannel, state.parent, state.channelPrefs) ||
+            !host.allowsChannelWithPrefs(channel, state.parent, state.channelPrefs)
+        ) {
+            return str(R.string.parental_access_required_channel)
+        }
+        val provider = sourceSecretProvider ?: return str(R.string.dispatcharr_dvr_err_not_configured)
+        val secrets = runCatching { provider.getSecrets(rawChannel.sourceId) }.getOrNull()
+            ?: return str(R.string.dispatcharr_dvr_err_not_configured)
+        val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return str(R.string.dispatcharr_dvr_err_not_configured)
+        if (!DispatcharrDvrClient.hasDvrCredentials(secrets)) {
+            return str(R.string.dispatcharr_dvr_err_not_configured)
+        }
+        val srcName = state.sources.firstOrNull { it.id == rawChannel.sourceId }?.name.orEmpty()
+        return withContext(ioDispatcher) {
+            try {
+                val cap = dispatcharrDvrClient.authenticateAndCheckCapability(cfg, secrets, state.defaultUserAgent) { newTok ->
+                    persistRefreshedDispatcharrToken(rawChannel.sourceId, newTok)
+                }
+                withContext(mainImmediate) {
+                    ui.update {
+                        it.copy(dispatcharrDvrPrivilegesBySource = it.dispatcharrDvrPrivilegesBySource + (rawChannel.sourceId to cap.privilege))
+                    }
+                }
+                if (cap.privilege != DispatcharrDvrPrivilege.MANAGE) {
+                    return@withContext str(R.string.dispatcharr_dvr_err_permission)
+                }
+                val latestSecrets = runCatching { provider.getSecrets(rawChannel.sourceId) }.getOrDefault(secrets)
+                val serverChannels = dispatcharrDvrClient.fetchServerChannels(cfg, latestSecrets, state.defaultUserAgent) { newTok ->
+                    persistRefreshedDispatcharrToken(rawChannel.sourceId, newTok)
+                }
+                val serverChannelId = DispatcharrChannelMatcher.resolveServerChannelId(rawChannel, serverChannels)
+                    ?: return@withContext str(R.string.dispatcharr_dvr_err_channel_match)
+                val paddedStartSec = ((startMs - (prePaddingMin.coerceAtLeast(0) * 60_000L)).coerceAtLeast(nowMs() - 10_000L)) / 1000L
+                val paddedEndSec = ((endMs + (postPaddingMin.coerceAtLeast(0) * 60_000L)).coerceAtLeast(startMs + 60_000L)) / 1000L
+                val afterSecrets = runCatching { provider.getSecrets(rawChannel.sourceId) }.getOrDefault(latestSecrets)
+                dispatcharrDvrClient.scheduleRecording(
+                    cfg = cfg,
+                    secrets = afterSecrets,
+                    channelId = serverChannelId,
+                    title = title.ifBlank { channel.title },
+                    startEpochSec = paddedStartSec,
+                    endEpochSec = paddedEndSec,
+                    sourceId = rawChannel.sourceId,
+                    sourceName = srcName,
+                    userAgent = state.defaultUserAgent,
+                ) { newTok -> persistRefreshedDispatcharrToken(rawChannel.sourceId, newTok) }
+                refreshDispatcharrDvr(silent = true)
+                showToast(str(R.string.dispatcharr_dvr_scheduled_toast))
+                null
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: DispatcharrHttpException) {
+                when (e.code) {
+                    401 -> str(R.string.source_dispatcharr_dvr_err_auth)
+                    403 -> str(R.string.dispatcharr_dvr_err_permission)
+                    else -> str(R.string.dispatcharr_dvr_err_schedule_failed)
+                }
+            } catch (_: Exception) {
+                str(R.string.dispatcharr_dvr_err_schedule_failed)
+            }
+        }
+    }
+
+    fun stopDispatcharrRecording(rec: DispatcharrServerRecording) {
+        val provider = sourceSecretProvider ?: return
+        scope.launch(ioDispatcher) {
+            val secrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrNull() ?: return@launch
+            val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@launch
+            runCatching {
+                dispatcharrDvrClient.stopRecording(cfg, secrets, rec.id, ui.value.defaultUserAgent) { newTok ->
+                    persistRefreshedDispatcharrToken(rec.sourceId, newTok)
+                }
+            }.onSuccess {
+                refreshDispatcharrDvr(silent = true)
+                showToast(str(R.string.dispatcharr_dvr_stopped_toast))
+            }.onFailure { exc ->
+                if (exc is kotlinx.coroutines.CancellationException) throw exc
+                showToast(str(R.string.dispatcharr_dvr_err_action_failed))
+            }
+        }
+    }
+
+    fun deleteDispatcharrRecording(rec: DispatcharrServerRecording) {
+        val provider = sourceSecretProvider ?: return
+        scope.launch(ioDispatcher) {
+            val secrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrNull() ?: return@launch
+            val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@launch
+            runCatching {
+                dispatcharrDvrClient.deleteRecording(cfg, secrets, rec.id, ui.value.defaultUserAgent) { newTok ->
+                    persistRefreshedDispatcharrToken(rec.sourceId, newTok)
+                }
+            }.onSuccess {
+                refreshDispatcharrDvr(silent = true)
+                showToast(str(R.string.dispatcharr_dvr_deleted_toast))
+            }.onFailure { exc ->
+                if (exc is kotlinx.coroutines.CancellationException) throw exc
+                showToast(str(R.string.dispatcharr_dvr_err_action_failed))
+            }
+        }
+    }
+
+    suspend fun resolveDispatcharrRecordingPlayback(
+        rec: DispatcharrServerRecording,
+    ): Triple<Uri, Map<String, String>, String>? {
+        val provider = sourceSecretProvider ?: return null
+        return withContext(ioDispatcher) {
+            val secrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrNull() ?: return@withContext null
+            val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@withContext null
+            var effectiveSecrets = secrets
+            if (effectiveSecrets.dispatcharrApiToken.isBlank() &&
+                DispatcharrDvrClient.hasDvrCredentials(effectiveSecrets)
+            ) {
+                runCatching {
+                    dispatcharrDvrClient.authenticateAndCheckCapability(cfg, effectiveSecrets, ui.value.defaultUserAgent) { newTok ->
+                        persistRefreshedDispatcharrToken(rec.sourceId, newTok)
+                    }
+                }
+                effectiveSecrets = runCatching { provider.getSecrets(rec.sourceId) }.getOrDefault(effectiveSecrets)
+            }
+            val headers = DispatcharrDvrClient.buildAuthorizedPlaybackHeaders(cfg, rec.fileUrl, effectiveSecrets)
+            val uri = runCatching { Uri.parse(rec.fileUrl) }.getOrNull() ?: return@withContext null
+            Triple(uri, headers, cfg.baseUrl)
+        }
     }
 }

@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -455,7 +456,7 @@ private fun MyTeamsTab(
                                     val g = item.game
                                     lastTeamTarget = g.gameId
                                     when {
-                                        g.feeds.size > 1 -> broadcastPickerGame = g
+                                        g.hasTvMultiViewAction(state) || g.feeds.size > 1 -> broadcastPickerGame = g
                                         !g.isLive && !g.isCompleted && g.startTs > nowSec -> {
                                             val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
                                             if (rem != null) {
@@ -544,7 +545,7 @@ private fun MyTeamsTab(
                                 val g = item.game
                                 lastTeamTarget = g.gameId
                                 when {
-                                    g.feeds.size > 1 -> broadcastPickerGame = g
+                                    g.hasTvMultiViewAction(state) || g.feeds.size > 1 -> broadcastPickerGame = g
                                     !g.isLive && !g.isCompleted && g.startTs > nowSec -> {
                                         val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
                                         if (rem != null) {
@@ -682,6 +683,10 @@ private fun MyTeamsTab(
                 viewModel.openGameInSinglePlayer(g, idx, originTeamKey = originKey)
             },
             onOfflineSelected = { viewModel.showToast(feedOfflineToast) },
+            onAddToMultiView = if (g.hasTvMultiViewAction(state)) ({
+                broadcastPickerGame = null
+                viewModel.addGameToMultiView(g, recIdx)
+            }) else null,
             onDismiss = { broadcastPickerGame = null },
         )
     }
@@ -1097,7 +1102,7 @@ private fun GameHubTab(
                                 focusRestore.record(cardFocus)
                                 val clickNowSec = System.currentTimeMillis() / 1000L
                                 when {
-                                    g.feeds.size > 1 -> broadcastPickerGame = g
+                                    g.hasTvMultiViewAction(state) || g.feeds.size > 1 -> broadcastPickerGame = g
                                     !g.isLive && !g.isCompleted && g.startTs > clickNowSec -> {
                                         val rem = state.reminders.firstOrNull { it.gameId == g.gameId }
                                         if (rem != null) {
@@ -1159,6 +1164,10 @@ private fun GameHubTab(
                 viewModel.openGameInSinglePlayer(g, idx)
             },
             onOfflineSelected = { viewModel.showToast(feedOfflineToast) },
+            onAddToMultiView = if (g.hasTvMultiViewAction(state)) ({
+                broadcastPickerGame = null
+                viewModel.addGameToMultiView(g, recIdx)
+            }) else null,
             onDismiss = { broadcastPickerGame = null },
         )
     }
@@ -1439,6 +1448,10 @@ private fun GameReplaysTab(
     }
 }
 
+private fun GameEventItem.hasTvMultiViewAction(state: MainUiState): Boolean =
+    state.isTvDevice && isLive && state.multiViewBudget.isMultiViewSupported &&
+        !state.cast.isConnectingOrConnected && feeds.any { it.channelId !in state.unhealthyChannelIds }
+
 @Composable
 private fun GameScorecard(
     game: GameEventItem,
@@ -1456,6 +1469,7 @@ private fun GameScorecard(
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val liveRailColor = DialbirdLiveGreen
+    val isTv = com.dialbird.app.ui.theme.LocalIsTvDevice.current
     val bestIdx = remember(game.feeds, unhealthyIds) { selectHealthyFeedIndex(game.feeds, unhealthyIds) }
     val topFeed = game.feeds.getOrNull(bestIdx)
     val allOffline = remember(game.feeds, unhealthyIds) {
@@ -1546,7 +1560,24 @@ private fun GameScorecard(
                 }
             }
 
-            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (isTv && awayName.isNotBlank() && homeName.isNotBlank()) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MatchupTeam(awayName, game.awayTeam.abbreviation, Modifier.weight(1f))
+                    Text(
+                        if (awayNum != null && homeNum != null) "$awayScore – $homeScore" else stringResource(R.string.common_vs),
+                        color = DialbirdWhite,
+                        style = TabularTextStyle,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                    MatchupTeam(homeName, game.homeTeam.abbreviation, Modifier.weight(1f))
+                }
+            } else Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (homeName.isBlank() && awayName.isBlank()) {
                     Text(game.title, color = DialbirdWhite, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1612,6 +1643,38 @@ private fun GameScorecard(
     }
 }
 
+
+@Composable
+private fun MatchupTeam(name: String, abbreviation: String, modifier: Modifier = Modifier) {
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            Modifier.size(40.dp).clip(androidx.compose.foundation.shape.CircleShape).background(palette.pillIdle),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                abbreviation.ifBlank { name.take(3) },
+                color = palette.accentText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
+        }
+        Text(
+            name,
+            color = palette.textPrimary,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
 @Composable
 private fun ScorecardTeamRow(
     teamName: String,
@@ -1667,6 +1730,7 @@ fun BroadcastPickerDialog(
     unhealthyIds: Set<String> = emptySet(),
     onSelectFeed: (Int) -> Unit,
     onOfflineSelected: () -> Unit = {},
+    onAddToMultiView: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val isTv = com.dialbird.app.ui.theme.LocalIsTvDevice.current
@@ -1682,6 +1746,9 @@ fun BroadcastPickerDialog(
         closeFocusRequester = activeFocusRequester.takeIf { feeds.isEmpty() },
         initialFocusRequester = activeFocusRequester.takeIf { feeds.isEmpty() },
         autoFocusCloseOnTv = feeds.isEmpty(),
+        footer = onAddToMultiView?.let { add ->
+            { DialbirdActionPill(stringResource(R.string.sports_add_multiview), onClick = add) }
+        },
     ) {
         Text(title, color = DialbirdTextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
 

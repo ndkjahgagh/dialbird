@@ -62,6 +62,8 @@ import java.util.UUID
 
 class V300AuditAndFeaturesRegressionTest {
 
+    private val json = Json { ignoreUnknownKeys = true }
+
     private fun testChannel(
         id: String,
         sourceId: String = "src1",
@@ -88,7 +90,7 @@ class V300AuditAndFeaturesRegressionTest {
     @Test
     fun wave1_configSnakeCase_i18nPreservation_sas80Bit_andPlaceholderSafety() {
         // P1-CFG-01: TeamLeagueConfig decodes snake_case sport_path & espn_id
-        val cfg = Json { ignoreUnknownKeys = true }.decodeFromString<TeamLeagueConfig>(
+        val cfg = json.decodeFromString<TeamLeagueConfig>(
             """{"league_key":"nfl","sport_path":"football/nfl","espn_id":"nfl"}"""
         )
         assertEquals("football/nfl", cfg.sportPath)
@@ -394,14 +396,14 @@ class V300AuditAndFeaturesRegressionTest {
         val httpOrigin = "http://jf.example.com".toHttpUrl()
         val httpsUpgraded = "https://jf.example.com/Items/123/Images/Primary".toHttpUrl()
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl(httpsUpgraded, httpOrigin))
-        assertTrue(IptvHttpClient.isTrustedJellyfinAuthOrigin(httpsUpgraded, httpOrigin))
+        assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin(httpsUpgraded, httpOrigin))
 
         val httpCustomPortOrigin = "http://jf.example.com:8096".toHttpUrl()
         val httpsCustomPort = "https://jf.example.com:8096/Items/123/Images/Primary".toHttpUrl()
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl(httpsCustomPort, httpCustomPortOrigin))
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com/Items/123/Images/Primary".toHttpUrl(), httpCustomPortOrigin))
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com:8443/Items/123/Images/Primary".toHttpUrl(), httpCustomPortOrigin))
-        assertTrue(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://jf.example.com:8443/Items/123/Images/Primary".toHttpUrl(), httpCustomPortOrigin))
+        assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://jf.example.com:8443/Items/123/Images/Primary".toHttpUrl(), httpCustomPortOrigin))
 
         // Public CDN cross-host redirects are allowed WITHOUT auth; private LAN cross-host pivots stay blocked
         val publicCdn = "https://cdn.example.com/Items/123/Images/Primary".toHttpUrl()
@@ -483,7 +485,7 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals("", JellyfinClient.buildItemImageUrl("https://jf.example.com", "", "Primary", "tag", 280))
         assertEquals("", JellyfinClient.buildItemImageUrl("https://jf.example.com", "m-2", "Primary", "", 280))
 
-        // Same-host safe port redirects (HTTP -> HTTPS custom port, HTTPS -> HTTPS, HTTP -> HTTP) stay allowed & trusted
+        // Same-host safe port artwork URLs remain allowed, but Authorization ONLY attaches to exact scheme+host+port origin
         val http8096 = "http://jf.example.com:8096".toHttpUrl()
         val https8920 = "https://jf.example.com:8920".toHttpUrl()
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com:8920/Items/1/Images/Primary".toHttpUrl(), http8096))
@@ -491,7 +493,9 @@ class V300AuditAndFeaturesRegressionTest {
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com/Items/1/Images/Primary".toHttpUrl(), http8096))
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("https://jf.example.com/Items/1/Images/Primary".toHttpUrl(), https8920))
         assertTrue(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://jf.example.com:80/Items/1/Images/Primary".toHttpUrl(), http8096))
-        assertTrue(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://jf.example.com/Items/1/Images/Primary".toHttpUrl(), https8920))
+        assertTrue(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://jf.example.com:8920/Items/1/Images/Primary".toHttpUrl(), https8920))
+        assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://jf.example.com/Items/1/Images/Primary".toHttpUrl(), https8920))
+        assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin("https://jf.example.com:8443/Items/1/Images/Primary".toHttpUrl(), https8920))
         // HTTPS -> HTTP downgrade never gets auth and is rejected under strictHttps
         assertFalse(IptvHttpClient.isTrustedJellyfinAuthOrigin("http://jf.example.com:8096/Items/1/Images/Primary".toHttpUrl(), https8920))
         assertFalse(IptvHttpClient.isAllowedJellyfinArtworkUrl("http://jf.example.com:8096/Items/1/Images/Primary".toHttpUrl(), https8920, strictHttps = true))
@@ -637,7 +641,7 @@ class V300AuditAndFeaturesRegressionTest {
             val publicOrigin = "http://jf.example.com:8096".toHttpUrl()
             assertNull(IptvHttpClient.resolveJellyfinArtworkAuthHeader(publicOrigin))
 
-            // 4. Same-host HTTP:8096 -> HTTPS:8920 redirect succeeds and re-attaches Authorization only after validating same-host upgrade
+            // 4. Same-host HTTP:8096 -> HTTPS:8920 redirect succeeds but strips Authorization on the origin change (P1 exact-origin fix)
             IptvHttpClient.setJellyfinArtworkAuth(publicOrigin, authVal)
             val seenHops = mutableListOf<Request>()
             val redirectClient = IptvHttpClient.createJellyfinArtworkHttpClient(
@@ -671,7 +675,7 @@ class V300AuditAndFeaturesRegressionTest {
             assertEquals(2, seenHops.size)
             assertEquals(authVal, seenHops[0].header("Authorization"))
             assertEquals(8920, seenHops[1].url.port)
-            assertEquals(authVal, seenHops[1].header("Authorization"))
+            assertNull(seenHops[1].header("Authorization"))
 
             // 5. Cross-host redirect to public CDN succeeds AND strictly strips Authorization
             val cdnHops = mutableListOf<Request>()
@@ -942,7 +946,7 @@ class V300AuditAndFeaturesRegressionTest {
         )
         val (pStatus, pBody) = probeHandler.handleProbe("""{"channelIds":["ch_pub"]}""")
         assertEquals(200, pStatus)
-        val probeResp = Json { ignoreUnknownKeys = true }.decodeFromString<com.dialbird.app.data.config.EditorProbeResponse>(pBody)
+        val probeResp = json.decodeFromString<com.dialbird.app.data.config.EditorProbeResponse>(pBody)
         assertEquals(1, probeResp.results.size)
         assertFalse(probeResp.results.single().ok)
         assertEquals("IOException", probeResp.results.single().error)

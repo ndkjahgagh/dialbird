@@ -35,6 +35,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
@@ -99,6 +100,10 @@ class SyncRepository(
     private val xtreamClient = XtreamClient(httpClient)
     private val hdHomeRunClient = HdHomeRunClient(httpClient.client)
     private val dispatcharrClient = DispatcharrClient(httpClient)
+    private val guideHealthStore: GuideHealthStore? = context?.let(::GuideHealthStore)
+
+    fun readGuideHealthSnapshot(): Map<String, SourceGuideHealthEntry> =
+        guideHealthStore?.snapshot().orEmpty()
 
     private fun msg(@StringRes id: Int, fallback: String, vararg args: Any): String {
         val ctx = context ?: return fallback
@@ -183,16 +188,23 @@ class SyncRepository(
                 val updatedSrc = metaInfo.updatedSource
                 val visCount = db.channelDao().countVisibleForSource(src.id)
                 val epgUrls = StreamUrlResolver.resolveAllEffectiveEpgUrls(updatedSrc, secrets, discoveredEpgUrls)
-                val epgOutcome = syncEpgForSourceLocked(
-                    source = updatedSrc,
-                    secrets = secrets,
-                    epgUrls = epgUrls,
-                    ua = updatedSrc.userAgent.ifBlank { globalDefaultUserAgent },
-                    activeTvgIdsLower = activeTvgIdsLower,
-                    displayNameToTvgIdLower = guideAliases(aliasesBySource[src.id].orEmpty()),
-                    maxCatchupDays = maxCatchupDays,
-                )
+                val srcRows = aliasesBySource[src.id].orEmpty()
+                val epgOutcome = if (epgUrls.isEmpty() && metaInfo.inlineGuideOutcome != null) {
+                    metaInfo.inlineGuideOutcome
+                } else {
+                    syncEpgForSourceLocked(
+                        source = updatedSrc,
+                        secrets = secrets,
+                        epgUrls = epgUrls,
+                        ua = updatedSrc.userAgent.ifBlank { globalDefaultUserAgent },
+                        activeTvgIdsLower = activeTvgIdsLower,
+                        displayNameToTvgIdLower = guideAliases(srcRows),
+                        fallbackTargets = guideFallbackTargets(srcRows),
+                        maxCatchupDays = maxCatchupDays,
+                    )
+                }
                 val nowSec = System.currentTimeMillis() / 1000L
+                val epgSucceeded = epgOutcome.errorMessage.isBlank()
                 val combinedErr = listOf(metaInfo.replayWarning, epgOutcome.errorMessage)
                     .map { it.trim().trimEnd('.') }
                     .filter(String::isNotEmpty)
@@ -202,9 +214,9 @@ class SyncRepository(
                 }
                 db.playlistSourceDao().updateSyncMeta(
                     id = updatedSrc.id,
-                    epochSec = nowSec,
+                    epochSec = if (epgSucceeded) nowSec else updatedSrc.lastSyncEpochSec,
                     channelCount = visCount,
-                    epgCount = epgOutcome.keptCount,
+                    epgCount = if (epgSucceeded) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
                     error = combinedErr,
                     maxConnections = updatedSrc.maxConnections,
                     expiryEpochSec = updatedSrc.accountExpiryEpochSec,
@@ -213,6 +225,18 @@ class SyncRepository(
                     epgEtag = epgOutcome.etag,
                     epgLastModified = epgOutcome.lastModified,
                     serverTimezone = updatedSrc.serverTimezone,
+                )
+                guideHealthStore?.recordGuideResult(
+                    sourceId = updatedSrc.id,
+                    sourceName = updatedSrc.name,
+                    attemptEpochSec = nowSec,
+                    succeeded = epgSucceeded,
+                    epgConfigured = epgOutcome.epgConfigured,
+                    programsParsedRaw = epgOutcome.parsedRawCount,
+                    programsUnmatchedChannel = epgOutcome.unmatchedChannelCount,
+                    programsKept = if (epgSucceeded) epgOutcome.keptCount else updatedSrc.lastSyncEpgCount,
+                    emptyFeedReturned = epgOutcome.emptyFeedReturned,
+                    errorMessage = epgOutcome.errorMessage,
                 )
             }
 
@@ -382,6 +406,7 @@ class SyncRepository(
             lastSyncEpochSec = source.lastSyncEpochSec,
             nowSec = nowSec,
             busy = busy,
+            guideFailedLastSync = SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR && source.lastSyncError.isNotBlank(),
         )
         if (action != DispatcharrRefreshAction.FULL_SOURCE_SYNC) return DispatcharrCatalogCheck(source, action)
         if (runFullSourceSync) {
@@ -439,6 +464,7 @@ class SyncRepository(
                 val errors = ArrayList<String>()
                 var guideCtx: ActiveGuideContext? = null
                 for (src in dispatcharrSources) {
+                    CalmWorkGate.awaitCalm(quietMs = CalmWorkGate.DEFAULT_QUIET_MS, maxPauseMs = 15_000L)
                     val check = refreshDispatcharrCatalogIfChangedLocked(
                         source = src,
                         globalDefaultUserAgent = globalDefaultUserAgent,
@@ -525,12 +551,17 @@ class SyncRepository(
                                 keptCount = programs.size,
                                 etag = src.epgEtag,
                                 lastModified = src.epgLastModified,
+                                parsedRawCount = programs.size,
+                                epgConfigured = true,
                             )
                         } else {
                             EpgSyncOutcome(
                                 keptCount = db.epgProgramDao().countForSource(src.id),
                                 etag = src.epgEtag,
                                 lastModified = src.epgLastModified,
+                                parsedRawCount = 0,
+                                epgConfigured = true,
+                                emptyFeedReturned = true,
                             )
                         }
                     } catch (e: Exception) {
@@ -540,6 +571,7 @@ class SyncRepository(
                             keptCount = db.epgProgramDao().countForSource(src.id),
                             etag = src.epgEtag,
                             lastModified = src.epgLastModified,
+                            epgConfigured = true,
                             errorMessage = msg(
                                 R.string.err_sync_portal_guide_unavailable,
                                 "Portal guide unavailable. You can add an XMLTV URL.",
@@ -548,13 +580,15 @@ class SyncRepository(
                     }
                 } else {
                     val epgUrls = StreamUrlResolver.resolveAllEffectiveEpgUrls(src, secrets, secrets.discoveredEpgUrls)
+                    val srcRows = aliasesBySource[src.id].orEmpty()
                     syncEpgForSourceLocked(
                         source = src,
                         secrets = secrets,
                         epgUrls = epgUrls,
                         ua = ua,
                         activeTvgIdsLower = activeTvgIdsLower,
-                        displayNameToTvgIdLower = guideAliases(aliasesBySource[src.id].orEmpty()),
+                        displayNameToTvgIdLower = guideAliases(srcRows),
+                        fallbackTargets = guideFallbackTargets(srcRows),
                         maxCatchupDays = maxCatchupDays,
                     )
                 }
@@ -573,6 +607,18 @@ class SyncRepository(
                     epgEtag = epgOutcome.etag,
                     epgLastModified = epgOutcome.lastModified,
                     serverTimezone = src.serverTimezone,
+                )
+                guideHealthStore?.recordGuideResult(
+                    sourceId = src.id,
+                    sourceName = src.name,
+                    attemptEpochSec = nowSec,
+                    succeeded = epgSucceeded,
+                    epgConfigured = epgOutcome.epgConfigured,
+                    programsParsedRaw = epgOutcome.parsedRawCount,
+                    programsUnmatchedChannel = epgOutcome.unmatchedChannelCount,
+                    programsKept = if (epgSucceeded) epgOutcome.keptCount else src.lastSyncEpgCount,
+                    emptyFeedReturned = epgOutcome.emptyFeedReturned,
+                    errorMessage = epgOutcome.errorMessage,
                 )
                 return epgOutcome
     }
@@ -621,29 +667,38 @@ class SyncRepository(
             deduplicateLocked()
 
             val (aliasRows, activeTvgIdsLower, maxCatchupDays) = loadActiveGuideContext()
-            val displayMap = guideAliases(aliasRows.filter { it.sourceId == source.id })
+            val srcAliasRows = aliasRows.filter { it.sourceId == source.id }
+            val displayMap = guideAliases(srcAliasRows)
+            val fallbackTargets = guideFallbackTargets(srcAliasRows)
 
             val latestSecrets = secretProvider.getSecrets(source.id)
             val epgUrls = StreamUrlResolver.resolveAllEffectiveEpgUrls(plRes.updatedSource, latestSecrets, plRes.discoveredEpgUrls)
-            val epgOutcome = syncEpgForSourceLocked(
-                source = plRes.updatedSource,
-                secrets = latestSecrets,
-                epgUrls = epgUrls,
-                ua = ua,
-                activeTvgIdsLower = activeTvgIdsLower,
-                displayNameToTvgIdLower = displayMap,
-                maxCatchupDays = maxCatchupDays,
-            )
+            val epgOutcome = if (epgUrls.isEmpty() && plRes.inlineGuideOutcome != null) {
+                plRes.inlineGuideOutcome
+            } else {
+                syncEpgForSourceLocked(
+                    source = plRes.updatedSource,
+                    secrets = latestSecrets,
+                    epgUrls = epgUrls,
+                    ua = ua,
+                    activeTvgIdsLower = activeTvgIdsLower,
+                    displayNameToTvgIdLower = displayMap,
+                    fallbackTargets = fallbackTargets,
+                    maxCatchupDays = maxCatchupDays,
+                )
+            }
 
+            val epgSucceeded = epgOutcome.errorMessage.isBlank()
+            val nowSec = System.currentTimeMillis() / 1000L
             val warning = listOf(plRes.replayWarning, epgOutcome.errorMessage)
                 .map { it.trim().trimEnd('.') }
                 .filter(String::isNotEmpty)
                 .joinToString(". ")
             db.playlistSourceDao().updateSyncMeta(
                 id = source.id,
-                epochSec = System.currentTimeMillis() / 1000L,
+                epochSec = if (epgSucceeded) nowSec else plRes.updatedSource.lastSyncEpochSec,
                 channelCount = db.channelDao().countVisibleForSource(source.id),
-                epgCount = epgOutcome.keptCount,
+                epgCount = if (epgSucceeded) epgOutcome.keptCount else plRes.updatedSource.lastSyncEpgCount,
                 error = warning,
                 maxConnections = plRes.updatedSource.maxConnections,
                 expiryEpochSec = plRes.updatedSource.accountExpiryEpochSec,
@@ -652,6 +707,18 @@ class SyncRepository(
                 epgEtag = epgOutcome.etag,
                 epgLastModified = epgOutcome.lastModified,
                 serverTimezone = plRes.updatedSource.serverTimezone,
+            )
+            guideHealthStore?.recordGuideResult(
+                sourceId = source.id,
+                sourceName = source.name,
+                attemptEpochSec = nowSec,
+                succeeded = epgSucceeded,
+                epgConfigured = epgOutcome.epgConfigured,
+                programsParsedRaw = epgOutcome.parsedRawCount,
+                programsUnmatchedChannel = epgOutcome.unmatchedChannelCount,
+                programsKept = if (epgSucceeded) epgOutcome.keptCount else plRes.updatedSource.lastSyncEpgCount,
+                emptyFeedReturned = epgOutcome.emptyFeedReturned,
+                errorMessage = epgOutcome.errorMessage,
             )
             return SingleSourceOutcome(playlistError = null, warning = warning.ifBlank { null })
         }
@@ -665,6 +732,7 @@ class SyncRepository(
     }
 
     suspend fun deleteSource(sourceId: String) = globalSyncMutex.withLock {
+        guideHealthStore?.removeSource(sourceId)
         withContext(Dispatchers.IO) {
             // The durable marker makes a crash between Room commit and vault removal recoverable.
             secretProvider.markPendingDeletion(sourceId)
@@ -893,6 +961,7 @@ class SyncRepository(
         val discoveredEpgUrls: List<String> = emptyList(),
         val playlistError: String? = null,
         val replayWarning: String = "",
+        val inlineGuideOutcome: EpgSyncOutcome? = null,
     )
 
     private suspend fun syncPlaylistLocked(
@@ -928,6 +997,7 @@ class SyncRepository(
             var newServerTz = source.serverTimezone
             var visibleCount = source.lastSyncChannelCount
             var replayWarning = ""
+            var inlineGuideOutcome: EpgSyncOutcome? = null
             val primaryMapper = SmartChannelMapper.streamingMapper(source, nowSec, marketPrefs)
             val originalMapper = SmartChannelMapper.streamingMapper(
                 source.copy(classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name), nowSec, marketPrefs)
@@ -1119,12 +1189,35 @@ class SyncRepository(
                                     db.epgProgramDao().commitStagingPrograms(stagingId, source.id)
                                 }
                                 guidePublications.update { it + 1 }
+                                inlineGuideOutcome = EpgSyncOutcome(
+                                    keptCount = programs.size,
+                                    etag = source.epgEtag,
+                                    lastModified = source.epgLastModified,
+                                    parsedRawCount = programs.size,
+                                    epgConfigured = true,
+                                )
+                            } else {
+                                inlineGuideOutcome = EpgSyncOutcome(
+                                    keptCount = db.epgProgramDao().countForSource(source.id),
+                                    etag = source.epgEtag,
+                                    lastModified = source.epgLastModified,
+                                    parsedRawCount = 0,
+                                    epgConfigured = true,
+                                    emptyFeedReturned = true,
+                                )
                             }
                         } catch (e: IOException) {
-                            replayWarning = listOf(
-                                replayWarning,
-                                msg(R.string.err_sync_portal_guide_unavailable, "Portal guide unavailable. You can add an XMLTV URL."),
-                            ).filter { it.isNotBlank() }.joinToString(" ")
+                            val guideErr = msg(R.string.err_sync_portal_guide_unavailable, "Portal guide unavailable. You can add an XMLTV URL.")
+                            replayWarning = listOf(replayWarning, guideErr)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" ")
+                            inlineGuideOutcome = EpgSyncOutcome(
+                                keptCount = db.epgProgramDao().countForSource(source.id),
+                                etag = source.epgEtag,
+                                lastModified = source.epgLastModified,
+                                epgConfigured = true,
+                                errorMessage = guideErr,
+                            )
                         }
                     }
                 }
@@ -1331,10 +1424,15 @@ class SyncRepository(
                             db.channelDao().insertBatchSync(batch)
                             batch.clear()
                         }
-                        if ((stats.parsedCount == 0 && !stats.validHeader) || (hasExistingChannels && stats.parsedCount == 0)) {
+                        val emptyValidDispatcharrExport = stats.isGenuinelyEmptyValidExport
+                        if (!emptyValidDispatcharrExport &&
+                            ((stats.parsedCount == 0 && !stats.validHeader) || (hasExistingChannels && stats.parsedCount == 0))
+                        ) {
                             throw IOException(msg(R.string.err_sync_invalid_playlist, "Invalid playlist. Existing catalog retained."))
                         }
-                        guardEmptyCatalogOverwrite()
+                        if (!emptyValidDispatcharrExport) {
+                            guardEmptyCatalogOverwrite()
+                        }
                         // Durably persist streamStorageKey BEFORE committing sealed rows (same contract as M3U).
                         val latestPreCommit = secretProvider.getSecrets(source.id)
                         if (keyRotated || latestPreCommit.streamStorageKey != storedSecrets.streamStorageKey) {
@@ -1462,6 +1560,11 @@ class SyncRepository(
             if (freshCatalog && visibleCount == 0 && savedReplayCount == 0 && fallbackNotice.isEmpty()) {
                 fallbackNotice = msg(R.string.err_sync_no_live_channels, "No live channels in this source.")
             }
+            guideHealthStore?.recordPlaylistSync(
+                sourceId = source.id,
+                sourceName = source.name,
+                syncEpochSec = System.currentTimeMillis() / 1000L,
+            )
             val updatedSrc = source.copy(
                 maxConnections = effectiveMaxConn,
                 accountExpiryEpochSec = accountExpiry,
@@ -1474,6 +1577,7 @@ class SyncRepository(
                 channelCount = visibleCount,
                 discoveredEpgUrls = discoveredEpgUrls,
                 replayWarning = listOf(fallbackNotice, replayWarning).filter(String::isNotBlank).joinToString(" "),
+                inlineGuideOutcome = inlineGuideOutcome,
             )
         }.getOrElse { exc ->
             runCatching { db.channelDao().deleteBySourceSync(stagingId) }
@@ -1506,6 +1610,25 @@ class SyncRepository(
         return aliases
     }
 
+    private fun guideFallbackTargets(channels: List<ChannelGuideAliasRow>): List<XmltvFallbackTarget> {
+        if (channels.isEmpty()) return emptyList()
+        val out = ArrayList<XmltvFallbackTarget>(channels.size)
+        for (channel in channels) {
+            if (channel.tvgIdLower.isEmpty()) continue
+            val rawId = if (channel.tvgIdLower.startsWith("dialbird-name:")) "" else channel.tvgIdLower
+            out.add(
+                XmltvFallbackTarget(
+                    tvgIdLower = channel.tvgIdLower,
+                    rawTvgId = rawId,
+                    title = channel.title,
+                    tvgName = channel.tvgName,
+                    rawGroup = channel.rawGroup,
+                ),
+            )
+        }
+        return out
+    }
+
     private fun readExtraEpgScope(id: String): String {
         val ctx = context ?: return extraEpgScopesFallback[id].orEmpty()
         return runCatching {
@@ -1521,15 +1644,25 @@ class SyncRepository(
         }
     }
 
-    private fun epgScope(url: String, day: Long, catchupDays: Int, ids: Set<String>,
-                         displayNameToTvgLower: Map<String, String>): String {
+    private fun epgScope(
+        url: String,
+        day: Long,
+        catchupDays: Int,
+        ids: Set<String>,
+        displayNameToTvgLower: Map<String, String>,
+        fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
+    ): String {
         val digest = MessageDigest.getInstance("SHA-256")
         fun add(s: String) { digest.update(s.toByteArray(Charsets.UTF_8)); digest.update(0.toByte()) }
+        add("v2-fallback")
         add(url)
         add(day.toString())
         add(catchupDays.toString())
         ids.sorted().forEach(::add)
         displayNameToTvgLower.toSortedMap().forEach { (name, id) -> add(name); add(id) }
+        fallbackTargets
+            .sortedBy { it.tvgIdLower }
+            .forEach { t -> add(t.tvgIdLower); add(t.title); add(t.tvgName); add(t.rawGroup) }
         return java.util.Base64.getEncoder().encodeToString(digest.digest())
     }
 
@@ -1538,6 +1671,10 @@ class SyncRepository(
         val etag: String,
         val lastModified: String,
         val errorMessage: String = "",
+        val parsedRawCount: Int = 0,
+        val unmatchedChannelCount: Int = 0,
+        val epgConfigured: Boolean = false,
+        val emptyFeedReturned: Boolean = false,
     )
 
     private suspend fun syncEpgForSourceLocked(
@@ -1547,11 +1684,25 @@ class SyncRepository(
         ua: String,
         activeTvgIdsLower: Set<String>,
         displayNameToTvgIdLower: Map<String, String>,
+        fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
         maxCatchupDays: Int,
     ): EpgSyncOutcome {
         val existingCount = db.epgProgramDao().countForSource(source.id)
-        if (epgUrls.isEmpty() || activeTvgIdsLower.isEmpty()) {
-            return EpgSyncOutcome(existingCount, source.epgEtag, source.epgLastModified)
+        if (epgUrls.isEmpty()) {
+            return EpgSyncOutcome(
+                keptCount = existingCount,
+                etag = source.epgEtag,
+                lastModified = source.epgLastModified,
+                epgConfigured = false,
+            )
+        }
+        if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
+            return EpgSyncOutcome(
+                keptCount = existingCount,
+                etag = source.epgEtag,
+                lastModified = source.epgLastModified,
+                epgConfigured = true,
+            )
         }
 
         val nowSec = System.currentTimeMillis() / 1000L
@@ -1563,11 +1714,13 @@ class SyncRepository(
         return runCatching {
             val singleFeed = epgUrls.size == 1
             val scope = if (singleFeed) epgScope(epgUrls.single(), nowSec / 86_400L, maxCatchupDays,
-                activeTvgIdsLower, displayNameToTvgLower = displayNameToTvgIdLower) else ""
+                activeTvgIdsLower, displayNameToTvgLower = displayNameToTvgIdLower, fallbackTargets = fallbackTargets) else ""
             val reuseValidators = singleFeed && existingCount > 0 && scope == secrets.epgCacheScope
             var latestEtag = source.epgEtag
             var latestLastMod = source.epgLastModified
             var totalKept = 0
+            var totalParsedRaw = 0
+            var totalUnmatchedChannel = 0
             var emptyXmltvFeedCount = 0
             var anyModified = false
             var anyFeedSucceeded = false
@@ -1632,6 +1785,7 @@ class SyncRepository(
                                     displayNameToTvgIdLower = displayNameToTvgIdLower,
                                     batchSize = 500,
                                     fallbackCharset = resp.body?.contentType()?.charset(null),
+                                    fallbackTargets = fallbackTargets,
                                 ) { batch ->
                                     db.epgProgramDao().insertBatchSync(batch)
                                 }
@@ -1645,9 +1799,11 @@ class SyncRepository(
                             anyModified = true
                             latestEtag = if (singleFeed && !usedBackup) condRes.etag else ""
                             latestLastMod = if (singleFeed && !usedBackup) condRes.lastModified else ""
-                            if (stats.programsKept == 0 && stats.programsSkipped == 0) {
+                            if (stats.programsKept == 0 && stats.programsParsedRaw == 0 && stats.programsSkipped == 0) {
                                 emptyXmltvFeedCount++
                             }
+                            totalParsedRaw += stats.programsParsedRaw
+                            totalUnmatchedChannel += stats.programsUnmatchedChannel
                             totalKept += stats.programsKept
                         }
                     }
@@ -1691,9 +1847,18 @@ class SyncRepository(
                     etag = if (!partialSuccess) latestEtag else "",
                     lastModified = if (!partialSuccess) latestLastMod else "",
                     errorMessage = warnMsg,
+                    parsedRawCount = totalParsedRaw,
+                    unmatchedChannelCount = totalUnmatchedChannel,
+                    epgConfigured = true,
+                    emptyFeedReturned = emptyXmltvFeedCount > 0,
                 )
             } else if (!anyModified && anyFeedSucceeded && feedErrors.isEmpty()) {
-                EpgSyncOutcome(existingCount, source.epgEtag, source.epgLastModified)
+                EpgSyncOutcome(
+                    keptCount = existingCount,
+                    etag = source.epgEtag,
+                    lastModified = source.epgLastModified,
+                    epgConfigured = true,
+                )
             } else {
                 // Guard existing cached EPG against transient empty <tv/> 200 OK or total feed failure
                 db.epgProgramDao().deleteBySourceSync(stagingId)
@@ -1705,6 +1870,10 @@ class SyncRepository(
                     etag = source.epgEtag,
                     lastModified = source.epgLastModified,
                     errorMessage = warnMsg,
+                    parsedRawCount = totalParsedRaw,
+                    unmatchedChannelCount = totalUnmatchedChannel,
+                    epgConfigured = true,
+                    emptyFeedReturned = emptyXmltvFeedCount > 0,
                 )
             }
         }.getOrElse { exc ->
@@ -1712,7 +1881,13 @@ class SyncRepository(
             runCatching { db.epgProgramDao().deleteBySourceSync(feedStagingId) }
             runCatching { db.epgProgramDao().deleteBySourceSync(stagingId) }
             val safeErr = providerError(exc, secrets)
-            EpgSyncOutcome(existingCount, source.epgEtag, source.epgLastModified, errorMessage = safeErr)
+            EpgSyncOutcome(
+                keptCount = existingCount,
+                etag = source.epgEtag,
+                lastModified = source.epgLastModified,
+                errorMessage = safeErr,
+                epgConfigured = true,
+            )
         }
     }
 
@@ -1726,6 +1901,7 @@ class SyncRepository(
             SyncRequests.run {
                 val (aliasRows, activeTvgIdsLower, maxCatchupDays) = loadActiveGuideContext()
                 val displayNameToTvgIdLower = guideAliases(aliasRows)
+                val fallbackTargets = guideFallbackTargets(aliasRows)
                 val ua = StreamUrlResolver.sanitizeHeaderValue(globalDefaultUserAgent)
                     .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
                 val nowSec = System.currentTimeMillis() / 1000L
@@ -1750,7 +1926,7 @@ class SyncRepository(
                         )
                         continue
                     }
-                    if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty()) {
+                    if (activeTvgIdsLower.isEmpty() && displayNameToTvgIdLower.isEmpty() && fallbackTargets.isEmpty()) {
                         results.add(
                             ExtraEpgResult(
                                 id = src.id,
@@ -1763,7 +1939,7 @@ class SyncRepository(
                     }
 
                     // D-M1: Only reuse ETag validator when the rolling day window, active IDs, and aliases match.
-                    val scope = epgScope(url, nowSec / 86_400L, maxCatchupDays, activeTvgIdsLower, displayNameToTvgIdLower)
+                    val scope = epgScope(url, nowSec / 86_400L, maxCatchupDays, activeTvgIdsLower, displayNameToTvgIdLower, fallbackTargets)
                     val reuseEtag = existingCount > 0 && readExtraEpgScope(src.id) == scope
                     val stagingId = "${src.id}__staging"
                     val extraAllowsLan = StreamUrlResolver.isPrivateLanHostString(url.toHttpUrlOrNull()?.host.orEmpty())
@@ -1800,6 +1976,7 @@ class SyncRepository(
                                         displayNameToTvgIdLower = displayNameToTvgIdLower,
                                         batchSize = 500,
                                         fallbackCharset = resp.body?.contentType()?.charset(null),
+                                        fallbackTargets = fallbackTargets,
                                     ) { batch ->
                                         db.epgProgramDao().insertBatchSync(batch)
                                     }
@@ -2096,6 +2273,9 @@ class PeriodicSyncWorker(
                     prefs.getStringSet("allowed_countries", emptySet()).orEmpty()
                 )
                 val includeUntagged = prefs.getBoolean("country_filter_include_untagged", true)
+                val filterMode = CountryFilterMode.fromString(
+                    prefs.getString("country_filter_mode", CountryFilterMode.INCLUDE_ONLY.name),
+                )
                 val titleOptEnabled = prefs.getBoolean("title_optimizer_enabled", false)
                 val titleOptStripCountry = prefs.getBoolean("title_optimizer_strip_country", true)
                 val titleOptWords = prefs.getString("title_optimizer_words_json", null)?.let { raw ->
@@ -2114,6 +2294,7 @@ class PeriodicSyncWorker(
                     countryFilter = com.dialbird.app.data.mapping.CountryFilterConfig(
                         allowedCountries = allowedCountries,
                         includeUntagged = includeUntagged,
+                        mode = filterMode,
                     ),
                     titleOptimizer = com.dialbird.app.data.mapping.TitleOptimizerConfig(
                         enabled = titleOptEnabled,

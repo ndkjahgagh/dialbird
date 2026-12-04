@@ -40,6 +40,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -125,6 +126,36 @@ private val VodScrimRatingGold = Color(0xFFF3C969)
 private val VodScrimProgressGreen = Color(0xFF4ADE80)
 private val VodScrimTrack = Color(0x88000000)
 
+private class RowFocusReturnTarget {
+    var lastFocusedKey: String? = null
+    val attached = HashMap<String, FocusRequester>()
+
+    fun resolve(fallbackKey: String? = null): FocusRequester? {
+        val last = lastFocusedKey
+        if (last != null) {
+            attached[last]?.let { return it }
+        }
+        return if (fallbackKey != null) attached[fallbackKey] else null
+    }
+}
+
+@Composable
+private fun rememberRowItemFocusRequester(
+    target: RowFocusReturnTarget,
+    itemKey: String,
+): FocusRequester {
+    val requester = remember(itemKey) { FocusRequester() }
+    DisposableEffect(target, itemKey, requester) {
+        target.attached[itemKey] = requester
+        onDispose {
+            if (target.attached[itemKey] === requester) {
+                target.attached.remove(itemKey)
+            }
+        }
+    }
+    return requester
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun OnDemandScreen(
@@ -132,7 +163,7 @@ fun OnDemandScreen(
     viewModel: MainViewModel,
     isPhoneCompact: Boolean,
     contentEntryFocusRequester: FocusRequester? = null,
-    topTabFocusRequester: FocusRequester? = null,
+    navigationFocusRequester: FocusRequester? = null,
 ) {
     LaunchedEffect(state.jellyfin.isConfigured, state.iptvVodEnabled, state.sources.size) {
         viewModel.ensureOnDemandTabLoaded()
@@ -155,6 +186,7 @@ fun OnDemandScreen(
     val refreshFocusRequester = remember { FocusRequester() }
     val focusRestore = rememberTvFocusRestoreScope()
     val headerTakesEntry = totalSources > 1
+    val headerFocusReturn = remember { RowFocusReturnTarget() }
     val primarySourceFocus = contentEntryFocusRequester ?: sourceHeaderFocusRequester
     val hasActiveBody = (activeKey == "jellyfin" && showJellyfin) || (activeKey.isNotEmpty() && state.iptvVodEnabled)
 
@@ -190,13 +222,24 @@ fun OnDemandScreen(
     )
     LaunchedEffect(state.pendingContentFocusRestore, state.returnToContentFocusSeq, state.isTvDevice) {
         if (state.pendingContentFocusRestore) {
+            var restored = !state.isTvDevice
             if (state.isTvDevice) {
                 kotlinx.coroutines.delay(40L)
                 val target = focusRestore.restoreTarget() ?: contentEntryFocusRequester ?: bodyEntryRequester
-                val ok = runCatching { target.requestFocus() }.isSuccess
-                if (!ok) runCatching { (contentEntryFocusRequester ?: refreshFocusRequester).requestFocus() }
+                restored = runCatching { target.requestFocus() }.getOrDefault(false)
+                if (!restored) {
+                    androidx.compose.runtime.withFrameNanos { }
+                    restored = runCatching { (contentEntryFocusRequester ?: refreshFocusRequester).requestFocus() }.getOrDefault(false)
+                }
             }
-            viewModel.consumePendingContentFocusRestore()
+            if (restored) {
+                viewModel.consumePendingContentFocusRestore()
+            } else {
+                // Consume after one final frame fallback only if focusable nodes haven't mounted yet.
+                androidx.compose.runtime.withFrameNanos { }
+                runCatching { (contentEntryFocusRequester ?: refreshFocusRequester).requestFocus() }
+                viewModel.consumePendingContentFocusRestore()
+            }
         }
     }
 
@@ -238,14 +281,16 @@ fun OnDemandScreen(
                 ) {
                     if (showJellyfin) {
                         item(key = "src_jellyfin") {
+                            val pillReq = rememberRowItemFocusRequester(headerFocusReturn, "jellyfin")
                             DialbirdActionPill(
                                 label = state.jellyfin.serverName.ifBlank { stringResource(R.string.jellyfin_label) },
                                 selected = activeKey == "jellyfin",
                                 accentTint = DialbirdGold,
+                                focusRequester = pillReq,
+                                onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = "jellyfin" },
                                 modifier = Modifier.focusProperties {
-                                    start = FocusRequester.Cancel
+                                    start = navigationFocusRequester ?: FocusRequester.Cancel
                                     end = if (vodSources.isEmpty()) refreshRequester else FocusRequester.Default
-                                    up = topTabFocusRequester ?: FocusRequester.Default
                                     down = bodyEntryRequester
                                 },
                                 onClick = { viewModel.selectOnDemandSource("jellyfin") },
@@ -255,14 +300,16 @@ fun OnDemandScreen(
                     itemsIndexed(vodSources, key = { _, src -> "src_${src.id}" }) { idx, src ->
                         val isFirstSource = !showJellyfin && idx == 0
                         val isLastSource = idx == vodSources.lastIndex
+                        val pillReq = rememberRowItemFocusRequester(headerFocusReturn, src.id)
                         DialbirdActionPill(
                             label = src.name,
                             selected = activeKey == src.id,
                             accentTint = DialbirdGold,
+                            focusRequester = pillReq,
+                            onPillFocusChanged = { focused -> if (focused) headerFocusReturn.lastFocusedKey = src.id },
                             modifier = Modifier.focusProperties {
-                                start = if (isFirstSource) FocusRequester.Cancel else FocusRequester.Default
+                                start = if (isFirstSource) (navigationFocusRequester ?: FocusRequester.Cancel) else FocusRequester.Default
                                 end = if (isLastSource) refreshRequester else FocusRequester.Default
-                                up = topTabFocusRequester ?: FocusRequester.Default
                                 down = bodyEntryRequester
                             },
                             onClick = { viewModel.selectOnDemandSource(src.id) },
@@ -289,9 +336,8 @@ fun OnDemandScreen(
                 label = stringResource(R.string.common_refresh),
                 focusRequester = refreshRequester,
                 modifier = Modifier.focusProperties {
-                    start = if (headerTakesEntry) FocusRequester.Default else FocusRequester.Cancel
+                    start = if (headerTakesEntry) FocusRequester.Default else (navigationFocusRequester ?: FocusRequester.Cancel)
                     end = FocusRequester.Cancel
-                    up = topTabFocusRequester ?: FocusRequester.Default
                     down = if (headerTakesEntry) {
                         bodyEntryRequester
                     } else if (hasActiveBody) {
@@ -307,6 +353,11 @@ fun OnDemandScreen(
             )
         }
 
+        val bodyUpFocusResolver: (() -> FocusRequester?)? = if (headerTakesEntry) {
+            { headerFocusReturn.resolve(activeKey) ?: primarySourceFocus }
+        } else {
+            null
+        }
         if (activeKey == "jellyfin" && showJellyfin) {
             JellyfinLibraryBody(
                 state = state,
@@ -318,6 +369,8 @@ fun OnDemandScreen(
                 focusRestore = focusRestore,
                 entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
                 upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
+                upFocusResolver = bodyUpFocusResolver,
+                navigationFocusRequester = navigationFocusRequester,
             )
         } else if (activeKey.isNotEmpty() && state.iptvVodEnabled) {
             IptvVodLibraryBody(
@@ -329,6 +382,8 @@ fun OnDemandScreen(
                 focusRestore = focusRestore,
                 entryFocusRequester = if (headerTakesEntry) bodyEntryRequester else (contentEntryFocusRequester ?: bodyEntryRequester),
                 upFocusRequester = if (headerTakesEntry) primarySourceFocus else refreshFocusRequester,
+                upFocusResolver = bodyUpFocusResolver,
+                navigationFocusRequester = navigationFocusRequester,
             )
         } else {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -410,6 +465,8 @@ private fun JellyfinLibraryBody(
     focusRestore: TvFocusRestoreScope,
     entryFocusRequester: FocusRequester? = null,
     upFocusRequester: FocusRequester? = null,
+    upFocusResolver: (() -> FocusRequester?)? = null,
+    navigationFocusRequester: FocusRequester? = null,
 ) {
     val jf = state.jellyfin
     val serverUrl = jf.serverUrl
@@ -417,6 +474,7 @@ private fun JellyfinLibraryBody(
     var searchDraft by remember(jf.searchQuery) { mutableStateOf(jf.searchQuery) }
     val viewRowState = rememberLazyListState()
     val homeScrollState = rememberScrollState()
+    val viewFocusReturn = remember { RowFocusReturnTarget() }
     val fallbackViewRowRequester = remember { FocusRequester() }
     val resolvedViewRowRequester = entryFocusRequester ?: fallbackViewRowRequester
     val searchFieldFocusRequester = remember { FocusRequester() }
@@ -455,25 +513,36 @@ private fun JellyfinLibraryBody(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item(key = "jf_home") {
+                val pillReq = rememberRowItemFocusRequester(viewFocusReturn, "jf_home")
                 DialbirdActionPill(
                     label = stringResource(R.string.vod_home),
                     selected = jf.selectedViewId == null && jf.searchQuery.isBlank(),
                     accentTint = DialbirdGold,
+                    focusRequester = pillReq,
+                    onPillFocusChanged = { focused -> if (focused) viewFocusReturn.lastFocusedKey = "jf_home" },
                     modifier = Modifier.focusProperties {
-                        start = FocusRequester.Cancel
-                        up = upFocusRequester ?: FocusRequester.Default
+                        start = if (upFocusResolver == null && navigationFocusRequester != null) {
+                            navigationFocusRequester
+                        } else {
+                            FocusRequester.Cancel
+                        }
+                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
                         down = searchFieldFocusRequester
                     },
                     onClick = { viewModel.selectJellyfinView(null) },
                 )
             }
             items(jf.views, key = { "jf_view_${it.id}" }) { view ->
+                val viewKey = "jf_view_${view.id}"
+                val pillReq = rememberRowItemFocusRequester(viewFocusReturn, viewKey)
                 DialbirdActionPill(
                     label = view.name,
                     selected = jf.selectedViewId == view.id,
                     accentTint = DialbirdGold,
+                    focusRequester = pillReq,
+                    onPillFocusChanged = { focused -> if (focused) viewFocusReturn.lastFocusedKey = viewKey },
                     modifier = Modifier.focusProperties {
-                        up = upFocusRequester ?: FocusRequester.Default
+                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
                         down = searchFieldFocusRequester
                     },
                     onClick = { viewModel.selectJellyfinView(view.id) },
@@ -482,13 +551,16 @@ private fun JellyfinLibraryBody(
             item(key = "jf_quality_cycle") {
                 val preset = JellyfinQualityPreset.fromBitrateBps(jf.maxStreamingBitrateBps)
                 val nextPreset = JellyfinQualityPreset.entries[(preset.ordinal + 1) % JellyfinQualityPreset.entries.size]
+                val pillReq = rememberRowItemFocusRequester(viewFocusReturn, "jf_quality")
                 DialbirdActionPill(
                     label = stringResource(R.string.jellyfin_quality_pill, jellyfinPresetLabel(preset)),
                     accentTint = DialbirdLiveGreen,
                     selected = preset != JellyfinQualityPreset.AUTO_DIRECT,
+                    focusRequester = pillReq,
+                    onPillFocusChanged = { focused -> if (focused) viewFocusReturn.lastFocusedKey = "jf_quality" },
                     modifier = Modifier.focusProperties {
                         end = FocusRequester.Cancel
-                        up = upFocusRequester ?: FocusRequester.Default
+                        up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
                         down = searchFieldFocusRequester
                     },
                     onClick = { viewModel.setJellyfinMaxBitrateBps(nextPreset.maxBitrateBps) },
@@ -512,7 +584,7 @@ private fun JellyfinLibraryBody(
                     .focusRequester(searchFieldFocusRequester)
                     .focusProperties {
                         start = FocusRequester.Cancel
-                        up = resolvedViewRowRequester
+                        up = viewFocusReturn.resolve() ?: resolvedViewRowRequester
                         down = if (jf.homeError == null && artworkHealth.bannerState == null && hasPosterBody) {
                             bodyContentEntryRequester
                         } else {
@@ -525,7 +597,7 @@ private fun JellyfinLibraryBody(
                 accentTint = DialbirdGold,
                 selected = searchDraft.isNotBlank(),
                 modifier = Modifier.focusProperties {
-                    up = resolvedViewRowRequester
+                    up = viewFocusReturn.resolve() ?: resolvedViewRowRequester
                     end = if (showClearPill) FocusRequester.Default else FocusRequester.Cancel
                 },
                 onClick = { viewModel.updateJellyfinSearchQuery(searchDraft) },
@@ -534,7 +606,7 @@ private fun JellyfinLibraryBody(
                 DialbirdActionPill(
                     label = stringResource(R.string.common_clear),
                     modifier = Modifier.focusProperties {
-                        up = resolvedViewRowRequester
+                        up = viewFocusReturn.resolve() ?: resolvedViewRowRequester
                         end = FocusRequester.Cancel
                     },
                     onClick = {
@@ -809,7 +881,7 @@ private fun JellyfinShelfRow(
 }
 
 @Composable
-private fun JellyfinPosterCard(
+internal fun JellyfinPosterCard(
     item: JellyfinItem,
     serverUrl: String,
     cacheAccountKey: String,
@@ -913,6 +985,8 @@ private fun IptvVodLibraryBody(
     focusRestore: TvFocusRestoreScope,
     entryFocusRequester: FocusRequester? = null,
     upFocusRequester: FocusRequester? = null,
+    upFocusResolver: (() -> FocusRequester?)? = null,
+    navigationFocusRequester: FocusRequester? = null,
 ) {
     val vod = state.iptvVod
     var searchDraft by remember(vod.searchQuery) { mutableStateOf(vod.searchQuery) }
@@ -940,8 +1014,12 @@ private fun IptvVodLibraryBody(
                 accentTint = DialbirdGold,
                 focusRequester = resolvedKindRequester,
                 modifier = Modifier.focusProperties {
-                    start = FocusRequester.Cancel
-                    up = upFocusRequester ?: FocusRequester.Default
+                    start = if (upFocusResolver == null && navigationFocusRequester != null) {
+                        navigationFocusRequester
+                    } else {
+                        FocusRequester.Cancel
+                    }
+                    up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
                     down = searchFieldFocusRequester
                 },
                 onClick = { viewModel.selectIptvVodKind(VodKind.MOVIE) },
@@ -952,7 +1030,7 @@ private fun IptvVodLibraryBody(
                 accentTint = DialbirdGold,
                 modifier = Modifier.focusProperties {
                     end = FocusRequester.Cancel
-                    up = upFocusRequester ?: FocusRequester.Default
+                    up = upFocusResolver?.invoke() ?: upFocusRequester ?: FocusRequester.Default
                     down = searchFieldFocusRequester
                 },
                 onClick = { viewModel.selectIptvVodKind(VodKind.SERIES) },
@@ -1518,6 +1596,8 @@ private fun VodPosterCardBase(
     onTerminalLoadResult: ((itemKey: String, success: Boolean, errorCode: String?, cacheKey: String?) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    val isTv = com.dialbird.app.ui.theme.LocalIsTvDevice.current
+    val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
     DialbirdDoubleRingCard(
         modifier = modifier,
         onClick = onClick,
@@ -1543,7 +1623,7 @@ private fun VodPosterCardBase(
                     onTerminalLoadResult = onTerminalLoadResult,
                     modifier = Modifier.fillMaxSize(),
                 )
-                if (rating.isNotBlank()) {
+                if (!isTv && rating.isNotBlank()) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
@@ -1572,7 +1652,7 @@ private fun VodPosterCardBase(
                                     drawRect(VodScrimTrack)
                                     val w = (size.width * progressFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
                                     if (w > 0f) {
-                                        drawRect(VodScrimProgressGreen, size = Size(w, size.height))
+                                        drawRect(if (isTv) palette.accent else VodScrimProgressGreen, size = Size(w, size.height))
                                     }
                                 },
                         )
@@ -1589,14 +1669,17 @@ private fun VodPosterCardBase(
                 Text(
                     text = title,
                     color = DialbirdWhite,
-                    fontSize = 12.sp,
-                    lineHeight = 15.sp,
+                    fontSize = if (isTv) 13.sp else 12.sp,
+                    lineHeight = 16.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    minLines = if (isTv) 2 else 1,
+                    maxLines = if (isTv) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = subtitle.ifBlank { " " },
+                    text = if (isTv && rating.isNotBlank()) {
+                        listOfNotNull(subtitle.takeIf { it.isNotBlank() }, "★ " + rating).joinToString(" · ")
+                    } else subtitle.ifBlank { " " },
                     color = DialbirdTextMuted,
                     fontSize = 10.sp,
                     lineHeight = 13.sp,

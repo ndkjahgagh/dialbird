@@ -298,8 +298,44 @@ object RecordingScheduler {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
+    internal enum class BootOrAlarmRecoveryAction {
+        EXPIRE,
+        WAIT_FOR_FOREGROUND,
+        START_SPECIAL_USE,
+        REARM_FUTURE,
+    }
+
+    internal fun decideRecoveryAction(
+        systemAction: String?,
+        startMs: Long,
+        endMs: Long,
+        nowMs: Long,
+        afterBoot: Boolean,
+    ): BootOrAlarmRecoveryAction = when {
+        endMs <= nowMs -> BootOrAlarmRecoveryAction.EXPIRE
+        startMs > nowMs -> BootOrAlarmRecoveryAction.REARM_FUTURE
+        systemAction != null && afterBoot -> BootOrAlarmRecoveryAction.WAIT_FOR_FOREGROUND
+        else -> BootOrAlarmRecoveryAction.START_SPECIAL_USE
+    }
+
+    internal const val EXTRA_BOOT_RECOVERY = "dialbird.extra.BOOT_RECOVERY"
+
     fun service(context: Context, action: String, id: String) =
         Intent(context, RecordingService::class.java).setAction(action).putExtra("id", id)
+
+    suspend fun markAfterBootAndWaitForForeground(context: Context, id: String) = withContext(Dispatchers.IO) {
+        val dao = DialbirdDatabase.getInstance(context).recordingDao()
+        val item = dao.find(id) ?: return@withContext
+        val now = System.currentTimeMillis()
+        if (item.endMs <= now) {
+            finishUnavailable(context, item.id, expiredReason(context, item), expiredDetailCode(item))
+            return@withContext
+        }
+        if (dao.transitionWithCode(item.id, item.status, item.status, afterBootMessage(context), RecordingDetailCodes.AFTER_BOOT) != 0) {
+            val updated = dao.find(id) ?: item
+            waitForForeground(context, updated)
+        }
+    }
 
     @android.annotation.SuppressLint("ScheduleExactAlarm")
     private fun arm(context: Context, item: Recording) {
@@ -669,31 +705,39 @@ object RecordingScheduler {
         for (item in dao.pending()) {
             if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
             if (RecordingService.isRunning(item.id)) continue
-            if (item.endMs <= now) {
-                finishUnavailable(context, item.id, expiredReason(context, item), expiredDetailCode(item))
-                continue
-            }
-            if (systemAction != null && item.startMs <= now && (isAfterBoot(item) ||
-                (systemAction == Intent.ACTION_BOOT_COMPLETED && Build.VERSION.SDK_INT >= 35))) {
-                // Android attributes an immediate alarm during boot to BOOT_COMPLETED too.
-                // Preserve the in-window row until opening the app can legitimately start capture.
-                if (dao.transitionWithCode(item.id, item.status, item.status, afterBootMessage(context), RecordingDetailCodes.AFTER_BOOT) != 0)
+            when (decideRecoveryAction(systemAction, item.startMs, item.endMs, now, isAfterBoot(item))) {
+                BootOrAlarmRecoveryAction.EXPIRE -> {
+                    finishUnavailable(context, item.id, expiredReason(context, item), expiredDetailCode(item))
+                }
+                BootOrAlarmRecoveryAction.WAIT_FOR_FOREGROUND -> {
+                    // An earlier boot-recovery start was denied on this device; keep waiting until app open.
                     waitForForeground(context, item)
-            } else if (item.startMs > now || systemAction != null) {
-                if (hasExactAccess(context)) rearm(context, item)
-            } else {
-                if (isAfterBoot(item))
-                    context.getSystemService(NotificationManager::class.java).cancel(item.id, RESUME_HINT)
-                startDue(context, item.id)
+                }
+                BootOrAlarmRecoveryAction.REARM_FUTURE -> {
+                    if (hasExactAccess(context)) rearm(context, item)
+                }
+                BootOrAlarmRecoveryAction.START_SPECIAL_USE -> {
+                    if (systemAction == null && isAfterBoot(item)) {
+                        context.getSystemService(NotificationManager::class.java).cancel(item.id, RESUME_HINT)
+                    }
+                    startDue(context, item.id, fromBootRecovery = systemAction != null)
+                }
             }
         }
     }
 
-    suspend fun startDue(context: Context, id: String) {
+    suspend fun startDue(context: Context, id: String, fromBootRecovery: Boolean = false) {
+        val intent = service(context, START, id).apply {
+            if (fromBootRecovery) putExtra(EXTRA_BOOT_RECOVERY, true)
+        }
         try {
-            ContextCompat.startForegroundService(context, service(context, START, id))
+            ContextCompat.startForegroundService(context, intent)
         } catch (_: RuntimeException) {
-            finishUnavailable(context, id, androidLimitMessage(context), RecordingDetailCodes.ANDROID_LIMIT)
+            if (fromBootRecovery) {
+                markAfterBootAndWaitForForeground(context, id)
+            } else {
+                finishUnavailable(context, id, androidLimitMessage(context), RecordingDetailCodes.ANDROID_LIMIT)
+            }
         }
     }
 }

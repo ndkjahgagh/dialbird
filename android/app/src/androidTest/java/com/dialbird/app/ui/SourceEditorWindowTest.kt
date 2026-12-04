@@ -6,13 +6,18 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.performScrollToIndex
 import android.graphics.Rect
+import android.view.KeyEvent
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.requestFocus
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModelProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import com.dialbird.app.MainActivity
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.NavSection
@@ -26,16 +31,27 @@ class SourceEditorWindowTest {
 
     @Test fun sourceEditorActionsFitTheActualActivitySafeAreaWhenFieldsScroll() {
         val activity = compose.activity
+        var isTv = false
         compose.runOnIdle {
             val model = ViewModelProvider(activity)[MainViewModel::class.java]
             model.finishOnboarding()
             model.selectSection(NavSection.SETTINGS)
+            isTv = model.uiState.value.isTvDevice
         }
         compose.onNode(
             SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
                 SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
         ).performScrollToIndex(0)
-        compose.onNodeWithText("Paste or import M3U").performScrollTo().performClick()
+        val pasteM3u = compose.onNode(hasText("Paste or import M3U") and hasClickAction())
+        pasteM3u.performScrollTo()
+        if (isTv) {
+            // Collapse the overlaid 198.dp TV navigation rail by moving focus into Settings content first.
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+            compose.waitForIdle()
+            pasteM3u.requestFocus()
+            compose.waitForIdle()
+        }
+        pasteM3u.performClick()
         val decor = activity.window.decorView
         // A keyboard from a previous activity can still be closing as this dialog opens.
         // This scrolling test compares field positions with the keyboard closed.

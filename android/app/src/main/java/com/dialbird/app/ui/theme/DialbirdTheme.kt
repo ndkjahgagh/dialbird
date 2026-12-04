@@ -9,6 +9,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.unit.dp
 import com.dialbird.app.R
 import com.dialbird.app.i18n.LocaleFormatters
 import java.time.ZoneOffset
@@ -131,6 +132,63 @@ val CharcoalDarkPalette = BroadcastOledDarkPalette.copy(
     fieldOutline = Color(0xFF6A7671),
 )
 
+
+/** TV screens share layout and contrast roles across the daytime and OLED palettes. */
+val HybridTvOledPalette = BroadcastOledDarkPalette.copy(
+    drawer = Color(0xFF0B121D),
+    card = Color(0xFF111C2B),
+    cardFocused = Color(0xFF1C3248),
+    pillIdle = Color(0xFF172435),
+    pillTextIdle = Color(0xFFD5E1EF),
+    textPrimary = Color(0xFFF2F6FB),
+    onAccent = Color(0xFF041823),
+    textMuted = Color(0xFFB1C1D4),
+    textSubtle = Color(0xFF98ADBF),
+    accent = Color(0xFF58CFF3),
+    accentText = Color(0xFF8ADDFC),
+    borderSubtle = Color(0xFF5D7389),
+    cardDivider = Color(0xFF2A3D51),
+    fieldOutline = Color(0xFF5D7389),
+    focusRing = Color(0xFFB1E9FC),
+    overlayCard = Color(0xF20D1724),
+    overlayCardFocused = Color(0xFF20384F),
+    overlayPillIdle = Color(0xF2162739),
+    overlayText = Color(0xFFF2F6FB),
+    overlayTextMuted = Color(0xFFC3D3E4),
+    overlayBorder = Color(0xFF405972),
+)
+
+internal val HybridTvPlaybackCapsuleWidth = 640.dp
+internal val HybridTvPlaybackCapsuleRadius = 22.dp
+
+private val HybridTvCharcoalPalette = HybridTvOledPalette.copy(canvas = Color(0xFF0A1018))
+
+private val HybridTvDaylightPalette = ClubhouseLightPalette.copy(
+    canvas = Color(0xFFEFF4FA),
+    drawer = Color(0xFFE2EBF5),
+    card = Color(0xFFFBFDFF),
+    cardFocused = Color(0xFFDCEFFC),
+    pillIdle = Color(0xFFE6EEF7),
+    pillTextIdle = Color(0xFF243F55),
+    textPrimary = Color(0xFF101E30),
+    onAccent = Color.White,
+    textMuted = Color(0xFF3C536C),
+    textSubtle = Color(0xFF4B6076),
+    accent = Color(0xFF075F90),
+    accentText = Color(0xFF075F90),
+    liveGreen = Color(0xFF156244),
+    borderSubtle = Color(0xFF6F849A),
+    cardDivider = Color(0xFFBACBDD),
+    fieldOutline = Color(0xFF6F849A),
+    focusRing = Color(0xFF07577F),
+    overlayCard = HybridTvOledPalette.overlayCard,
+    overlayCardFocused = HybridTvOledPalette.overlayCardFocused,
+    overlayPillIdle = HybridTvOledPalette.overlayPillIdle,
+    overlayText = HybridTvOledPalette.overlayText,
+    overlayTextMuted = HybridTvOledPalette.overlayTextMuted,
+    overlayBorder = HybridTvOledPalette.overlayBorder,
+)
+
 val LocalDialbirdColors = compositionLocalOf { ClubhouseLightPalette }
 
 /** True inside dark video playback overlays (Mini-Guide, Recents, Track Selection, Multi-View). */
@@ -241,12 +299,17 @@ fun resolveDialbirdPalette(
     timeZone: TimeZone,
     lightStartMin: Int = 7 * 60,
     darkStartMin: Int = 20 * 60,
-): DialbirdPalette = when (mode) {
-    AppThemeMode.DARK_CHARCOAL -> CharcoalDarkPalette
-    else -> if (resolveIsDarkTheme(mode, systemDark, nowMs, timeZone, lightStartMin, darkStartMin)) {
-        BroadcastOledDarkPalette
-    } else {
-        ClubhouseLightPalette
+    isTv: Boolean = false,
+): DialbirdPalette {
+    if (mode == AppThemeMode.DARK_CHARCOAL) {
+        return if (isTv) HybridTvCharcoalPalette else CharcoalDarkPalette
+    }
+    val dark = resolveIsDarkTheme(mode, systemDark, nowMs, timeZone, lightStartMin, darkStartMin)
+    return when {
+        isTv && dark -> HybridTvOledPalette
+        isTv -> HybridTvDaylightPalette
+        dark -> BroadcastOledDarkPalette
+        else -> ClubhouseLightPalette
     }
 }
 

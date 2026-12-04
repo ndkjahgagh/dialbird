@@ -1,0 +1,479 @@
+package com.dialbird.app.ui
+
+import android.content.Context
+import android.os.SystemClock
+import android.view.KeyEvent
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isFocused
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.requestFocus
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.media3.common.Player
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.MainActivity
+import com.dialbird.app.MainUiState
+import com.dialbird.app.MainViewModel
+import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.CredentialStore
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UserAgentPresets
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.mapping.CountryFilterMode
+import com.dialbird.app.player.IptvPlayerPool
+import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+import com.dialbird.app.ui.theme.DialbirdAppTheme
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.Closeable
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.util.UUID
+import kotlin.concurrent.thread
+
+@RunWith(AndroidJUnit4::class)
+class Phase0aTvComposeTest {
+    @get:Rule val compose = createComposeRule()
+
+    private fun setUiState(vm: MainViewModel, transform: (MainUiState) -> MainUiState) {
+        val field = MainViewModel::class.java.getDeclaredField("_uiState")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val flow = field.get(vm) as MutableStateFlow<MainUiState>
+        flow.value = transform(flow.value)
+    }
+
+    private fun focusedText(): String {
+        val nodes = compose.onAllNodes(isFocused(), useUnmergedTree = false).fetchSemanticsNodes()
+        if (nodes.isEmpty()) return "<NONE>"
+        return nodes.joinToString(" | ") { node ->
+            val texts = node.config.getOrNull(SemanticsProperties.Text)?.map { it.text }.orEmpty()
+            val editable = node.config.getOrNull(SemanticsProperties.EditableText)?.text
+            val combined = if (!editable.isNullOrEmpty()) texts + editable else texts
+            combined.joinToString("/")
+        }
+    }
+
+    private fun pressKey(keyCode: Int, settleMs: Long = 160L): String {
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(keyCode)
+        compose.waitForIdle()
+        Thread.sleep(settleMs)
+        compose.waitForIdle()
+        return focusedText()
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+    private fun mountTvRoot(
+        initialSection: NavSection = NavSection.SETTINGS,
+        channels: List<ChannelEntity> = emptyList(),
+    ): MainViewModel {
+        var vmRef: MainViewModel? = null
+        compose.setContent {
+            val vm = viewModel<MainViewModel>()
+            vmRef = vm
+            val inputMode = LocalInputModeManager.current
+            LaunchedEffect(vm, inputMode) {
+                inputMode.requestInputMode(InputMode.Keyboard)
+                vm.configureDeviceFormFactor(isTv = true, pipSupported = false)
+                vm.finishOnboarding()
+            }
+            CompositionLocalProvider(LocalIsTvDevice provides true) {
+                DialbirdAppTheme(palette = BroadcastOledDarkPalette) {
+                    DialbirdRootApp(viewModel = vm)
+                }
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(800)
+        val vm = vmRef!!
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(
+                    isTvDevice = true,
+                    onboardingCompleted = true,
+                    showOnboardingOverlay = false,
+                    activeSection = initialSection,
+                    hasLoadedCatalog = true,
+                    allEnabledChannels = channels,
+                    visibleChannels = channels,
+                )
+            }
+        }
+        compose.waitForIdle()
+        Thread.sleep(250)
+        compose.waitForIdle()
+        return vm
+    }
+
+    @Test
+    fun http403RecoveryDisplaysUserAgentPresetGuidance() {
+        val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
+        compose.runOnUiThread {
+            setUiState(vm) { cur ->
+                cur.copy(
+                    singlePlayer = ActivePlaybackState(
+                        isSinglePlayerOpen = true,
+                        title = "Blocked Feed HD",
+                        activeChannelId = "ch_403",
+                        activeSourceId = "src_1",
+                        isLiveStream = true,
+                        isBuffering = false,
+                        errorMessage = "The provider refused this channel. Check your source or try another feed.",
+                        errorCode = PlaybackErrorCode.UNAVAILABLE,
+                        lastFailureHttpCode = 403,
+                    ),
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("HTTP 403", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("TiviMate or VLC User-Agent preset", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun settingsUserAgentPresetsAndCountryExcludeDialogMaintainTvFocus() {
+        val usCh = ChannelEntity(
+            channelId = "c_us",
+            sourceId = "src_1",
+            streamRef = "https://cdn.example.com/us.ts",
+            title = "US| ESPN HD",
+            rawGroup = "US| SPORTS",
+            bucket = "US Sports",
+            visibility = "visible",
+        )
+        val ukCh = ChannelEntity(
+            channelId = "c_uk",
+            sourceId = "src_1",
+            streamRef = "https://cdn.example.com/uk.ts",
+            title = "UK| Sky Sports",
+            rawGroup = "UK| SPORTS",
+            bucket = "UK Sports",
+            visibility = "visible",
+        )
+        val untaggedCh = ChannelEntity(
+            channelId = "c_local",
+            sourceId = "src_1",
+            streamRef = "https://cdn.example.com/local.ts",
+            title = "Local News",
+            rawGroup = "News",
+            bucket = "News",
+            visibility = "visible",
+        )
+        val vm = mountTvRoot(
+            initialSection = NavSection.SETTINGS,
+            channels = listOf(usCh, ukCh, untaggedCh),
+        )
+        compose.runOnUiThread {
+            vm.setCountryFilterMode(CountryFilterMode.INCLUDE_ONLY)
+            vm.setAllowedCountries(emptySet())
+            vm.setDefaultUserAgent(StreamUrlResolver.DEFAULT_USER_AGENT)
+        }
+        compose.waitForIdle()
+
+        // Quick-pick User-Agent presets in Settings; focus inside Settings first so the overlaid TV nav rail collapses.
+        val dialbirdPreset = compose.onNode(hasText("Dialbird") and hasClickAction())
+        dialbirdPreset.performScrollTo().requestFocus()
+        compose.waitForIdle()
+
+        compose.onNode(hasText("TiviMate") and hasClickAction()).performScrollTo().performClick()
+        compose.waitForIdle()
+        assertEquals(UserAgentPresets.TIVIMATE, vm.uiState.value.defaultUserAgent)
+
+        compose.onNode(hasText("VLC") and hasClickAction()).performScrollTo().performClick()
+        compose.waitForIdle()
+        assertEquals(UserAgentPresets.VLC, vm.uiState.value.defaultUserAgent)
+
+        dialbirdPreset.performScrollTo().requestFocus()
+        compose.waitForIdle()
+        dialbirdPreset.performClick()
+        compose.waitForIdle()
+        assertEquals(UserAgentPresets.DIALBIRD, vm.uiState.value.defaultUserAgent)
+
+        // Country Exclude mode selector in CountryFilterDialog (card index 10 in Settings LazyVerticalGrid)
+        compose.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
+        ).performScrollToIndex(10)
+        compose.waitForIdle()
+        val chooseCountries = compose.onNode(hasText("Choose Countries") and hasClickAction())
+        chooseCountries.performScrollTo().requestFocus()
+        compose.waitForIdle()
+        chooseCountries.performClick()
+        compose.waitUntil(timeoutMillis = 5_000L) {
+            compose.onAllNodes(hasText("Only Show Selected") and hasAnyAncestor(isDialog())).fetchSemanticsNodes().isNotEmpty()
+        }
+        val inCountryDialog = hasAnyAncestor(isDialog())
+        compose.onNode(hasText("Only Show Selected") and inCountryDialog).assertIsDisplayed()
+        compose.onNode(hasText("Hide Selected") and inCountryDialog).assertIsDisplayed()
+        compose.onNode(hasText("Keep Untagged & Local Channels") and inCountryDialog).assertIsDisplayed()
+
+        // Switch to Hide Selected via D-pad Right + Enter and verify includeUntagged hides
+        compose.onNode(hasText("Only Show Selected") and inCountryDialog).requestFocus()
+        compose.waitForIdle()
+        assertTrue(focusedText().contains("Only Show Selected"))
+        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Hide Selected"))
+        pressKey(KeyEvent.KEYCODE_DPAD_CENTER, settleMs = 250L)
+        assertEquals(CountryFilterMode.EXCLUDE_SELECTED, vm.uiState.value.countryFilterMode)
+        assertTrue(
+            compose.onAllNodes(hasText("Keep Untagged & Local Channels") and inCountryDialog)
+                .fetchSemanticsNodes().isEmpty(),
+        )
+
+        compose.onNode(hasText("United Kingdom (UK)", substring = true) and hasClickAction() and inCountryDialog)
+            .performScrollTo().performClick()
+        compose.waitForIdle()
+        assertEquals(setOf("UK"), vm.uiState.value.allowedCountries)
+
+        compose.onNode(hasText("Close") and hasClickAction() and inCountryDialog).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Hiding: UK", substring = true).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun sourceEditorUserAgentPresetsKeepDpadChainThroughEpgOffsetToSave() {
+        mountTvRoot(initialSection = NavSection.SETTINGS)
+
+        // Collapse the overlaid TV nav rail by moving focus into Settings before clicking card 0.
+        val pasteM3u = compose.onNode(hasText("Paste or import M3U") and hasClickAction())
+        pasteM3u.performScrollTo().requestFocus()
+        compose.waitForIdle()
+        pasteM3u.performClick()
+        val inEditorDialog = hasAnyAncestor(isDialog())
+        compose.waitUntil(timeoutMillis = 5_000L) {
+            compose.onAllNodes(hasText("Advanced options") and inEditorDialog).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasText("Advanced options") and hasClickAction() and inEditorDialog).performScrollTo().performClick()
+        compose.waitForIdle()
+
+        compose.onNode(hasText("Global Default") and hasClickAction() and inEditorDialog).performScrollTo().assertIsDisplayed()
+        compose.onNode(hasText("TiviMate") and hasClickAction() and inEditorDialog).performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNode(hasText("TiviMate/4.7.0") and inEditorDialog).assertExists()
+
+        // Verify D-pad chain from UA preset chip -> User-Agent Override -> EPG Offset / Save
+        compose.onNode(hasText("Global Default") and hasClickAction() and inEditorDialog).performScrollTo().requestFocus()
+        compose.waitForIdle()
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        val afterPresetDown = focusedText()
+        assertTrue(
+            "Expected focus on User-Agent Override field, got: $afterPresetDown",
+            afterPresetDown.contains("TiviMate/4.7.0") || afterPresetDown.contains("User-Agent Override"),
+        )
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        val afterUaDown = focusedText()
+        assertTrue(
+            "Expected D-pad Down from User-Agent Override to reach EPG Offset or Save, got: $afterUaDown",
+            afterUaDown.contains("EPG Offset") || afterUaDown.contains("Save & Sync Source"),
+        )
+        compose.onNode(hasText("Cancel") and hasClickAction() and inEditorDialog).performClick()
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+class MultiViewPlaybackSmokeTest {
+    @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    private class MultiChannelHlsFeed(private val ts: ByteArray) : Closeable {
+        private val socket = ServerSocket(0)
+        private val start = SystemClock.elapsedRealtime()
+        private val address = NetworkInterface.getNetworkInterfaces().toList()
+            .flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<Inet4Address>()
+            .first { it.isSiteLocalAddress && !it.isLoopbackAddress }
+        val base = "http://${address.hostAddress}:${socket.localPort}"
+        private val worker = thread(isDaemon = true, name = "mv-smoke-hls") {
+            while (!socket.isClosed) {
+                val peer = runCatching { socket.accept() }.getOrNull() ?: break
+                peer.use {
+                    runCatching {
+                        peer.soTimeout = 4_000
+                        val input = peer.getInputStream().bufferedReader()
+                        val path = input.readLine()?.split(" ")?.getOrNull(1).orEmpty()
+                        while (!input.readLine().isNullOrEmpty()) { /* drain headers */ }
+                        val seq = (SystemClock.elapsedRealtime() - start) / 1000L
+                        val body = if (path.endsWith(".m3u8")) {
+                            ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:$seq\n" +
+                                "#EXT-X-DISCONTINUITY-SEQUENCE:$seq\n#EXTINF:1,\n$seq.ts\n").toByteArray()
+                        } else {
+                            ts
+                        }
+                        val mime = if (path.endsWith(".m3u8")) "application/vnd.apple.mpegurl" else "video/mp2t"
+                        val out = peer.getOutputStream()
+                        out.write(
+                            "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                                .toByteArray(),
+                        )
+                        out.write(body)
+                        out.flush()
+                    }
+                }
+            }
+        }
+        override fun close() {
+            socket.close()
+            worker.join(4_000)
+        }
+    }
+
+    @Test
+    fun simultaneous2x2MultiViewPlaysAllFourTilesWithoutErrors() {
+        val instrument = InstrumentationRegistry.getInstrumentation()
+        val ctx: Context = instrument.targetContext
+        val tsBytes = instrument.context.assets.open("one-second.ts").use { it.readBytes() }
+        val srcId = "mv-smoke-" + UUID.randomUUID()
+        val db = DialbirdDatabase.getInstance(ctx)
+
+        MultiChannelHlsFeed(tsBytes).use { feed ->
+            val channels = (1..4).map { idx ->
+                ChannelEntity(
+                    channelId = "${srcId}_ch_$idx",
+                    sourceId = srcId,
+                    streamRef = "${feed.base}/ch$idx.m3u8",
+                    title = "MV Smoke $idx",
+                    rawGroup = "Sports",
+                    bucket = "Sports",
+                    canonicalKey = "lin:MV_SMOKE_$idx",
+                    visibility = "visible",
+                    channelNumber = idx,
+                )
+            }
+            runBlocking {
+                CredentialStore.getInstance(ctx).setSecrets(
+                    srcId,
+                    SourceSecrets(playlistUrl = "${feed.base}/playlist.m3u"),
+                )
+                db.channelDao().insertBatch(channels)
+                db.playlistSourceDao().upsert(
+                    PlaylistSourceEntity(
+                        id = srcId,
+                        name = "MV Smoke Source",
+                        sourceType = SourceType.M3U_PLAYLIST.name,
+                        classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                        maxConnections = 4,
+                        enabled = true,
+                    ),
+                )
+            }
+
+            val activity = compose.activity
+            val model = ViewModelProvider(activity)[MainViewModel::class.java]
+            val poolField = MainViewModel::class.java.getDeclaredField("playerPool").apply { isAccessible = true }
+            val pool = poolField.get(model) as IptvPlayerPool
+
+            try {
+                compose.runOnUiThread {
+                    model.configureDeviceFormFactor(isTv = true, pipSupported = false)
+                    model.finishOnboarding()
+                    model.setMultiViewDecoderCap(4)
+                }
+
+                compose.waitUntil(timeoutMillis = 10_000L) {
+                    var budgetReady = false
+                    compose.runOnUiThread {
+                        val st = model.uiState.value
+                        budgetReady = st.sources.any { it.id == srcId } &&
+                            st.allEnabledChannels.count { it.sourceId == srcId } == 4 &&
+                            st.multiViewBudget.maxConcurrentTiles >= 4
+                    }
+                    budgetReady
+                }
+
+                compose.runOnUiThread {
+                    model.selectSection(NavSection.MULTI_VIEW)
+                    model.setMultiViewLayout("2x2")
+                    model.assignMultiViewChannels(channels)
+                }
+
+                val seenReadyOrFrame = BooleanArray(4)
+                compose.waitUntil(timeoutMillis = 25_000L) {
+                    var activeCount = 0
+                    var noErrors = false
+                    compose.runOnUiThread {
+                        val st = model.uiState.value
+                        noErrors = st.multiView.tileChannels.size == 4 &&
+                            st.multiView.layout == "2x2" &&
+                            st.multiView.tileErrors.isEmpty()
+                        for (slotIdx in 0 until 4) {
+                            val slot = pool.getSlot(slotIdx)
+                            if (slot != null &&
+                                slot.isMultiViewMode &&
+                                slot.player.playerError == null
+                            ) {
+                                if (slot.player.playbackState == Player.STATE_READY || slot.firstFrameRendered) {
+                                    seenReadyOrFrame[slotIdx] = true
+                                }
+                                if (seenReadyOrFrame[slotIdx]) {
+                                    activeCount++
+                                }
+                            }
+                        }
+                    }
+                    noErrors && activeCount == 4
+                }
+
+                compose.runOnUiThread {
+                    val mv = model.uiState.value.multiView
+                    assertEquals("2x2", mv.layout)
+                    assertEquals(4, mv.tileChannels.size)
+                    assertTrue("Expected no tileErrors, got ${mv.tileErrors}", mv.tileErrors.isEmpty())
+                    for (slotIdx in 0 until 4) {
+                        val slot = pool.getSlot(slotIdx)
+                        assertTrue("Expected slot $slotIdx active in Multi-View", slot != null && slot.isMultiViewMode)
+                        assertNull("Expected no ExoPlayer error on slot $slotIdx", slot!!.player.playerError)
+                        assertTrue("Expected slot $slotIdx to reach STATE_READY or render first frame", seenReadyOrFrame[slotIdx])
+                        val state = slot.player.playbackState
+                        assertTrue(
+                            "Expected slot $slotIdx to be actively ready/buffering or rendered, got playbackState=$state",
+                            slot.firstFrameRendered || state == Player.STATE_READY || state == Player.STATE_BUFFERING,
+                        )
+                    }
+                }
+            } finally {
+                compose.runOnUiThread {
+                    model.selectSection(NavSection.TV_GUIDE)
+                }
+                compose.waitForIdle()
+                runBlocking {
+                    db.channelDao().deleteBySource(srcId)
+                    db.playlistSourceDao().deleteById(srcId)
+                    CredentialStore.getInstance(ctx).deleteSecrets(srcId)
+                }
+            }
+        }
+    }
+}

@@ -114,6 +114,50 @@ object DispatcharrUrls {
     fun versionUrl(cfg: DispatcharrConfig): String =
         baseBuilder(cfg).addPathSegments("api/core/version/").build().toString()
 
+    /** `{base}/api/accounts/token/` */
+    fun tokenUrl(cfg: DispatcharrConfig): String =
+        baseBuilder(cfg).addPathSegments("api/accounts/token/").build().toString()
+
+    /** `{base}/api/accounts/token/refresh/` */
+    fun tokenRefreshUrl(cfg: DispatcharrConfig): String =
+        baseBuilder(cfg).addPathSegments("api/accounts/token/refresh/").build().toString()
+
+    /** `{base}/api/accounts/users/me/` */
+    fun meUrl(cfg: DispatcharrConfig): String =
+        baseBuilder(cfg).addPathSegments("api/accounts/users/me/").build().toString()
+
+    /** `{base}/api/channels/channels/` */
+    fun channelsApiUrl(cfg: DispatcharrConfig): String =
+        baseBuilder(cfg).addPathSegments("api/channels/channels/").build().toString()
+
+    /** `{base}/api/channels/recordings/` */
+    fun recordingsApiUrl(cfg: DispatcharrConfig): String =
+        baseBuilder(cfg).addPathSegments("api/channels/recordings/").build().toString()
+
+    /** `{base}/api/channels/recordings/{id}/` */
+    fun recordingDetailUrl(cfg: DispatcharrConfig, recordingId: Long): String =
+        baseBuilder(cfg).addPathSegments("api/channels/recordings").addPathSegment(recordingId.toString()).addPathSegment("").build().toString()
+
+    /** `{base}/api/channels/recordings/{id}/stop/` */
+    fun recordingStopUrl(cfg: DispatcharrConfig, recordingId: Long): String =
+        baseBuilder(cfg).addPathSegments("api/channels/recordings").addPathSegment(recordingId.toString()).addPathSegment("stop").addPathSegment("").build().toString()
+
+    /** `{base}/api/channels/recordings/{id}/file/` */
+    fun recordingFileUrl(cfg: DispatcharrConfig, recordingId: Long): String =
+        baseBuilder(cfg).addPathSegments("api/channels/recordings").addPathSegment(recordingId.toString()).addPathSegment("file").addPathSegment("").build().toString()
+
+    /**
+     * Exact scheme + normalized host + effective port equality check for attaching Bearer/API tokens.
+     * Prevents cross-scheme downgrade or cross-port credential forwarding on the same host.
+     */
+    fun isExactTokenOrigin(baseUrl: String, candidateUrl: String): Boolean {
+        val base = normalizeBaseUrl(baseUrl)?.baseUrl?.toHttpUrlOrNull() ?: return false
+        val target = candidateUrl.trim().toHttpUrlOrNull() ?: return false
+        return base.scheme == target.scheme &&
+            base.host.equals(target.host, ignoreCase = true) &&
+            base.port == target.port
+    }
+
     /** `{base}/hdhr/discover.json` or `{base}/hdhr/{profile}/discover.json` (profile only without XC auth). */
     fun discoverUrl(cfg: DispatcharrConfig): String {
         val b = baseBuilder(cfg).addPathSegment("hdhr")

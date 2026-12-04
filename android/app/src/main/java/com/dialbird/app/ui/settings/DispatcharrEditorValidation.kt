@@ -19,19 +19,42 @@ object DispatcharrEditorValidation {
     enum class Error { INVALID_URL, CREDS_PAIR, HTTPS_REQUIRED }
 
     /** Rule check without Android resources. */
-    fun validateError(url: String, user: String, pass: String, strictHttpsCredentials: Boolean = false): Error? {
+    fun validateError(
+        url: String,
+        user: String,
+        pass: String,
+        strictHttpsCredentials: Boolean = false,
+        apiUser: String = "",
+        apiPass: String = "",
+        apiToken: String = "",
+    ): Error? {
         val normalized = DispatcharrUrls.normalizeBaseUrl(url) ?: return Error.INVALID_URL
         if (user.trim().isEmpty() != pass.trim().isEmpty()) return Error.CREDS_PAIR
-        // Same rule as the LAN phone setup (errHttpsRequired): with strict HTTPS on, XC credentials need https.
+        val hasApiUser = apiUser.trim().isNotEmpty()
+        val hasApiPass = apiPass.trim().isNotEmpty()
+        if (hasApiUser != hasApiPass) return Error.CREDS_PAIR
+        // Same rule as the LAN phone setup (errHttpsRequired): with strict HTTPS on, XC or API credentials need https.
         val cfg = DispatcharrConfig(baseUrl = normalized.baseUrl, username = user.trim(), password = pass.trim())
         if (DispatcharrUrls.requiresHttpsForCredentials(cfg, strictHttpsCredentials)) return Error.HTTPS_REQUIRED
+        val hasAnyApiCreds = apiToken.trim().isNotEmpty() || (hasApiUser && hasApiPass)
+        if (strictHttpsCredentials && hasAnyApiCreds && !normalized.baseUrl.startsWith("https://", ignoreCase = true)) {
+            return Error.HTTPS_REQUIRED
+        }
         return null
     }
 
     /** @return an error string resource, or null when the input can be saved. */
     @StringRes
-    fun validate(url: String, user: String, pass: String, strictHttpsCredentials: Boolean = false): Int? =
-        when (validateError(url, user, pass, strictHttpsCredentials)) {
+    fun validate(
+        url: String,
+        user: String,
+        pass: String,
+        strictHttpsCredentials: Boolean = false,
+        apiUser: String = "",
+        apiPass: String = "",
+        apiToken: String = "",
+    ): Int? =
+        when (validateError(url, user, pass, strictHttpsCredentials, apiUser, apiPass, apiToken)) {
             Error.INVALID_URL -> R.string.source_dispatcharr_err_url
             Error.CREDS_PAIR -> R.string.source_dispatcharr_err_creds_pair
             Error.HTTPS_REQUIRED -> R.string.source_dispatcharr_err_https_required
@@ -73,8 +96,11 @@ object DispatcharrEditorValidation {
         autoConnections: Boolean,
         selectedConnections: Int,
         sharedConnectionAccount: String = "",
+        apiUser: String = "",
+        apiPass: String = "",
+        apiToken: String = "",
     ): SourceSecrets? {
-        if (validateError(url, user, pass) != null) return null
+        if (validateError(url, user, pass, apiUser = apiUser, apiPass = apiPass, apiToken = apiToken) != null) return null
         val normalized = DispatcharrUrls.normalizeBaseUrl(url) ?: return null
         return SourceSecrets(
             dispatcharrUrl = normalized.baseUrl,
@@ -84,6 +110,9 @@ object DispatcharrEditorValidation {
             xtreamPassword = pass.trim(),
             sharedConnectionAccount = sharedConnectionAccount.trim(),
             configuredMaxConnections = connectionsOverride(autoConnections, selectedConnections),
+            dispatcharrApiUsername = apiUser.trim(),
+            dispatcharrApiPassword = apiPass.trim(),
+            dispatcharrApiToken = apiToken.trim(),
         )
     }
 

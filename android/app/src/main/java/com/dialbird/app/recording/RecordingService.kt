@@ -106,6 +106,7 @@ class RecordingService : Service() {
             return START_NOT_STICKY
         }
         if (tasks.containsKey(id)) return START_REDELIVER_INTENT
+        val fromBootRecovery = intent?.getBooleanExtra(RecordingScheduler.EXTRA_BOOT_RECOVERY, false) == true
         if (tasks.isEmpty()) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -114,16 +115,20 @@ class RecordingService : Service() {
                     startForeground(NOTIFICATION, notification())
                 }
             } catch (_: RuntimeException) {
-                // A scheduled alarm can create this service even when promotion to specialUse FGS is denied.
+                // A scheduled/boot alarm can create this service even when FGS promotion is denied.
                 val app = applicationContext
                 scope.launch {
                     try {
-                        RecordingScheduler.finishUnavailable(
-                            app,
-                            id,
-                            RecordingScheduler.androidLimitMessage(app),
-                            RecordingDetailCodes.ANDROID_LIMIT,
-                        )
+                        if (fromBootRecovery) {
+                            RecordingScheduler.markAfterBootAndWaitForForeground(app, id)
+                        } else {
+                            RecordingScheduler.finishUnavailable(
+                                app,
+                                id,
+                                RecordingScheduler.androidLimitMessage(app),
+                                RecordingDetailCodes.ANDROID_LIMIT,
+                            )
+                        }
                     } finally { stopSelfResult(startId) }
                 }
                 return START_NOT_STICKY

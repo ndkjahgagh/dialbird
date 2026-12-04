@@ -35,6 +35,12 @@ data class SourceSecrets(
     val dispatcharrUrl: String = "",
     /** DISPATCHARR: optional channel profile name (ignored when XC credentials are set). */
     val dispatcharrProfile: String = "",
+    /** DISPATCHARR: optional REST API username for server DVR control (`/api/accounts/token/`). */
+    val dispatcharrApiUsername: String = "",
+    /** DISPATCHARR: optional REST API password for server DVR control (encrypted in CredentialStore). */
+    val dispatcharrApiPassword: String = "",
+    /** DISPATCHARR: cached JWT access token or static API token (encrypted in CredentialStore). */
+    val dispatcharrApiToken: String = "",
 )
 
 @Serializable

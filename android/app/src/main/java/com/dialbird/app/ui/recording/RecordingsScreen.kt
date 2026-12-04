@@ -43,7 +43,12 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import android.graphics.drawable.GradientDrawable
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -73,16 +78,24 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import androidx.compose.ui.res.stringResource
 import com.dialbird.app.MainUiState
 import com.dialbird.app.MainViewModel
+import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.HybridTvPlaybackCapsuleRadius
+import com.dialbird.app.ui.theme.HybridTvPlaybackCapsuleWidth
 import com.dialbird.app.R
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
+import com.dialbird.app.data.ingest.DispatcharrRecordingStatus
+import com.dialbird.app.data.ingest.DispatcharrServerRecording
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
@@ -91,7 +104,9 @@ import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.CommercialSkipMarkers
 import com.dialbird.app.recording.MultipartTimeline
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingOrigin
 import com.dialbird.app.recording.RecordingScheduler
+import com.dialbird.app.recording.RecordingTarget
 import com.dialbird.app.ui.AdaptiveDialog
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdConfirmDialog
@@ -184,6 +199,13 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
     var confirmPreemption by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
     var showTimePicker by remember { mutableStateOf(false) }
+    val canServerRecord = remember(channel.channelId, uiState.dispatcharrDvrPrivilegesBySource, uiState.sources) {
+        viewModel.canRecordOnDispatcharr(channel)
+    }
+    var targetLocation by remember(channel.channelId, canServerRecord) {
+        mutableStateOf(if (canServerRecord) RecordingTarget.DISPATCHARR_SERVER else RecordingTarget.THIS_DEVICE)
+    }
+    val targetingServer = canServerRecord && targetLocation == RecordingTarget.DISPATCHARR_SERVER
     var exact by remember { mutableStateOf(RecordingScheduler.hasExactAccess(ctx)) }
     val grant = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         exact = RecordingScheduler.hasExactAccess(ctx)
@@ -230,7 +252,7 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                 DialbirdActionPill(
                     stringResource(
                         when {
-                            timed && !exact && Build.VERSION.SDK_INT >= 31 -> R.string.recordings_allow_scheduled
+                            !targetingServer && timed && !exact && Build.VERSION.SDK_INT >= 31 -> R.string.recordings_allow_scheduled
                             timed -> R.string.recordings_schedule_action
                             confirmPreemption -> R.string.recordings_stop_and_record
                             else -> R.string.recordings_record_now
@@ -240,7 +262,7 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                     selected = true,
                     enabled = !busy,
                 ) {
-                    if (timed && !exact && Build.VERSION.SDK_INT >= 31) {
+                    if (!targetingServer && timed && !exact && Build.VERSION.SDK_INT >= 31) {
                         runCatching {
                             grant.launch(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${ctx.packageName}")))
                         }.onFailure { error = alarmSettingsFallback }
@@ -258,20 +280,31 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                             ?: run { error = errDurationRange; return@DialbirdActionPill }
                         ms + count * 60_000L
                     }
-                    if (ms <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
+                    if (!targetingServer && ms <= now && !confirmPreemption && viewModel.recordingWillInterruptViewing(channel)) {
                         confirmPreemption = true
                         return@DialbirdActionPill
                     }
                     busy = true
                     scope.launch {
-                        error = viewModel.addRecording(
-                            channel = channel,
-                            title = title.trim(),
-                            startMs = ms,
-                            endMs = until,
-                            prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
-                            postPaddingMin = postPaddingMin,
-                        )
+                        error = if (targetingServer) {
+                            viewModel.scheduleDispatcharrRecording(
+                                channel = channel,
+                                title = title.trim(),
+                                startMs = ms,
+                                endMs = until,
+                                prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
+                                postPaddingMin = postPaddingMin,
+                            )
+                        } else {
+                            viewModel.addRecording(
+                                channel = channel,
+                                title = title.trim(),
+                                startMs = ms,
+                                endMs = until,
+                                prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
+                                postPaddingMin = postPaddingMin,
+                            )
+                        }
                         busy = false
                         if (error == null) onDismiss()
                     }
@@ -403,29 +436,57 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                     }
                 }
             }
-            val smb = uiState.smbDvr
-            val smbActive = smb.enabled && smb.host.isNotBlank() && smb.share.isNotBlank()
-            val storageSummary = when {
-                smbActive -> {
-                    val cleanSub = smb.subdir.trim().trim('\\', '/')
-                    val unc = if (cleanSub.isNotEmpty()) "\\\\${smb.host}\\${smb.share}\\$cleanSub" else "\\\\${smb.host}\\${smb.share}"
-                    stringResource(R.string.recordings_storage_smb_summary, "\u2066$unc\u2069")
+            if (canServerRecord) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.recordings_target_label), color = DialbirdTextMuted, fontSize = 12.sp)
+                    Row(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        DialbirdActionPill(
+                            label = stringResource(R.string.recordings_target_dispatcharr),
+                            selected = targetingServer,
+                            selectable = true,
+                            accentTint = DialbirdGold,
+                        ) {
+                            targetLocation = RecordingTarget.DISPATCHARR_SERVER
+                            confirmPreemption = false
+                            error = null
+                        }
+                        DialbirdActionPill(
+                            label = stringResource(R.string.recordings_target_this_device),
+                            selected = !targetingServer,
+                            selectable = true,
+                            accentTint = DialbirdGold,
+                        ) {
+                            targetLocation = RecordingTarget.THIS_DEVICE
+                            error = null
+                        }
+                    }
                 }
-                !uiState.dvrSafTreeUri.isNullOrBlank() -> stringResource(
-                    R.string.recordings_storage_external_summary,
-                    uiState.dvrSafFolderLabel ?: stringResource(R.string.settings_dvr_selected_folder_fallback),
-                )
-                else -> stringResource(R.string.recordings_storage_internal_summary)
             }
-            if (confirmPreemption) Text(stringResource(R.string.recordings_preemption_warning, channel.title), color = DialbirdAccentText)
-            else Text(storageSummary, color = DialbirdTextMuted)
-            if (Build.VERSION.SDK_INT >= 35)
-                Text(stringResource(R.string.recordings_android15_limit_note), color = DialbirdTextMuted)
-            if (timed && !exact && Build.VERSION.SDK_INT >= 31) {
-                Text(stringResource(R.string.recordings_alarm_permission_prompt), color = DialbirdTextMuted)
-            }
-            if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                DialbirdActionPill(stringResource(R.string.recordings_enable_notifications)) { notify.launch(Manifest.permission.POST_NOTIFICATIONS) }
+            if (!targetingServer) {
+                val smb = uiState.smbDvr
+                val smbActive = smb.enabled && smb.host.isNotBlank() && smb.share.isNotBlank()
+                val storageSummary = when {
+                    smbActive -> {
+                        val cleanSub = smb.subdir.trim().trim('\\', '/')
+                        val unc = if (cleanSub.isNotEmpty()) "\\\\${smb.host}\\${smb.share}\\$cleanSub" else "\\\\${smb.host}\\${smb.share}"
+                        stringResource(R.string.recordings_storage_smb_summary, "\u2066$unc\u2069")
+                    }
+                    !uiState.dvrSafTreeUri.isNullOrBlank() -> stringResource(
+                        R.string.recordings_storage_external_summary,
+                        uiState.dvrSafFolderLabel ?: stringResource(R.string.settings_dvr_selected_folder_fallback),
+                    )
+                    else -> stringResource(R.string.recordings_storage_internal_summary)
+                }
+                if (confirmPreemption) Text(stringResource(R.string.recordings_preemption_warning, channel.title), color = DialbirdAccentText)
+                else Text(storageSummary, color = DialbirdTextMuted)
+                if (Build.VERSION.SDK_INT >= 35)
+                    Text(stringResource(R.string.recordings_android15_limit_note), color = DialbirdTextMuted)
+                if (timed && !exact && Build.VERSION.SDK_INT >= 31) {
+                    Text(stringResource(R.string.recordings_alarm_permission_prompt), color = DialbirdTextMuted)
+                }
+                if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    DialbirdActionPill(stringResource(R.string.recordings_enable_notifications)) { notify.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                }
             }
             error?.let {
                 Text(
@@ -475,8 +536,19 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
     var lastPlayedId by remember { mutableStateOf<String?>(null) }
     var playFromStart by remember { mutableStateOf(false) }
     var remove by remember { mutableStateOf<Recording?>(null) }
+    var removeServer by remember { mutableStateOf<DispatcharrServerRecording?>(null) }
+    var playingServer by remember { mutableStateOf<Pair<DispatcharrServerRecording, Triple<Uri, Map<String, String>, String>>?>(null) }
     var removeRule by remember { mutableStateOf<AutoDvrRuleEntity?>(null) }
     var showAddRuleDialog by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val hasDispatcharrSources = remember(state.sources) {
+        state.sources.any { it.enabled && it.sourceType == SourceType.DISPATCHARR.name }
+    }
+    LaunchedEffect(hasDispatcharrSources, state.sources) {
+        if (hasDispatcharrSources) {
+            viewModel.refreshDispatcharrDvr(silent = true)
+        }
+    }
     val listState = rememberLazyListState()
     val playedCardFocus = remember { FocusRequester() }
     val channelsById = remember(state.autoDvrRules, state.allEnabledChannels) {
@@ -590,6 +662,13 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                         enabled = !state.isSyncingNasLibrary,
                     ) { viewModel.syncSharedNasDvrLibrary() }
                 }
+                if (hasDispatcharrSources && (state.dispatcharrDvrPrivilegesBySource.isNotEmpty() || state.dispatcharrRecordings.isNotEmpty())) {
+                    DialbirdActionPill(
+                        label = stringResource(if (state.isSyncingDispatcharrDvr) R.string.common_syncing else R.string.recordings_refresh_server),
+                        accentTint = DialbirdGold,
+                        enabled = !state.isSyncingDispatcharrDvr,
+                    ) { viewModel.refreshDispatcharrDvr(silent = false) }
+                }
             }
         }
         if (!state.parent.restricted) {
@@ -626,8 +705,106 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                 )
             }
         }
-        if (allowed.isEmpty()) item(key = "rec_empty", contentType = "rec_empty") {
+        if (allowed.isEmpty() && state.dispatcharrRecordings.isEmpty()) item(key = "rec_empty", contentType = "rec_empty") {
             DialbirdInfoCard(stringResource(R.string.recordings_empty_title), stringResource(R.string.recordings_empty_body))
+        }
+        if (state.dispatcharrRecordings.isNotEmpty()) {
+            item(key = "dsp_rec_hdr", contentType = "dsp_rec_hdr") {
+                Text(
+                    text = stringResource(R.string.recordings_dispatcharr_section_title),
+                    color = DialbirdAccentText,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            items(state.dispatcharrRecordings, key = { "dsp_${it.sourceId}_${it.id}" }, contentType = { "dsp_rec_card" }) { rec ->
+                val priv = state.dispatcharrDvrPrivilegesBySource[rec.sourceId] ?: DispatcharrDvrPrivilege.UNKNOWN
+                val canManage = priv == DispatcharrDvrPrivilege.MANAGE && !state.parent.restricted
+                val statusLabel = stringResource(
+                    when (rec.status) {
+                        DispatcharrRecordingStatus.SCHEDULED -> R.string.recordings_status_scheduled
+                        DispatcharrRecordingStatus.RECORDING -> R.string.recordings_status_recording
+                        DispatcharrRecordingStatus.COMPLETED -> R.string.recordings_status_saved
+                        DispatcharrRecordingStatus.FAILED -> R.string.recordings_status_failed
+                        DispatcharrRecordingStatus.STOPPED -> R.string.recordings_status_stopped
+                        DispatcharrRecordingStatus.UNKNOWN -> R.string.recordings_status_saved
+                    }
+                )
+                val statusTint = when (rec.status) {
+                    DispatcharrRecordingStatus.RECORDING -> DialbirdRose
+                    DispatcharrRecordingStatus.COMPLETED -> DialbirdLiveGreen
+                    DispatcharrRecordingStatus.SCHEDULED -> DialbirdAccentText
+                    DispatcharrRecordingStatus.FAILED -> DialbirdRose
+                    else -> DialbirdTextMuted
+                }
+                val startDateText = remember(rec.startEpochSec, zone, state.use24HourTime, activeLocale) {
+                    if (rec.startEpochSec > 0L) {
+                        readableDateTimeLabel(rec.startEpochSec * 1000L, zone, state.use24HourTime, activeLocale)
+                    } else ""
+                }
+                var cardFocused by remember(rec.id) { mutableStateOf(false) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RecordingCardShape)
+                        .background(if (cardFocused) DialbirdCardSurfaceFocused else DialbirdCardSurface)
+                        .border(1.dp, if (cardFocused) DialbirdBorderSubtle else DialbirdCardDivider, RecordingCardShape)
+                        .onFocusChanged { cardFocused = it.hasFocus }
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = rec.title.ifBlank { rec.channelName },
+                        color = DialbirdWhite,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        DialbirdMetadataTag(text = statusLabel, tint = statusTint)
+                        DialbirdMetadataTag(text = stringResource(R.string.recordings_origin_dispatcharr), tint = DialbirdGold)
+                        if (rec.sourceName.isNotBlank()) {
+                            DialbirdMetadataTag(text = rec.sourceName, tint = DialbirdTextMuted)
+                        }
+                    }
+                    val meta = listOf(rec.channelName, startDateText).filter { it.isNotBlank() }.joinToString(" · ")
+                    if (meta.isNotEmpty()) {
+                        Text(meta, color = DialbirdTextMuted, style = TabularTextStyle, fontSize = 13.sp)
+                    }
+                    if (rec.errorMessage.isNotBlank()) {
+                        Text(rec.errorMessage, color = DialbirdRose, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if ((rec.status == DispatcharrRecordingStatus.COMPLETED || rec.status == DispatcharrRecordingStatus.RECORDING) &&
+                            rec.fileUrl.isNotBlank()
+                        ) {
+                            DialbirdActionPill(label = stringResource(R.string.common_play), selected = true) {
+                                scope.launch {
+                                    val resolved = viewModel.resolveDispatcharrRecordingPlayback(rec)
+                                    if (resolved != null) {
+                                        playingServer = rec to resolved
+                                    }
+                                }
+                            }
+                        }
+                        if (canManage && rec.status == DispatcharrRecordingStatus.RECORDING) {
+                            DialbirdActionPill(
+                                label = stringResource(R.string.player_stop_recording),
+                                accentTint = DialbirdRose,
+                            ) { viewModel.stopDispatcharrRecording(rec) }
+                        } else if (canManage) {
+                            DialbirdActionPill(
+                                label = stringResource(
+                                    if (rec.status == DispatcharrRecordingStatus.SCHEDULED) R.string.recordings_cancel_schedule
+                                    else R.string.common_delete,
+                                ),
+                                accentTint = DialbirdRose,
+                            ) { removeServer = rec }
+                        }
+                    }
+                }
+            }
         }
         items(allowed, key = { it.id }, contentType = { "rec_card" }) { item ->
             val (displayStatus, displayDetail) = mapRecordingStatusAndDetail(item)
@@ -703,12 +880,20 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
                         },
                         tint = statusBadgeTint,
                     )
-                    val (storageRes, storageTint) = when {
-                        item.isSmbStored -> R.string.recordings_badge_nas_smb to DialbirdAccentText
-                        item.isExternalStorage -> R.string.recordings_badge_external_saf to DialbirdAccentText
-                        else -> R.string.recordings_badge_internal to DialbirdTextMuted
+                    val originRes = when (item.origin) {
+                        RecordingOrigin.SMB_NAS -> R.string.recordings_origin_smb_nas
+                        RecordingOrigin.DISPATCHARR_SERVER -> R.string.recordings_origin_dispatcharr
+                        RecordingOrigin.THIS_DEVICE -> R.string.recordings_origin_this_device
                     }
-                    DialbirdMetadataTag(text = stringResource(storageRes), tint = storageTint)
+                    DialbirdMetadataTag(text = stringResource(originRes), tint = DialbirdAccentText)
+                    if (!item.isSmbStored) {
+                        val (storageRes, storageTint) = if (item.isExternalStorage) {
+                            R.string.recordings_badge_external_saf to DialbirdAccentText
+                        } else {
+                            R.string.recordings_badge_internal to DialbirdTextMuted
+                        }
+                        DialbirdMetadataTag(text = stringResource(storageRes), tint = storageTint)
+                    }
                     val adMarkerCount = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson).size }
                     if (adMarkerCount > 0) {
                         DialbirdMetadataTag(
@@ -917,6 +1102,52 @@ fun RecordingsScreen(state: MainUiState, viewModel: MainViewModel, zone: TimeZon
             },
             onDismiss = { removeRule = null },
         )
+    }
+    removeServer?.let { serverRec ->
+        val isScheduled = serverRec.status == DispatcharrRecordingStatus.SCHEDULED
+        DialbirdConfirmDialog(
+            title = stringResource(if (isScheduled) R.string.recordings_cancel_dialog_title else R.string.recordings_delete_dialog_title),
+            body = serverRec.title.ifBlank { serverRec.channelName },
+            confirmLabel = stringResource(if (isScheduled) R.string.recordings_cancel_schedule else R.string.common_delete),
+            cancelLabel = stringResource(R.string.recordings_keep),
+            destructive = true,
+            onConfirm = {
+                viewModel.deleteDispatcharrRecording(serverRec)
+                removeServer = null
+            },
+            onDismiss = { removeServer = null },
+        )
+    }
+    playingServer?.let { (serverRec, resolved) ->
+        val (uri, headers, originBase) = resolved
+        val syntheticItem = remember(serverRec) {
+            Recording(
+                id = "00000000-0000-0000-0000-${serverRec.id.toString().padStart(12, '0').takeLast(12)}",
+                channelId = "",
+                sourceId = serverRec.sourceId,
+                channelTitle = serverRec.channelName,
+                groupKey = "",
+                feedKey = "",
+                title = serverRec.title.ifBlank { serverRec.channelName },
+                startMs = serverRec.startEpochSec * 1000L,
+                endMs = serverRec.endEpochSec * 1000L,
+                status = if (serverRec.status == DispatcharrRecordingStatus.RECORDING) Recording.ACTIVE else Recording.COMPLETE,
+            )
+        }
+        Dialog(
+            onDismissRequest = { playingServer = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            SavedPlayer(
+                item = syntheticItem,
+                viewModel = viewModel,
+                startFromBeginning = false,
+                overrideUris = listOf(uri),
+                httpHeaders = headers,
+                allowedHttpOriginBaseUrl = originBase,
+                onClose = { playingServer = null },
+            )
+        }
     }
     if (current != null) {
         Dialog(
@@ -1383,6 +1614,9 @@ private fun SavedPlayer(
     item: Recording,
     viewModel: MainViewModel,
     startFromBeginning: Boolean = false,
+    overrideUris: List<Uri>? = null,
+    httpHeaders: Map<String, String> = emptyMap(),
+    allowedHttpOriginBaseUrl: String? = null,
     onClose: () -> Unit,
 ) {
     val initialPrefs = remember(viewModel) {
@@ -1407,13 +1641,18 @@ private fun SavedPlayer(
             .distinctUntilChanged()
     }
     val prefs by prefsFlow.collectAsStateWithLifecycle(initialValue = initialPrefs)
-    val urisState by produceState<List<Uri>?>(initialValue = null, key1 = item.id, key2 = item.safDocumentUri, key3 = item.smbRelativePath) {
-        value = withContext(Dispatchers.IO) { viewModel.resolveRecordingPlaybackUris(item) }
+    val playbackPalette = if (prefs.isTvDevice) HybridTvOledPalette else com.dialbird.app.ui.theme.BroadcastOledDarkPalette
+    val urisState by produceState<List<Uri>?>(initialValue = overrideUris, key1 = item.id, key2 = item.safDocumentUri, key3 = item.smbRelativePath to overrideUris) {
+        if (overrideUris != null) {
+            value = overrideUris
+        } else {
+            value = withContext(Dispatchers.IO) { viewModel.resolveRecordingPlaybackUris(item) }
+        }
     }
     val uris = urisState
     if (uris == null) {
         CompositionLocalProvider(
-            LocalDialbirdColors provides com.dialbird.app.ui.theme.BroadcastOledDarkPalette,
+            LocalDialbirdColors provides playbackPalette,
             LocalVideoOverlaySurface provides true,
         ) {
             Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
@@ -1483,17 +1722,19 @@ private fun SavedPlayer(
     var topBarFocused by remember(uris) { mutableStateOf(false) }
     var playerViewRef by remember(uris) { mutableStateOf<PlayerView?>(null) }
     var completed by remember(uris) { mutableStateOf(false) }
-    val player = remember(uris) {
+    val player = remember(uris, httpHeaders, allowedHttpOriginBaseUrl) {
         viewModel.createSavedRecordingPlayer(
-            channelId = item.channelId,
+            channelId = item.channelId.ifBlank { null },
             smbRelativePath = item.smbRelativePath,
             expectedTargetId = item.smbTargetId,
             isGrowingProvider = { isGrowingState.value },
+            httpHeaders = httpHeaders,
+            allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
         )
     }
     // Follow newly rotated progressive capture parts (e.g., stream-1.ts) dynamically during live chase-play.
-    LaunchedEffect(player, item.id, item.status) {
-        if (item.status != Recording.ACTIVE) return@LaunchedEffect
+    LaunchedEffect(player, item.id, item.status, overrideUris) {
+        if (overrideUris != null || item.status != Recording.ACTIVE) return@LaunchedEffect
         while (isGrowingState.value) {
             delay(4_000L)
             val refreshed = withContext(Dispatchers.IO) { viewModel.resolveRecordingPlaybackUris(item) }
@@ -1514,7 +1755,7 @@ private fun SavedPlayer(
     }
 
     fun persistProgressNow() {
-        if (completed) return
+        if (completed || overrideUris != null) return
         multipartTimeline.syncFromTimeline(player.currentTimeline)
         val partCount = maxOf(1, trackedUris.size)
         val partIdx = player.currentMediaItemIndex.coerceIn(0, partCount - 1)
@@ -1761,6 +2002,9 @@ private fun SavedPlayer(
         val controllerPadLeftPx = if (prefs.isTvDevice) with(density) { tvSafeX.roundToPx() } else safeDrawingInsets.getLeft(density, layoutDir)
         val controllerPadRightPx = if (prefs.isTvDevice) with(density) { tvSafeX.roundToPx() } else safeDrawingInsets.getRight(density, layoutDir)
         val controllerPadBottomPx = if (prefs.isTvDevice) with(density) { tvSafeY.roundToPx() } else safeDrawingInsets.getBottom(density)
+        val tvCapsuleWidth = if (prefs.isTvDevice) with(density) {
+            (maxWidth - tvSafeX * 2).coerceIn(0.dp, HybridTvPlaybackCapsuleWidth).roundToPx()
+        } else 0
         if (playbackError) {
             Box(
                 Modifier
@@ -1836,12 +2080,13 @@ private fun SavedPlayer(
                         appliedControllerPad[1] = controllerPadRightPx
                         appliedControllerPad[2] = controllerPadBottomPx
                     }
+                    if (tvCapsuleWidth > 0) it.styleTvRecordingTransport(tvCapsuleWidth)
                     if (playerViewRef !== it) playerViewRef = it
                 },
             )
             if (controlsVisible || topBarFocused || showSpeedPicker) {
                 CompositionLocalProvider(
-                    LocalDialbirdColors provides com.dialbird.app.ui.theme.BroadcastOledDarkPalette,
+                    LocalDialbirdColors provides playbackPalette,
                     LocalVideoOverlaySurface provides true,
                 ) {
                     val overlayFg = LocalDialbirdColors.current.overlayText
@@ -1950,7 +2195,7 @@ private fun SavedPlayer(
             }
             activeAdBreak?.let { adBreak ->
                 CompositionLocalProvider(
-                    LocalDialbirdColors provides com.dialbird.app.ui.theme.BroadcastOledDarkPalette,
+                    LocalDialbirdColors provides playbackPalette,
                     LocalVideoOverlaySurface provides true,
                 ) {
                     val skipBottomOffset = if (controlsVisible) 112.dp else 36.dp
@@ -1973,6 +2218,46 @@ private fun SavedPlayer(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Keep Media3's click, key, and scrub handling while centering its TV transport controls. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun PlayerView.styleTvRecordingTransport(widthPx: Int) {
+    val bottomBar = findViewById<View>(androidx.media3.ui.R.id.exo_bottom_bar) ?: return
+    val bottomParams = bottomBar.layoutParams as? FrameLayout.LayoutParams ?: return
+    if (bottomParams.width == widthPx) return
+    val density = resources.displayMetrics.density
+    val palette = HybridTvOledPalette
+    bottomBar.layoutParams = bottomParams.apply {
+        width = widthPx
+        gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+    }
+    bottomBar.background = GradientDrawable().apply {
+        cornerRadius = HybridTvPlaybackCapsuleRadius.value * density
+        setColor(palette.overlayCard.toArgb())
+        setStroke(density.toInt().coerceAtLeast(1), palette.overlayBorder.toArgb())
+    }
+    val timeBar = findViewById<DefaultTimeBar>(androidx.media3.ui.R.id.exo_progress)
+    val timeParams = timeBar?.layoutParams as? FrameLayout.LayoutParams
+    if (timeBar != null && timeParams != null) {
+        timeBar.layoutParams = timeParams.apply {
+            width = (widthPx - (24 * density).toInt()).coerceAtLeast(1)
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        }
+        timeBar.setPlayedColor(palette.accent.toArgb())
+        timeBar.setScrubberColor(palette.accent.toArgb())
+    }
+    if (widthPx >= 560 * density) {
+        val transport = findViewById<View>(androidx.media3.ui.R.id.exo_center_controls)
+        val transportParams = transport?.layoutParams as? FrameLayout.LayoutParams
+        if (transport != null && transportParams != null) {
+            transport.setPadding(0, 0, 0, 0)
+            transport.layoutParams = transportParams.apply {
+                height = bottomParams.height
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             }
         }
     }

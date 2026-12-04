@@ -21,6 +21,9 @@ import com.dialbird.app.data.ingest.DiscoveredDispatcharr
 import com.dialbird.app.data.ingest.DiscoveredHdHomeRunTuner
 import com.dialbird.app.data.ingest.DispatcharrClient
 import com.dialbird.app.data.ingest.DispatcharrConnectionBudget
+import com.dialbird.app.data.ingest.DispatcharrDvrClient
+import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
+import com.dialbird.app.data.ingest.DispatcharrHttpException
 import com.dialbird.app.data.ingest.DispatcharrProbeResult
 import com.dialbird.app.data.ingest.DispatcharrRefreshPolicy
 import com.dialbird.app.data.ingest.ExtraEpgInput
@@ -75,6 +78,8 @@ interface SourceSyncHost {
     fun evaluateAutoDvrRules()
     /** vod.clearSourceCache(sourceId) */
     fun clearVodSourceCache(sourceId: String)
+    /** Re-evaluate Guide Health status (optional default no-op for unit-test hosts). */
+    fun onGuideHealthUpdated() {}
 }
 
 /**
@@ -135,6 +140,8 @@ class SourceSyncController(
 
     /** True while a full, single-source, EPG-only or extra-EPG sync launched here is running. */
     val isSyncRunning: Boolean get() = syncJob?.isActive == true
+
+    fun readGuideHealthSnapshot() = syncRepository.readGuideHealthSnapshot()
 
     /** The VM's own idle-status writes (catalogue projection, startup cache hydrate, language change). */
     fun publishSyncStatusText(text: String) {
@@ -257,8 +264,55 @@ class SourceSyncController(
         profile: String,
         username: String,
         password: String,
+        apiUsername: String = "",
+        apiPassword: String = "",
+        apiToken: String = "",
     ): DispatcharrProbeResult = withContext(ioDispatcher) {
-        DispatcharrClient(IptvHttpClient()).probe(rawUrl, profile, username, password, ui.value.defaultUserAgent)
+        val baseProbe = DispatcharrClient(IptvHttpClient()).probe(rawUrl, profile, username, password, ui.value.defaultUserAgent)
+        if (!baseProbe.ok) return@withContext baseProbe
+        val cleanApiUser = apiUsername.trim()
+        val cleanApiPass = apiPassword.trim()
+        val cleanApiToken = apiToken.trim()
+        if (cleanApiToken.isEmpty() && (cleanApiUser.isEmpty() || cleanApiPass.isEmpty())) {
+            return@withContext baseProbe
+        }
+        val secrets = SourceSecrets(
+            dispatcharrUrl = baseProbe.normalizedBaseUrl,
+            dispatcharrProfile = profile.trim(),
+            xtreamUsername = username.trim(),
+            xtreamPassword = password.trim(),
+            dispatcharrApiUsername = cleanApiUser,
+            dispatcharrApiPassword = cleanApiPass,
+            dispatcharrApiToken = cleanApiToken,
+        )
+        val cfg = com.dialbird.app.data.ingest.DispatcharrConfig.fromSecrets(secrets) ?: return@withContext baseProbe
+        try {
+            val cap = DispatcharrDvrClient(IptvHttpClient()).authenticateAndCheckCapability(
+                cfg = cfg,
+                secrets = secrets,
+                userAgent = ui.value.defaultUserAgent,
+            )
+            baseProbe.copy(
+                dvrPrivilege = cap.privilege,
+                dvrError = if (cap.authenticated) null else str(R.string.source_dispatcharr_dvr_err_auth),
+            )
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (e: DispatcharrHttpException) {
+            baseProbe.copy(
+                dvrPrivilege = DispatcharrDvrPrivilege.UNKNOWN,
+                dvrError = if (e.code == 401 || e.code == 403) {
+                    str(R.string.source_dispatcharr_dvr_err_auth)
+                } else {
+                    "HTTP ${e.code}"
+                },
+            )
+        } catch (_: Exception) {
+            baseProbe.copy(
+                dvrPrivilege = DispatcharrDvrPrivilege.UNKNOWN,
+                dvrError = str(R.string.source_dispatcharr_dvr_err_unreachable),
+            )
+        }
     }
 
     /**
@@ -570,6 +624,7 @@ class SourceSyncController(
         activeSyncCount += 1
         _syncStatusText.value = status
         ui.update { it.copy(isSyncing = true) }
+        host.onGuideHealthUpdated()
     }
 
     internal fun endSync(customStatus: String? = null) {
@@ -580,6 +635,7 @@ class SourceSyncController(
             val cur = ui.value
             _syncStatusText.value = customStatus ?: computeIdleSyncStatusText(cur.sources, cur.visibleChannels.size)
         }
+        host.onGuideHealthUpdated()
     }
 
     fun setSourceCatchupOffsetMinutes(sourceId: String, offsetMinutes: Int) {
@@ -1032,6 +1088,7 @@ class SourceSyncController(
             host.reloadCatalogFromDb()
             host.refreshSportsData(force = false)
         }
+        host.onGuideHealthUpdated()
     }
 }
 

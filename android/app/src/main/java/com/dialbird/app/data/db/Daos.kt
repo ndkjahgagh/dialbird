@@ -77,6 +77,8 @@ data class ChannelGuideAliasRow(
     val title: String,
     val tvgName: String,
     val catchupDays: Int,
+    val rawGroup: String = "",
+    val visibility: String = "visible",
 )
 
 data class DedupRow(
@@ -182,7 +184,7 @@ interface ChannelDao {
     suspend fun searchChannelsLike(query: String, limit: Int = 200): List<ChannelEntity>
 
     @Query(
-        "SELECT c.sourceId, c.tvgIdLower, c.title, c.tvgName, c.catchupDays FROM channels c " +
+        "SELECT c.sourceId, c.tvgIdLower, c.title, c.tvgName, c.catchupDays, c.rawGroup, c.visibility FROM channels c " +
             "INNER JOIN playlist_sources s ON c.sourceId = s.id WHERE s.enabled = 1"
     )
     suspend fun getEnabledGuideAliasRows(): List<ChannelGuideAliasRow>

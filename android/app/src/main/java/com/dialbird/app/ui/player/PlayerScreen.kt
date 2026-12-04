@@ -41,6 +41,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import com.dialbird.app.player.AudioOutputMode
+import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VerifiedStreamStatsStore
 import com.dialbird.app.ui.theme.DialbirdShapeControl
@@ -112,6 +114,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -175,6 +178,9 @@ import com.dialbird.app.ui.DialbirdPlayGlyph
 import com.dialbird.app.ui.sports.BroadcastPickerDialog
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.ExternalPlayerWarningDialog
+import com.dialbird.app.ui.theme.HybridTvOledPalette
+import com.dialbird.app.ui.theme.HybridTvPlaybackCapsuleRadius
+import com.dialbird.app.ui.theme.HybridTvPlaybackCapsuleWidth
 import com.dialbird.app.ui.theme.LocalCanForceOrientation
 import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -208,11 +214,11 @@ private val DialbirdTextMuted = Color(0xFFE2E7DD)
 
 private val DialbirdTextSubtle = Color(0xFFCED6C9)
 
-private val DialbirdGold = Color(0xFFF4C75B)
+private val DialbirdGold = Color(0xFF8ADDFC)
 
-private val ClubhouseFocus = Color(0xFFE07A47)
+private val ClubhouseFocus = Color(0xFFB1E9FC)
 
-private val DialbirdAccentText = Color(0xFF4FD1A5)
+private val DialbirdAccentText = Color(0xFF8ADDFC)
 
 private val DialbirdLiveGreen = Color(0xFF91D7A1)
 
@@ -221,7 +227,7 @@ private val DialbirdRose = Color(0xFFFF9D8D)
 private val DialbirdBorderSubtle = Color(0x7790A18D)
 
 private val PlayerHudBackdrop = Color(0xCC070C0A)
-private val PlayerSheetBackdrop = Color(0xF2080D0B)
+private val PlayerSheetBackdrop = Color(0xF20D1724)
 private val PlayerOsdScrimBrush = Brush.verticalGradient(
     0f to Color(0xF0070B09),
     0.24f to Color(0xCE070B09),
@@ -236,7 +242,8 @@ private val PlayerClockPillShape = RoundedCornerShape(8.dp)
 private val PlayerHudCardShape = RoundedCornerShape(10.dp)
 private val PlayerRecoveryCardShape = RoundedCornerShape(14.dp)
 private val PlayerScrubBadgeShape = RoundedCornerShape(6.dp)
-private val PlayerDrawerShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)
+private val PlayerDrawerShape = RoundedCornerShape(16.dp)
+private val PlayerCapsuleShape = RoundedCornerShape(HybridTvPlaybackCapsuleRadius)
 private val PlayerRecentSheetShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
 private val PlayerDividerHairline = Color(0x3DA5B2AA)
 private val PLAYER_SLEEP_MINUTES = listOf(15, 30, 45, 60, 90, 120)
@@ -601,8 +608,9 @@ fun PlayerScreen(
     onRotatePlayback: () -> Unit = {},
     onVideoBoundsChange: (Rect?) -> Unit = {},
 ) {
+    val playbackPalette = if (state.isTvDevice) HybridTvOledPalette else com.dialbird.app.ui.theme.BroadcastOledDarkPalette
     CompositionLocalProvider(
-        com.dialbird.app.ui.theme.LocalDialbirdColors provides com.dialbird.app.ui.theme.BroadcastOledDarkPalette,
+        com.dialbird.app.ui.theme.LocalDialbirdColors provides playbackPalette,
         com.dialbird.app.ui.theme.LocalVideoOverlaySurface provides true,
     ) {
     val sp = state.singlePlayer
@@ -731,6 +739,9 @@ fun PlayerScreen(
     val osdAudioFocus = remember { FocusRequester() }
     val osdCaptionsFocus = remember { FocusRequester() }
     val osdOptionsFocus = remember { FocusRequester() }
+    val upNextPlayFocus = remember { FocusRequester() }
+    val showUpNextCard = sp.upNextCountdownSec > 0 && !sp.isPaused &&
+        !state.isInPictureInPictureMode && !touchLocked && !hasModalOpen && !effectiveRecoveryVisible
     val localOsdInteractive = !isCasting && showOsd && !osdOpenedByZap
     val requestExternalPlayer = {
         if (viewModel.hasAcknowledgedExternalPlayerWarning()) {
@@ -844,7 +855,7 @@ fun PlayerScreen(
                 runCatching { retryFocusRequester.requestFocus() }
             } else if (localOsdInteractive) {
                 val target = flags.lastOsdFocusTarget
-                val restored = target != null && runCatching { target.requestFocus() }.isSuccess
+                val restored = target != null && runCatching { target.requestFocus() }.getOrDefault(false)
                 if (!restored) {
                     runCatching { playPauseFocusRequester.requestFocus() }
                 }
@@ -931,6 +942,7 @@ fun PlayerScreen(
     fun handleBackOrEscape() {
         when {
             state.activeReminderBanner != null -> viewModel.dismissReminderBanner()
+            sp.upNextCountdownSec > 0 -> viewModel.cancelUpNextCountdown()
             touchLocked -> { touchLocked = false; showOsd = true }
             feedbackOpen -> feedbackOpen = false
             showRecord -> showRecord = false
@@ -1158,7 +1170,7 @@ fun PlayerScreen(
                         }
                     }
 
-                    if (!hasModalOpen && !recoveryVisible && (!showOsd || osdOpenedByZap)) {
+                    if (!hasModalOpen && !recoveryVisible && !showUpNextCard && (!showOsd || osdOpenedByZap)) {
                         when (kc) {
                             KeyEvent.KEYCODE_DPAD_UP -> {
                                 osdOpenedByZap = true
@@ -1181,10 +1193,10 @@ fun PlayerScreen(
                                     viewModel.seekRelativeSinglePlayer(-15_000L)
                                     lastTapSeekLabel = seekMinus15Label
                                     showOsd = true
-                                } else if (isRtl) {
-                                    showRecentStrip = true
-                                } else {
+                                } else if (isRtl == state.isTvDevice) {
                                     showMiniGuide = true
+                                } else {
+                                    showRecentStrip = true
                                 }
                                 return@onPreviewKeyEvent true
                             }
@@ -1197,7 +1209,7 @@ fun PlayerScreen(
                                     viewModel.seekRelativeSinglePlayer(15_000L)
                                     lastTapSeekLabel = seekPlus15Label
                                     showOsd = true
-                                } else if (isRtl) {
+                                } else if (isRtl != state.isTvDevice) {
                                     showMiniGuide = true
                                 } else {
                                     showRecentStrip = true
@@ -1246,7 +1258,7 @@ fun PlayerScreen(
                 } else if (native.action == KeyEvent.ACTION_UP && isConfirmKey(kc)) {
                     flags.okLongPressJob?.cancel()
                     flags.okLongPressJob = null
-                    if (!hasModalOpen && !showOsd && !recoveryVisible) {
+                    if (!hasModalOpen && !showOsd && !recoveryVisible && !showUpNextCard) {
                         val shouldToggleOsd = flags.okPressArmed && !flags.okLongPressFired && !native.isCanceled
                         flags.okPressArmed = false
                         flags.okLongPressFired = false
@@ -1504,6 +1516,25 @@ fun PlayerScreen(
                     }
                 }
 
+                LaunchedEffect(showUpNextCard) {
+                    if (showUpNextCard) {
+                        delay(40L)
+                        runCatching { upNextPlayFocus.requestFocus() }
+                    }
+                }
+                PlayerUpNextCountdownCard(
+                    visible = showUpNextCard,
+                    isCatchup = sp.upNextIsCatchup,
+                    countdownSec = sp.upNextCountdownSec,
+                    nextTitle = sp.nextEpisodeTitle.ifBlank { sp.title },
+                    playNowFocus = upNextPlayFocus,
+                    onPlayNow = viewModel::confirmUpNextNow,
+                    onCancel = viewModel::cancelUpNextCountdown,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 24.dp, bottom = if (showOsd) 128.dp else 28.dp),
+                )
+
                 // Handheld Brightness / Volume swipe gesture HUD (isolated leaf — 0 root recompositions during 60–120fps drags)
                 if (!touchLocked) {
                     PlayerGestureHudOverlay(
@@ -1528,6 +1559,39 @@ fun PlayerScreen(
                 if (effectiveRecoveryVisible) {
                     val isRecordingHandoff = sp.errorCode == PlaybackErrorCode.RECORDING_HANDOFF
                     val allowExternal = sp.errorCode != PlaybackErrorCode.TRANSPORT_BLOCKED && !state.parent.restricted
+                    val failureCategory = remember(sp.errorCode, sp.lastFailureHttpCode, sp.isDecoderFailure) {
+                        com.dialbird.app.player.PlaybackRecoveryPolicy.classifyFailure(
+                            errorCode = sp.errorCode,
+                            httpStatusCode = sp.lastFailureHttpCode,
+                            isDecoderFailure = sp.isDecoderFailure,
+                        )
+                    }
+                    val offerSwDecode = remember(
+                        sp.errorCode,
+                        sp.lastFailureHttpCode,
+                        sp.isDecoderFailure,
+                        sp.videoDecoderOverride,
+                        state.videoDecoderMode,
+                    ) {
+                        viewModel.canOfferSoftwareDecodingForCurrentError()
+                    }
+                    val recoveryHint = remember(failureCategory, sp.lastFailureHttpCode) {
+                        com.dialbird.app.player.PlaybackRecoveryPolicy.resolveRecoveryHint(
+                            category = failureCategory,
+                            httpStatusCode = sp.lastFailureHttpCode,
+                        )
+                    }
+                    val reasonText = when (recoveryHint) {
+                        com.dialbird.app.player.PlaybackRecoveryHint.DECODER -> stringResource(R.string.player_recovery_reason_decoder)
+                        com.dialbird.app.player.PlaybackRecoveryHint.AUTH_HTTP_403 -> stringResource(R.string.player_recovery_reason_http_403)
+                        com.dialbird.app.player.PlaybackRecoveryHint.AUTH -> stringResource(R.string.player_recovery_reason_auth)
+                        com.dialbird.app.player.PlaybackRecoveryHint.NOT_FOUND -> stringResource(R.string.player_recovery_reason_not_found)
+                        com.dialbird.app.player.PlaybackRecoveryHint.RATE_LIMIT -> stringResource(R.string.player_recovery_reason_rate_limit)
+                        com.dialbird.app.player.PlaybackRecoveryHint.SERVER -> stringResource(R.string.player_recovery_reason_server)
+                        com.dialbird.app.player.PlaybackRecoveryHint.NETWORK -> stringResource(R.string.player_recovery_reason_network)
+                        com.dialbird.app.player.PlaybackRecoveryHint.TRANSPORT_BLOCKED -> stringResource(R.string.player_recovery_reason_transport)
+                        com.dialbird.app.player.PlaybackRecoveryHint.NONE -> null
+                    }
                     LaunchedEffect(sp.errorMessage, sp.stallDetected) { com.dialbird.app.ui.settings.FeedbackEvents.record(com.dialbird.app.ui.settings.FeedbackEvents.Event.PLAYER_RECOVERY) }
                     Column(
                         modifier = Modifier
@@ -1546,6 +1610,13 @@ fun PlayerScreen(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                         )
+                        if (reasonText != null && sp.errorMessage != null) {
+                            Text(
+                                text = reasonText,
+                                color = DialbirdTextMuted,
+                                fontSize = 12.sp,
+                            )
+                        }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1560,12 +1631,24 @@ fun PlayerScreen(
                                 focusRequester = retryFocusRequester.takeUnless { isRecordingHandoff }) {
                                 viewModel.retryCurrentStream(forceSoftwareDecoder = false)
                             }
+                            if (offerSwDecode) {
+                                DialbirdActionPill(
+                                    label = stringResource(R.string.player_try_software_decoding),
+                                    selected = true,
+                                    accentTint = DialbirdLiveGreen,
+                                ) {
+                                    viewModel.retryCurrentStream(forceSoftwareDecoder = true)
+                                }
+                            }
                             if (sp.isLiveStream && sp.feedOptions.size > 1) {
                                 DialbirdActionPill(stringResource(R.string.player_next_backup_feed), selected = true, accentTint = DialbirdLiveGreen) {
                                     viewModel.tryNextBackupFeed()
                                 }
                             }
                             DialbirdActionPill(stringResource(R.string.common_options)) { showTuningModal = true }
+                            DialbirdActionPill(stringResource(R.string.player_copy_playback_details)) {
+                                viewModel.copyPlaybackDetails(ctx)
+                            }
                             DialbirdActionPill(stringResource(R.string.common_send_feedback)) { feedbackOpen = true }
                             if (allowExternal) {
                                 DialbirdActionPill(stringResource(R.string.player_external_player)) {
@@ -1634,14 +1717,15 @@ fun PlayerScreen(
             return@PlaybackFrame
         }
 
-        // 2-Column Translucent Mini-Guide Drawer
+        // The TV guide drawer shares channel data and filters with the handheld mini-guide.
         if (showMiniGuide) {
-            val navChannels = remember(state.visibleChannels, state.unhealthyChannelIds, state.showUnhealthyFeeds) {
+            val navChannels = remember(state.visibleChannels, state.unhealthyChannelIds, state.showUnhealthyFeeds, sp.activeChannelId) {
                 if (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty()) state.visibleChannels
-                else state.visibleChannels.filterNot { it.channelId in state.unhealthyChannelIds }
+                else state.visibleChannels.filterNot { it.channelId != sp.activeChannelId && it.channelId in state.unhealthyChannelIds }
             }
-            PlayerTwoColumnMiniGuide(
+            PlayerMiniGuide(
                 allChannels = navChannels,
+                useSideDrawer = state.isTvDevice,
                 favoriteIds = state.favoriteChannelIds,
                 buckets = state.buckets,
                 activeChannelId = sp.activeChannelId,
@@ -1651,7 +1735,7 @@ fun PlayerScreen(
                 use24Hour = state.use24HourTime,
                 onSelectChannel = { ch ->
                     showMiniGuide = false
-                    viewModel.openChannelInSinglePlayer(ch)
+                    if (ch.channelId != sp.activeChannelId) viewModel.openChannelInSinglePlayer(ch)
                 },
                 onDismiss = { showMiniGuide = false },
             )
@@ -1957,7 +2041,8 @@ fun PlayerScreen(
                 }
             }
 
-            // Bottom gradient control bar
+            val useCapsule = state.isTvDevice && !sp.isLiveStream
+            // Live controls stay wide. File and catch-up playback use a centered transport bar.
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -1965,8 +2050,15 @@ fun PlayerScreen(
                         bottomOsdHeightPx = coords.size.height
                         controlsHeightPx = coords.parentLayoutCoordinates?.size?.height ?: 0
                     }
+                    .padding(horizontal = if (state.isTvDevice) 12.dp else 16.dp, vertical = 14.dp)
+                    .then(if (useCapsule) Modifier.widthIn(max = HybridTvPlaybackCapsuleWidth) else Modifier)
                     .fillMaxWidth()
-                    .padding(horizontal = if (state.isTvDevice) 12.dp else 16.dp, vertical = 14.dp),
+                    .then(
+                        if (useCapsule) {
+                            Modifier.clip(PlayerCapsuleShape).background(PlayerSheetBackdrop)
+                                .border(1.dp, DialbirdBorderSubtle, PlayerCapsuleShape).padding(10.dp)
+                        } else Modifier,
+                    ),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 val showTvFocusableTimeline by remember(state.isTvDevice, sp.isLiveStream, state.liveTimeshiftSec, sp.isSeekable, progressState) {
@@ -2015,7 +2107,7 @@ fun PlayerScreen(
                                 },
                             )
                             .horizontalScroll(osdRowScroll),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, if (useCapsule) Alignment.CenterHorizontally else Alignment.Start),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         PlayPausePill(
@@ -2128,7 +2220,11 @@ fun PlayerScreen(
 
                         if (sp.feedOptions.size > 1) {
                             DialbirdActionPill(
-                                label = stringResource(R.string.sports_action_broadcasts_count, sp.feedOptions.size),
+                                label = if (sp.gameId != null) {
+                                    stringResource(R.string.sports_action_broadcasts_count, sp.feedOptions.size)
+                                } else {
+                                    stringResource(R.string.player_quality_feeds_count, sp.feedOptions.size)
+                                },
                                 selected = true,
                                 accentTint = DialbirdGold,
                                 focusRequester = osdBroadcastsFocus,
@@ -2141,7 +2237,7 @@ fun PlayerScreen(
 
                         if (sp.hasNextEpisode) {
                             DialbirdActionPill(
-                                label = stringResource(R.string.vod_next_episode),
+                                label = stringResource(if (sp.upNextIsCatchup) R.string.player_next_program else R.string.vod_next_episode),
                                 selected = true,
                                 accentTint = DialbirdLiveGreen,
                             ) {
@@ -2300,10 +2396,14 @@ fun PlayerScreen(
             val effectiveDecoder = sp.videoDecoderOverride
                 ?: chPref?.preferredVideoDecoder?.takeIf { it != "AUTO" }?.let { VideoDecoderMode.fromString(it) }
                 ?: state.videoDecoderMode
+            val effectiveAudioMode = chPref?.preferredAudioMode?.takeIf { it != "AUTO" }
+                ?.let { AudioOutputMode.fromString(it) } ?: state.audioOutputMode
             PlayerQuickOptionsDialog(
                 viewModel = viewModel,
                 audioOffsetMs = effectiveAudioOffsetMs,
                 decoderOverride = effectiveDecoder,
+                broadcastLoudnessMode = state.broadcastLoudnessMode,
+                passthroughActive = effectiveAudioMode == AudioOutputMode.HDMI_PASSTHROUGH,
                 isLive = sp.isLiveStream,
                 hasPreviousChannel = hasPreviousChannel,
                 playbackSpeed = sp.playbackSpeed,
@@ -2327,6 +2427,7 @@ fun PlayerScreen(
                 onSleep = { showTuningModal = false; showSleepTimerModal = true },
                 onToggleStats = viewModel::toggleStatsForNerds,
                 onSelectSpeed = viewModel::setPlaybackSpeed,
+                onSelectLoudnessMode = viewModel::setBroadcastLoudnessMode,
                 onUpdateCaptionStyle = viewModel::setCaptionStyle,
                 onAdjustAudioSync = { nextOffset ->
                     if (hasChannelAudioOverride && sp.activeChannelId.isNotBlank()) {
@@ -2568,8 +2669,9 @@ private fun PlayPausePill(
 }
 
 @Composable
-private fun PlayerTwoColumnMiniGuide(
+private fun PlayerMiniGuide(
     allChannels: List<ChannelEntity>,
+    useSideDrawer: Boolean,
     favoriteIds: Set<String>,
     buckets: List<String>,
     activeChannelId: String,
@@ -2581,15 +2683,21 @@ private fun PlayerTwoColumnMiniGuide(
     onDismiss: () -> Unit,
 ) = BoxWithConstraints(Modifier.fillMaxSize()) {
     val narrowDrawer = maxWidth < 600.dp
-    val drawerWidth = if (narrowDrawer) maxWidth else (maxWidth * 0.64f).coerceIn(400.dp, 620.dp)
+    val filtersAbove = useSideDrawer || narrowDrawer
+    val drawerWidth = when {
+        useSideDrawer -> (maxWidth * 0.36f).coerceIn(260.dp, 390.dp).coerceAtMost(maxWidth)
+        narrowDrawer -> maxWidth
+        else -> (maxWidth * 0.64f).coerceIn(400.dp, 620.dp)
+    }
     val activeBucket = remember(allChannels, activeChannelId) {
         allChannels.firstOrNull { it.channelId == activeChannelId }?.bucket
     }
+    val favorites = remember(allChannels, favoriteIds) { allChannels.filter { it.channelId in favoriteIds } }
     var favoritesOnly by remember { mutableStateOf(false) }
-    var selectedGroup by remember { mutableStateOf<String?>(activeBucket) }
-    val groupChannels = remember(allChannels, favoriteIds, favoritesOnly, selectedGroup) {
+    var selectedGroup by remember { mutableStateOf<String?>(activeBucket.takeUnless { useSideDrawer }) }
+    val groupChannels = remember(allChannels, favorites, favoritesOnly, selectedGroup) {
         when {
-            favoritesOnly -> allChannels.filter { it.channelId in favoriteIds }
+            favoritesOnly -> favorites
             selectedGroup == null -> allChannels
             else -> allChannels.filter { it.bucket == selectedGroup }
         }
@@ -2619,7 +2727,7 @@ private fun PlayerTwoColumnMiniGuide(
         }
         item(key = "mg_g_favs", contentType = "mg_group") {
             DialbirdActionPill(
-                stringResource(R.string.guide_favorites_count, favoriteIds.size),
+                stringResource(R.string.guide_favorites_count, favorites.size),
                 selected = favoritesOnly,
                 selectable = true,
                 role = Role.Tab,
@@ -2638,25 +2746,30 @@ private fun PlayerTwoColumnMiniGuide(
         }
     }
 
-    // UI-P1-12: Focus active channel ONLY on initial open so browsing left groups never steals focus.
-    LaunchedEffect(Unit) {
-        if (groupChannels.isNotEmpty()) {
-            listState.scrollToItem(activeIdx)
-        }
-        delay(35L)
-        if (groupChannels.isNotEmpty()) runCatching { focusReq.requestFocus() } else runCatching { closeFocus.requestFocus() }
-    }
     LaunchedEffect(favoritesOnly, selectedGroup) {
-        if (groupChannels.isNotEmpty()) {
-            listState.scrollToItem(activeIdx)
+        if (groupChannels.isNotEmpty()) listState.scrollToItem(activeIdx)
+    }
+    // A single initial focus handoff keeps filter changes from stealing the D-pad.
+    LaunchedEffect(Unit) {
+        if (groupChannels.isNotEmpty()) listState.scrollToItem(activeIdx)
+        androidx.compose.runtime.withFrameNanos { }
+        val target = if (groupChannels.isEmpty()) closeFocus else focusReq
+        if (!runCatching { target.requestFocus() }.getOrDefault(false)) {
+            androidx.compose.runtime.withFrameNanos { }
+            runCatching { target.requestFocus() }
         }
     }
 
+    val drawerShape = if (narrowDrawer && !useSideDrawer) androidx.compose.ui.graphics.RectangleShape else PlayerDrawerShape
     Column(
-        modifier = Modifier.width(drawerWidth).fillMaxHeight()
-            .clip(if (narrowDrawer) androidx.compose.ui.graphics.RectangleShape else PlayerDrawerShape)
+        modifier = Modifier
+            .align(if (useSideDrawer) Alignment.CenterEnd else Alignment.CenterStart)
+            .padding(horizontal = if (useSideDrawer) 14.dp else 0.dp, vertical = if (useSideDrawer) 12.dp else 0.dp)
+            .width(drawerWidth).fillMaxHeight()
+            .clip(drawerShape)
             .background(PlayerSheetBackdrop)
-            .border(1.dp, DialbirdBorderSubtle, if (narrowDrawer) androidx.compose.ui.graphics.RectangleShape else PlayerDrawerShape)
+            .border(1.dp, DialbirdBorderSubtle, drawerShape)
+            .focusGroup()
             .onPreviewKeyEvent { ev ->
                 val native = ev.nativeKeyEvent
                 if (native.keyCode == KeyEvent.KEYCODE_ESCAPE) {
@@ -2676,11 +2789,19 @@ private fun PlayerTwoColumnMiniGuide(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(stringResource(R.string.player_mini_guide), color = DialbirdWhite, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(
+                stringResource(R.string.player_mini_guide),
+                Modifier.weight(1f).padding(end = 8.dp),
+                color = DialbirdWhite,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             DialbirdActionPill(label = stringResource(R.string.common_close), focusRequester = closeFocus, onClick = onDismiss)
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(PlayerDividerHairline))
-        if (narrowDrawer) {
+        if (filtersAbove) {
             LazyRow(
                 modifier = Modifier.selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2688,7 +2809,7 @@ private fun PlayerTwoColumnMiniGuide(
         }
 
         Row(modifier = Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (!narrowDrawer) {
+            if (!filtersAbove) {
                 LazyColumn(
                     modifier = Modifier.width(142.dp).fillMaxHeight().selectableGroup(),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -2713,6 +2834,10 @@ private fun PlayerTwoColumnMiniGuide(
                         modifier = Modifier
                             .fillMaxWidth()
                             .let { if (idx == activeIdx) it.focusRequester(focusReq) else it }
+                            .then(if (useSideDrawer) Modifier.focusProperties {
+                                start = FocusRequester.Cancel
+                                end = FocusRequester.Cancel
+                            } else Modifier)
                             .let { if (isCurrent) it.semantics { stateDescription = nowPlayingA11y } else it },
                         onClick = { onSelectChannel(ch) },
                     ) {
@@ -2839,12 +2964,76 @@ private fun SleepTimerDialog(
     }
 }
 
+@Composable
+private fun PlayerUpNextCountdownCard(
+    visible: Boolean,
+    isCatchup: Boolean,
+    countdownSec: Int,
+    nextTitle: String,
+    playNowFocus: FocusRequester,
+    onPlayNow: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 240.dp, max = 360.dp)
+                .clip(PlayerHudCardShape)
+                .background(Color(0xF0080D0B))
+                .border(1.5.dp, DialbirdLiveGreen, PlayerHudCardShape)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(
+                    if (isCatchup) R.string.vod_up_next_catchup_in else R.string.vod_up_next_in,
+                    countdownSec,
+                ),
+                color = DialbirdLiveGreen,
+                style = TabularTextStyle,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = nextTitle,
+                color = DialbirdWhite,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                DialbirdActionPill(
+                    label = stringResource(R.string.vod_play_now),
+                    selected = true,
+                    accentTint = DialbirdLiveGreen,
+                    focusRequester = playNowFocus,
+                    onClick = onPlayNow,
+                )
+                DialbirdActionPill(
+                    label = stringResource(R.string.common_cancel),
+                    onClick = onCancel,
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlayerQuickOptionsDialog(
     viewModel: MainViewModel,
     audioOffsetMs: Int,
     decoderOverride: VideoDecoderMode,
+    broadcastLoudnessMode: BroadcastLoudnessMode,
+    passthroughActive: Boolean,
     isLive: Boolean,
     hasPreviousChannel: Boolean,
     playbackSpeed: Float,
@@ -2859,6 +3048,7 @@ private fun PlayerQuickOptionsDialog(
     onSleep: () -> Unit,
     onToggleStats: () -> Unit,
     onSelectSpeed: (Float) -> Unit,
+    onSelectLoudnessMode: (BroadcastLoudnessMode) -> Unit,
     onUpdateCaptionStyle: (CaptionStylePrefs) -> Unit,
     onAdjustAudioSync: (Int) -> Unit,
     onSwitchDecoder: (VideoDecoderMode) -> Unit,
@@ -3063,6 +3253,39 @@ private fun PlayerQuickOptionsDialog(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
+                    stringResource(R.string.player_loudness_title),
+                    color = com.dialbird.app.ui.theme.DialbirdTextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (passthroughActive) {
+                    Text(
+                        stringResource(R.string.player_loudness_passthrough_hint),
+                        color = com.dialbird.app.ui.theme.DialbirdTextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+                FlowRow(
+                    modifier = Modifier.selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BroadcastLoudnessMode.entries.forEach { mode ->
+                        DialbirdActionPill(
+                            label = stringResource(mode.labelRes),
+                            selected = broadcastLoudnessMode == mode,
+                            accentTint = com.dialbird.app.ui.theme.DialbirdGold,
+                            enabled = !passthroughActive,
+                            selectable = true,
+                        ) {
+                            onSelectLoudnessMode(mode)
+                        }
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
                     stringResource(R.string.player_video_decoder),
                     color = com.dialbird.app.ui.theme.DialbirdTextMuted,
                     fontSize = 12.sp,
@@ -3103,6 +3326,11 @@ private fun PlayerQuickOptionsDialog(
                         onClick = onOpenExternal,
                     )
                 }
+                val optCtx = LocalContext.current
+                DialbirdActionPill(
+                    label = stringResource(R.string.player_copy_playback_details),
+                    onClick = { viewModel.copyPlaybackDetails(optCtx) },
+                )
             }
         }
     }
@@ -3340,7 +3568,11 @@ private fun StatsForNerdsOverlay(
             } else {
                 val resStr = if (snap.videoWidth > 0 && snap.videoHeight > 0) "${snap.videoWidth}x${snap.videoHeight}" else "—"
                 val fpsStr = if (snap.frameRate > 1f) String.format(Locale.US, "%.2ffps", snap.frameRate) else "—"
-                val bitrateStr = if (snap.videoBitrateKbps > 0) " · ${snap.videoBitrateKbps} kbps" else ""
+                val bitrateStr = when {
+                    snap.videoBitrateKbps <= 0 -> ""
+                    snap.bitrateEstimated -> " · ~${snap.videoBitrateKbps} kbps"
+                    else -> " · ${snap.videoBitrateKbps} kbps"
+                }
                 val vCodec = snap.videoCodec.ifBlank { snap.videoMime.substringAfter('/') }.ifBlank { "—" }
                 Text(
                     text = stringResource(R.string.player_stats_video_line, resStr, fpsStr, vCodec, bitrateStr),

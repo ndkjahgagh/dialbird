@@ -9,7 +9,10 @@ import androidx.core.view.WindowCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -109,6 +112,7 @@ private tailrec fun Context.findActivityForDialog(): Activity? = when (this) {
 internal fun AdaptiveDialog(
     onDismissRequest: () -> Unit,
     maxWidth: Dp = 640.dp,
+    alignEnd: Boolean = false,
     content: @Composable BoxWithConstraintsScope.() -> Unit,
 ) {
     // UI-P0-02: Measure the activity window (never LocalView.rootView, which shrinks inside nested dialogs)
@@ -165,14 +169,26 @@ internal fun AdaptiveDialog(
             }
             onDispose { }
         }
-        BoxWithConstraints(
-            Modifier
-                .imePadding()
-                .widthIn(max = (width - horizontalMargin).coerceIn(1.dp, maxWidth))
-                .heightIn(max = (height - verticalMargin).coerceAtLeast(1.dp)),
-            contentAlignment = Alignment.Center,
-            content = content,
-        )
+        val panelWidth = (width - horizontalMargin).coerceIn(1.dp, maxWidth)
+        val panelHeight = (height - verticalMargin).coerceAtLeast(1.dp)
+        if (alignEnd && isTv) {
+            Box(
+                Modifier.fillMaxSize().imePadding().padding(horizontal = horizontalMargin / 2, vertical = verticalMargin / 2),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                BoxWithConstraints(
+                    Modifier.widthIn(max = panelWidth).heightIn(max = panelHeight).fillMaxHeight(),
+                    contentAlignment = Alignment.TopCenter,
+                    content = content,
+                )
+            }
+        } else {
+            BoxWithConstraints(
+                Modifier.imePadding().widthIn(max = panelWidth).heightIn(max = panelHeight),
+                contentAlignment = Alignment.Center,
+                content = content,
+            )
+        }
     }
 }
 
@@ -190,6 +206,7 @@ internal fun AdaptiveDialogScaffold(
     closeFocusRequester: FocusRequester? = null,
     initialFocusRequester: FocusRequester? = null,
     autoFocusCloseOnTv: Boolean = false,
+    alignEnd: Boolean = false,
     headerAction: (@Composable () -> Unit)? = null,
     footer: (@Composable () -> Unit)? = null,
     body: @Composable ColumnScope.() -> Unit,
@@ -198,13 +215,13 @@ internal fun AdaptiveDialogScaffold(
     val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
     val resolvedCloseFocus = closeFocusRequester ?: remember { FocusRequester() }
     val targetInitialFocus = initialFocusRequester ?: if (autoFocusCloseOnTv) resolvedCloseFocus else null
-    AdaptiveDialog(onDismissRequest = { if (dismissEnabled) onDismissRequest() }, maxWidth = maxWidth) {
+    AdaptiveDialog(onDismissRequest = { if (dismissEnabled) onDismissRequest() }, maxWidth = maxWidth, alignEnd = alignEnd) {
         val windowInfo = LocalWindowInfo.current
         var initialFocusApplied by remember(targetInitialFocus) { mutableStateOf(false) }
         LaunchedEffect(targetInitialFocus, isTv, isKeyboardMode, windowInfo.isWindowFocused) {
             if ((isTv || isKeyboardMode) && targetInitialFocus != null && !initialFocusApplied) {
                 withFrameNanos { }
-                val ok = runCatching { targetInitialFocus.requestFocus() }.isSuccess
+                val ok = runCatching { targetInitialFocus.requestFocus() }.getOrDefault(false)
                 if (ok && windowInfo.isWindowFocused) {
                     initialFocusApplied = true
                 }
@@ -215,6 +232,7 @@ internal fun AdaptiveDialogScaffold(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(if (alignEnd && isTv) Modifier.fillMaxHeight() else Modifier)
                     .clip(DialbirdShapeDialog)
                     .drawWithCache {
                         val sw = 1.dp.toPx()

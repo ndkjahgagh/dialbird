@@ -528,6 +528,9 @@ fun ChannelBadgeOrLogo(
 ) {
     val code = channel.callSign.ifBlank { channel.network.ifBlank { channel.bucket } }.ifBlank { "TV" }
     val logoUrl = channel.logoUrl.trim()
+    val colors = LocalDialbirdColors.current
+    val adaptivePlate = LocalIsTvDevice.current && !LocalVideoOverlaySurface.current
+    val plate = if (adaptivePlate) colors.pillIdle else ChannelLogoPlateColor
     if (logoUrl.isEmpty()) {
         LocalVectorBadge(code = code, size = size)
         return
@@ -546,7 +549,7 @@ fun ChannelBadgeOrLogo(
             modifier = Modifier
                 .size(size)
                 .clip(DialbirdShapeControl)
-                .background(ChannelLogoPlateColor)
+                .background(plate)
                 .border(1.dp, DialbirdCardDivider, DialbirdShapeControl),
             contentAlignment = Alignment.Center,
         ) {
@@ -996,7 +999,9 @@ fun DialbirdDoubleRingCard(
     } else {
         if (focused) palette.cardFocused else palette.card
     }
-    val innerBorder = if (onDarkVideo) {
+    val innerBorder = if (isTv) {
+        Color.Transparent
+    } else if (onDarkVideo) {
         if (focused) effectivePalette.overlayText.copy(alpha = 0.28f) else effectivePalette.overlayBorder
     } else {
         if (focused) palette.accentText.copy(alpha = 0.50f) else palette.cardDivider
@@ -1030,7 +1035,7 @@ fun DialbirdDoubleRingCard(
                 }
             )
             .drawWithCache {
-                val outerSw = 2.dp.toPx()
+                val outerSw = if (isTv) 2.5.dp.toPx() else 2.dp.toPx()
                 val outerHalf = outerSw / 2f
                 val outerR = 10.5.dp.toPx()
                 val outerCr = CornerRadius((outerR - outerHalf).coerceAtLeast(0f))

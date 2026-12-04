@@ -12,9 +12,13 @@ object DispatcharrIngest {
     data class Stats(
         val parsedCount: Int,
         val skippedForeignOrigin: Int,
+        val skippedInsecureEntries: Int,
         val truncated: Boolean,
         val validHeader: Boolean,
-    )
+    ) {
+        val isGenuinelyEmptyValidExport: Boolean
+            get() = validHeader && parsedCount == 0 && skippedForeignOrigin == 0 && skippedInsecureEntries == 0 && !truncated
+    }
 
     private val CHANNEL_NUMBER_RE = Regex("""^\d+(\.\d+)?$""")
     private val HEX = "0123456789abcdef".toCharArray()
@@ -68,6 +72,7 @@ object DispatcharrIngest {
         return Stats(
             parsedCount = stats.parsedCount,
             skippedForeignOrigin = skippedForeign,
+            skippedInsecureEntries = stats.insecureLiveEntries,
             truncated = stats.truncated,
             validHeader = stats.validHeader,
         )
@@ -98,11 +103,26 @@ object DispatcharrIngest {
         }
         if (deferred.isEmpty()) return cands
         val out = cands.toMutableList()
-        for ((i, start) in deferred) {
-            var candidate = start ?: 1
+        var nextUnnumberedCursor = 1
+        val nextDecimalCursorByFloor = HashMap<Int, Int>()
+        for (idx in deferred.indices) {
+            if (idx and 255 == 255) {
+                SyncRequests.checkActive()
+            }
+            val (itemIndex, start) = deferred[idx]
+            var candidate = if (start == null) {
+                nextUnnumberedCursor
+            } else {
+                maxOf(start, nextDecimalCursorByFloor[start] ?: start)
+            }
             while (candidate in used) candidate++
             used.add(candidate)
-            out[i] = out[i].copy(tvgId = candidate.toString())
+            if (start == null) {
+                nextUnnumberedCursor = candidate + 1
+            } else {
+                nextDecimalCursorByFloor[start] = candidate + 1
+            }
+            out[itemIndex] = out[itemIndex].copy(tvgId = candidate.toString())
         }
         return out
     }

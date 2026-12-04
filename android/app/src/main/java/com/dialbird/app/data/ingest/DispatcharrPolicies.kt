@@ -55,11 +55,15 @@ object DispatcharrRefreshPolicy {
         lastSyncEpochSec: Long,
         nowSec: Long,
         busy: Boolean,
+        guideFailedLastSync: Boolean = false,
     ): DispatcharrRefreshAction {
         val changed = storedFingerprint != freshFingerprint || (!hasChannels && storedFingerprint.isBlank())
         if (changed) return if (busy) DispatcharrRefreshAction.DEFER else DispatcharrRefreshAction.FULL_SOURCE_SYNC
         if (!hasChannels) return DispatcharrRefreshAction.NONE
-        val guideStale = lastSyncEpochSec <= 0L || nowSec < lastSyncEpochSec || nowSec - lastSyncEpochSec >= EPG_MAX_AGE_SEC
+        val guideStale = guideFailedLastSync ||
+            lastSyncEpochSec <= 0L ||
+            nowSec < lastSyncEpochSec ||
+            nowSec - lastSyncEpochSec >= EPG_MAX_AGE_SEC
         if (guideStale) return if (busy) DispatcharrRefreshAction.DEFER else DispatcharrRefreshAction.EPG_ONLY
         return DispatcharrRefreshAction.NONE
     }

@@ -4,9 +4,21 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.SourceType
 import java.util.Locale
 
+enum class CountryFilterMode {
+    INCLUDE_ONLY,
+    EXCLUDE_SELECTED,
+    ;
+
+    companion object {
+        fun fromString(raw: String?): CountryFilterMode =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: INCLUDE_ONLY
+    }
+}
+
 data class CountryFilterConfig(
     val allowedCountries: Set<String> = emptySet(),
     val includeUntagged: Boolean = true,
+    val mode: CountryFilterMode = CountryFilterMode.INCLUDE_ONLY,
 ) {
     val isActive: Boolean
         get() = allowedCountries.isNotEmpty()
@@ -163,6 +175,20 @@ object CountryChannelFilter {
         return true
     }
 
+    internal fun isKnownCountryAlias(tokenUpper: String): Boolean = tokenUpper in ISO_ALIAS_TO_CODE
+
+    internal fun countryCodeForAlias(tokenUpper: String): String? = ISO_ALIAS_TO_CODE[tokenUpper]
+
+    internal fun isSpaceSafeCountryToken(rawToken: String, upperToken: String): Boolean =
+        isSpaceSafeToken(rawToken, upperToken)
+
+    internal fun isProtectedUsPhrase(textUpper: String): Boolean =
+        PROTECTED_US_PHRASES.any { phrase ->
+            textUpper == phrase ||
+                (textUpper.startsWith(phrase) && !textUpper[phrase.length].isLetterOrDigit()) ||
+                (textUpper.endsWith(phrase) && !textUpper[textUpper.length - phrase.length - 1].isLetterOrDigit())
+        }
+
     // Full country names recognized at the start of rawGroup.
     private val GROUP_FULL_NAME_PREFIXES: List<Pair<String, String>> = listOf(
         "UNITED STATES" to "US",
@@ -262,10 +288,21 @@ object CountryChannelFilter {
         // Dispatcharr is the single source of truth for its lineup; never country-filter it.
         if (sourceType == SourceType.DISPATCHARR.name) return true
         val detected = detectCountry(channel)
-        return if (detected != null) {
-            detected in config.allowedCountries
-        } else {
-            config.includeUntagged
+        return when (config.mode) {
+            CountryFilterMode.INCLUDE_ONLY -> {
+                if (detected != null) {
+                    detected in config.allowedCountries
+                } else {
+                    config.includeUntagged
+                }
+            }
+            CountryFilterMode.EXCLUDE_SELECTED -> {
+                if (detected != null) {
+                    detected !in config.allowedCountries
+                } else {
+                    true
+                }
+            }
         }
     }
 

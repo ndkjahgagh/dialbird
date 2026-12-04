@@ -177,6 +177,20 @@ fun DialbirdSectionIcon(
                 val stroke = Stroke(width = w * 0.105f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 val duotoneFill = if (active) tint.copy(alpha = 0.20f) else Color.Transparent
                 val cachedPath = when (section) {
+                    NavSection.HOME -> Path().apply {
+                        moveTo(w * 0.12f, h * 0.44f)
+                        lineTo(w * 0.50f, h * 0.12f)
+                        lineTo(w * 0.88f, h * 0.44f)
+                        lineTo(w * 0.82f, h * 0.44f)
+                        lineTo(w * 0.82f, h * 0.86f)
+                        lineTo(w * 0.58f, h * 0.86f)
+                        lineTo(w * 0.58f, h * 0.60f)
+                        lineTo(w * 0.42f, h * 0.60f)
+                        lineTo(w * 0.42f, h * 0.86f)
+                        lineTo(w * 0.18f, h * 0.86f)
+                        lineTo(w * 0.18f, h * 0.44f)
+                        close()
+                    }
                     NavSection.SPORTS -> Path().apply {
                         // Crisp championship trophy cup (eliminates star vs. Favorites star collision)
                         moveTo(w * 0.28f, h * 0.16f)
@@ -223,6 +237,10 @@ fun DialbirdSectionIcon(
                 } else null
                 onDrawBehind {
                     when (section) {
+                        NavSection.HOME -> cachedPath?.let { house ->
+                            if (active) drawPath(house, color = duotoneFill)
+                            drawPath(house, tint, style = stroke)
+                        }
                         NavSection.TV_GUIDE -> {
                             val cr = CornerRadius(w * 0.12f, w * 0.12f)
                             if (active) {

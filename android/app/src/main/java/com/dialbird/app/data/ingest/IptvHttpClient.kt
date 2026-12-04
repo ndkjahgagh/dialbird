@@ -1047,8 +1047,7 @@ class IptvHttpClient(
         }
 
         internal fun isTrustedJellyfinAuthOrigin(candidate: HttpUrl, allowedOrigin: HttpUrl): Boolean =
-            candidate.host.equals(allowedOrigin.host, ignoreCase = true) &&
-                (candidate.scheme.equals(allowedOrigin.scheme, ignoreCase = true) || (!allowedOrigin.isHttps && candidate.isHttps))
+            sameOrigin(candidate, allowedOrigin)
 
         internal fun isAllowedJellyfinArtworkUrl(
             candidate: HttpUrl,

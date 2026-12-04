@@ -22,6 +22,12 @@ data class ClassificationOutcome(
     val bucket: String,
 )
 
+data class NormalizedEpgIdentity(
+    val countryCode: String?,
+    val baseKey: String,
+    val qualifiedKey: String?,
+)
+
 data class MappedChannelCandidate(
     val streamRef: String,
     val tvgId: String,
@@ -1559,6 +1565,192 @@ object SmartChannelMapper {
         RegexOption.IGNORE_CASE,
     )
     private val COPY_NON_ALNUM_RE = Regex("""[^a-z0-9]+""")
+
+    private val EPG_LEADING_TIER_TAG_SET = setOf(
+        "4K", "UHD", "FHD", "HD", "SD", "HQ", "RAW", "VIP", "HEVC",
+        "60FPS", "50FPS", "30FPS", "1080P", "720P", "2160P", "3840P",
+        "EN", "ENG", "EU", "NA", "PPV",
+    )
+    private val EPG_ID_QUALITY_TOKENS = setOf(
+        "hd", "fhd", "uhd", "4k", "sd", "hq", "hdtv", "hevc", "h265", "h264", "x265", "x264",
+        "raw", "vip", "1080p", "720p", "480p", "2160p", "3840p", "60fps", "50fps", "30fps", "25fps",
+        "backup", "bk", "alt", "mirror",
+    )
+    private val EPG_BRACKET_NOISE_RE = Regex(
+        """[\[(]\s*(?:4K|UHD|FHD|HD|SD|HQ|HDTV|HEVC|H\.?265|H\.?264|X265|X264|(?:60|50|30|25)\s*FPS|RAW|VIP|BACKUP(?:\s*\d+)?|BU|ALT|MIRROR|S|P|B|BK|1080P|720P|480P|2160P|3840P|HDR10?|10BIT|8BIT|US|USA|UK|GB|GBR|CA|CAN|AU|AUS|NZ|FR|FRA|DE|DEU|GER|ES|ESP|IT|ITA|PT|PRT|NL|BR|MX|IN|AR|AE|SA|EN|ENG)\s*[\])]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EPG_QUALITY_NOISE_RE = Regex(
+        """\b(?:4K|UHD|FHD|HD|SD|HQ|HDTV|HEVC|H\.?265|H\.?264|X265|X264|(?:60|50|30|25)\s*FPS|FPS|RAW|VIP|BACKUP(?:\s*\d+)?|MIRROR|1080P|720P|480P|2160P|3840P|HDR10?|10BIT|8BIT)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EPG_LETTER_DIGIT_GAP_RE = Regex("""([a-z])\s+(\d+\b)""")
+    private val EPG_GENERIC_STOPLIST = setOf(
+        "untitled", "offline", "placeholder", "unknown", "channel", "live", "stream", "tv", "backup", "feed", "test",
+    )
+
+    /**
+     * Produces country-aware and country-stripped fallback EPG matching keys from a channel
+     * `tvg-id`, `tvg-name`, display title, or XMLTV `<channel id>` / `<display-name>`.
+     * Pure numeric IDs and `dialbird-name:...` synthetic keys return `null` so only exact matching applies.
+     */
+    fun normalizeEpgIdentity(raw: String?, fallbackCountry: String? = null): NormalizedEpgIdentity? {
+        val clean = normalizeProviderText(raw).trim()
+        if (clean.isEmpty() || clean.startsWith("dialbird-name:", ignoreCase = true)) return null
+
+        var detectedCountry = detectEpgCountryCode(clean)
+        var working = clean
+
+        // Strip leading country/tier/delimiter prefixes (up to 3 layers, e.g. "|US| 4K| ESPN").
+        repeat(3) {
+            val next = stripOneEpgLeadingPrefix(working)
+            if (next == working) return@repeat
+            working = next
+        }
+
+        // Strip trailing ID country/quality suffixes on single-token IDs (e.g. "espn_fhd.us", "bbc1.uk2").
+        if (!working.contains(' ')) {
+            working = stripTrailingIdTags(working) { code ->
+                if (detectedCountry == null) detectedCountry = code
+            }
+        }
+
+        // Preserve "+" semantics ("ESPN+" != "ESPN", "Disney+" != "Disney") before punctuation collapse.
+        working = working.replace("+", " plus ")
+        working = EPG_BRACKET_NOISE_RE.replace(working, " ")
+        working = EPG_QUALITY_NOISE_RE.replace(working, " ")
+        working = stripTrailingCountrySuffix(working) { code ->
+            if (detectedCountry == null) detectedCountry = code
+        }
+
+        var baseKey = COPY_NON_ALNUM_RE.replace(working.lowercase(Locale.US), " ").trim()
+        baseKey = EPG_LETTER_DIGIT_GAP_RE.replace(baseKey, "$1$2")
+        val alnumCount = baseKey.count { it.isLetterOrDigit() }
+        val hasLetter = baseKey.any { it.isLetter() }
+        if (alnumCount < 2 || !hasLetter || baseKey in EPG_GENERIC_STOPLIST) return null
+
+        val resolvedCountry = detectedCountry ?: fallbackCountry?.let { CountryChannelFilter.normalizeCode(it) }
+        val qualifiedKey = resolvedCountry?.let { "${it.lowercase(Locale.ROOT)}|$baseKey" }
+        return NormalizedEpgIdentity(
+            countryCode = resolvedCountry,
+            baseKey = baseKey,
+            qualifiedKey = qualifiedKey,
+        )
+    }
+
+    private fun detectEpgCountryCode(text: String): String? {
+        if (!text.contains(' ')) {
+            CountryChannelFilter.detectFromTvgId(text.lowercase(Locale.ROOT))?.let { return it }
+            val idxSep = maxOf(text.lastIndexOf('_'), text.lastIndexOf('-'))
+            if (idxSep in 2 until text.length - 1) {
+                var tail = text.substring(idxSep + 1)
+                while (tail.isNotEmpty() && tail.last().isDigit()) tail = tail.dropLast(1)
+                if (tail.length in 2..3) {
+                    CountryChannelFilter.countryCodeForAlias(tail.uppercase(Locale.ROOT))?.let { return it }
+                }
+            }
+        }
+        if (!CountryChannelFilter.isProtectedUsPhrase(text.uppercase(Locale.ROOT))) {
+            CountryChannelFilter.detectFromTitle(text)?.let { return it }
+        }
+        // Check trailing bracketed country tag such as "ESPN (US)" or "BBC [UK]"
+        val closeIdx = text.length - 1
+        if (closeIdx >= 3 && (text[closeIdx] == ')' || text[closeIdx] == ']')) {
+            val openChar = if (text[closeIdx] == ')') '(' else '['
+            val openIdx = text.lastIndexOf(openChar, closeIdx - 1)
+            if (openIdx >= 1 && closeIdx - openIdx <= 5) {
+                val inner = text.substring(openIdx + 1, closeIdx).trim().uppercase(Locale.ROOT)
+                CountryChannelFilter.countryCodeForAlias(inner)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun stripOneEpgLeadingPrefix(input: String): String {
+        var s = input.trimStart { it.isWhitespace() || it == '|' || it == ':' || it == '-' || it == '/' || it == '•' || it == '·' || it == '★' }
+        if (s.isEmpty()) return input
+        val afterCountry = CountryChannelFilter.stripLeadingCountryPrefix(s)
+        if (afterCountry != s) return afterCountry.trimStart()
+        val sUp = s.uppercase(Locale.ROOT)
+        if (CountryChannelFilter.isProtectedUsPhrase(sUp)) return s
+        val delimIdx = s.indexOfAny(charArrayOf('|', ':', '-', '/'))
+        if (delimIdx in 2..8) {
+            val rawPrefix = s.substring(0, delimIdx).trim()
+            val prefixUp = rawPrefix.uppercase(Locale.ROOT)
+            val subPrefix = prefixUp.substringBefore('-').trim()
+            val isRegionOrTag = CountryChannelFilter.isKnownCountryAlias(prefixUp) ||
+                CountryChannelFilter.isKnownCountryAlias(subPrefix) ||
+                prefixUp in EPG_LEADING_TIER_TAG_SET
+            if (isRegionOrTag) {
+                val rest = s.substring(delimIdx + 1).trimStart { it.isWhitespace() || it == '|' || it == ':' || it == '-' || it == '/' }
+                if (rest.isNotEmpty()) return rest
+            }
+        }
+        return s
+    }
+
+    private fun stripTrailingIdTags(input: String, onCountry: (String) -> Unit): String {
+        var working = input
+        repeat(3) {
+            val sepIdx = maxOf(working.lastIndexOf('.'), working.lastIndexOf('_'), working.lastIndexOf('-'))
+            if (sepIdx <= 1 || sepIdx >= working.length - 1) return working
+            val sep = working[sepIdx]
+            val rawTail = working.substring(sepIdx + 1)
+            val tailLower = rawTail.lowercase(Locale.ROOT)
+            val prefix = working.substring(0, sepIdx)
+            if (prefix.count { it.isLetterOrDigit() } < 2) return working
+            if (sep == '.') {
+                val tldCountry = CountryChannelFilter.detectFromTvgId(working.lowercase(Locale.ROOT))
+                if (tldCountry != null) {
+                    onCountry(tldCountry)
+                    working = prefix
+                    return@repeat
+                }
+            }
+            if (tailLower in EPG_ID_QUALITY_TOKENS) {
+                working = prefix
+                return@repeat
+            }
+            var alphaTail = rawTail
+            while (alphaTail.isNotEmpty() && alphaTail.last().isDigit()) alphaTail = alphaTail.dropLast(1)
+            val alphaUpper = alphaTail.uppercase(Locale.ROOT)
+            val allowSepCountry = sep == '.' || alphaTail == alphaUpper ||
+                CountryChannelFilter.isSpaceSafeCountryToken(alphaUpper, alphaUpper)
+            val aliasCountry = if (alphaTail.length in 2..3 && allowSepCountry) {
+                CountryChannelFilter.countryCodeForAlias(alphaUpper)
+            } else {
+                null
+            }
+            if (aliasCountry != null) {
+                onCountry(aliasCountry)
+                working = prefix
+                return@repeat
+            }
+            return working
+        }
+        return working
+    }
+
+    private fun stripTrailingCountrySuffix(input: String, onCountry: (String) -> Unit): String {
+        val trimmed = input.trimEnd { it.isWhitespace() || it == '|' || it == ':' || it == '-' || it == '/' }
+        if (trimmed.isEmpty()) return input
+        if (CountryChannelFilter.isProtectedUsPhrase(trimmed.uppercase(Locale.ROOT))) return trimmed
+        val lastSepIdx = trimmed.lastIndexOfAny(charArrayOf(' ', '-', '|', ':'))
+        if (lastSepIdx <= 0 || lastSepIdx >= trimmed.length - 1) return trimmed
+        val sepChar = trimmed[lastSepIdx]
+        val rawTail = trimmed.substring(lastSepIdx + 1).trim()
+        val upperTail = rawTail.uppercase(Locale.ROOT)
+        // Require explicit uppercase token when space-separated so words like "This Is Us" are never stripped.
+        val caseOk = sepChar != ' ' || rawTail == upperTail
+        if (caseOk && rawTail.length in 2..3 && CountryChannelFilter.isSpaceSafeCountryToken(rawTail, upperTail)) {
+            val candidateHead = trimmed.substring(0, lastSepIdx).trimEnd { it.isWhitespace() || it == '-' || it == '|' || it == ':' }
+            if (candidateHead.count { it.isLetterOrDigit() } >= 2 && candidateHead.any { it.isLetter() }) {
+                CountryChannelFilter.countryCodeForAlias(upperTail)?.let(onCountry)
+                return candidateHead
+            }
+        }
+        return trimmed
+    }
 
     fun normalizeCopyFallbackKey(title: String): String {
         var clean = normalizeProviderText(title).trim()

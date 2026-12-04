@@ -67,6 +67,8 @@ data class DispatcharrProbeResult(
     val authMode: DispatcharrAuthMode = DispatcharrAuthMode.NONE,
     val normalizedBaseUrl: String = "",
     val error: DispatcharrProbeError? = null,
+    val dvrPrivilege: DispatcharrDvrPrivilege? = null,
+    val dvrError: String? = null,
 )
 
 data class DiscoveredDispatcharr(

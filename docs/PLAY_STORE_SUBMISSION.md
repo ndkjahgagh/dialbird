@@ -73,7 +73,7 @@ PLAYBACK
 • English, Español, 简体中文, हिन्दी, العربية (full right-to-left layout), Português (Brasil) and Français, switchable in-app or in Android's per-app language settings.
 
 PRIVATE BY DESIGN
-• No account required, no ads, no analytics SDKs, no advertising ID, and no viewing-history server.
+• No account required, no ads, no ad SDKs or developer analytics SDKs, no advertising ID, and no viewing-history server. (On handhelds, Google's Cast Sender SDK sends its own encrypted session diagnostics; Cast is omitted on Android TV.)
 • Credentials are encrypted on your device with the Android Keystore.
 • Feedback is sent only when you choose to send it. A diagnostic log is attached only if you tick the box.
 • Local parental PIN lock (optional biometric unlock) for settings, channel groups, channels, recordings, replays and on-demand libraries.
@@ -143,7 +143,7 @@ Complete **App Content → Content ratings (IARC)** in Play Console under **Util
 ### Play Policy & Permissions Hygiene
 - [x] **NO `MANAGE_EXTERNAL_STORAGE`:** External USB/SD DVR uses Play-approved Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE` + persistable URI permission); NAS DVR uses pure-Java SMB2/SMB3 restricted to private LAN/RFC1918 addresses.
 - [x] **NO `SYSTEM_ALERT_WINDOW`:** Boot Auto-Launch intentionally omitted to remain 100% compliant with Android Background Activity Launch (BAL) restrictions.
-- [x] **NO `USE_EXACT_ALARM`:** Uses user-granted `SCHEDULE_EXACT_ALARM` (Android 12+ Alarms & Reminders toggle) for user-scheduled DVR recordings and broadcast reminders, with graceful inexact fallback if revoked.
+- [x] **NO `USE_EXACT_ALARM`:** Uses user-granted `SCHEDULE_EXACT_ALARM` (Android 12+ Alarms & Reminders toggle) for user-scheduled DVR recordings and broadcast reminders. Broadcast reminders notify on app open if denied, while unattended background scheduled DVR recordings require exact-alarm access.
 - [x] **NO `REQUEST_INSTALL_PACKAGES` / `RECORD_AUDIO` / Legacy Storage Permissions.**
 - [x] **Notifications (`POST_NOTIFICATIONS`):** Requested strictly for active DVR capture progress/stop notifications, interrupted-recording notices after device restart, and opt-in user-scheduled broadcast tune-in reminders. Zero promotional or marketing notifications.
 - [x] **Foreground Service Declarations (Play Console → App Content → Foreground service permissions):**

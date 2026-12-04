@@ -585,6 +585,9 @@ object StreamUrlResolver {
                 hdhomerunHost = "",
                 dispatcharrUrl = "",
                 dispatcharrProfile = "",
+                dispatcharrApiUsername = "",
+                dispatcharrApiPassword = "",
+                dispatcharrApiToken = "",
             )
             SourceType.XTREAM -> secrets.copy(
                 playlistUrl = "",
@@ -595,6 +598,9 @@ object StreamUrlResolver {
                 hdhomerunHost = "",
                 dispatcharrUrl = "",
                 dispatcharrProfile = "",
+                dispatcharrApiUsername = "",
+                dispatcharrApiPassword = "",
+                dispatcharrApiToken = "",
             )
             SourceType.STALKER -> secrets.copy(
                 playlistUrl = "",
@@ -605,6 +611,9 @@ object StreamUrlResolver {
                 hdhomerunHost = "",
                 dispatcharrUrl = "",
                 dispatcharrProfile = "",
+                dispatcharrApiUsername = "",
+                dispatcharrApiPassword = "",
+                dispatcharrApiToken = "",
             )
             SourceType.HDHOMERUN -> secrets.copy(
                 playlistUrl = "",
@@ -618,8 +627,11 @@ object StreamUrlResolver {
                 portalPassword = "",
                 dispatcharrUrl = "",
                 dispatcharrProfile = "",
+                dispatcharrApiUsername = "",
+                dispatcharrApiPassword = "",
+                dispatcharrApiToken = "",
             )
-            // Dispatcharr derives playlist/EPG URLs from its base URL; keep only its own fields + XC creds.
+            // Dispatcharr derives playlist/EPG URLs from its base URL; keep only its own fields + XC/DVR creds.
             SourceType.DISPATCHARR -> SourceSecrets(
                 xtreamUsername = secrets.xtreamUsername,
                 xtreamPassword = secrets.xtreamPassword,
@@ -629,6 +641,9 @@ object StreamUrlResolver {
                 epgCacheScope = secrets.epgCacheScope,
                 dispatcharrUrl = secrets.dispatcharrUrl,
                 dispatcharrProfile = secrets.dispatcharrProfile,
+                dispatcharrApiUsername = secrets.dispatcharrApiUsername,
+                dispatcharrApiPassword = secrets.dispatcharrApiPassword,
+                dispatcharrApiToken = secrets.dispatcharrApiToken,
             )
         }
 
@@ -928,6 +943,9 @@ object StreamUrlResolver {
         addIfSignificant(secrets.portalPassword)
         addIfSignificant(secrets.portalMac)
         addIfSignificant(secrets.exportHeaderValue)
+        addIfSignificant(secrets.dispatcharrApiUsername)
+        addIfSignificant(secrets.dispatcharrApiPassword)
+        addIfSignificant(secrets.dispatcharrApiToken)
         for (rawUrl in listOf(secrets.playlistUrl, secrets.epgUrl)) {
             val parsed = rawUrl.trim().toHttpUrlOrNull() ?: continue
             addIfSignificant(parsed.username)
@@ -1048,12 +1066,16 @@ object StreamUrlResolver {
                     epgHttpsSecrets.addAll(epgCreds)
                 }
             }
-            // Dispatcharr XC credentials travel in xtreamUsername/xtreamPassword; scope them by the
-            // Dispatcharr base URL scheme (no xtreamBaseUrl is stored for this source type).
+            // Dispatcharr XC + REST DVR credentials scope by the Dispatcharr base URL scheme.
             val dispatcharrPrimary = s.dispatcharrUrl.trim()
             if (dispatcharrPrimary.isNotEmpty() && xtreamPrimary.isEmpty()) {
-                val dCreds = listOf(s.xtreamUsername, s.xtreamPassword)
-                    .map { it.trim() }.filter { it.length >= 3 }
+                val dCreds = listOf(
+                    s.xtreamUsername,
+                    s.xtreamPassword,
+                    s.dispatcharrApiUsername,
+                    s.dispatcharrApiPassword,
+                    s.dispatcharrApiToken,
+                ).map { it.trim() }.filter { it.length >= 3 }
                 if (dispatcharrPrimary.startsWith("http://", ignoreCase = true)) {
                     primaryHttpSecrets.addAll(dCreds)
                 } else {

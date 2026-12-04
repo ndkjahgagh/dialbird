@@ -157,6 +157,32 @@ object BackgroundSyncPolicy {
     }
 }
 
+/** Quick-pick IPTV User-Agent preset shared across global Settings and per-source editors. */
+data class UserAgentPreset(
+    val id: String,
+    val label: String,
+    val userAgent: String,
+)
+
+/** Shared User-Agent presets for providers that gate streams by client User-Agent header. */
+object UserAgentPresets {
+    const val DIALBIRD = StreamUrlResolver.DEFAULT_USER_AGENT
+    const val TIVIMATE = "TiviMate/4.7.0"
+    const val VLC = "VLC/3.0.20"
+
+    val PRESETS: List<UserAgentPreset> = listOf(
+        UserAgentPreset(id = "dialbird", label = "Dialbird", userAgent = DIALBIRD),
+        UserAgentPreset(id = "tivimate", label = "TiviMate", userAgent = TIVIMATE),
+        UserAgentPreset(id = "vlc", label = "VLC", userAgent = VLC),
+    )
+
+    fun matchingPreset(userAgent: String): UserAgentPreset? {
+        val clean = userAgent.trim()
+        if (clean.isEmpty()) return null
+        return PRESETS.firstOrNull { it.userAgent == clean }
+    }
+}
+
 enum class SourceExpiryStatus {
     NONE,
     ACTIVE,

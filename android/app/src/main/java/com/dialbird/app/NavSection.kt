@@ -6,6 +6,7 @@ enum class NavSection(
     @StringRes val titleRes: Int,
     @StringRes val shortTitleRes: Int = titleRes,
 ) {
+    HOME(R.string.nav_home),
     TV_GUIDE(R.string.nav_tv_guide, R.string.nav_guide_short),
     SPORTS(R.string.nav_events),
     FAVORITES(R.string.nav_favorites),
