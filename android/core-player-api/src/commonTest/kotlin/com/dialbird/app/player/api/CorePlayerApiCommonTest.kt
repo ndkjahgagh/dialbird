@@ -9,7 +9,11 @@ import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.MultiViewBudget
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.PlaybackFailureCategory
+import com.dialbird.app.player.PlaybackRecoveryHint
+import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.SavedSubtitleMode
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
@@ -186,5 +190,34 @@ class CorePlayerApiCommonTest {
         val stats = VerifiedStreamStats(3840, 2160, 60, "HDR10", 123, 456L)
         assertEquals(2160, stats.height)
         assertEquals(PlaybackErrorCode.NONE, PlayerSlotState(0).errorCode)
+    }
+
+    @Test
+    fun recoveryPolicyAndClipboardFormatterClassifyAndRedactSecrets() {
+        val cat = PlaybackRecoveryPolicy.classifyFailure(
+            errorCode = PlaybackErrorCode.UNAVAILABLE,
+            httpStatusCode = 403,
+            isDecoderFailure = false,
+        )
+        assertEquals(PlaybackFailureCategory.AUTH, cat)
+        assertEquals(PlaybackRecoveryHint.AUTH_HTTP_403, PlaybackRecoveryPolicy.resolveRecoveryHint(cat, 403))
+
+        val summary = PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
+            appVersion = "3.2.0",
+            category = PlaybackFailureCategory.AUTH,
+            errorCode = PlaybackErrorCode.UNAVAILABLE,
+            httpStatusCode = 403,
+            errorSummary = "HTTP 403 from https://user:secret@192.168.1.50:8080/live/stream.ts",
+            diag = StreamDiagnosticsSnapshot.EMPTY.copy(videoWidth = 1920, videoHeight = 1080, frameRate = 59.94f),
+            fallbackDecoderMode = "HARDWARE",
+            audioOutputMode = "AUTO",
+            loudnessMode = "OFF",
+            nowMs = 1_700_000_000_000L,
+        )
+        assertFalse(summary.contains("secret"))
+        assertFalse(summary.contains("192.168.1.50"))
+        assertTrue(summary.contains("[redacted]"))
+        assertTrue(summary.contains("HTTPStatus: 403"))
+        assertTrue(summary.contains("@ 59.94fps"))
     }
 }

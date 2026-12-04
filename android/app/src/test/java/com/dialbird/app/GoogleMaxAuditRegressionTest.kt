@@ -28,6 +28,7 @@ import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.FeedHealthStore
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GuideSummaryCache
+import kotlinx.datetime.toKotlinTimeZone
 import com.dialbird.app.sports.MyTeamCard
 import com.dialbird.app.sports.MyTeamsSchedulePolicy
 import com.dialbird.app.sports.TeamCompetitor
@@ -477,9 +478,9 @@ class GoogleMaxAuditRegressionTest {
 
     @Test
     fun sourceExpiryBounds_playQualityNonFinite_feedbackRedaction_andFeedHealth() {
-        assertEquals("2000-01-01", SourceExpiryPolicy.formatEpochSecToIsoDate(946_634_400L, ZoneId.of("Pacific/Kiritimati")))
-        assertEquals("2100-12-31", SourceExpiryPolicy.formatEpochSecToIsoDate(4_134_023_999L, ZoneOffset.ofHours(-12)))
-        assertEquals("", SourceExpiryPolicy.formatEpochSecToIsoDate(4_134_067_200L, ZoneOffset.UTC))
+        assertEquals("2000-01-01", SourceExpiryPolicy.formatEpochSecToIsoDate(946_634_400L, ZoneId.of("Pacific/Kiritimati").toKotlinTimeZone()))
+        assertEquals("2100-12-31", SourceExpiryPolicy.formatEpochSecToIsoDate(4_134_023_999L, ZoneOffset.ofHours(-12).toKotlinTimeZone()))
+        assertEquals("", SourceExpiryPolicy.formatEpochSecToIsoDate(4_134_067_200L, ZoneOffset.UTC.toKotlinTimeZone()))
 
         assertEquals(0f, PlayQualityPolicies.tvOverscanHorizontalDp(Float.NaN, false), 0f)
         assertEquals(0f, PlayQualityPolicies.tvOverscanVerticalDp(Float.POSITIVE_INFINITY, false), 0f)

@@ -32,18 +32,25 @@ kotlin {
         }
     }
 
+    iosArm64()
+    iosSimulatorArm64()
+    tvosArm64()
+    tvosSimulatorArm64()
+
     sourceSets {
         commonMain.dependencies {
             api(project(":core-model"))
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.serialization.json)
+            implementation(libs.kotlinx.datetime)
+            implementation(libs.okio)
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
+            implementation(libs.kotlinx.coroutines.test)
         }
         jvmTest.dependencies {
             implementation(libs.junit)
-            implementation(libs.kotlinx.coroutines.test)
         }
     }
 }

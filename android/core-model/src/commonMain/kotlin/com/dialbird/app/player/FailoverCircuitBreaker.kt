@@ -1,8 +1,8 @@
 package com.dialbird.app.player
 
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
-import java.util.ArrayDeque
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
 import kotlin.random.Random
 
 enum class PlaybackEventDisposition {
@@ -30,24 +30,32 @@ class FailoverCircuitBreaker(
     private val rapidEofWindowMs: Long = 30_000L,
     private val maxBehindLiveWindowReloadsPerWindow: Int = 4,
 ) {
-    private fun <V> boundedMap(): LinkedHashMap<String, V> =
-        object : LinkedHashMap<String, V>(32, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean =
-                size > MAX_TRACKED_URLS
-        }
-
     private val failureWindowMs: Long = 600_000L
     private val hopTimestampsMs = ArrayDeque<Long>()
-    private val endedTimestampsByUrl = boundedMap<ArrayDeque<Long>>()
-    private val behindLiveTimestampsByUrl = boundedMap<ArrayDeque<Long>>()
-    private val consecutiveFailuresByChannel = boundedMap<ArrayDeque<Long>>()
-    private val consecutiveCodecExhaustedByChannel = boundedMap<ArrayDeque<Long>>()
+    private val endedTimestampsByUrl = LinkedHashMap<String, ArrayDeque<Long>>()
+    private val behindLiveTimestampsByUrl = LinkedHashMap<String, ArrayDeque<Long>>()
+    private val consecutiveFailuresByChannel = LinkedHashMap<String, ArrayDeque<Long>>()
+    private val consecutiveCodecExhaustedByChannel = LinkedHashMap<String, ArrayDeque<Long>>()
+
+    private fun getOrPutBounded(
+        map: LinkedHashMap<String, ArrayDeque<Long>>,
+        key: String,
+    ): ArrayDeque<Long> {
+        val existing = map.remove(key)
+        val deque = existing ?: ArrayDeque()
+        map[key] = deque
+        while (map.size > MAX_TRACKED_URLS) {
+            val eldestKey = map.keys.firstOrNull() ?: break
+            map.remove(eldestKey)
+        }
+        return deque
+    }
 
     private fun pruneTimestampDequeMap(map: LinkedHashMap<String, ArrayDeque<Long>>, cutoffMs: Long) {
         val it = map.entries.iterator()
         while (it.hasNext()) {
             val deque = it.next().value
-            while (deque.isNotEmpty() && deque.peekFirst()!! < cutoffMs) {
+            while (deque.isNotEmpty() && deque.first() < cutoffMs) {
                 deque.removeFirst()
             }
             if (deque.isEmpty()) it.remove()
@@ -55,9 +63,9 @@ class FailoverCircuitBreaker(
     }
 
     private fun recordWindowedAttempt(map: LinkedHashMap<String, ArrayDeque<Long>>, key: String, nowMs: Long): Int {
-        val deque = map.getOrPut(key) { ArrayDeque() }
+        val deque = getOrPutBounded(map, key)
         val cutoff = nowMs - failureWindowMs
-        while (deque.isNotEmpty() && deque.peekFirst()!! < cutoff) {
+        while (deque.isNotEmpty() && deque.first() < cutoff) {
             deque.removeFirst()
         }
         deque.addLast(nowMs)
@@ -127,8 +135,8 @@ class FailoverCircuitBreaker(
             if (!isLiveStream) {
                 return PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE to 0L
             }
-            val deque = endedTimestampsByUrl.getOrPut(chanKey) { ArrayDeque() }
-            while (deque.isNotEmpty() && (nowMs - deque.peekFirst()!!) > rapidEofWindowMs) {
+            val deque = getOrPutBounded(endedTimestampsByUrl, chanKey)
+            while (deque.isNotEmpty() && (nowMs - deque.first()) > rapidEofWindowMs) {
                 deque.removeFirst()
             }
             deque.addLast(nowMs)
@@ -140,8 +148,8 @@ class FailoverCircuitBreaker(
         }
 
         if (isBehindLiveWindow) {
-            val deque = behindLiveTimestampsByUrl.getOrPut(chanKey) { ArrayDeque() }
-            while (deque.isNotEmpty() && (nowMs - deque.peekFirst()!!) > windowMs) {
+            val deque = getOrPutBounded(behindLiveTimestampsByUrl, chanKey)
+            while (deque.isNotEmpty() && (nowMs - deque.first()) > windowMs) {
                 deque.removeFirst()
             }
             if (deque.size < maxBehindLiveWindowReloadsPerWindow) {
@@ -216,7 +224,7 @@ class FailoverCircuitBreaker(
     }
 
     private fun pruneOldHops(nowMs: Long) {
-        while (hopTimestampsMs.isNotEmpty() && (nowMs - hopTimestampsMs.peekFirst()!!) > windowMs) {
+        while (hopTimestampsMs.isNotEmpty() && (nowMs - hopTimestampsMs.first()) > windowMs) {
             hopTimestampsMs.removeFirst()
         }
     }
@@ -224,16 +232,50 @@ class FailoverCircuitBreaker(
     companion object {
         private const val MAX_TRACKED_URLS = 256
 
+        private val MONTHS = mapOf(
+            "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4, "may" to 5, "jun" to 6,
+            "jul" to 7, "aug" to 8, "sep" to 9, "oct" to 10, "nov" to 11, "dec" to 12,
+        )
+
+        private val RFC1123_RE = Regex(
+            """^(?:[A-Za-z]{3},\s+)?(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2}):(\d{2})\s+(GMT|UTC|UT|[+-]\d{4})$""",
+        )
+
+        private fun parseRfc1123EpochMs(raw: String): Long? {
+            val m = RFC1123_RE.matchEntire(raw) ?: return null
+            val day = m.groupValues[1].toIntOrNull() ?: return null
+            val month = MONTHS[m.groupValues[2].lowercase()] ?: return null
+            val year = m.groupValues[3].toIntOrNull() ?: return null
+            val hour = m.groupValues[4].toIntOrNull() ?: return null
+            val minute = m.groupValues[5].toIntOrNull() ?: return null
+            val second = m.groupValues[6].toIntOrNull() ?: return null
+            val tzRaw = m.groupValues[7]
+            val tzOffsetSec = when {
+                tzRaw.equals("GMT", ignoreCase = true) ||
+                    tzRaw.equals("UTC", ignoreCase = true) ||
+                    tzRaw.equals("UT", ignoreCase = true) -> 0
+                tzRaw.length == 5 && (tzRaw[0] == '+' || tzRaw[0] == '-') -> {
+                    val sign = if (tzRaw[0] == '-') -1 else 1
+                    val hh = tzRaw.substring(1, 3).toIntOrNull() ?: return null
+                    val mm = tzRaw.substring(3, 5).toIntOrNull() ?: return null
+                    sign * (hh * 3600 + mm * 60)
+                }
+                else -> return null
+            }
+            return runCatching {
+                val instant = LocalDateTime(year, month, day, hour, minute, second).toInstant(TimeZone.UTC)
+                (instant.epochSeconds - tzOffsetSec) * 1000L
+            }.getOrNull()
+        }
+
         fun parseRetryAfterMs(value: String?, nowEpochMs: Long): Long? {
             val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             if (raw.all { it in '0'..'9' }) {
                 val seconds = raw.toLongOrNull() ?: return Long.MAX_VALUE
                 return seconds.coerceAtMost(Long.MAX_VALUE / 1000) * 1000
             }
-            return runCatching {
-                val instant = ZonedDateTime.parse(raw, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()
-                (instant.toEpochMilli() - nowEpochMs).coerceAtLeast(0L)
-            }.getOrNull()
+            val targetMs = parseRfc1123EpochMs(raw) ?: return null
+            return (targetMs - nowEpochMs).coerceAtLeast(0L)
         }
 
         private val IDENTIFYING_QUERY_KEYS = setOf("id", "ch", "channel", "stream", "cid", "live", "v")

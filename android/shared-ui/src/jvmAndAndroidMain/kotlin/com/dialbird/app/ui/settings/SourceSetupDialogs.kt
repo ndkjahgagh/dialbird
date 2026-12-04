@@ -120,6 +120,10 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import com.dialbird.app.data.config.SourceExpiryPolicy
 import com.dialbird.app.data.config.SourceExpiryStatus
+import kotlinx.datetime.toJavaLocalDate
+import kotlinx.datetime.toKotlinLocalDate
+import kotlinx.datetime.toKotlinTimeZone
+import kotlinx.datetime.toLocalDateTime
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.i18n.LocaleFormatters
 import com.dialbird.app.ui.theme.ClubhouseTextField
@@ -389,10 +393,11 @@ fun SourceEditorDialog(
     }
     var selectedDocument by remember(existingId, presetType) { mutableStateOf(initialDraft?.selectedDocument) }
     val activeZoneId = remember(activeTimeZone) { activeTimeZone.toZoneId() }
+    val activeKotlinZone = remember(activeZoneId) { activeZoneId.toKotlinTimeZone() }
     val activeLocale = rememberActiveDialbirdLocale()
     val palette = LocalDialbirdColors.current
-    val initialManualExpiryDate = remember(existingId, existing?.manualExpiryEpochSec, activeZoneId) {
-        SourceExpiryPolicy.formatEpochSecToIsoDate(existing?.manualExpiryEpochSec, activeZoneId)
+    val initialManualExpiryDate = remember(existingId, existing?.manualExpiryEpochSec, activeKotlinZone) {
+        SourceExpiryPolicy.formatEpochSecToIsoDate(existing?.manualExpiryEpochSec, activeKotlinZone)
     }
     var manualExpiryDate by remember(existingId, presetType) {
         mutableStateOf(initialDraft?.manualExpiryDate ?: initialManualExpiryDate)
@@ -1524,7 +1529,7 @@ fun SourceEditorDialog(
                     val parsedManualExpiry: Long? = if (trimmedExpiry.isEmpty()) {
                         null
                     } else {
-                        SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiry, activeZoneId)
+                        SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiry, activeZoneId.toKotlinTimeZone())
                             ?: run {
                                 validationError = getString(Res.string.source_err_expiry_date)
                                 return
@@ -1635,25 +1640,26 @@ fun SourceEditorDialog(
         }
     }
     if (showExpiryDatePicker) {
-        val minDate = LocalDate.of(SourceExpiryPolicy.MIN_YEAR, 1, 1)
-        val maxDate = LocalDate.of(SourceExpiryPolicy.MAX_YEAR, 12, 31)
-        val todaySeed = remember(activeZoneId) {
-            Instant.ofEpochMilli(System.currentTimeMillis()).atZone(activeZoneId).toLocalDate()
+        val minDate = kotlinx.datetime.LocalDate(SourceExpiryPolicy.MIN_YEAR, 1, 1)
+        val maxDate = kotlinx.datetime.LocalDate(SourceExpiryPolicy.MAX_YEAR, 12, 31)
+        val todaySeed = remember(activeKotlinZone) {
+            kotlinx.datetime.Instant.fromEpochMilliseconds(System.currentTimeMillis()).toLocalDateTime(activeKotlinZone).date
         }
         val rawSeed = SourceExpiryPolicy.parseIsoDate(manualExpiryDate) ?: todaySeed
         val seed = when {
-            rawSeed.isBefore(minDate) -> minDate
-            rawSeed.isAfter(maxDate) -> maxDate
+            rawSeed < minDate -> minDate
+            rawSeed > maxDate -> maxDate
             else -> rawSeed
         }
         DialbirdDatePickerDialog(
-            initialDate = seed,
+            initialDate = seed.toJavaLocalDate(),
             title = stringResource(Res.string.source_expiry_pick_date),
             onDateSelected = { chosen ->
+                val chosenKtx = chosen.toKotlinLocalDate()
                 val clamped = when {
-                    chosen.isBefore(minDate) -> minDate
-                    chosen.isAfter(maxDate) -> maxDate
-                    else -> chosen
+                    chosenKtx < minDate -> minDate
+                    chosenKtx > maxDate -> maxDate
+                    else -> chosenKtx
                 }
                 manualExpiryDate = SourceExpiryPolicy.formatLocalDateIso(clamped)
                 validationError = null
@@ -1693,6 +1699,7 @@ private fun SourceExpirySection(
     viewportHeight: Dp,
 ) {
     val palette = LocalDialbirdColors.current
+    val activeKotlinZone = remember(activeZoneId) { activeZoneId.toKotlinTimeZone() }
     val minuteClockSec = LocalMinuteClockEpoch.current / 1000L
     SourceFormSection {
         Text(stringResource(Res.string.source_expiry_section_title), color = DialbirdWhite, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -1716,9 +1723,9 @@ private fun SourceExpirySection(
             )
         }
         val trimmedExpiryPreview = manualExpiryDate.trim()
-        val parsedExpiryPreview = remember(trimmedExpiryPreview, activeZoneId) {
+        val parsedExpiryPreview = remember(trimmedExpiryPreview, activeKotlinZone) {
             if (trimmedExpiryPreview.isEmpty()) null
-            else SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiryPreview, activeZoneId)
+            else SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(trimmedExpiryPreview, activeKotlinZone)
         }
         val expiryInvalid = trimmedExpiryPreview.isNotEmpty() && parsedExpiryPreview == null
         SourceTextField(
@@ -1762,8 +1769,8 @@ private fun SourceExpirySection(
             colors = editorFieldColors(),
             modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
         )
-        val todayLocal = remember(minuteClockSec / 86_400L, activeZoneId) {
-            Instant.ofEpochSecond(minuteClockSec).atZone(activeZoneId).toLocalDate()
+        val todayLocal = remember(minuteClockSec / 86_400L, activeKotlinZone) {
+            kotlinx.datetime.Instant.fromEpochSeconds(minuteClockSec).toLocalDateTime(activeKotlinZone).date
         }
         val preset30d = remember(todayLocal) { SourceExpiryPolicy.presetDateIso(todayLocal, days = 30) }
         val preset90d = remember(todayLocal) { SourceExpiryPolicy.presetDateIso(todayLocal, days = 90) }

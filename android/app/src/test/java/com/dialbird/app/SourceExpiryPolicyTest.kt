@@ -16,17 +16,19 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toKotlinTimeZone
 
 class SourceExpiryPolicyTest {
 
     @Test
     fun parseIsoDateRejectsInvalidCalendarDatesAndOutOfRangeYears() {
-        assertEquals(LocalDate.of(2028, 2, 29), SourceExpiryPolicy.parseIsoDate("2028-02-29"))
-        assertEquals(LocalDate.of(2000, 1, 1), SourceExpiryPolicy.parseIsoDate(" 2000-01-01 "))
-        assertEquals(LocalDate.of(2100, 12, 31), SourceExpiryPolicy.parseIsoDate("2100-12-31"))
+        assertEquals(LocalDate(2028, 2, 29), SourceExpiryPolicy.parseIsoDate("2028-02-29"))
+        assertEquals(LocalDate(2000, 1, 1), SourceExpiryPolicy.parseIsoDate(" 2000-01-01 "))
+        assertEquals(LocalDate(2100, 12, 31), SourceExpiryPolicy.parseIsoDate("2100-12-31"))
 
         // Strict calendar validation: reject non-leap Feb 29, Feb 30, Apr 31, bad formats, out-of-range years
         assertNull(SourceExpiryPolicy.parseIsoDate("2026-02-29"))
@@ -56,10 +58,11 @@ class SourceExpiryPolicyTest {
             val dates = listOf("2000-01-01", "2026-12-31", "2028-02-29", "2100-12-31")
             for (zone in zones) {
                 for (iso in dates) {
-                    val epochSec = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(iso, zone)
+                    val ktxZone = zone.toKotlinTimeZone()
+                    val epochSec = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(iso, ktxZone)
                     assertNotNull("Expected valid epoch for $iso in $zone", epochSec)
                     assertNotNull("Sanitizer must preserve $iso in $zone", SourceExpiryPolicy.sanitizeEpochSec(epochSec))
-                    val roundTripped = SourceExpiryPolicy.formatEpochSecToIsoDate(epochSec, zone)
+                    val roundTripped = SourceExpiryPolicy.formatEpochSecToIsoDate(epochSec, ktxZone)
                     assertEquals("Round-trip mismatch for $iso in $zone", iso, roundTripped)
                     assertTrue(
                         "ISO output must always use ASCII digits even under Arabic default locale",
@@ -74,8 +77,8 @@ class SourceExpiryPolicyTest {
 
     @Test
     fun effectiveExpiryGivesPrecedenceToManualAndFallsBackToProvider() {
-        val providerExp = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2027-06-30", ZoneId.of("UTC"))!!
-        val manualExp = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2026-12-15", ZoneId.of("UTC"))!!
+        val providerExp = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2027-06-30", TimeZone.UTC)!!
+        val manualExp = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2026-12-15", TimeZone.UTC)!!
 
         // Manual override takes priority over provider-detected expiry
         assertEquals(manualExp, SourceExpiryPolicy.effectiveExpiryEpochSec(manualExp, providerExp))
@@ -114,17 +117,17 @@ class SourceExpiryPolicyTest {
 
     @Test
     fun presetDateIsoComputesOffsetsAndClampsAtMaxYear() {
-        assertEquals("2026-12-27", SourceExpiryPolicy.presetDateIso(LocalDate.of(2026, 11, 27), days = 30))
-        assertEquals("2027-02-25", SourceExpiryPolicy.presetDateIso(LocalDate.of(2026, 11, 27), days = 90))
-        assertEquals("2027-05-27", SourceExpiryPolicy.presetDateIso(LocalDate.of(2026, 11, 27), months = 6))
-        assertEquals("2027-11-27", SourceExpiryPolicy.presetDateIso(LocalDate.of(2026, 11, 27), months = 12))
-        assertEquals("2100-12-31", SourceExpiryPolicy.presetDateIso(LocalDate.of(2100, 10, 1), months = 12))
+        assertEquals("2026-12-27", SourceExpiryPolicy.presetDateIso(LocalDate(2026, 11, 27), days = 30))
+        assertEquals("2027-02-25", SourceExpiryPolicy.presetDateIso(LocalDate(2026, 11, 27), days = 90))
+        assertEquals("2027-05-27", SourceExpiryPolicy.presetDateIso(LocalDate(2026, 11, 27), months = 6))
+        assertEquals("2027-11-27", SourceExpiryPolicy.presetDateIso(LocalDate(2026, 11, 27), months = 12))
+        assertEquals("2100-12-31", SourceExpiryPolicy.presetDateIso(LocalDate(2100, 10, 1), months = 12))
     }
 
     @Test
     fun backupCodecAndStartupCachePreserveManualExpiryEpochSec() {
-        val manualExp = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2027-08-15", ZoneId.of("UTC"))!!
-        val providerExp = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2027-12-31", ZoneId.of("UTC"))!!
+        val manualExp = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2027-08-15", TimeZone.UTC)!!
+        val providerExp = SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec("2027-12-31", TimeZone.UTC)!!
         val source = PlaylistSourceEntity(
             id = "src_exp_1",
             name = "Seasonal M3U",

@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.datetime.toKotlinTimeZone
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -2795,7 +2796,7 @@ toggleFields();
             val parsedManualExpiryEpochSec = if (manualExpiryDateTrimmed.isEmpty()) {
                 null
             } else {
-                SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(manualExpiryDateTrimmed, zone)
+                SourceExpiryPolicy.parseIsoDateToEndOfDayEpochSec(manualExpiryDateTrimmed, zone.toKotlinTimeZone())
                     ?: return reject(strings.errInvalidExpiryDate)
             }
 

@@ -1,5 +1,8 @@
 package com.dialbird.app.player
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.datetime.Clock
 import kotlin.math.roundToInt
 
 /**
@@ -10,9 +13,9 @@ import kotlin.math.roundToInt
  * bursts), falling back to an active playback throughput window from DataSource read transfers.
  */
 class StreamBitrateEstimator(
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
-    private val lock = Any()
+    private val lock = SynchronizedObject()
     private var segmentEmaBps = 0.0
     private var lastSegmentSampleMs = 0L
 

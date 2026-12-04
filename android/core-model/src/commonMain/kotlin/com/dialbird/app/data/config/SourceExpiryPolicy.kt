@@ -1,10 +1,14 @@
 package com.dialbird.app.data.config
 
-import java.time.Instant
-import java.time.LocalDate
-import java.time.LocalTime
-import java.time.ZoneId
-import java.util.Locale
+import kotlinx.datetime.Clock
+import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.Instant
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.plus
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 
 object SourceExpiryPolicy {
     const val MIN_YEAR: Int = 2000
@@ -35,26 +39,32 @@ object SourceExpiryPolicy {
         val month = match.groupValues[2].toIntOrNull() ?: return null
         val day = match.groupValues[3].toIntOrNull() ?: return null
         if (year !in MIN_YEAR..MAX_YEAR) return null
-        return runCatching { LocalDate.of(year, month, day) }.getOrNull()
+        return runCatching { LocalDate(year, month, day) }.getOrNull()
     }
 
     fun parseIsoDateToEndOfDayEpochSec(
         raw: String,
-        zoneId: ZoneId = ZoneId.systemDefault(),
+        timeZone: TimeZone = TimeZone.currentSystemDefault(),
     ): Long? {
         val date = parseIsoDate(raw) ?: return null
-        return date.atTime(LocalTime.of(23, 59, 59)).atZone(zoneId).toEpochSecond()
+        return LocalDateTime(date.year, date.monthNumber, date.dayOfMonth, 23, 59, 59)
+            .toInstant(timeZone)
+            .epochSeconds
     }
 
-    fun formatLocalDateIso(date: LocalDate): String =
-        String.format(Locale.ROOT, "%04d-%02d-%02d", date.year, date.monthValue, date.dayOfMonth)
+    fun formatLocalDateIso(date: LocalDate): String {
+        val y = date.year.toString().padStart(4, '0')
+        val m = date.monthNumber.toString().padStart(2, '0')
+        val d = date.dayOfMonth.toString().padStart(2, '0')
+        return "$y-$m-$d"
+    }
 
     fun formatEpochSecToIsoDate(
         epochSec: Long?,
-        zoneId: ZoneId = ZoneId.systemDefault(),
+        timeZone: TimeZone = TimeZone.currentSystemDefault(),
     ): String {
         val valid = sanitizeEpochSec(epochSec) ?: return ""
-        val date = Instant.ofEpochSecond(valid).atZone(zoneId).toLocalDate()
+        val date = Instant.fromEpochSeconds(valid).toLocalDateTime(timeZone).date
         return formatLocalDateIso(date)
     }
 
@@ -63,12 +73,13 @@ object SourceExpiryPolicy {
         months: Long = 0L,
         days: Long = 0L,
     ): String {
-        val maxDate = LocalDate.of(MAX_YEAR, 12, 31)
-        val minDate = LocalDate.of(MIN_YEAR, 1, 1)
-        val candidate = today.plusMonths(months).plusDays(days)
+        val maxDate = LocalDate(MAX_YEAR, 12, 31)
+        val minDate = LocalDate(MIN_YEAR, 1, 1)
+        val afterMonths = if (months != 0L) today.plus(months.toInt(), DateTimeUnit.MONTH) else today
+        val candidate = if (days != 0L) afterMonths.plus(days.toInt(), DateTimeUnit.DAY) else afterMonths
         val clamped = when {
-            candidate.isAfter(maxDate) -> maxDate
-            candidate.isBefore(minDate) -> minDate
+            candidate > maxDate -> maxDate
+            candidate < minDate -> minDate
             else -> candidate
         }
         return formatLocalDateIso(clamped)
@@ -76,7 +87,7 @@ object SourceExpiryPolicy {
 
     fun classify(
         expiryEpochSec: Long?,
-        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        nowEpochSec: Long = Clock.System.now().epochSeconds,
     ): SourceExpiryStatus {
         val target = expiryEpochSec?.takeIf { it > 0L } ?: return SourceExpiryStatus.NONE
         val remainingSec = target - nowEpochSec

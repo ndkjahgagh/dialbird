@@ -1,9 +1,10 @@
 package com.dialbird.app.player
 
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
+import kotlinx.datetime.Clock
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.math.roundToInt
 
 enum class PlaybackFailureCategory {
     DECODER,
@@ -95,6 +96,19 @@ object PlaybackDiagnosticsClipboardFormatter {
         return out
     }
 
+    private fun pad2(v: Int): String = v.toString().padStart(2, '0')
+
+    private fun formatUtcStamp(epochMs: Long): String {
+        val dt = Instant.fromEpochMilliseconds(epochMs).toLocalDateTime(TimeZone.UTC)
+        return "${dt.year.toString().padStart(4, '0')}-${pad2(dt.monthNumber)}-${pad2(dt.dayOfMonth)} " +
+            "${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)} UTC"
+    }
+
+    private fun formatFps(frameRate: Float): String {
+        val scaled = (frameRate * 100f).roundToInt().coerceAtLeast(0)
+        return " @ ${scaled / 100}.${pad2(scaled % 100)}fps"
+    }
+
     fun formatRedactedSummary(
         appVersion: String,
         category: PlaybackFailureCategory,
@@ -105,14 +119,12 @@ object PlaybackDiagnosticsClipboardFormatter {
         fallbackDecoderMode: String,
         audioOutputMode: String,
         loudnessMode: String,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
         redactor: (String) -> String = { it },
     ): String {
-        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date(nowMs))
+        val stamp = formatUtcStamp(nowMs)
         val resText = if (diag != null && diag.videoWidth > 0 && diag.videoHeight > 0) {
-            val fpsPart = if (diag.frameRate > 0f) String.format(Locale.US, " @ %.2ffps", diag.frameRate) else ""
+            val fpsPart = if (diag.frameRate > 0f && diag.frameRate.isFinite()) formatFps(diag.frameRate) else ""
             "${diag.videoWidth}x${diag.videoHeight}$fpsPart (${diag.hdrFormat})"
         } else {
             "unknown"

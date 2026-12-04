@@ -1,7 +1,7 @@
 package com.dialbird.app.data.ingest
 
+import kotlinx.atomicfu.atomic
 import kotlinx.coroutines.delay
-import java.util.concurrent.atomic.AtomicLong
 
 internal expect fun platformUptimeMs(): Long
 
@@ -14,29 +14,29 @@ object CalmWorkGate {
     const val DEFAULT_QUIET_MS: Long = 2_500L
     const val MAX_PAUSE_MS: Long = 30_000L
 
-    private val lastUserInputUptimeMs = AtomicLong(0L)
+    private val lastUserInputUptimeMs = atomic(0L)
 
     fun recordUserInput(uptimeMs: Long) {
         if (uptimeMs <= 0L) return
         while (true) {
-            val prev = lastUserInputUptimeMs.get()
+            val prev = lastUserInputUptimeMs.value
             if (uptimeMs <= prev || lastUserInputUptimeMs.compareAndSet(prev, uptimeMs)) return
         }
     }
 
     fun resetForTest() {
-        lastUserInputUptimeMs.set(0L)
+        lastUserInputUptimeMs.value = 0L
     }
 
     fun isCalm(
         nowUptimeMs: Long,
-        lastInputUptimeMs: Long = lastUserInputUptimeMs.get(),
+        lastInputUptimeMs: Long = lastUserInputUptimeMs.value,
         quietMs: Long = DEFAULT_QUIET_MS,
     ): Boolean = lastInputUptimeMs <= 0L || (nowUptimeMs - lastInputUptimeMs) >= quietMs
 
     fun shouldWait(
         nowUptimeMs: Long,
-        lastInputUptimeMs: Long = lastUserInputUptimeMs.get(),
+        lastInputUptimeMs: Long = lastUserInputUptimeMs.value,
         quietMs: Long = DEFAULT_QUIET_MS,
         waitedMs: Long = 0L,
         maxPauseMs: Long = MAX_PAUSE_MS,
