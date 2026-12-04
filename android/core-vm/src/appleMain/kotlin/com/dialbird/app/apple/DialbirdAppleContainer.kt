@@ -17,7 +17,9 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
 import com.dialbird.app.recording.ScheduledWindowTrim
+import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbRecordingStorage
+import com.dialbird.app.recording.SmbSharedDvrIndex
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.vm.ToastState
 import com.dialbird.app.vm.core.DvrPlatform
@@ -26,6 +28,7 @@ import com.dialbird.app.vm.core.JellyfinSecretStore
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vm.core.LocaleHost
+import com.dialbird.app.vm.core.PendingNasManifestRemoval
 import com.dialbird.app.vm.core.SmbDvrSecretStore
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.Strings
@@ -37,6 +40,8 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
+import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
 import platform.Foundation.NSLocale
@@ -57,15 +62,15 @@ interface AppleKeychainStringStore {
 
 /** Optional Swift-side SMB / LAN DVR delegate for recording operations onto SMB NAS or LAN DVR Companion. */
 interface AppleDvrDelegate {
-    suspend fun scheduleRecording(item: Recording, prePaddingMinutes: Int, postPaddingMinutes: Int): Recording
-    suspend fun scheduleAutoDvrRecording(
+    fun scheduleRecording(item: Recording, prePaddingMinutes: Int, postPaddingMinutes: Int): Recording
+    fun scheduleAutoDvrRecording(
         item: Recording,
         prePaddingMinutes: Int,
         postPaddingMinutes: Int,
         trims: List<ScheduledWindowTrim>,
     )
     fun stopRecording(recordingId: String)
-    suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult
+    fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult
     fun resolvePlaybackUris(item: Recording): List<String>
     fun isChasePlayReady(item: Recording): Boolean
     fun testSmbConnection(config: SmbDvrConfig): SmbTestResult
@@ -320,6 +325,8 @@ class AppleLocaleHost(
 class AppleDvrPlatform(
     private val prefs: PreferencesStore,
     private val delegate: AppleDvrDelegate? = null,
+    private val dbProvider: () -> DialbirdDatabase? = { null },
+    private val smbSecretStore: SmbDvrSecretStore? = null,
 ) : DvrPlatform {
     override fun putDvrPadding(pre: Int, post: Int) {
         prefs.edit {
@@ -340,7 +347,21 @@ class AppleDvrPlatform(
         item: Recording,
         prePaddingMinutes: Int,
         postPaddingMinutes: Int,
-    ): Recording = delegate?.scheduleRecording(item, prePaddingMinutes, postPaddingMinutes) ?: item
+    ): Recording = withContext(Dispatchers.IO) {
+        val now = Clock.System.now().toEpochMilliseconds()
+        val effectiveStart = (item.startMs - prePaddingMinutes * 60_000L).coerceAtLeast(now)
+        val effectiveEnd = maxOf(item.endMs + postPaddingMinutes * 60_000L, effectiveStart + 60_000L)
+        val normalized = item.copy(
+            startMs = effectiveStart,
+            endMs = effectiveEnd,
+            prePaddingMinutes = prePaddingMinutes,
+            postPaddingMinutes = postPaddingMinutes,
+            status = Recording.SCHEDULED,
+        )
+        val scheduled = delegate?.scheduleRecording(normalized, prePaddingMinutes, postPaddingMinutes) ?: normalized
+        dbProvider()?.recordingDao()?.upsert(scheduled)
+        scheduled
+    }
 
     override suspend fun scheduleAutoDvrRecording(
         item: Recording,
@@ -348,7 +369,24 @@ class AppleDvrPlatform(
         postPaddingMinutes: Int,
         trims: List<ScheduledWindowTrim>,
     ) {
-        delegate?.scheduleAutoDvrRecording(item, prePaddingMinutes, postPaddingMinutes, trims)
+        withContext(Dispatchers.IO) {
+            val dao = dbProvider()?.recordingDao()
+            for (trim in trims) {
+                dao?.deleteIdle(trim.recordingId)
+            }
+            val now = Clock.System.now().toEpochMilliseconds()
+            val effectiveStart = (item.startMs - prePaddingMinutes * 60_000L).coerceAtLeast(now)
+            val effectiveEnd = maxOf(item.endMs + postPaddingMinutes * 60_000L, effectiveStart + 60_000L)
+            val normalized = item.copy(
+                startMs = effectiveStart,
+                endMs = effectiveEnd,
+                prePaddingMinutes = prePaddingMinutes,
+                postPaddingMinutes = postPaddingMinutes,
+                status = Recording.SCHEDULED,
+            )
+            delegate?.scheduleAutoDvrRecording(normalized, prePaddingMinutes, postPaddingMinutes, trims)
+            dao?.upsert(normalized)
+        }
     }
 
     override fun stopRecordingService(recordingId: String) {
@@ -356,7 +394,49 @@ class AppleDvrPlatform(
     }
 
     override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult =
-        delegate?.removeRecording(item, forceRemoveRowOnly) ?: RecordingRemoveResult.Removed
+        withContext(Dispatchers.IO) {
+            val res = if (delegate != null) {
+                delegate.removeRecording(item, forceRemoveRowOnly)
+            } else {
+                val smbRel = item.smbRelativePath?.takeIf { it.isNotBlank() }
+                if (smbRel != null && !forceRemoveRowOnly) {
+                    val cfg = smbSecretStore?.getSmbDvrConfig()
+                    if (cfg == null || !cfg.isConfigured) {
+                        RecordingRemoveResult.StorageDeleteFailed(
+                            storage = "NAS",
+                            reason = "SMB NAS storage is not configured.",
+                        )
+                    } else {
+                        val currentTarget = SmbRecordingStorage.computeTargetId(cfg)
+                        if (!item.smbTargetId.isNullOrBlank() && item.smbTargetId != currentTarget) {
+                            RecordingRemoveResult.NasTargetMismatch
+                        } else {
+                            when (val delRes = SmbRecordingStorage.deleteRecordingResult(cfg, smbRel)) {
+                                is SmbDeleteResult.Deleted, is SmbDeleteResult.NotFound -> {
+                                    runCatching { SmbSharedDvrIndex.removeRecording(cfg, item.id) }
+                                    RecordingRemoveResult.Removed
+                                }
+                                is SmbDeleteResult.Failed -> RecordingRemoveResult.StorageDeleteFailed(
+                                    storage = "NAS",
+                                    reason = delRes.reason,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    RecordingRemoveResult.Removed
+                }
+            }
+            if (res is RecordingRemoveResult.Removed) {
+                val dao = dbProvider()?.recordingDao()
+                if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
+                    dao?.deleteSharedIndexCacheRow(item.id)
+                } else {
+                    dao?.deleteIdle(item.id)
+                }
+            }
+            res
+        }
 
     override fun clearSafTreeUri() {
         prefs.edit { remove("apple_dvr_tree_uri") }
@@ -385,6 +465,18 @@ class AppleDvrPlatform(
 
     override fun testSmbConnection(config: SmbDvrConfig): SmbTestResult =
         delegate?.testSmbConnection(config) ?: SmbRecordingStorage().testConnection(config)
+
+    override fun readPendingNasManifestRemovals(): List<PendingNasManifestRemoval> {
+        val raw = prefs.getStringSet("pending_nas_manifest_removals", emptySet())
+        return raw.mapNotNull { PendingNasManifestRemoval.decode(it) }
+    }
+
+    override fun clearPendingNasManifestRemoval(entry: PendingNasManifestRemoval) {
+        val cur = prefs.getStringSet("pending_nas_manifest_removals", emptySet()).toMutableSet()
+        if (cur.remove(entry.encode())) {
+            prefs.edit { putStringSet("pending_nas_manifest_removals", cur) }
+        }
+    }
 }
 
 class AppleJellyfinPlatform(
@@ -502,7 +594,12 @@ class DialbirdAppleContainer(
         playbackEngine = playbackEngine,
         storePlatform = storePlatform,
         localeHost = localeHost,
-        dvrPlatform = AppleDvrPlatform(prefs = prefs, delegate = dvrDelegate),
+        dvrPlatform = AppleDvrPlatform(
+            prefs = prefs,
+            delegate = dvrDelegate,
+            dbProvider = { db },
+            smbSecretStore = (secretStore as? SmbDvrSecretStore) ?: com.dialbird.app.vm.core.InMemorySecretStore(),
+        ),
         jellyfinPlatform = AppleJellyfinPlatform(
             storePlatform = storePlatform,
             deviceModelName = deviceModelName,

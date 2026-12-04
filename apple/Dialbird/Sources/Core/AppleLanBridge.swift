@@ -1,0 +1,222 @@
+import Foundation
+import CoreImage
+import CoreGraphics
+import DialbirdCore
+
+/// Native Apple LAN onboarding & TV-to-TV Quick Clone bridge (`AppleLanBridgeDelegate`).
+/// Provides local IPv4 discovery, QR matrix generation, UDP LAN broadcast probe (`49812`),
+/// and fingerprint-pinned HTTPS clone pull (`POST /api/clone-export`).
+final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
+    static let shared = AppleLanBridge()
+
+    private override init() {
+        super.init()
+    }
+
+    func resolveLocalLanIp() -> String {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
+            return "127.0.0.1"
+        }
+        defer { freeifaddrs(ifaddr) }
+
+        var fallbackIp: String?
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            defer { ptr = current.pointee.ifa_next }
+            let flags = Int32(current.pointee.ifa_flags)
+            guard (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING),
+                  (flags & IFF_LOOPBACK) == 0,
+                  let addr = current.pointee.ifa_addr,
+                  addr.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                addr,
+                socklen_t(addr.pointee.sa_len),
+                &hostBuf,
+                socklen_t(hostBuf.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard result == 0 else { continue }
+            let ip = String(cString: hostBuf)
+            let name = String(cString: current.pointee.ifa_name)
+            if name == "en0" || name == "en1" {
+                return ip
+            }
+            if fallbackIp == nil {
+                fallbackIp = ip
+            }
+        }
+        return fallbackIp ?? "127.0.0.1"
+    }
+
+    func generateQrMatrix(url: String, sizePx: Int32) -> QrMatrix? {
+        guard !url.isEmpty,
+              let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            return nil
+        }
+        filter.setValue(Data(url.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+
+        let targetDim = max(21, Int(sizePx))
+        let extent = output.extent.integral
+        guard extent.width > 0 && extent.height > 0 else { return nil }
+
+        let width = Int(extent.width)
+        let height = Int(extent.height)
+        let context = CIContext(options: [.useSoftwareRenderer: false])
+        guard let cgImage = context.createCGImage(output, from: extent) else { return nil }
+
+        var pixels = [UInt8](repeating: 255, count: width * height)
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        guard let bitmapCtx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+        bitmapCtx.interpolationQuality = .none
+        bitmapCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var bits = [Bool]()
+        bits.reserveCapacity(width * height)
+        for p in pixels {
+            bits.append(p < 128)
+        }
+        _ = targetDim
+        return AppleModelBuilders.shared.makeQrMatrix(
+            width: Int32(width),
+            height: Int32(height),
+            bits: toKotlinBooleanArray(bits)
+        )
+    }
+
+    func readAssetText(assetName: String) -> String {
+        let trimmed = assetName.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let lastComponent = (trimmed as NSString).lastPathComponent
+        let url: URL?
+        if let dotIdx = trimmed.lastIndex(of: ".") {
+            let base = String(trimmed[..<dotIdx])
+            let ext = String(trimmed[trimmed.index(after: dotIdx)...])
+            let flatBase = (lastComponent as NSString).deletingPathExtension
+            url = Bundle.main.url(forResource: base, withExtension: ext)
+                ?? Bundle.main.url(forResource: flatBase, withExtension: ext, subdirectory: (base as NSString).deletingLastPathComponent)
+                ?? Bundle.main.url(forResource: flatBase, withExtension: ext)
+        } else {
+            url = Bundle.main.url(forResource: trimmed, withExtension: nil)
+                ?? Bundle.main.url(forResource: lastComponent, withExtension: nil)
+        }
+        guard let resolved = url, let content = try? String(contentsOf: resolved, encoding: .utf8) else {
+            return ""
+        }
+        return content
+    }
+
+    func discoverSharingTvs() -> [DiscoveredCloneTv] {
+        var found: [DiscoveredCompanionCloneKey: DiscoveredCloneTv] = [:]
+        let sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard sock >= 0 else { return [] }
+        defer { close(sock) }
+
+        var broadcast: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &broadcast, socklen_t(MemoryLayout<Int32>.size))
+
+        var tv = timeval(tv_sec: 0, tv_usec: 600_000)
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var destAddr = sockaddr_in()
+        destAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        destAddr.sin_family = sa_family_t(AF_INET)
+        destAddr.sin_port = UInt16(LanTvCloneClient.shared.DISCOVERY_PORT).bigEndian
+        destAddr.sin_addr.s_addr = INADDR_BROADCAST
+
+        let probeBytes = Array(LanTvCloneClient.shared.DISCOVERY_QUERY.utf8)
+        _ = probeBytes.withUnsafeBytes { raw in
+            withUnsafePointer(to: &destAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    sendto(sock, raw.baseAddress, probeBytes.count, 0, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+
+        let deadline = Date().addingTimeInterval(1.2)
+        var buf = [UInt8](repeating: 0, count: 1024)
+        while Date() < deadline {
+            var sender = sockaddr_in()
+            var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let received = withUnsafeMutablePointer(to: &sender) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    recvfrom(sock, &buf, buf.count, 0, saPtr, &senderLen)
+                }
+            }
+            if received <= 0 { break }
+            let payload = String(bytes: buf.prefix(received), encoding: .utf8) ?? ""
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            inet_ntop(AF_INET, &sender.sin_addr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+            let senderIp = String(cString: ipBuf)
+            if let parsed = LanTvCloneClient.shared.parseDiscoveryReply(payload: payload, senderIp: senderIp) {
+                found[DiscoveredCompanionCloneKey(host: parsed.hostIp, port: parsed.port)] = parsed
+            }
+        }
+        return Array(found.values)
+    }
+
+    func probeServerCertificateFingerprint(host: String, port: Int32) -> String {
+        guard let url = URL(string: "https://\(host):\(port)/api/clone-export") else { return "" }
+        let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: nil)
+        let semaphore = DispatchSemaphore(value: 0)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        req.httpMethod = "HEAD"
+        let task = session.dataTask(with: req) { _, _, _ in
+            semaphore.signal()
+        }
+        task.resume()
+        _ = semaphore.wait(timeout: .now() + 6)
+        return delegate.observedFingerprintHex ?? ""
+    }
+
+    func pullBackupJson(host: String, port: Int32, pin: String, expectedFingerprintPrefix: String) -> String {
+        guard let url = URL(string: "https://\(host):\(port)/api/clone-export") else { return "" }
+        let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: expectedFingerprintPrefix)
+        let semaphore = DispatchSemaphore(value: 0)
+        var resultBackup = ""
+
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.setValue(pin, forHTTPHeaderField: "x-setup-pin")
+        let task = session.dataTask(with: req) { data, resp, _ in
+            defer { semaphore.signal() }
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ok = obj["ok"] as? Bool, ok,
+                  let backupJson = obj["backupJson"] as? String else {
+                return
+            }
+            resultBackup = backupJson
+        }
+        task.resume()
+        _ = semaphore.wait(timeout: .now() + 12)
+        return resultBackup
+    }
+}
+
+private struct DiscoveredCompanionCloneKey: Hashable {
+    var host: String
+    var port: Int32
+}
