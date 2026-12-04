@@ -1,4 +1,4 @@
-﻿package com.dialbird.app.data.config
+package com.dialbird.app.data.config
 
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -8,6 +8,13 @@ import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.mapping.CountryFilterMode
+import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.recording.Recording
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlinx.datetime.Clock
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
@@ -18,15 +25,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.security.GeneralSecurityException
-import java.security.SecureRandom
-import java.util.Base64
-import javax.crypto.Cipher
-import javax.crypto.SecretKeyFactory
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.PBEKeySpec
-import javax.crypto.spec.SecretKeySpec
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
@@ -212,7 +210,7 @@ data class BackupPlaybackSettings(
     val strictHttpsCredentials: Boolean? = null,
     val allowedCountries: List<String> = emptyList(),
     val countryFilterIncludeUntagged: Boolean = true,
-    val countryFilterMode: String = com.dialbird.app.data.mapping.CountryFilterMode.INCLUDE_ONLY.name,
+    val countryFilterMode: String = CountryFilterMode.INCLUDE_ONLY.name,
     val titleOptimizerEnabled: Boolean = false,
     val titleOptimizerStripCountryPrefixes: Boolean = true,
     val titleOptimizerWords: List<String>? = null,
@@ -239,7 +237,7 @@ data class BackupPlaybackSettings(
 data class DialbirdBackupPayload(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val app: String = "Dialbird",
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val schemaVersion: Int = ConfigBackupCodec.CURRENT_SCHEMA_VERSION,
-    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val exportedAtEpochSec: Long = System.currentTimeMillis() / 1000L,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val exportedAtEpochSec: Long = Clock.System.now().epochSeconds,
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val includesCredentials: Boolean = false,
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val sources: List<BackupSourceEntry> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val favoriteChannelIds: List<String> = emptyList(),
@@ -256,26 +254,20 @@ data class DialbirdBackupPayload(
 typealias AppConfigBackup = DialbirdBackupPayload
 typealias BackupChannelPref = BackupChannelPrefEntry
 
-object ConfigBackupCodec {
-    // v8 adds the DISPATCHARR sourceType and SourceSecrets.dispatcharrUrl/dispatcharrProfile.
-    // Bumped so older app versions (which accept only 1..7) reject a v8 backup instead of
-    // silently importing a DISPATCHARR source as an M3U playlist with no URL.
-    const val CURRENT_SCHEMA_VERSION = 8
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class ConfigBackupCodecBase()
 
-    /** Newest schema that carries no DISPATCHARR source; older app versions (1..7) still import these backups. */
+object ConfigBackupCodec : ConfigBackupCodecBase() {
+    const val CURRENT_SCHEMA_VERSION = 8
     const val PRE_DISPATCHARR_SCHEMA_VERSION = 7
 
-    /**
-     * Schema version written on export: 8 only when a DISPATCHARR source is included (so older apps reject it
-     * instead of importing it as an M3U with no URL); otherwise 7, so backups and TV-to-TV clones without
-     * Dispatcharr keep working with a TV still on the previous app version.
-     */
     fun exportSchemaVersion(sourceTypes: Collection<String>): Int =
         if (sourceTypes.any { SourceType.fromString(it) == SourceType.DISPATCHARR }) {
             CURRENT_SCHEMA_VERSION
         } else {
             PRE_DISPATCHARR_SCHEMA_VERSION
         }
+
     const val ENCRYPTED_ENVELOPE_VERSION = 6
     const val ENCRYPTED_FORMAT = "dialbird-encrypted-backup"
     const val PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256"
@@ -289,12 +281,11 @@ object ConfigBackupCodec {
     const val MAX_BACKUP_BYTES = 2 * 1024 * 1024
     private const val SALT_BYTES = 16
     private const val GCM_IV_BYTES = 12
-    private const val GCM_TAG_BITS = 128
 
     fun isReservedSourceId(id: String): Boolean {
         val clean = id.trim()
         return clean.isEmpty() ||
-            clean.equals(com.dialbird.app.recording.Recording.NAS_SHARED_SOURCE_ID, ignoreCase = true) ||
+            clean.equals(Recording.NAS_SHARED_SOURCE_ID, ignoreCase = true) ||
             "__staging" in clean ||
             clean.startsWith("__stg__")
     }
@@ -317,23 +308,22 @@ object ConfigBackupCodec {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return false
         if (!StreamUrlResolver.isSafeHttpUrl(trimmed)) return true
-        val parsed = trimmed.toHttpUrlOrNull() ?: return true
+        val parsed = trimmed.toParsedHttpUrlOrNull() ?: return true
         return urlMayContainCredentialsParsed(parsed, trimmed, knownSecrets)
     }
 
     fun urlMayContainCredentialsParsed(
-        parsed: okhttp3.HttpUrl,
+        parsed: ParsedHttpUrl,
         rawTrimmed: String = parsed.toString(),
         knownSecrets: Collection<String> = emptySet(),
     ): Boolean {
         if (parsed.encodedUsername.isNotEmpty() || parsed.encodedPassword.isNotEmpty()) return true
         if (knownSecrets.isNotEmpty() && StreamUrlResolver.containsKnownSecret(parsed, knownSecrets)) return true
         for (i in 0 until parsed.querySize) {
-            val k = parsed.queryParameterName(i).trim().lowercase(java.util.Locale.ROOT)
+            val k = parsed.queryParameterName(i).trim().lowercase()
             val v = parsed.queryParameterValue(i)?.trim().orEmpty()
             if (k in SHORT_CREDENTIAL_QUERY_KEYS && v.isNotEmpty()) return true
         }
-        // Reject opaque long token/hex path segments commonly used in tokenized XMLTV URLs
         if (parsed.pathSegments.any { seg ->
                 val clean = seg.trim()
                 clean.isNotEmpty() && '.' !in clean && HEX_OR_OPAQUE_TOKEN_SEG_RE.matches(clean)
@@ -351,38 +341,36 @@ object ConfigBackupCodec {
         if (rawJson.length > MAX_BACKUP_BYTES) return false
         val trimmed = rawJson.trim()
         if (!trimmed.startsWith("{")) return false
-        if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_BYTES) return false
+        if (trimmed.encodeToByteArray().size > MAX_BACKUP_BYTES) return false
         val root = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return false
         val fmt = (root["format"] as? JsonPrimitive)?.content
         val ver = (root["envelopeVersion"] as? JsonPrimitive)?.intOrNull
         return fmt == ENCRYPTED_FORMAT && ver == ENCRYPTED_ENVELOPE_VERSION
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
     fun encryptBackupJson(plaintextJson: String, passphrase: String): String {
         require(passphrase.length >= MIN_PASSPHRASE_LENGTH) {
             "Backup passphrase must be at least $MIN_PASSPHRASE_LENGTH characters"
         }
-        val rng = SecureRandom()
-        val salt = ByteArray(SALT_BYTES).also(rng::nextBytes)
-        val iv = ByteArray(GCM_IV_BYTES).also(rng::nextBytes)
+        val salt = PlatformCrypto.randomBytes(SALT_BYTES)
+        val iv = PlatformCrypto.randomBytes(GCM_IV_BYTES)
         val keyBytes = deriveAesKey(passphrase, salt, PBKDF2_ITERATIONS)
         val ciphertext = try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.doFinal(plaintextJson.toByteArray(Charsets.UTF_8))
+            PlatformCrypto.sealAesGcm(keyBytes, iv, plaintextJson.encodeToByteArray())
         } finally {
             keyBytes.fill(0)
         }
-        val b64 = Base64.getEncoder()
         return json.encodeToString(
             EncryptedBackupEnvelope(
-                saltB64 = b64.encodeToString(salt),
-                ivB64 = b64.encodeToString(iv),
-                ciphertextB64 = b64.encodeToString(ciphertext),
+                saltB64 = Base64.Default.encode(salt),
+                ivB64 = Base64.Default.encode(iv),
+                ciphertextB64 = Base64.Default.encode(ciphertext),
             )
         )
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
     fun decryptBackupJson(envelopeJson: String, passphrase: String): String {
         if (passphrase.isBlank()) throw EncryptedBackupPassphraseRequiredException()
         val env = runCatching { json.decodeFromString<EncryptedBackupEnvelope>(envelopeJson) }.getOrNull()
@@ -393,19 +381,16 @@ object ConfigBackupCodec {
         require(env.kdf == PBKDF2_ALGORITHM && env.iterations in 100_000..2_000_000) {
             "Unsupported backup KDF parameters"
         }
-        val dec = Base64.getDecoder()
-        val salt = runCatching { dec.decode(env.saltB64) }.getOrNull()
+        val salt = runCatching { Base64.Default.decode(env.saltB64) }.getOrNull()
             ?.takeIf { it.size == SALT_BYTES } ?: throw InvalidBackupPassphraseException()
-        val iv = runCatching { dec.decode(env.ivB64) }.getOrNull()
+        val iv = runCatching { Base64.Default.decode(env.ivB64) }.getOrNull()
             ?.takeIf { it.size == GCM_IV_BYTES } ?: throw InvalidBackupPassphraseException()
-        val ct = runCatching { dec.decode(env.ciphertextB64) }.getOrNull()
+        val ct = runCatching { Base64.Default.decode(env.ciphertextB64) }.getOrNull()
             ?.takeIf { it.size >= 16 } ?: throw InvalidBackupPassphraseException()
         val keyBytes = deriveAesKey(passphrase, salt, env.iterations)
         return try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-            String(cipher.doFinal(ct), Charsets.UTF_8)
-        } catch (_: GeneralSecurityException) {
+            PlatformCrypto.openAesGcm(keyBytes, iv, ct).decodeToString()
+        } catch (_: Exception) {
             throw InvalidBackupPassphraseException()
         } finally {
             keyBytes.fill(0)
@@ -413,11 +398,11 @@ object ConfigBackupCodec {
     }
 
     private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int): ByteArray {
-        val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, 256)
+        val chars = passphrase.toCharArray()
         return try {
-            SecretKeyFactory.getInstance(PBKDF2_ALGORITHM).generateSecret(spec).encoded
+            PlatformCrypto.pbkdf2HmacSha256(chars, salt, iterations, 256)
         } finally {
-            spec.clearPassword()
+            chars.fill('\u0000')
         }
     }
 
@@ -454,7 +439,7 @@ object ConfigBackupCodec {
             sourceCatchupOffsets = sourceCatchupOffsets,
         )
         val envelope = encryptBackupJson(plain, passphrase)
-        if (envelope.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_BYTES) {
+        if (envelope.encodeToByteArray().size > MAX_BACKUP_BYTES) {
             throw BackupValidationException(BackupValidationError.TOO_LARGE, "Encrypted backup exceeds the 2 MiB size limit")
         }
         return envelope
@@ -516,7 +501,7 @@ object ConfigBackupCodec {
         val payload = DialbirdBackupPayload(
             app = "Dialbird",
             schemaVersion = exportSchemaVersion(sources.map { it.sourceType }),
-            exportedAtEpochSec = System.currentTimeMillis() / 1000L,
+            exportedAtEpochSec = Clock.System.now().epochSeconds,
             includesCredentials = includeCredentials,
             sources = sources.map { s ->
                 BackupSourceEntry(
@@ -628,7 +613,7 @@ object ConfigBackupCodec {
             },
         )
         val encoded = json.encodeToString(payload)
-        if (encoded.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_BYTES) {
+        if (encoded.encodeToByteArray().size > MAX_BACKUP_BYTES) {
             throw BackupValidationException(BackupValidationError.TOO_LARGE, "Exported backup exceeds the 2 MiB size limit")
         }
         return encoded
@@ -639,7 +624,7 @@ object ConfigBackupCodec {
         passphrase: String? = null,
         allowPlaintextCredentials: Boolean = true,
     ): DialbirdBackupPayload {
-        if (rawJson.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_BYTES) {
+        if (rawJson.encodeToByteArray().size > MAX_BACKUP_BYTES) {
             throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds the 2 MiB size limit")
         }
         val wasEncrypted = isEncryptedEnvelope(rawJson)
@@ -719,7 +704,7 @@ object ConfigBackupCodec {
         if (rawJson.length > MAX_BACKUP_BYTES) return false
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) return false
-        if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_BYTES) return false
+        if (trimmed.encodeToByteArray().size > MAX_BACKUP_BYTES) return false
         if (isEncryptedEnvelope(trimmed)) return false
         val parsed = runCatching { decodeJson(trimmed) }.getOrNull()
         if (parsed != null) {

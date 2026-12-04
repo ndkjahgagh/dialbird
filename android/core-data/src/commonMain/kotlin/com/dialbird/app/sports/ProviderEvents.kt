@@ -9,7 +9,7 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 object ProviderEvents {
     private val prefix = Regex("""^(?:(?:US|UK|CA)\s*(?:\||:)\s*)?(?:(?:ESPN\+?|PPV|FLOWRESTLING|FLORACING|DAZN|FLO|VI[XZ]|EVENT[S]?)\s*(?:#?\d+\s*)?[|:\-]\s*)+""", RegexOption.IGNORE_CASE)
     private val quality = Regex("""\s*(?:[|(]\s*)?(?:FHD|UHD|HD|4K|1080P|720P)\s*\)?\s*$""", RegexOption.IGNORE_CASE)
-    private val unsuitable = Regex("""\b(?:adult|xxx|porn|erotic|movie|cinema|series|24\s*/\s*7)\b""", RegexOption.IGNORE_CASE)
+    private val unsuitable = Regex("""\b(?:adult|xxx\w*|porn\w*|erotic|movie|cinema|series|24\s*/\s*7)\b""", RegexOption.IGNORE_CASE)
     private const val HEX = "0123456789abcdef"
 
     private fun deterministicUuid(seed: String): String {

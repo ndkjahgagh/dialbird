@@ -4,9 +4,8 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.util.Locale
 
 object MultiViewBudgetPolicy {
     /** Maps each saved source to a representative source ID, without retaining credentials in UI state. */
@@ -15,23 +14,22 @@ object MultiViewBudgetPolicy {
         for (source in sources) {
             val secrets = secretsFor(source.id)
             val aliases = mutableSetOf<String>()
-            secrets.sharedConnectionAccount.trim().lowercase(Locale.ROOT).takeIf { it.isNotEmpty() }?.let {
+            secrets.sharedConnectionAccount.trim().lowercase().takeIf { it.isNotEmpty() }?.let {
                 aliases += "shared|$it"
             }
             if (source.sourceType == "STALKER" && secrets.portalMac.isNotBlank()) {
-                val host = secrets.portalUrl.toHttpUrlOrNull()
+                val host = secrets.portalUrl.toParsedHttpUrlOrNull()
                 if (host != null) aliases += "portal|${host.host}|${host.port}|${secrets.portalMac.uppercase()}"
             }
-            // Two Dialbird sources on one Dispatcharr server (and XC user) share that server's budget.
             if (secrets.dispatcharrUrl.isNotBlank()) {
-                val url = secrets.dispatcharrUrl.trim().toHttpUrlOrNull()
+                val url = secrets.dispatcharrUrl.trim().toParsedHttpUrlOrNull()
                 if (url != null) {
                     val user = secrets.xtreamUsername.trim().takeIf { it.isNotEmpty() && secrets.xtreamPassword.isNotEmpty() } ?: "anon"
-                    aliases += "dispatcharr|${url.host.lowercase(Locale.ROOT)}|${url.port}|$user"
+                    aliases += "dispatcharr|${url.host.lowercase()}|${url.port}|$user"
                 }
             }
             for (raw in listOf(secrets.xtreamBaseUrl, secrets.xtreamBackupBaseUrl, secrets.playlistUrl)) {
-                val url = raw.toHttpUrlOrNull() ?: continue
+                val url = raw.toParsedHttpUrlOrNull() ?: continue
                 val user = secrets.xtreamUsername.ifBlank { url.queryParameter("username") ?: url.username }
                 if (user.isNotEmpty()) aliases += "account|${url.host}|${url.port}|$user"
                 else aliases += "playlist|${url.newBuilder().fragment(null).build()}"
@@ -97,11 +95,6 @@ object MultiViewBudgetPolicy {
         )
     }
 
-    /**
-     * Resolves concrete ChannelEntity slots for Multi-View tiles without exceeding any
-     * source's `maxConnections` budget by swapping duplicate-source tiles to equivalent peers
-     * on another source when available.
-     */
     fun assignChannelsRespectingSourceLimits(
         requestedChannels: List<ChannelEntity>,
         allEnabledChannels: List<ChannelEntity>,
@@ -231,17 +224,9 @@ object MultiViewBudgetPolicy {
     ): Int {
         val coreInstances = listOf(hwAvcInstances, hwHevcInstances).filter { it > 0 }.minOrNull() ?: 0
         if (coreInstances == 0) return hwAv1Instances.coerceAtLeast(0)
-        // Live IPTV streams are overwhelmingly H.264/HEVC; do not let a weak/experimental AV1 decoder
-        // instance count artificially cap 4-tile AVC/HEVC Multi-View on capable devices.
         return coreInstances
     }
 
-    /**
-     * Computes per-tile adaptive video resolution, frame-rate, and bitrate caps for Multi-View.
-     * Unfocused miniature tiles step down to 720p@30 (or 540p@30 on low-RAM devices) on adaptive
-     * HLS/DASH streams while preserving full playback on single-rendition streams via
-     * `setExceedVideoConstraintsIfNecessary(true)`.
-     */
     fun computeTileVideoCap(
         layout: String,
         tileIndex: Int,

@@ -1,0 +1,84 @@
+package com.dialbird.app.data.ingest
+
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import kotlinx.atomicfu.atomic
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class LanArtworkOriginPolicyBase()
+
+/**
+ * Private-LAN artwork policy for shared image loaders (channel logos, VOD posters).
+ */
+object LanArtworkOriginPolicy : LanArtworkOriginPolicyBase() {
+    data class Pin(val host: String, val port: Int)
+
+    const val DEFAULT_WEB_PORT_KEY = 0
+
+    private val lanOriginsRef = atomic<Set<Pin>>(emptySet())
+
+    fun configuredLanOrigins(): Set<Pin> = lanOriginsRef.value
+
+    fun updateFromSecrets(allSecrets: Collection<SourceSecrets>) {
+        lanOriginsRef.value = lanSourceOrigins(allSecrets)
+    }
+
+    fun clear() {
+        lanOriginsRef.value = emptySet()
+    }
+
+    fun portKey(port: Int): Int = if (port == 80 || port == 443) DEFAULT_WEB_PORT_KEY else port
+
+    fun lanSourceOrigins(allSecrets: Collection<SourceSecrets>): Set<Pin> {
+        val out = LinkedHashSet<Pin>()
+        for (s in allSecrets) {
+            val endpoints = listOf(
+                s.playlistUrl,
+                s.xtreamBaseUrl,
+                s.xtreamBackupBaseUrl,
+                s.portalUrl,
+                s.epgUrl,
+                s.hdhomerunHost,
+                s.dispatcharrUrl,
+            )
+            for (raw in endpoints) {
+                val origin = configuredOriginOf(raw) ?: continue
+                if (StreamUrlResolver.isSafeHostString(origin.host) && StreamUrlResolver.isPrivateLanHostString(origin.host)) {
+                    out.add(origin)
+                }
+            }
+        }
+        return out
+    }
+
+    fun pinnedLanOriginFor(requestHost: String, requestPort: Int, configuredLanOrigins: Set<Pin>): Pin? {
+        if (configuredLanOrigins.isEmpty()) return null
+        val host = normalizeHost(requestHost)
+        if (host.isEmpty()) return null
+        val candidate = Pin(host, portKey(requestPort))
+        return candidate.takeIf { it in configuredLanOrigins && StreamUrlResolver.isPrivateLanHostString(host) }
+    }
+
+    fun isHopAllowed(pin: Pin, hopHost: String, hopPort: Int, peerIsPrivateLan: Boolean): Boolean =
+        !peerIsPrivateLan || (normalizeHost(hopHost) == pin.host && portKey(hopPort) == pin.port)
+
+    fun pinOf(host: String, port: Int): Pin = Pin(normalizeHost(host), portKey(port))
+
+    private fun configuredOriginOf(raw: String): Pin? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("content://", ignoreCase = true)) return null
+        val withScheme = if ("://" in trimmed) trimmed else "http://$trimmed"
+        val parsed = withScheme.toParsedHttpUrlOrNull() ?: return null
+        val host = normalizeHost(parsed.host)
+        if (host.isEmpty()) return null
+        return Pin(host, portKey(parsed.port))
+    }
+
+    internal fun normalizeHost(rawHost: String): String {
+        var host = rawHost.trim().lowercase()
+        while (host.endsWith('.')) host = host.dropLast(1)
+        if (host.startsWith("[") && host.endsWith("]") && host.length > 2) host = host.substring(1, host.length - 1)
+        return host
+    }
+}

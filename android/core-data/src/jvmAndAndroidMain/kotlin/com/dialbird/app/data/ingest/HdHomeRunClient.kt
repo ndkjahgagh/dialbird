@@ -292,98 +292,29 @@ class HdHomeRunClient(
         private const val MAX_JSON_BYTES = 4L * 1024L * 1024L
         private val SCHEME_PREFIX_RE = Regex("^https?://", RegexOption.IGNORE_CASE)
 
-        fun parseAuthority(raw: String): Pair<String, Int?>? {
-            var cleaned = raw.trim().replaceFirst(SCHEME_PREFIX_RE, "")
-            cleaned = cleaned.substringBefore('/').substringBefore('?').substringBefore('#').trim()
-            if (cleaned.isEmpty() || cleaned.any { it.isWhitespace() || it == '@' }) return null
-            var host: String
-            var port: Int? = null
-            if (cleaned.startsWith("[")) {
-                val close = cleaned.indexOf(']')
-                if (close <= 1) return null
-                host = cleaned.substring(1, close).trim()
-                val rest = cleaned.substring(close + 1).trim()
-                if (rest.isNotEmpty()) {
-                    if (!rest.startsWith(":")) return null
-                    port = rest.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-                }
-            } else {
-                val firstColon = cleaned.indexOf(':')
-                val lastColon = cleaned.lastIndexOf(':')
-                if (firstColon >= 0 && firstColon == lastColon) {
-                    host = cleaned.substring(0, firstColon).trim()
-                    port = cleaned.substring(firstColon + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-                } else {
-                    // Bare IPv6 literal (multiple colons) or host without port
-                    host = cleaned
-                }
-            }
-            val zoneIdx = host.indexOf('%')
-            if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
-            while (host.endsWith('.')) host = host.dropLast(1)
-            if (host.isEmpty()) return null
-            return host to port
-        }
+        fun parseAuthority(raw: String): Pair<String, Int?>? =
+            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunParseAuthority(raw)
 
-        fun formatAuthority(host: String, port: Int?): String {
-            val clean = host.trim().removePrefix("[").removeSuffix("]")
-            val bracketed = if (':' in clean) "[$clean]" else clean
-            return if (port != null) "$bracketed:$port" else bracketed
-        }
+        fun formatAuthority(host: String, port: Int?): String =
+            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunFormatAuthority(host, port)
 
-        fun normalizeHost(raw: String): String {
-            val parsed = parseAuthority(raw) ?: return ""
-            val canonical = "http://${formatAuthority(parsed.first, parsed.second)}".toHttpUrlOrNull()
-            return if (canonical != null) {
-                formatAuthority(canonical.host, parsed.second)
-            } else {
-                formatAuthority(parsed.first, parsed.second)
-            }
-        }
+        fun normalizeHost(raw: String): String =
+            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunNormalizeHost(raw)
 
-        fun isValidLanHost(rawHost: String): Boolean {
-            val parsed = parseAuthority(rawHost) ?: return false
-            val authority = normalizeHost(rawHost)
-            if (authority.isEmpty()) return false
-            if ("http://$authority/discover.json".toHttpUrlOrNull() == null) return false
-            return SmbRecordingStorage.isAllowedLanSmbHost(authority) &&
-                StreamUrlResolver.isSafeHostString(parsed.first)
-        }
-
-        private val BASE_PATH_RE = Regex("""^[A-Za-z0-9._~%\-/]+$""")
-        private val DEVICE_DOC_RE = Regex("""^(?:discover|lineup)\.json$""", RegexOption.IGNORE_CASE)
+        fun isValidLanHost(rawHost: String): Boolean =
+            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunIsValidLanHost(rawHost)
 
         /**
          * Normalizes an HDHomeRun base "host[:port][/path]" (scheme optional, query/fragment dropped, trailing '/'
          * and a trailing discover.json / lineup.json stripped; path chars [A-Za-z0-9._~%-/] only, no "."/".."
          * segments). Returns "" if invalid. "http://192.168.1.50:9191/hdhr/" -> "192.168.1.50:9191/hdhr".
          */
-        fun normalizeBase(raw: String): String {
-            val noScheme = raw.trim().replaceFirst(SCHEME_PREFIX_RE, "")
-            val cut = noScheme.substringBefore('?').substringBefore('#').trim()
-            if (cut.isEmpty() || cut.any { it.isWhitespace() || it == '\\' }) return ""
-            val slash = cut.indexOf('/')
-            val authorityPart = if (slash >= 0) cut.substring(0, slash) else cut
-            val rawPath = if (slash >= 0) cut.substring(slash + 1) else ""
-            val authority = normalizeHost(authorityPart)
-            if (authority.isEmpty()) return ""
-            val segs = rawPath.split('/').filter { it.isNotEmpty() }.toMutableList()
-            if (segs.isNotEmpty() && DEVICE_DOC_RE.matches(segs.last())) segs.removeAt(segs.size - 1)
-            if (segs.isEmpty()) return authority
-            if (segs.any { it == "." || it == ".." }) return ""
-            val path = segs.joinToString("/")
-            if (!BASE_PATH_RE.matches(path) || path.length > 512) return ""
-            return "$authority/$path"
-        }
+        fun normalizeBase(raw: String): String =
+            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunNormalizeBase(raw)
 
         /** [isValidLanHost] of the base's authority and a valid path (see [normalizeBase]). */
-        fun isValidLanBase(raw: String): Boolean {
-            val base = normalizeBase(raw)
-            if (base.isEmpty()) return false
-            val authority = base.substringBefore('/')
-            if (!isValidLanHost(authority)) return false
-            return "http://$base/discover.json".toHttpUrlOrNull() != null
-        }
+        fun isValidLanBase(raw: String): Boolean =
+            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunIsValidLanBase(raw)
 
         /** Builds standard SiliconDust HDHomeRun UDP discovery request frame (type 0x0002 + CRC32). */
         fun buildDiscoveryRequestPacket(): ByteArray {
