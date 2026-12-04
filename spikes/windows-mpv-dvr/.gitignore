@@ -1,0 +1,32 @@
+# Gradle & Kotlin
+.gradle/
+.kotlin/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+
+# Local spike tools & downloaded binaries
+.tools/
+test-media/
+test-output/
+schemas/
+
+# Windows packages, installers, certificates, native binaries
+*.msix
+*.appx
+*.pfx
+*.cer
+*.p12
+*.dll
+*.exe
+*.7z
+*.nupkg
+*.zip
+*.ts
+*.m3u8
+*.mp4
+*.db
+*.db-wal
+*.db-shm
