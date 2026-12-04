@@ -15,6 +15,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
 import okio.BufferedSource
 import okio.IOException
+import okio.use
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class IptvVodRepositoryBase() {

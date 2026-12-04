@@ -38,6 +38,50 @@ object DispatcharrIngest : DispatcharrIngestBase() {
      * Dispatcharr origin (host + port key) are accepted; private-LAN logos are kept only on that origin.
      * Each candidate's identityKey is "dsp:<channel uuid | xc:id>" so channel ids stay stable across syncs.
      */
+    suspend fun parsePlaylistAsync(
+        source: BufferedSource,
+        cfg: DispatcharrConfig,
+        redactionCtx: UrlRedactionContext,
+        allowPrivateLan: Boolean,
+        maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
+        onCandidate: suspend (MappedChannelCandidate) -> Unit,
+    ): Stats {
+        val lanPin = if (allowPrivateLan) DispatcharrUrls.originPin(cfg) else null
+        var skippedForeign = 0
+        val xcBuffer: ArrayList<MappedChannelCandidate>? = if (cfg.usesXcAuth) ArrayList() else null
+        val stats = M3uStreamParser.parseStreamingAsync(
+            source = source,
+            redactionCtx = redactionCtx,
+            maxEntries = maxEntries,
+            includeSportsReplayVod = false,
+            allowPrivateLan = allowPrivateLan,
+            logoSanitizer = { StreamUrlResolver.sanitizeSourceScopedLogoUrl(it, lanPin) },
+            channelNumberParser = ::parseChannelNumber,
+            acceptStreamUrl = { url ->
+                val ok = url.toParsedHttpUrlOrNull()?.let { DispatcharrUrls.isSameOrigin(cfg, it) } == true
+                if (!ok) skippedForeign++
+                ok
+            },
+            rewriteStreamUrl = { url -> DispatcharrUrls.upgradeToBaseScheme(cfg, url) },
+            detectVodEntries = false,
+        ) { cand ->
+            val key = DispatcharrUrls.channelKeyFromStreamUrl(cand.streamRef) ?: cand.streamRef
+            val keyed = cand.copy(identityKey = "dsp:$key")
+            if (xcBuffer != null) xcBuffer.add(keyed) else onCandidate(keyed)
+        }
+        if (xcBuffer != null) {
+            val remapped = remapXcEpgChannelIds(xcBuffer)
+            for (cand in remapped) onCandidate(cand)
+        }
+        return Stats(
+            parsedCount = stats.parsedCount,
+            skippedForeignOrigin = skippedForeign,
+            skippedInsecureEntries = stats.insecureLiveEntries,
+            truncated = stats.truncated,
+            validHeader = stats.validHeader,
+        )
+    }
+
     fun parsePlaylist(
         source: BufferedSource,
         cfg: DispatcharrConfig,
@@ -69,7 +113,10 @@ object DispatcharrIngest : DispatcharrIngestBase() {
             val keyed = cand.copy(identityKey = "dsp:$key")
             if (xcBuffer != null) xcBuffer.add(keyed) else onCandidate(keyed)
         }
-        xcBuffer?.let { buffered -> remapXcEpgChannelIds(buffered).forEach(onCandidate) }
+        if (xcBuffer != null) {
+            val remapped = remapXcEpgChannelIds(xcBuffer)
+            for (cand in remapped) onCandidate(cand)
+        }
         return Stats(
             parsedCount = stats.parsedCount,
             skippedForeignOrigin = skippedForeign,

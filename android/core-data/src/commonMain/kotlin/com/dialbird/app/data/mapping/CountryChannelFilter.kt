@@ -464,32 +464,28 @@ object CountryChannelFilter {
         return s.substring(idx)
     }
 
+    private fun regionalIndicatorOffsetAt(text: String, index: Int): Int? {
+        if (index + 1 >= text.length || text[index] != '\uD83C') return null
+        val low = text[index + 1].code
+        return if (low in 0xDDE6..0xDDFF) low - 0xDDE6 else null
+    }
+
     private fun detectLeadingFlagEmoji(text: String): String? {
         var idx = 0
         while (idx < text.length && text[idx].isWhitespace()) idx++
-        if (idx + 3 >= text.length) return null
-        val cp1 = Character.codePointAt(text, idx)
-        if (cp1 !in 0x1F1E6..0x1F1FF) return null
-        val idx2 = idx + Character.charCount(cp1)
-        if (idx2 >= text.length) return null
-        val cp2 = Character.codePointAt(text, idx2)
-        if (cp2 !in 0x1F1E6..0x1F1FF) return null
-        val c1 = ('A'.code + (cp1 - 0x1F1E6)).toChar()
-        val c2 = ('A'.code + (cp2 - 0x1F1E6)).toChar()
+        val off1 = regionalIndicatorOffsetAt(text, idx) ?: return null
+        val off2 = regionalIndicatorOffsetAt(text, idx + 2) ?: return null
+        val c1 = Char('A'.code + off1)
+        val c2 = Char('A'.code + off2)
         return normalizeCode("$c1$c2")
     }
 
     private fun leadingFlagEmojiEndIndex(text: String): Int {
         var idx = 0
         while (idx < text.length && text[idx].isWhitespace()) idx++
-        if (idx >= text.length) return 0
-        val cp1 = Character.codePointAt(text, idx)
-        if (cp1 !in 0x1F1E6..0x1F1FF) return 0
-        val idx2 = idx + Character.charCount(cp1)
-        if (idx2 >= text.length) return 0
-        val cp2 = Character.codePointAt(text, idx2)
-        if (cp2 !in 0x1F1E6..0x1F1FF) return 0
-        return idx2 + Character.charCount(cp2)
+        if (regionalIndicatorOffsetAt(text, idx) == null) return 0
+        if (regionalIndicatorOffsetAt(text, idx + 2) == null) return 0
+        return idx + 4
     }
 
     private fun extractLeadingPrefixCode(text: String, allowSpaceDelimiter: Boolean): String? {

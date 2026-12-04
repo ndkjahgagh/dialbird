@@ -1,5 +1,7 @@
 package com.dialbird.app.data
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import okio.FileSystem
 import java.text.Normalizer
 import java.text.SimpleDateFormat
@@ -7,6 +9,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.regex.Pattern
+
+internal actual val platformIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 
 internal actual fun platformFileSystem(): FileSystem = FileSystem.SYSTEM
 

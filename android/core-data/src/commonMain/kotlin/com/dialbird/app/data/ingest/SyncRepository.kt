@@ -1,7 +1,9 @@
 ﻿package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.SynchronizedHashMap
 import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
+import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
@@ -17,30 +19,35 @@ import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.data.platformIoDispatcher
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.sports.GuideSummaryCache
 import com.dialbird.app.sports.UserMarketPrefs
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.Clock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.io.IOException
-import java.io.InputStream
-import java.security.MessageDigest
-import java.util.Locale
+import okio.Buffer
+import okio.BufferedSource
+import okio.IOException
+import okio.use
+import kotlin.concurrent.Volatile
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 interface LocalDocumentOpener {
     fun hasPersistedReadPermission(uriString: String): Boolean = true
-    fun openInputStream(uriString: String): InputStream?
+    fun openBufferedSource(uriString: String): BufferedSource?
 }
+
+internal expect fun platformClassifySyncNetworkError(e: Throwable): SyncStringKey?
 
 enum class SyncStringKey {
     ERR_CREDS_UNAVAILABLE,
@@ -124,7 +131,7 @@ class SyncRepository(
     private val messageResolver: SyncMessageResolver? = null,
 ) {
     private val xtreamClient = XtreamClient(httpClient)
-    private val hdHomeRunClient = HdHomeRunClient(httpClient.client)
+    private val hdHomeRunClient = HdHomeRunClient(httpClient)
     private val dispatcharrClient = DispatcharrClient(httpClient)
 
     fun readGuideHealthSnapshot(): Map<String, SourceGuideHealthEntry> =
@@ -221,7 +228,7 @@ class SyncRepository(
                         maxCatchupDays = maxCatchupDays,
                     )
                 }
-                val nowSec = System.currentTimeMillis() / 1000L
+                val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
                 val epgSucceeded = epgOutcome.errorMessage.isBlank()
                 val combinedErr = listOf(metaInfo.replayWarning, epgOutcome.errorMessage)
                     .map { it.trim().trimEnd('.') }
@@ -258,7 +265,7 @@ class SyncRepository(
                 )
             }
 
-            val nowSec = System.currentTimeMillis() / 1000L
+            val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
             pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
             // Only prune orphan favorites/recents/prefs when every enabled source synced cleanly without >50% shrink (D-H1).
             if (failCount == 0 && okCount > 0 && !suppressOrphanPrune) {
@@ -353,7 +360,7 @@ class SyncRepository(
                 }
             }
 
-            val nowSec = System.currentTimeMillis() / 1000L
+            val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
             pruneExpiredEpgInBatches(nowSec - 14L * 86_400L)
             SyncSummary(
                 syncedSources = okCount,
@@ -388,7 +395,7 @@ class SyncRepository(
         globalDefaultUserAgent: String,
         marketPrefs: UserMarketPrefs,
         busy: Boolean,
-        nowSec: Long = System.currentTimeMillis() / 1000L,
+        nowSec: Long = (Clock.System.now().toEpochMilliseconds() / 1000L),
         runFullSourceSync: Boolean = false,
     ): DispatcharrCatalogCheck {
         val secrets = try {
@@ -410,7 +417,7 @@ class SyncRepository(
         val ua = StreamUrlResolver.sanitizeHeaderValue(source.userAgent.ifBlank { globalDefaultUserAgent })
             .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
         val bytes = try {
-            dispatcharrClient.fetchPlaylistBytes(cfg, ua)
+            dispatcharrClient.fetchPlaylistBytesAsync(cfg, ua)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             SyncRequests.checkActive()
@@ -455,7 +462,7 @@ class SyncRepository(
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         marketPrefs: UserMarketPrefs = UserMarketPrefs(),
         isBusy: () -> Boolean = ::isDispatcharrRefreshBusy,
-        nowSec: Long = System.currentTimeMillis() / 1000L,
+        nowSec: Long = (Clock.System.now().toEpochMilliseconds() / 1000L),
     ): DispatcharrChangeCheckResult {
         if (!globalSyncMutex.tryLock()) return DispatcharrChangeCheckResult.EMPTY
         try {
@@ -516,7 +523,7 @@ class SyncRepository(
                     }
                 }
                 if (epgRefreshed.isNotEmpty()) {
-                    pruneExpiredEpgInBatches(System.currentTimeMillis() / 1000L - 14L * 86_400L)
+                    pruneExpiredEpgInBatches((Clock.System.now().toEpochMilliseconds() / 1000L) - 14L * 86_400L)
                 }
                 DispatcharrChangeCheckResult(
                     checkedSources = dispatcharrSources.size,
@@ -542,22 +549,22 @@ class SyncRepository(
                 val secrets = secretProvider.getSecrets(src.id)
                 val ua = src.userAgent.ifBlank { globalDefaultUserAgent }
                 val visCount = db.channelDao().countVisibleForSource(src.id)
-                val nowSec = System.currentTimeMillis() / 1000L
+                val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
 
                 val epgOutcome: EpgSyncOutcome = if (
                     SourceType.fromString(src.sourceType) == SourceType.STALKER && secrets.epgUrl.isBlank()
                 ) {
                     val stagingId = "${src.id}__staging"
                     try {
-                        val portal = StalkerPortal(secrets, ua, httpClient.client).connect()
+                        val portal = StalkerPortal(secrets, ua, httpClient).connectAsync()
                         val epgIds = HashMap<String, String>()
-                        portal.channels { candidate, _ ->
+                        portal.channelsAsync { candidate, _ ->
                             val rawId = candidate.streamRef.removePrefix("stalker:")
                             if (rawId.isNotEmpty() && candidate.tvgId.isNotBlank()) {
                                 epgIds[rawId] = candidate.tvgId
                             }
                         }
-                        val programs = portal.guide(stagingId, epgIds)
+                        val programs = portal.guideAsync(stagingId, epgIds)
                         if (programs.isNotEmpty()) {
                             db.runInWriteTransaction {
                                 db.epgProgramDao().deleteBySource(stagingId)
@@ -707,7 +714,7 @@ class SyncRepository(
             }
 
             val epgSucceeded = epgOutcome.errorMessage.isBlank()
-            val nowSec = System.currentTimeMillis() / 1000L
+            val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
             val warning = listOf(plRes.replayWarning, epgOutcome.errorMessage)
                 .map { it.trim().trimEnd('.') }
                 .filter(String::isNotEmpty)
@@ -751,7 +758,7 @@ class SyncRepository(
 
     suspend fun deleteSource(sourceId: String) = globalSyncMutex.withLock {
         guideHealthStore?.removeSource(sourceId)
-        withContext(Dispatchers.IO) {
+        withContext(platformIoDispatcher) {
             // The durable marker makes a crash between Room commit and vault removal recoverable.
             secretProvider.markPendingDeletion(sourceId)
             db.runInWriteTransaction {
@@ -789,7 +796,7 @@ class SyncRepository(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
-    ): List<SourceGroupSummary> = withContext(Dispatchers.IO) {
+    ): List<SourceGroupSummary> = withContext(platformIoDispatcher) {
         SyncRequests.run {
             val ua = StreamUrlResolver.sanitizeHeaderValue(
                 source.userAgent.ifBlank { globalDefaultUserAgent },
@@ -803,7 +810,7 @@ class SyncRepository(
             }
             when (SourceType.fromString(source.sourceType)) {
                 SourceType.XTREAM -> {
-                    xtreamClient.fetchXtreamSourceStreaming(
+                    xtreamClient.fetchXtreamSourceStreamingAsync(
                         sourceId = source.id,
                         secrets = secrets,
                         userAgent = ua,
@@ -812,21 +819,21 @@ class SyncRepository(
                     ) { cand -> tally(cand.rawGroup) }
                 }
                 SourceType.STALKER -> {
-                    val portal = StalkerPortal(secrets, ua, httpClient.client).connect()
-                    portal.channels { cand, _ -> tally(cand.rawGroup) }
+                    val portal = StalkerPortal(secrets, ua, httpClient).connectAsync()
+                    portal.channelsAsync { cand, _ -> tally(cand.rawGroup) }
                 }
                 SourceType.HDHOMERUN -> {
                     val host = hdHomeRunClient.normalizeBase(secrets.hdhomerunHost)
                     if (host.isNotEmpty() && hdHomeRunClient.isValidLanBase(host)) {
-                        hdHomeRunClient.fetchLineup(host, ua).candidates.forEach { tally(it.rawGroup) }
+                        hdHomeRunClient.fetchLineupAsync(host, ua).candidates.forEach { tally(it.rawGroup) }
                     }
                 }
                 SourceType.DISPATCHARR -> {
                     val cfg = DispatcharrConfig.fromSecrets(secrets)
                         ?: throw IOException(msg(SyncStringKey.ERR_DISPATCHARR_URL_INVALID, "The Dispatcharr server address is missing or invalid. Edit the source."))
-                    val bytes = dispatcharrClient.fetchPlaylistBytes(cfg, ua)
+                    val bytes = dispatcharrClient.fetchPlaylistBytesAsync(cfg, ua)
                     DispatcharrIngest.parsePlaylist(
-                        stream = java.io.ByteArrayInputStream(bytes),
+                        source = Buffer().write(bytes),
                         cfg = cfg,
                         redactionCtx = StreamUrlResolver.buildRedactionContext(source.id, secrets),
                         allowPrivateLan = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.DISPATCHARR, secrets),
@@ -838,15 +845,14 @@ class SyncRepository(
                     val allowLanM3u = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, secrets)
                     if (url.startsWith("content://")) {
                         val opener = localDocumentOpener ?: throw IOException(msg(SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE, "Local document access unavailable"))
-                        opener.openInputStream(url)?.use { stream ->
+                        opener.openBufferedSource(url)?.use { stream ->
                             M3uStreamParser.parseStreaming(stream, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u) { cand ->
                                 tally(cand.rawGroup)
                             }
                         } ?: throw IOException(msg(SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE, "Playlist document unavailable"))
                     } else if (url.isNotEmpty()) {
-                        httpClient.openStream(url, ua, StreamUrlResolver.safeCustomHeadersForUrl(url, secrets), allowPrivateLan = allowLanM3u).use { resp ->
-                            val body = resp.body?.byteStream() ?: throw IOException(msg(SyncStringKey.ERR_EMPTY_PLAYLIST, "Empty playlist response"))
-                            M3uStreamParser.parseStreaming(body, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u) { cand ->
+                        httpClient.openStreamBufferedAsync(url, ua, StreamUrlResolver.safeCustomHeadersForUrl(url, secrets), allowPrivateLan = allowLanM3u).use { resp ->
+                            M3uStreamParser.parseStreaming(resp.source, tokenCtx, includeSportsReplayVod = false, allowPrivateLan = allowLanM3u) { cand ->
                                 tally(cand.rawGroup)
                             }
                         }
@@ -855,7 +861,7 @@ class SyncRepository(
             }
             counts.values
                 .map { (name, cnt) -> SourceGroupSummary(groupName = name, channelCount = cnt) }
-                .sortedWith(compareByDescending<SourceGroupSummary> { it.channelCount }.thenBy { it.groupName.lowercase(Locale.US) })
+                .sortedWith(compareByDescending<SourceGroupSummary> { it.channelCount }.thenBy { it.groupName.lowercase() })
         }
     }
 
@@ -957,7 +963,7 @@ class SyncRepository(
     }
 
     suspend fun reclassifyLocalChannelsForMarkets(marketPrefs: UserMarketPrefs) = globalSyncMutex.withLock {
-        withContext(Dispatchers.IO) {
+        withContext(platformIoDispatcher) {
             db.runInWriteTransaction {
                 val sources = db.playlistSourceDao().getAll()
                 for (src in sources) {
@@ -1001,7 +1007,7 @@ class SyncRepository(
         val ua = StreamUrlResolver.sanitizeHeaderValue(
             source.userAgent.ifBlank { globalDefaultUserAgent },
         ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-        val nowSec = System.currentTimeMillis() / 1000L
+        val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
         val stagingId = "${source.id}__staging"
 
         return runCatching {
@@ -1052,9 +1058,9 @@ class SyncRepository(
                 }
                 return count
             }
-            val authenticated: (XtreamAccountInfo) -> Unit = { account ->
+            val authenticated: suspend (XtreamAccountInfo) -> Unit = { account ->
                 val allowed = account.maxConnections.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
-                runBlocking { db.playlistSourceDao().saveVerifiedLimit(source.id, allowed, minOf(configuredMax, allowed)) }
+                db.playlistSourceDao().saveVerifiedLimit(source.id, allowed, minOf(configuredMax, allowed))
             }
 
             when (sType) {
@@ -1063,7 +1069,7 @@ class SyncRepository(
                     val batch = ArrayList<ChannelEntity>(500)
                     val seenIds = HashSet<String>()
                     var vis = 0
-                    fun acceptXtreamCandidate(cand: MappedChannelCandidate) {
+                    suspend fun acceptXtreamCandidate(cand: MappedChannelCandidate) {
                         val ent = mapChannel(cand)
                         if (ent != null && seenIds.add(ent.channelId)) {
                             if (ent.visibility == "visible") {
@@ -1073,13 +1079,13 @@ class SyncRepository(
                             // Use disjoint __stg__ PK prefix so staging never overwrites live rows on mid-sync failure
                             batch.add(ent.copy(channelId = "__stg__${ent.channelId}", sourceId = stagingId))
                             if (batch.size >= 500) {
-                                runBlocking { db.channelDao().insertBatch(batch) }
+                                db.channelDao().insertBatch(batch)
                                 batch.clear()
                             }
                         }
                     }
                     val fetchStats = try {
-                        xtreamClient.fetchXtreamSourceStreaming(
+                        xtreamClient.fetchXtreamSourceStreamingAsync(
                             sourceId = source.id,
                             secrets = secrets,
                             userAgent = ua,
@@ -1097,7 +1103,7 @@ class SyncRepository(
                             sawVisible = false
                             rawCount = 0
                             db.channelDao().deleteBySource(stagingId)
-                            xtreamClient.fetchXtreamSourceStreaming(
+                            xtreamClient.fetchXtreamSourceStreamingAsync(
                                 sourceId = source.id,
                                 secrets = secrets,
                                 userAgent = ua,
@@ -1155,13 +1161,13 @@ class SyncRepository(
                         secrets.copy(streamStorageKey = StreamFieldCipher.newKey())
                     } else secrets
                     val cipher = StreamFieldCipher(secured.streamStorageKey)
-                    val portal = StalkerPortal(secured, ua, httpClient.client).connect()
+                    val portal = StalkerPortal(secured, ua, httpClient).connectAsync()
                     val batch = ArrayList<ChannelEntity>(500)
                     val epgIds = mutableMapOf<String, String>()
                     val seen = HashSet<String>()
                     db.channelDao().deleteBySource(stagingId)
                     visibleCount = 0
-                    portal.channels { candidate, command ->
+                    portal.channelsAsync { candidate, command ->
                         SyncRequests.checkActive()
                         val channel = mapChannel(candidate)
                         if (channel != null && seen.add(channel.channelId)) {
@@ -1173,7 +1179,7 @@ class SyncRepository(
                             batch += channel.copy(channelId = "__stg__${channel.channelId}", sourceId = stagingId,
                                 streamRef = cipher.seal(command))
                             if (batch.size == 500) {
-                                runBlocking { db.channelDao().insertBatch(batch) }
+                                db.channelDao().insertBatch(batch)
                                 batch.clear()
                             }
                         }
@@ -1192,14 +1198,14 @@ class SyncRepository(
                     }
                     db.channelDao().commitStagingChannels(stagingId, source.id)
                     try {
-                        val replays = if (source.includeSportsReplayVod) portal.sportsReplays(source.id, cipher::seal) else emptyList()
+                        val replays = if (source.includeSportsReplayVod) portal.sportsReplaysAsync(source.id, cipher::seal) else emptyList()
                         db.sportsReplayDao().replaceSourceReplays(source.id, replays)
                     } catch (e: IOException) {
                         replayWarning = msg(SyncStringKey.ERR_PORTAL_REPLAYS_UNAVAILABLE, "Portal replay catalog unavailable. Existing sports replays retained.")
                     }
                     if (secured.epgUrl.isBlank()) {
                         try {
-                            val programs = portal.guide(stagingId, epgIds)
+                            val programs = portal.guideAsync(stagingId, epgIds)
                             if (programs.isNotEmpty()) {
                                 db.runInWriteTransaction {
                                     db.epgProgramDao().deleteBySource(stagingId)
@@ -1251,13 +1257,13 @@ class SyncRepository(
                     val allowLanM3u = StreamUrlResolver.isSourceConfiguredOnPrivateLan(SourceType.M3U_PLAYLIST, storedSecrets)
                     val cipher = StreamFieldCipher(storedSecrets.streamStorageKey)
                     val tokenContext = StreamUrlResolver.buildRedactionContext(source.id, storedSecrets)
-                    suspend fun parse(stream: InputStream): Pair<M3uStreamStats, Int> {
+                    suspend fun parse(stream: BufferedSource): Pair<M3uStreamStats, Int> {
                         val storage = M3uChannelStorage(db.channelDao().storedIdentities(source.id), storedSecrets)
                         db.channelDao().deleteBySource(stagingId)
                         val batch = ArrayList<ChannelEntity>(500)
                         val seenIds = HashSet<String>()
                         var visible = 0
-                        val stats = M3uStreamParser.parseStreaming(
+                        val stats = M3uStreamParser.parseStreamingAsync(
                             stream,
                             tokenContext,
                             includeSportsReplayVod = source.includeSportsReplayVod,
@@ -1272,13 +1278,13 @@ class SyncRepository(
                                 }
                                 batch.add(row.copy(channelId = "__stg__${row.channelId}", sourceId = stagingId))
                                 if (batch.size >= 500) {
-                                    runBlocking { db.channelDao().insertBatch(batch) }
+                                    db.channelDao().insertBatch(batch)
                                     batch.clear()
                                 }
                             }
                         }
                         if (stats.truncated) throw IOException(msg(SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT, "Playlist exceeds the catalog limit. Existing channels retained."))
-                        if (batch.isNotEmpty()) runBlocking { db.channelDao().insertBatch(batch) }
+                        if (batch.isNotEmpty()) db.channelDao().insertBatch(batch)
                         return stats to visible
                     }
                     val result = if (url.startsWith("content://")) {
@@ -1288,7 +1294,7 @@ class SyncRepository(
                         }
                         newPlaylistEtag = ""
                         newPlaylistLastMod = ""
-                        opener.openInputStream(url)?.use { parse(it) } ?: throw IOException(msg(SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE, "Playlist document unavailable"))
+                        opener.openBufferedSource(url)?.use { parse(it) } ?: throw IOException(msg(SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE, "Playlist document unavailable"))
                     } else {
                         // Legacy, key-rotated, or undecryptable rows (channels or replays) must be re-read and re-encrypted even if ETag is unchanged.
                         val sampleRef = if (hasExistingChannels && !keyRotated) db.channelDao().sampleSealedStreamRef(source.id) else null
@@ -1302,17 +1308,17 @@ class SyncRepository(
                         val canUseCache = hasExistingChannels && !keyRotated && keyMatchesRows && replaysKeyMatch &&
                             !db.channelDao().needsStreamProtection(source.id) &&
                             !db.sportsReplayDao().needsStreamProtection(source.id)
-                        when (val response = httpClient.openStreamConditional(url, ua,
+                        when (val response = httpClient.openStreamConditionalBufferedAsync(url, ua,
                             StreamUrlResolver.safeCustomHeadersForUrl(url, storedSecrets),
                             etag = if (canUseCache) source.playlistEtag else "",
                             lastModified = if (canUseCache) source.playlistLastModified else "",
                             longGuideImport = true,
                             allowPrivateLan = allowLanM3u)) {
-                            ConditionalHttpResult.NotModified -> null
-                            is ConditionalHttpResult.Modified -> {
+                            ConditionalBufferedResult.NotModified -> null
+                            is ConditionalBufferedResult.Modified -> {
                                 newPlaylistEtag = response.etag
                                 newPlaylistLastMod = response.lastModified
-                                response.response.use { parse(it.body?.byteStream() ?: throw IOException(msg(SyncStringKey.ERR_EMPTY_PLAYLIST, "Empty playlist response"))) }
+                                response.response.use { parse(it.source) }
                             }
                         }
                     }
@@ -1382,13 +1388,13 @@ class SyncRepository(
                     val cipher = StreamFieldCipher(storedSecrets.streamStorageKey)
                     val tokenContext = StreamUrlResolver.buildRedactionContext(source.id, storedSecrets)
                     val discover = try {
-                        dispatcharrClient.fetchDiscover(cfg, ua)
+                        dispatcharrClient.fetchDiscoverAsync(cfg, ua)
                     } catch (c: CancellationException) {
                         throw c
                     } catch (_: Exception) {
                         null
                     }
-                    val bytes = prefetchedDispatcharrPlaylist ?: dispatcharrClient.fetchPlaylistBytes(cfg, ua)
+                    val bytes = prefetchedDispatcharrPlaylist ?: dispatcharrClient.fetchPlaylistBytesAsync(cfg, ua)
                     val fp = DispatcharrIngest.fingerprint(cfg, bytes)
                     val sampleRef = if (hasExistingChannels && !keyRotated) db.channelDao().sampleSealedStreamRef(source.id) else null
                     val keyMatchesRows = sampleRef == null || runCatching { StreamFieldCipher.open(sampleRef, storedSecrets) }.isSuccess
@@ -1403,8 +1409,8 @@ class SyncRepository(
                         val newIdByTvgLower = HashMap<String, String>()
                         val newIdByNum = HashMap<Int, String?>()
                         var vis = 0
-                        val stats = DispatcharrIngest.parsePlaylist(
-                            stream = java.io.ByteArrayInputStream(bytes),
+                        val stats = DispatcharrIngest.parsePlaylistAsync(
+                            source = Buffer().write(bytes),
                             cfg = cfg,
                             redactionCtx = tokenContext,
                             allowPrivateLan = allowLan,
@@ -1413,8 +1419,8 @@ class SyncRepository(
                             rawCount++
                             val ent = SmartChannelMapper.mapDispatcharrCandidate(source, cand)
                             if (seenIds.add(ent.channelId)) {
-                                if (!ent.tvgIdLower.startsWith("dialbird-name:")) {
-                                    newIdByTvgLower.putIfAbsent(ent.tvgIdLower, ent.channelId)
+                                if (!ent.tvgIdLower.startsWith("dialbird-name:") && ent.tvgIdLower !in newIdByTvgLower) {
+                                    newIdByTvgLower[ent.tvgIdLower] = ent.channelId
                                 }
                                 ent.channelNumber?.let { num ->
                                     if (newIdByNum.containsKey(num)) newIdByNum[num] = null else newIdByNum[num] = ent.channelId
@@ -1430,7 +1436,7 @@ class SyncRepository(
                                     ),
                                 )
                                 if (batch.size >= 500) {
-                                    runBlocking { db.channelDao().insertBatch(batch) }
+                                    db.channelDao().insertBatch(batch)
                                     batch.clear()
                                 }
                             }
@@ -1510,7 +1516,7 @@ class SyncRepository(
                     require(host.isNotEmpty() && hdHomeRunClient.isValidLanBase(host)) {
                         "HDHomeRun host must be a private LAN IP address or local hostname."
                     }
-                    val lineup = hdHomeRunClient.fetchLineup(host, ua)
+                    val lineup = hdHomeRunClient.fetchLineupAsync(host, ua)
                     val batch = ArrayList<ChannelEntity>(128)
                     val seenIds = HashSet<String>()
                     val newIdByTvgLower = HashMap<String, String>()
@@ -1521,8 +1527,8 @@ class SyncRepository(
                         SyncRequests.checkActive()
                         val ent = mapChannel(cand)
                         if (ent != null && seenIds.add(ent.channelId)) {
-                            if (ent.tvgIdLower.isNotEmpty() && !ent.tvgIdLower.startsWith("dialbird-name:")) {
-                                newIdByTvgLower.putIfAbsent(ent.tvgIdLower, ent.channelId)
+                            if (ent.tvgIdLower.isNotEmpty() && !ent.tvgIdLower.startsWith("dialbird-name:") && ent.tvgIdLower !in newIdByTvgLower) {
+                                newIdByTvgLower[ent.tvgIdLower] = ent.channelId
                             }
                             ent.channelNumber?.let { num ->
                                 if (newIdByNum.containsKey(num)) newIdByNum[num] = null else newIdByNum[num] = ent.channelId
@@ -1581,7 +1587,7 @@ class SyncRepository(
             guideHealthStore?.recordPlaylistSync(
                 sourceId = source.id,
                 sourceName = source.name,
-                syncEpochSec = System.currentTimeMillis() / 1000L,
+                syncEpochSec = (Clock.System.now().toEpochMilliseconds() / 1000L),
             )
             val updatedSrc = source.copy(
                 maxConnections = effectiveMaxConn,
@@ -1614,8 +1620,12 @@ class SyncRepository(
         fun recordAlias(label: String, tvgIdLower: String) {
             val name = SmartChannelMapper.normalizeSearchBlob(label)
             if (name.isEmpty()) return
-            val previous = aliases.putIfAbsent(name, tvgIdLower)
-            if (previous != null && previous != tvgIdLower) ambiguous.add(name)
+            val previous = aliases[name]
+            if (previous == null) {
+                aliases[name] = tvgIdLower
+            } else if (previous != tvgIdLower) {
+                ambiguous.add(name)
+            }
         }
         for (channel in channels) {
             if (channel.tvgIdLower.isEmpty()) continue
@@ -1658,6 +1668,7 @@ class SyncRepository(
         runCatching { prefs.edit { putString(id, scope) } }
     }
 
+    @OptIn(ExperimentalEncodingApi::class)
     private fun epgScope(
         url: String,
         day: Long,
@@ -1666,18 +1677,21 @@ class SyncRepository(
         displayNameToTvgLower: Map<String, String>,
         fallbackTargets: List<XmltvFallbackTarget> = emptyList(),
     ): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        fun add(s: String) { digest.update(s.toByteArray(Charsets.UTF_8)); digest.update(0.toByte()) }
+        val buf = Buffer()
+        fun add(s: String) {
+            buf.writeUtf8(s)
+            buf.writeByte(0)
+        }
         add("v2-fallback")
         add(url)
         add(day.toString())
         add(catchupDays.toString())
         ids.sorted().forEach(::add)
-        displayNameToTvgLower.toSortedMap().forEach { (name, id) -> add(name); add(id) }
+        displayNameToTvgLower.entries.sortedBy { it.key }.forEach { (name, id) -> add(name); add(id) }
         fallbackTargets
             .sortedBy { it.tvgIdLower }
             .forEach { t -> add(t.tvgIdLower); add(t.title); add(t.tvgName); add(t.rawGroup) }
-        return java.util.Base64.getEncoder().encodeToString(digest.digest())
+        return Base64.encode(PlatformCrypto.sha256(buf.readByteArray()))
     }
 
     private data class EpgSyncOutcome(
@@ -1719,7 +1733,7 @@ class SyncRepository(
             )
         }
 
-        val nowSec = System.currentTimeMillis() / 1000L
+        val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
         val winStart = nowSec - (maxCatchupDays.coerceAtLeast(1) * 86_400L) - 14L * 3600L
         val winEnd = nowSec + 48L * 3600L + 14L * 3600L
         val stagingId = "${source.id}__staging"
@@ -1745,12 +1759,12 @@ class SyncRepository(
             db.epgProgramDao().deleteBySource(feedStagingId)
             for (epgUrl in epgUrls) {
                 val epgAllowsLan = baseSourceAllowsLan ||
-                    StreamUrlResolver.isPrivateLanHostString(epgUrl.trim().toHttpUrlOrNull()?.host.orEmpty())
+                    StreamUrlResolver.isPrivateLanHostString(epgUrl.trim().toParsedHttpUrlOrNull()?.host.orEmpty())
                 val feedRes = runCatching {
                     val headers = StreamUrlResolver.safeCustomHeadersForUrl(epgUrl, secrets)
                     var usedBackup = false
                     val condRes = try {
-                        httpClient.openStreamConditional(
+                        httpClient.openStreamConditionalBufferedAsync(
                             url = epgUrl,
                             userAgent = ua,
                             headers = headers,
@@ -1765,8 +1779,8 @@ class SyncRepository(
                             usedBackup = true
                             val backupEpgUrl = StreamUrlResolver.resolveEffectiveEpgUrl(source, secrets, useBackupDns = true)
                             val backupEpgAllowsLan = baseSourceAllowsLan ||
-                                StreamUrlResolver.isPrivateLanHostString(backupEpgUrl.trim().toHttpUrlOrNull()?.host.orEmpty())
-                            httpClient.openStreamConditional(
+                                StreamUrlResolver.isPrivateLanHostString(backupEpgUrl.trim().toParsedHttpUrlOrNull()?.host.orEmpty())
+                            httpClient.openStreamConditionalBufferedAsync(
                                 url = backupEpgUrl,
                                 userAgent = ua,
                                 headers = StreamUrlResolver.safeCustomHeadersForUrl(backupEpgUrl, secrets),
@@ -1781,16 +1795,15 @@ class SyncRepository(
                     }
 
                     when (condRes) {
-                        ConditionalHttpResult.NotModified -> {
+                        ConditionalBufferedResult.NotModified -> {
                             anyFeedSucceeded = true
                         }
-                        is ConditionalHttpResult.Modified -> {
+                        is ConditionalBufferedResult.Modified -> {
                             // Stage each feed in isolation so truncated downloads never contaminate shared stagingId.
                             db.epgProgramDao().deleteBySource(feedStagingId)
                             val stats = condRes.response.use { resp ->
-                                val bodyStream = resp.body?.byteStream() ?: error(msg(SyncStringKey.ERR_EMPTY_XMLTV_RESPONSE, "Empty XMLTV response"))
-                                XmltvStreamParser.parseAndStreamBatches(
-                                    rawStream = bodyStream,
+                                XmltvStreamParser.parseAndStreamBatchesAsync(
+                                    source = resp.source,
                                     sourceId = feedStagingId,
                                     activeTvgIdsLower = activeTvgIdsLower,
                                     windowStartEpochSec = winStart,
@@ -1798,10 +1811,10 @@ class SyncRepository(
                                     epgOffsetMinutes = 0, // Applied dynamically so offset tweaks don't need re-download
                                     displayNameToTvgIdLower = displayNameToTvgIdLower,
                                     batchSize = 500,
-                                    fallbackCharset = resp.body?.contentType()?.charset(null),
+                                    fallbackCharsetName = resp.charsetName,
                                     fallbackTargets = fallbackTargets,
                                 ) { batch ->
-                                    runBlocking { db.epgProgramDao().insertBatch(batch) }
+                                    db.epgProgramDao().insertBatch(batch)
                                 }
                             }
                             if (stats.programsKept > 0) {
@@ -1911,14 +1924,14 @@ class SyncRepository(
         globalDefaultUserAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
     ): List<ExtraEpgResult> = globalSyncMutex.withLock {
         if (sources.isEmpty()) return@withLock emptyList()
-        withContext(Dispatchers.IO) {
+        withContext(platformIoDispatcher) {
             SyncRequests.run {
                 val (aliasRows, activeTvgIdsLower, maxCatchupDays) = loadActiveGuideContext()
                 val displayNameToTvgIdLower = guideAliases(aliasRows)
                 val fallbackTargets = guideFallbackTargets(aliasRows)
                 val ua = StreamUrlResolver.sanitizeHeaderValue(globalDefaultUserAgent)
                     .ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
-                val nowSec = System.currentTimeMillis() / 1000L
+                val nowSec = (Clock.System.now().toEpochMilliseconds() / 1000L)
                 val clampedRetentionHours = retentionHours.coerceIn(6, 336)
                 val winStart = nowSec - (maxCatchupDays.coerceAtLeast(1) * 86_400L) - 14L * 3600L
                 val winEnd = nowSec + clampedRetentionHours * 3600L + 14L * 3600L
@@ -1956,9 +1969,9 @@ class SyncRepository(
                     val scope = epgScope(url, nowSec / 86_400L, maxCatchupDays, activeTvgIdsLower, displayNameToTvgIdLower, fallbackTargets)
                     val reuseEtag = existingCount > 0 && readExtraEpgScope(src.id) == scope
                     val stagingId = "${src.id}__staging"
-                    val extraAllowsLan = StreamUrlResolver.isPrivateLanHostString(url.toHttpUrlOrNull()?.host.orEmpty())
+                    val extraAllowsLan = StreamUrlResolver.isPrivateLanHostString(url.toParsedHttpUrlOrNull()?.host.orEmpty())
                     val outcome = try {
-                        val condRes = httpClient.openStreamConditional(
+                        val condRes = httpClient.openStreamConditionalBufferedAsync(
                             url = url,
                             userAgent = ua,
                             headers = emptyMap(),
@@ -1968,7 +1981,7 @@ class SyncRepository(
                             allowPrivateLan = extraAllowsLan,
                         )
                         when (condRes) {
-                            ConditionalHttpResult.NotModified -> {
+                            ConditionalBufferedResult.NotModified -> {
                                 ExtraEpgResult(
                                     id = src.id,
                                     etag = src.etag,
@@ -1976,12 +1989,11 @@ class SyncRepository(
                                     error = null,
                                 )
                             }
-                            is ConditionalHttpResult.Modified -> {
+                            is ConditionalBufferedResult.Modified -> {
                                 db.epgProgramDao().deleteBySource(stagingId)
                                 val stats = condRes.response.use { resp ->
-                                    val bodyStream = resp.body?.byteStream() ?: error(msg(SyncStringKey.ERR_EMPTY_XMLTV_RESPONSE, "Empty XMLTV response"))
-                                    XmltvStreamParser.parseAndStreamBatches(
-                                        rawStream = bodyStream,
+                                    XmltvStreamParser.parseAndStreamBatchesAsync(
+                                        source = resp.source,
                                         sourceId = stagingId,
                                         activeTvgIdsLower = activeTvgIdsLower,
                                         windowStartEpochSec = winStart,
@@ -1989,10 +2001,10 @@ class SyncRepository(
                                         epgOffsetMinutes = 0,
                                         displayNameToTvgIdLower = displayNameToTvgIdLower,
                                         batchSize = 500,
-                                        fallbackCharset = resp.body?.contentType()?.charset(null),
+                                        fallbackCharsetName = resp.charsetName,
                                         fallbackTargets = fallbackTargets,
                                     ) { batch ->
-                                        runBlocking { db.epgProgramDao().insertBatch(batch) }
+                                        db.epgProgramDao().insertBatch(batch)
                                     }
                                 }
                                 if (stats.programsKept > 0) {
@@ -2060,7 +2072,7 @@ class SyncRepository(
     private suspend fun loadActiveGuideContext(): ActiveGuideContext {
         val aliasRows = db.channelDao().getEnabledGuideAliasRows()
         val customTvgIds = db.channelPrefDao().getAll().mapNotNull { pref ->
-            pref.customEpgTvgId.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }
+            pref.customEpgTvgId.trim().lowercase().takeIf { it.isNotEmpty() }
         }
         val activeTvgIdsLower = (aliasRows.asSequence()
             .map { it.tvgIdLower }
@@ -2083,18 +2095,24 @@ class SyncRepository(
                 msg(SyncStringKey.ERR_NOT_DISPATCHARR, "This address does not look like a Dispatcharr server.")
             else -> StreamUrlResolver.redactSecretsForLog(error.message ?: "HTTP ${error.code}", secrets).take(180)
         }
-        is java.net.SocketTimeoutException -> msg(SyncStringKey.ERR_PROVIDER_TIMEOUT, "The provider took too long to respond. Try syncing again.")
-        is java.net.ConnectException, is java.net.NoRouteToHostException -> msg(SyncStringKey.ERR_PROVIDER_CONNECT, "Could not connect to the provider. Check the server address and try again.")
-        is java.net.UnknownHostException -> msg(SyncStringKey.ERR_PROVIDER_HOST, "The provider address could not be found. Check the server address.")
-        is javax.net.ssl.SSLException -> msg(SyncStringKey.ERR_PROVIDER_SSL, "Could not establish a secure connection to the provider.")
-        else -> StreamUrlResolver.redactSecretsForLog(
-            error.message ?: msg(SyncStringKey.ERR_GENERIC_FAILED, "Source sync failed."),
-            secrets,
-        ).take(180)
+        else -> when (platformClassifySyncNetworkError(error)) {
+            SyncStringKey.ERR_PROVIDER_TIMEOUT ->
+                msg(SyncStringKey.ERR_PROVIDER_TIMEOUT, "The provider took too long to respond. Try syncing again.")
+            SyncStringKey.ERR_PROVIDER_CONNECT ->
+                msg(SyncStringKey.ERR_PROVIDER_CONNECT, "Could not connect to the provider. Check the server address and try again.")
+            SyncStringKey.ERR_PROVIDER_HOST ->
+                msg(SyncStringKey.ERR_PROVIDER_HOST, "The provider address could not be found. Check the server address.")
+            SyncStringKey.ERR_PROVIDER_SSL ->
+                msg(SyncStringKey.ERR_PROVIDER_SSL, "Could not establish a secure connection to the provider.")
+            else -> StreamUrlResolver.redactSecretsForLog(
+                error.message ?: msg(SyncStringKey.ERR_GENERIC_FAILED, "Source sync failed."),
+                secrets,
+            ).take(180)
+        }
     }
 
     companion object {
-        private val extraEpgScopesFallback = java.util.concurrent.ConcurrentHashMap<String, String>()
+        private val extraEpgScopesFallback = SynchronizedHashMap<String, String>()
         val globalSyncMutex = Mutex()
         // All publications, including WorkManager, run under globalSyncMutex in the app process.
         private val guidePublications = MutableStateFlow(0L)

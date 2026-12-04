@@ -1,9 +1,9 @@
-﻿package com.dialbird.app.data.config
+package com.dialbird.app.data.config
 
-import com.dialbird.app.data.platformElapsedRealtimeMs
-import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.platformIoDispatcher
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -12,16 +12,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.Call
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 @Serializable
 data class EditorChannelItem(
@@ -141,12 +135,19 @@ data class EditorProbeTarget(
     val allowPrivateLan: Boolean = false,
 )
 
+internal interface EditorProbeRunner {
+    suspend fun probeTarget(target: EditorProbeTarget, timeoutMs: Long): EditorProbeResult
+    fun cancelAll()
+}
+
+internal expect fun defaultEditorProbeRunner(): EditorProbeRunner
+
 /**
  * Secret-free, parental-gated backend handler for Dialbird's LAN Playlist & EPG Web Editor.
  * All returned DTOs omit raw stream URLs, source tokens, and passwords, and probes run only against
  * server-resolved channel URLs with bounded concurrency and explicit cancellation support.
  */
-class LanPlaylistEditorHandler(
+class LanPlaylistEditorHandler internal constructor(
     private val isParentalRestricted: () -> Boolean,
     private val loadCatalogSnapshot: suspend () -> EditorCatalogPayload,
     private val applyChannelEdits: suspend (List<EditorChannelPatch>) -> EditorApplyResult,
@@ -156,18 +157,34 @@ class LanPlaylistEditorHandler(
     private val removeExtraEpg: suspend (id: String) -> Unit,
     private val triggerEpgSync: suspend () -> String,
     private val resolveProbeTargets: suspend (List<String>) -> Map<String, EditorProbeTarget>,
-    baseHttpClient: OkHttpClient = IptvHttpClient.sharedBaseClient,
+    private val probeRunner: EditorProbeRunner,
 ) {
+    constructor(
+        isParentalRestricted: () -> Boolean,
+        loadCatalogSnapshot: suspend () -> EditorCatalogPayload,
+        applyChannelEdits: suspend (List<EditorChannelPatch>) -> EditorApplyResult,
+        applyGroupEdits: suspend (List<EditorGroupPatch>) -> EditorApplyResult,
+        addExtraEpg: suspend (name: String, url: String) -> String,
+        toggleExtraEpg: suspend (id: String) -> Unit,
+        removeExtraEpg: suspend (id: String) -> Unit,
+        triggerEpgSync: suspend () -> String,
+        resolveProbeTargets: suspend (List<String>) -> Map<String, EditorProbeTarget>,
+    ) : this(
+        isParentalRestricted = isParentalRestricted,
+        loadCatalogSnapshot = loadCatalogSnapshot,
+        applyChannelEdits = applyChannelEdits,
+        applyGroupEdits = applyGroupEdits,
+        addExtraEpg = addExtraEpg,
+        toggleExtraEpg = toggleExtraEpg,
+        removeExtraEpg = removeExtraEpg,
+        triggerEpgSync = triggerEpgSync,
+        resolveProbeTargets = resolveProbeTargets,
+        probeRunner = defaultEditorProbeRunner(),
+    )
+
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; encodeDefaults = true }
-    private val probeHttpClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .readTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .callTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
-    private val activeProbeJobs = ConcurrentHashMap.newKeySet<Job>()
-    private val activeProbeCalls = ConcurrentHashMap.newKeySet<Call>()
+    private val jobsLock = SynchronizedObject()
+    private val activeProbeJobs = HashSet<Job>()
 
     private fun errJson(msg: String): String =
         """{"ok":false,"error":${json.encodeToString(msg)}}"""
@@ -269,19 +286,19 @@ class LanPlaylistEditorHandler(
         }
         val targets = resolveProbeTargets(requestedIds)
         val curJob = currentCoroutineContext().job
-        activeProbeJobs.add(curJob)
+        synchronized(jobsLock) { activeProbeJobs.add(curJob) }
         val sem = Semaphore(PROBE_CONCURRENCY)
         return try {
             val results = coroutineScope {
                 requestedIds.map { chId ->
-                    async(Dispatchers.IO) {
+                    async(platformIoDispatcher) {
                         sem.withPermit {
                             val target = targets[chId]
                             if (target == null || target.url.isBlank() || !StreamUrlResolver.isSafeHttpUrl(target.url)) {
                                 EditorProbeResult(channelId = chId, ok = false, error = "UNAVAILABLE")
                             } else {
                                 withTimeoutOrNull(PROBE_TIMEOUT_MS + 500L) {
-                                    probeSingleTarget(target)
+                                    probeRunner.probeTarget(target, PROBE_TIMEOUT_MS)
                                 } ?: EditorProbeResult(channelId = chId, ok = false, latencyMs = PROBE_TIMEOUT_MS, error = "TIMEOUT")
                             }
                         }
@@ -290,7 +307,7 @@ class LanPlaylistEditorHandler(
             }
             200 to json.encodeToString(EditorProbeResponse(ok = true, results = results))
         } finally {
-            activeProbeJobs.remove(curJob)
+            synchronized(jobsLock) { activeProbeJobs.remove(curJob) }
         }
     }
 
@@ -301,70 +318,13 @@ class LanPlaylistEditorHandler(
     }
 
     fun cancelAllProbes() {
-        val calls = activeProbeCalls.toList()
-        activeProbeCalls.clear()
-        calls.forEach { runCatching { it.cancel() } }
-        val jobs = activeProbeJobs.toList()
-        activeProbeJobs.clear()
+        probeRunner.cancelAll()
+        val jobs = synchronized(jobsLock) {
+            val snapshot = activeProbeJobs.toList()
+            activeProbeJobs.clear()
+            snapshot
+        }
         jobs.forEach { runCatching { it.cancel() } }
-    }
-
-    private fun monotonicMs(): Long = try {
-        platformElapsedRealtimeMs()
-    } catch (_: RuntimeException) {
-        System.nanoTime() / 1_000_000L
-    }
-
-    private fun probeSingleTarget(target: EditorProbeTarget): EditorProbeResult {
-        val started = monotonicMs()
-        fun executeAttempt(method: String, rangeHeader: String?): Pair<Int, Boolean> {
-            val rb = Request.Builder().url(target.url)
-            if (method == "HEAD") rb.head() else rb.get()
-            if (rangeHeader != null) rb.header("Range", rangeHeader)
-            target.headers.forEach { (k, v) ->
-                if (k.isNotBlank() && !k.equals("Host", ignoreCase = true)) {
-                    rb.header(k, v)
-                }
-            }
-            rb.tag(
-                IptvHttpClient.OriginZonePolicy::class.java,
-                IptvHttpClient.OriginZonePolicy(allowPrivateLan = target.allowPrivateLan),
-            )
-            val call = probeHttpClient.newCall(rb.build())
-            activeProbeCalls.add(call)
-            return try {
-                call.execute().use { resp ->
-                    resp.code to (resp.isSuccessful || resp.code == 206)
-                }
-            } finally {
-                activeProbeCalls.remove(call)
-            }
-        }
-        return try {
-            var (code, ok) = executeAttempt("HEAD", null)
-            if (!ok && (code == 405 || code == 501 || code == 400)) {
-                val retry = executeAttempt("GET", "bytes=0-0")
-                code = retry.first
-                ok = retry.second
-            }
-            val latency = (monotonicMs() - started).coerceAtLeast(1L)
-            EditorProbeResult(
-                channelId = target.channelId,
-                ok = ok,
-                statusCode = code,
-                latencyMs = latency,
-                error = if (ok) "" else "HTTP_$code",
-            )
-        } catch (err: Exception) {
-            if (err is CancellationException) throw err
-            val latency = (monotonicMs() - started).coerceAtLeast(1L)
-            EditorProbeResult(
-                channelId = target.channelId,
-                ok = false,
-                latencyMs = latency,
-                error = err.javaClass.simpleName.take(32),
-            )
-        }
     }
 
     companion object {

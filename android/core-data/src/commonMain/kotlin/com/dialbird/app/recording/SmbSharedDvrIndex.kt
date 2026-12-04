@@ -1,12 +1,14 @@
-﻿package com.dialbird.app.recording
+package com.dialbird.app.recording
 
-import com.dialbird.app.data.platformDeviceLabel
 import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.platformDeviceLabel
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.datetime.Clock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.util.Locale
-import java.util.UUID
+import kotlin.concurrent.Volatile
 
 @Serializable
 data class SharedNasRecordingEntry(
@@ -37,16 +39,17 @@ data class SharedNasDvrIndex(
 /**
  * Whole-home shared DVR metadata manifest stored alongside `.ts` files on the user's LAN SMB NAS
  * (`dialbird-dvr-index.json`). Contains strictly non-sensitive recording metadata (zero credentials,
- * zero provider stream URLs) so any TV on the same LAN configured with the same SMB folder can
- * browse, Chase-Play, stream, or delete household recordings.
+ * zero provider stream URLs) so any TV or Apple/Windows client on the same LAN configured with
+ * the same SMB folder can browse, Chase-Play, stream, or delete household recordings.
  */
 object SmbSharedDvrIndex {
     const val INDEX_FILE_NAME = "dialbird-dvr-index.json"
     private const val LOCK_FILE_NAME = ".dialbird-dvr-index.lock"
     private const val MAX_INDEX_ENTRIES = 500
     const val STALE_ACTIVE_GRACE_MS = 30L * 60_000L
-    private val processLock = Any()
+    private val processLock = SynchronizedObject()
     private val SAFE_FILENAME_RE = Regex("""^[A-Za-z0-9._\- ()]{1,140}\.ts$""", RegexOption.IGNORE_CASE)
+    private val CANONICAL_UUID_RE = Regex("""^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$""")
     private val SYNCABLE_STATUSES = setOf(Recording.ACTIVE, Recording.COMPLETE, Recording.PARTIAL)
     private val TERMINAL_STATUSES = setOf(Recording.COMPLETE, Recording.PARTIAL, Recording.FAILED, Recording.SKIPPED)
     private val json = Json {
@@ -139,7 +142,7 @@ object SmbSharedDvrIndex {
             ?: config.subdir
         val path = indexRelativePath(config, effectiveSubdir) ?: return false
         val lockPath = lockRelativePath(config, effectiveSubdir) ?: return false
-        val nowMs = System.currentTimeMillis()
+        val nowMs = Clock.System.now().toEpochMilliseconds()
         val entry = SharedNasRecordingEntry(
             id = recording.id,
             title = recording.title.take(140),
@@ -158,15 +161,14 @@ object SmbSharedDvrIndex {
             updatedAtMs = nowMs,
         )
         return synchronized(processLock) {
-            SmbRecordingStorage.withExclusiveIndexLock(config, lockPath) { share ->
-                val readRes = SmbRecordingStorage.readTextFileResult(share, path)
-                val updated = mergeEntrySafely(readRes, entry, nowMs) ?: return@withExclusiveIndexLock false
-                SmbRecordingStorage.writeTextFileAtomic(
-                    share = share,
+            SmbRecordingStorage.withExclusiveIndexLockSession(config, lockPath) { session ->
+                val readRes = session.readTextFileResult(path)
+                val updated = mergeEntrySafely(readRes, entry, nowMs) ?: return@withExclusiveIndexLockSession false
+                session.writeTextFileAtomic(
                     cleanPath = path,
                     content = encodeIndex(updated),
                 )
-            } ?: false
+            }
         }
     }
 
@@ -179,24 +181,29 @@ object SmbSharedDvrIndex {
         val path = indexRelativePath(config, subdirOverride) ?: return false
         val lockPath = lockRelativePath(config, subdirOverride) ?: return false
         return synchronized(processLock) {
-            SmbRecordingStorage.withExclusiveIndexLock(config, lockPath) { share ->
-                val readRes = SmbRecordingStorage.readTextFileResult(share, path)
+            SmbRecordingStorage.withExclusiveIndexLockSession(config, lockPath) { session ->
+                val readRes = session.readTextFileResult(path)
                 val existing = when (readRes) {
-                    is SmbTextReadResult.NotFound -> return@withExclusiveIndexLock true
-                    is SmbTextReadResult.ReadError -> return@withExclusiveIndexLock false
+                    is SmbTextReadResult.NotFound -> return@withExclusiveIndexLockSession true
+                    is SmbTextReadResult.ReadError -> return@withExclusiveIndexLockSession false
                     is SmbTextReadResult.Found -> {
-                        if (readRes.text.isBlank()) return@withExclusiveIndexLock true
-                        decodeIndex(readRes.text) ?: return@withExclusiveIndexLock false
+                        if (readRes.text.isBlank()) return@withExclusiveIndexLockSession true
+                        decodeIndex(readRes.text) ?: return@withExclusiveIndexLockSession false
                     }
                 }
                 val filtered = existing.entries.filterNot { it.id == recordingId }
-                if (filtered.size == existing.entries.size) return@withExclusiveIndexLock true
-                SmbRecordingStorage.writeTextFileAtomic(
-                    share = share,
+                if (filtered.size == existing.entries.size) return@withExclusiveIndexLockSession true
+                session.writeTextFileAtomic(
                     cleanPath = path,
-                    content = encodeIndex(SharedNasDvrIndex(version = 1, updatedAtMs = System.currentTimeMillis(), entries = filtered)),
+                    content = encodeIndex(
+                        SharedNasDvrIndex(
+                            version = 1,
+                            updatedAtMs = Clock.System.now().toEpochMilliseconds(),
+                            entries = filtered,
+                        ),
+                    ),
                 )
-            } ?: false
+            }
         }
     }
 
@@ -217,7 +224,7 @@ object SmbSharedDvrIndex {
         index: SharedNasDvrIndex,
         subdir: String,
         smbTargetId: String? = null,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
         isDeletingFn: (String) -> Boolean = isDeletingHook,
         isActivelyRecordingFn: (String) -> Boolean = isActivelyRecordingHook,
     ): List<Recording> {
@@ -225,12 +232,11 @@ object SmbSharedDvrIndex {
         val localById = localRecordings.associateBy { it.id }
         val localSmbPaths = localRecordings
             .filter { smbTargetId == null || it.smbTargetId == smbTargetId }
-            .mapNotNull { it.smbRelativePath?.lowercase(Locale.ROOT) }
+            .mapNotNull { it.smbRelativePath?.lowercase() }
             .toHashSet()
         val out = ArrayList<Recording>()
         for (entry in index.entries) {
-            val validUuid = runCatching { UUID.fromString(entry.id).toString() == entry.id }.getOrDefault(false)
-            if (!validUuid) continue
+            if (!CANONICAL_UUID_RE.matches(entry.id)) continue
             if (!isSafeRecordingFileName(entry.fileName)) continue
             if (entry.status !in SYNCABLE_STATUSES) continue
             val effectiveStatus = if (entry.status == Recording.ACTIVE &&
@@ -245,11 +251,9 @@ object SmbSharedDvrIndex {
             val nextDetailCode = detailCodeForRemoteStatus(effectiveStatus)
             val existing = localById[entry.id]
             if (existing != null) {
-                // Locally owned recordings are authoritative; never let a stale NAS manifest regress them.
                 if (existing.sourceId != Recording.NAS_SHARED_SOURCE_ID) continue
                 if (existing.status == Recording.DELETING || isDeletingFn(existing.id)) continue
                 if (isActivelyRecordingFn(existing.id)) continue
-                // Terminal peer rows never regress back to ACTIVE (including stale ACTIVE zombie entries).
                 if (existing.status in TERMINAL_STATUSES && entry.status == Recording.ACTIVE) continue
                 val effectiveTargetId = smbTargetId ?: existing.smbTargetId
                 val changed = existing.status != effectiveStatus ||
@@ -270,10 +274,10 @@ object SmbSharedDvrIndex {
                             adMarkersJson = entry.adMarkersJson ?: existing.adMarkersJson,
                             failoverCount = maxOf(existing.failoverCount, entry.failoverCount),
                             originDevice = entry.originDevice.takeIf { it.isNotBlank() } ?: existing.originDevice,
-                        )
+                        ),
                     )
                 }
-            } else if (relPath.lowercase(Locale.ROOT) !in localSmbPaths && !isDeletingFn(entry.id)) {
+            } else if (relPath.lowercase() !in localSmbPaths && !isDeletingFn(entry.id)) {
                 out.add(
                     Recording(
                         id = entry.id,
@@ -295,7 +299,7 @@ object SmbSharedDvrIndex {
                         adMarkersJson = entry.adMarkersJson,
                         failoverCount = entry.failoverCount,
                         originDevice = entry.originDevice.takeIf { it.isNotBlank() } ?: "NAS",
-                    )
+                    ),
                 )
             }
         }

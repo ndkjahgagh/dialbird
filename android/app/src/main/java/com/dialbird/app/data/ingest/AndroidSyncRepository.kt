@@ -8,7 +8,9 @@ import com.dialbird.app.data.config.AndroidSharedPreferencesStore
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.i18n.AppLocaleContext
-import java.io.InputStream
+import okio.BufferedSource
+import okio.buffer
+import okio.source
 
 private const val EXTRA_EPG_SCOPE_PREFS = "dialbird_extra_epg_scope"
 
@@ -27,8 +29,8 @@ fun SyncRepository(
                 return resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
             }
 
-            override fun openInputStream(uriString: String): InputStream? =
-                resolver.openInputStream(Uri.parse(uriString))
+            override fun openBufferedSource(uriString: String): BufferedSource? =
+                resolver.openInputStream(Uri.parse(uriString))?.source()?.buffer()
         }
     }
     val extraEpgPrefs = appCtx?.let { ctx ->

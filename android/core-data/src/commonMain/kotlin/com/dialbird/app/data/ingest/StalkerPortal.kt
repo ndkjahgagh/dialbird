@@ -98,7 +98,7 @@ class StalkerPortal(
         }
     }
 
-    suspend fun channelsAsync(accept: (MappedChannelCandidate, String) -> Unit) {
+    suspend fun channelsAsync(accept: suspend (MappedChannelCandidate, String) -> Unit) {
         val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
         val groups = callAsync("itv", "get_genres").rows().associate { it.string("id") to it.string("title") }
         val rows = callAsync("itv", "get_all_channels").rows()

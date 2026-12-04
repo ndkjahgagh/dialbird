@@ -1,41 +1,34 @@
-﻿package com.dialbird.app.data.ingest
+package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.mapping.MappedChannelCandidate
+import com.dialbird.app.data.net.LanHostAddressPolicy
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.SmbRecordingStorage
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.IOException
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.NetworkInterface
-import java.net.SocketTimeoutException
-import java.util.Locale
-import java.util.concurrent.TimeUnit
-import java.util.zip.CRC32
+import okio.IOException
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+expect open class HdHomeRunClientBase()
+
+internal expect suspend fun platformDiscoverHdHomeRunIps(
+    queryPacket: ByteArray,
+    port: Int,
+    timeoutMs: Long,
+): List<String>
 
 /**
  * Clean-room SiliconDust HDHomeRun LAN OTA tuner client (UDP port 65001 discovery + `/discover.json` + `/lineup.json`).
- * Strictly enforces private LAN-only hosts via [SmbRecordingStorage.isAllowedLanSmbHost] so public WAN SSRF is impossible.
+ * Strictly enforces private LAN-only hosts via [LanHostAddressPolicy] so public WAN SSRF is impossible.
  */
-class HdHomeRunClient(
-    baseClient: OkHttpClient = IptvHttpClient.sharedBaseClient,
-) {
-    private val okHttpClient: OkHttpClient = baseClient.newBuilder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .callTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
+class HdHomeRunClient internal constructor(
+    private val httpClient: IptvHttpClient,
+    private val customJsonGet: (suspend (url: String, userAgent: String) -> String)?,
+) : HdHomeRunClientBase() {
+    constructor(httpClient: IptvHttpClient = IptvHttpClient()) : this(httpClient, null)
+
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
 
     fun normalizeHost(raw: String): String = Companion.normalizeHost(raw)
@@ -50,18 +43,21 @@ class HdHomeRunClient(
      * [rawBase] is "host[:port][/path]" (e.g. a real tuner "192.168.1.40" or Dispatcharr's emulation
      * "192.168.1.50:9191/hdhr"); fetches http://{base}/discover.json.
      */
-    fun fetchDiscoverInfo(rawBase: String, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): HdHomeRunDiscoverInfo {
+    suspend fun fetchDiscoverInfoAsync(
+        rawBase: String,
+        userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
+    ): HdHomeRunDiscoverInfo {
         val base = normalizeBase(rawBase)
         if (base.isEmpty() || !isValidLanBase(base)) {
             throw IOException("HDHomeRun host must be a private LAN IP address or local hostname.")
         }
         val url = "http://$base/discover.json"
-        val body = getJsonText(url, userAgent)
+        val body = getJsonTextAsync(url, userAgent)
         return runCatching { json.decodeFromString<HdHomeRunDiscoverInfo>(body) }
             .getOrElse { throw IOException("Invalid HDHomeRun discover.json response", it) }
     }
 
-    fun fetchLineup(
+    suspend fun fetchLineupAsync(
         rawBase: String,
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
     ): HdHomeRunLineupResult {
@@ -70,14 +66,14 @@ class HdHomeRunClient(
             throw IOException("HDHomeRun host must be a private LAN IP address or local hostname.")
         }
         val info = try {
-            fetchDiscoverInfo(host, userAgent)
-        } catch (c: kotlinx.coroutines.CancellationException) {
+            fetchDiscoverInfoAsync(host, userAgent)
+        } catch (c: CancellationException) {
             throw c
         } catch (_: Exception) {
             HdHomeRunDiscoverInfo(friendlyName = "HDHomeRun ($host)", baseUrl = "http://$host")
         }
         val lineupUrl = resolveSafeLineupUrl(host, info.lineupUrl)
-        val rawLineup = getJsonText(lineupUrl, userAgent)
+        val rawLineup = getJsonTextAsync(lineupUrl, userAgent)
         val entries = parseLineupJson(rawLineup)
         return mapLineupEntries(host, info, entries)
     }
@@ -92,7 +88,7 @@ class HdHomeRunClient(
         entries: List<HdHomeRunLineupEntry>,
     ): HdHomeRunLineupResult {
         val expectedHost = parseAuthority(host)?.let { (h, _) ->
-            "http://${formatAuthority(h, null)}".toHttpUrlOrNull()?.host?.lowercase(Locale.US)
+            "http://${formatAuthority(h, null)}".toParsedHttpUrlOrNull()?.host?.lowercase()
         }.orEmpty()
         val candidates = ArrayList<MappedChannelCandidate>(entries.size)
         var skippedDrm = 0
@@ -102,11 +98,13 @@ class HdHomeRunClient(
                 continue
             }
             val streamUrl = entry.url.trim()
-            val parsedUrl = streamUrl.toHttpUrlOrNull() ?: continue
-            if (!parsedUrl.scheme.equals("http", ignoreCase = true) && !parsedUrl.scheme.equals("https", ignoreCase = true)) {
+            val parsedUrl = streamUrl.toParsedHttpUrlOrNull() ?: continue
+            if (!parsedUrl.scheme.equals("http", ignoreCase = true) &&
+                !parsedUrl.scheme.equals("https", ignoreCase = true)
+            ) {
                 continue
             }
-            val streamHost = parsedUrl.host.lowercase(Locale.US)
+            val streamHost = parsedUrl.host.lowercase()
             if (streamHost != expectedHost && !SmbRecordingStorage.isAllowedLanSmbHost(streamHost)) {
                 continue
             }
@@ -120,8 +118,8 @@ class HdHomeRunClient(
                 }
             }.trim()
             val majorNum = guideNum.substringBefore('.').toIntOrNull()
-            val devKey = info.deviceId.trim().lowercase(Locale.US)
-            val gnKey = guideNum.lowercase(Locale.US)
+            val devKey = info.deviceId.trim().lowercase()
+            val gnKey = guideNum.lowercase()
             val idKey = when {
                 devKey.isNotEmpty() && gnKey.isNotEmpty() -> "hdhr:$devKey:$gnKey"
                 gnKey.isNotEmpty() -> "hdhr:guide:$gnKey"
@@ -130,7 +128,7 @@ class HdHomeRunClient(
             candidates.add(
                 MappedChannelCandidate(
                     streamRef = streamUrl,
-                    tvgId = if (guideNum.isNotEmpty()) "hdhr.${guideNum.lowercase(Locale.US)}" else "",
+                    tvgId = if (guideNum.isNotEmpty()) "hdhr.${guideNum.lowercase()}" else "",
                     tvgName = guideName.ifBlank { title },
                     title = title,
                     rawGroup = OTA_GROUP_NAME,
@@ -138,7 +136,7 @@ class HdHomeRunClient(
                     logoUrl = "",
                     sortOrder = idx,
                     identityKey = idKey,
-                )
+                ),
             )
         }
         val clampedTuners = info.tunerCount.coerceIn(1, ProviderQuota.DEVICE_LIMIT)
@@ -149,52 +147,15 @@ class HdHomeRunClient(
         )
     }
 
-    fun discoverLanTuners(timeoutMs: Long = 1_500L): List<DiscoveredHdHomeRunTuner> {
-        val respondingIps = LinkedHashSet<String>()
-        val packet = buildDiscoveryRequestPacket()
-        val socket = runCatching { DatagramSocket() }.getOrNull() ?: return emptyList()
-        socket.use { sock ->
-            runCatching { sock.broadcast = true }
-            sock.soTimeout = 300
-            val targets = LinkedHashSet<InetAddress>()
-            runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
-            runCatching {
-                val ifaces = NetworkInterface.getNetworkInterfaces()
-                while (ifaces != null && ifaces.hasMoreElements()) {
-                    val nif = ifaces.nextElement()
-                    if (!nif.isUp || nif.isLoopback) continue
-                    for (ia in nif.interfaceAddresses) {
-                        val bcast = ia.broadcast
-                        if (bcast is Inet4Address) targets.add(bcast)
-                    }
-                }
-            }
-            for (dest in targets) {
-                runCatching {
-                    sock.send(DatagramPacket(packet, packet.size, dest, HDHR_DISCOVERY_PORT))
-                }
-            }
-            val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(400L, 3_500L)
-            val recvBuf = ByteArray(1024)
-            while (System.currentTimeMillis() < deadline) {
-                val pkt = DatagramPacket(recvBuf, recvBuf.size)
-                try {
-                    sock.receive(pkt)
-                } catch (_: SocketTimeoutException) {
-                    continue
-                } catch (_: Exception) {
-                    break
-                }
-                val addr = pkt.address ?: continue
-                if (!SmbRecordingStorage.isAllowedLanInetAddress(addr)) continue
-                if (pkt.length >= 8 && isDiscoveryReplyPacket(pkt.data, pkt.length)) {
-                    addr.hostAddress?.let { respondingIps.add(it) }
-                }
-            }
-        }
+    suspend fun discoverLanTunersAsync(timeoutMs: Long = 1_500L): List<DiscoveredHdHomeRunTuner> {
+        val respondingIps = platformDiscoverHdHomeRunIps(
+            queryPacket = buildDiscoveryRequestPacket(),
+            port = HDHR_DISCOVERY_PORT,
+            timeoutMs = timeoutMs.coerceIn(400L, 3_500L),
+        )
         return respondingIps.mapNotNull { ip ->
-            runCatching {
-                val info = fetchDiscoverInfo(ip)
+            try {
+                val info = fetchDiscoverInfoAsync(ip)
                 DiscoveredHdHomeRunTuner(
                     host = ip,
                     friendlyName = info.friendlyName.ifBlank { "HDHomeRun ($ip)" },
@@ -204,7 +165,11 @@ class HdHomeRunClient(
                     looksLikeDispatcharr = DispatcharrUrls.looksLikeDispatcharr(info.friendlyName),
                     baseUrl = info.baseUrl.trim().take(512),
                 )
-            }.getOrNull()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
@@ -212,9 +177,11 @@ class HdHomeRunClient(
     fun resolveSafeLineupUrl(base: String, rawLineupUrl: String): String {
         val normalizedBase = normalizeBase(base)
         val candidate = rawLineupUrl.trim()
-        val parsed = candidate.toHttpUrlOrNull()
+        val parsed = candidate.toParsedHttpUrlOrNull()
         val baseAuthority = parseAuthority(normalizedBase)
-        val baseHost = baseAuthority?.let { (h, _) -> "http://${formatAuthority(h, null)}".toHttpUrlOrNull()?.host }
+        val baseHost = baseAuthority?.let { (h, _) ->
+            "http://${formatAuthority(h, null)}".toParsedHttpUrlOrNull()?.host
+        }
         if (parsed != null && baseAuthority != null && baseHost != null &&
             (parsed.scheme.equals("http", ignoreCase = true) || parsed.scheme.equals("https", ignoreCase = true)) &&
             isValidLanHost(parsed.host) &&
@@ -226,44 +193,63 @@ class HdHomeRunClient(
         return "http://$normalizedBase/lineup.json"
     }
 
-    private fun getJsonText(url: String, userAgent: String): String {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent)
-            .header("Accept", "application/json")
-            .tag(IptvHttpClient.OriginZonePolicy::class.java, IptvHttpClient.OriginZonePolicy(allowPrivateLan = true, lanOnly = true))
-            .build()
-        val call = okHttpClient.newCall(req)
-        SyncRequests.register(call)
-        call.execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("HDHomeRun returned HTTP ${resp.code}")
-            }
-            val src = resp.body?.source() ?: throw IOException("Empty HDHomeRun response")
-            if (src.request(MAX_JSON_BYTES + 1L)) {
-                throw IOException("HDHomeRun response exceeded size limit")
-            }
-            return src.readUtf8()
+    private suspend fun getJsonTextAsync(url: String, userAgent: String): String {
+        customJsonGet?.let { return it(url, userAgent) }
+        val resp = httpClient.executeRawAsync(
+            HttpRequestSpec(
+                url = url,
+                method = "GET",
+                headers = mapOf("Accept" to "application/json"),
+                userAgent = userAgent,
+                zonePolicy = IptvHttpClient.OriginZonePolicy(allowPrivateLan = true, lanOnly = true),
+                connectTimeoutMs = 5_000L,
+                readTimeoutMs = 10_000L,
+                callTimeoutMs = 20_000L,
+                maxResponseBytes = MAX_JSON_BYTES,
+            ),
+        )
+        if (resp.code !in 200..299) {
+            throw IOException("HDHomeRun returned HTTP ${resp.code}")
         }
+        if (resp.bodyBytes.isEmpty()) {
+            throw IOException("Empty HDHomeRun response")
+        }
+        return resp.bodyText
     }
 
     companion object {
         const val HDHR_DISCOVERY_PORT = 65001
         const val OTA_GROUP_NAME = "OTA Antenna (HDHomeRun)"
-        private const val MAX_JSON_BYTES = 4L * 1024L * 1024L
-        private val SCHEME_PREFIX_RE = Regex("^https?://", RegexOption.IGNORE_CASE)
+        internal const val MAX_JSON_BYTES = 4L * 1024L * 1024L
+
+        private val CRC32_TABLE = LongArray(256) { i ->
+            var c = i.toLong()
+            repeat(8) {
+                c = if ((c and 1L) != 0L) (c ushr 1) xor 0xEDB88320L else c ushr 1
+            }
+            c and 0xFFFFFFFFL
+        }
+
+        private fun ieeeCrc32(data: ByteArray): Long {
+            var crc = 0xFFFFFFFFL
+            for (b in data) {
+                val idx = ((crc xor (b.toLong() and 0xFFL)) and 0xFFL).toInt()
+                crc = (crc ushr 8) xor CRC32_TABLE[idx]
+            }
+            return (crc xor 0xFFFFFFFFL) and 0xFFFFFFFFL
+        }
 
         fun parseAuthority(raw: String): Pair<String, Int?>? =
-            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunParseAuthority(raw)
+            LanHostAddressPolicy.hdhomerunParseAuthority(raw)
 
         fun formatAuthority(host: String, port: Int?): String =
-            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunFormatAuthority(host, port)
+            LanHostAddressPolicy.hdhomerunFormatAuthority(host, port)
 
         fun normalizeHost(raw: String): String =
-            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunNormalizeHost(raw)
+            LanHostAddressPolicy.hdhomerunNormalizeHost(raw)
 
         fun isValidLanHost(rawHost: String): Boolean =
-            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunIsValidLanHost(rawHost)
+            LanHostAddressPolicy.hdhomerunIsValidLanHost(rawHost)
 
         /**
          * Normalizes an HDHomeRun base "host[:port][/path]" (scheme optional, query/fragment dropped, trailing '/'
@@ -271,11 +257,11 @@ class HdHomeRunClient(
          * segments). Returns "" if invalid. "http://192.168.1.50:9191/hdhr/" -> "192.168.1.50:9191/hdhr".
          */
         fun normalizeBase(raw: String): String =
-            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunNormalizeBase(raw)
+            LanHostAddressPolicy.hdhomerunNormalizeBase(raw)
 
         /** [isValidLanHost] of the base's authority and a valid path (see [normalizeBase]). */
         fun isValidLanBase(raw: String): Boolean =
-            com.dialbird.app.data.net.LanHostAddressPolicy.hdhomerunIsValidLanBase(raw)
+            LanHostAddressPolicy.hdhomerunIsValidLanBase(raw)
 
         /** Builds standard SiliconDust HDHomeRun UDP discovery request frame (type 0x0002 + CRC32). */
         fun buildDiscoveryRequestPacket(): ByteArray {
@@ -288,9 +274,9 @@ class HdHomeRunClient(
                 0x01, 0x04, 0x00, 0x00, 0x00, 0x01,
                 0x02, 0x04, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
             )
-            val crc = CRC32().apply { update(body) }.value
+            val crc = ieeeCrc32(body)
             val out = ByteArray(body.size + 4)
-            System.arraycopy(body, 0, out, 0, body.size)
+            body.copyInto(out)
             // HDHomeRun protocol appends IEEE CRC32 in little-endian byte order
             out[body.size] = (crc and 0xFF).toByte()
             out[body.size + 1] = ((crc ushr 8) and 0xFF).toByte()

@@ -14,8 +14,10 @@ import com.dialbird.app.vod.VodKind
 import kotlinx.datetime.Clock
 import okio.Buffer
 import okio.BufferedSource
+import okio.Closeable
 import okio.IOException
 import okio.buffer
+import okio.use
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class M3uStreamParserBase()
@@ -123,49 +125,77 @@ object M3uStreamParser : M3uStreamParserBase() {
         onCandidate = onCandidate,
     )
 
-    fun parseStreaming(
+    private fun openStreamSession(
         source: BufferedSource,
         redactionCtx: UrlRedactionContext,
-        maxEntries: Int = DEFAULT_MAX_ENTRIES,
-        includeSportsReplayVod: Boolean = false,
-        allowPrivateLan: Boolean = true,
-        logoSanitizer: (String?) -> String = StreamUrlResolver::sanitizePublicLogoUrl,
-        channelNumberParser: (String?) -> Int? = ::defaultChannelNumber,
-        acceptStreamUrl: ((String) -> Boolean)? = null,
-        rewriteStreamUrl: ((String) -> String)? = null,
-        detectVodEntries: Boolean = true,
-        onCandidate: (MappedChannelCandidate) -> Unit,
-    ): M3uStreamStats {
-        fun isAllowedUrl(candidateUrl: String): Boolean =
-            if (allowPrivateLan) StreamUrlResolver.isSafeHttpUrl(candidateUrl)
-            else StreamUrlResolver.isPublicNonLanHttpUrl(candidateUrl)
-
+        maxEntries: Int,
+        includeSportsReplayVod: Boolean,
+        allowPrivateLan: Boolean,
+        logoSanitizer: (String?) -> String,
+        channelNumberParser: (String?) -> Int?,
+        acceptStreamUrl: ((String) -> Boolean)?,
+        rewriteStreamUrl: ((String) -> String)?,
+        detectVodEntries: Boolean,
+    ): M3uStreamSession {
         val isGzip = source.request(2) &&
             (source.buffer[0].toInt() and 0xFF) == 0x1F &&
             (source.buffer[1].toInt() and 0xFF) == 0x8B
         val rawEffective: BufferedSource = if (isGzip) wrapGzipBufferedSource(source) else source
         val effective = BoundedBufferedSource(rawEffective, MAX_DECOMPRESSED_BYTES).buffer()
+        return M3uStreamSession(
+            reader = effective,
+            redactionCtx = redactionCtx,
+            maxEntries = maxEntries,
+            includeSportsReplayVod = includeSportsReplayVod,
+            allowPrivateLan = allowPrivateLan,
+            logoSanitizer = logoSanitizer,
+            channelNumberParser = channelNumberParser,
+            acceptStreamUrl = acceptStreamUrl,
+            rewriteStreamUrl = rewriteStreamUrl,
+            detectVodEntries = detectVodEntries,
+        )
+    }
 
-        val discoveredEpgUrls = ArrayList<String>(4)
-        val discoveredReplays = ArrayList<SportsReplayEntity>()
-        val seenReplayIds = HashSet<String>()
-        var truncated = false
-        var validHeader = false
-        var insecureLiveEntries = 0
+    private class M3uStreamSession(
+        private val reader: BufferedSource,
+        private val redactionCtx: UrlRedactionContext,
+        private val maxEntries: Int,
+        private val includeSportsReplayVod: Boolean,
+        private val allowPrivateLan: Boolean,
+        private val logoSanitizer: (String?) -> String,
+        private val channelNumberParser: (String?) -> Int?,
+        private val acceptStreamUrl: ((String) -> Boolean)?,
+        private val rewriteStreamUrl: ((String) -> String)?,
+        private val detectVodEntries: Boolean,
+    ) : Closeable {
+        private val discoveredEpgUrls = ArrayList<String>(4)
+        private val discoveredReplays = ArrayList<SportsReplayEntity>()
+        private val seenReplayIds = HashSet<String>()
+        private var truncated = false
+        private var validHeader = false
+        private var insecureLiveEntries = 0
+        private var pendingAttrs: Map<String, String>? = null
+        private var pendingTitle = ""
+        private var finiteDuration = false
+        private var pendingExtGrp = ""
+        private var pendingUserAgent = ""
+        private var pendingReferer = ""
+        private var orderIdx = 0
+        private var lineCount = 0
+        private var firstLine = true
+        private var done = false
 
-        var pendingAttrs: Map<String, String>? = null
-        var pendingTitle = ""
-        var finiteDuration = false
-        var pendingExtGrp = ""
-        var pendingUserAgent = ""
-        var pendingReferer = ""
-        var orderIdx = 0
-        var lineCount = 0
+        private fun isAllowedUrl(candidateUrl: String): Boolean =
+            if (allowPrivateLan) StreamUrlResolver.isSafeHttpUrl(candidateUrl)
+            else StreamUrlResolver.isPublicNonLanHttpUrl(candidateUrl)
 
-        effective.use { reader ->
-            var firstLine = true
+        fun nextCandidate(): MappedChannelCandidate? {
+            if (done) return null
             while (lineCount < MAX_LINES) {
-                var line = readBoundedUtf8Line(reader) ?: break
+                var line = readBoundedUtf8Line(reader) ?: run {
+                    done = true
+                    return null
+                }
                 lineCount++
                 if (firstLine) {
                     firstLine = false
@@ -206,7 +236,6 @@ object M3uStreamParser : M3uStreamParserBase() {
                 }
                 if (trimmed.startsWith("#EXTINF", ignoreCase = true)) {
                     if (pendingAttrs != null) {
-                        // Orphan #EXTINF without a URL resets stale per-entry directives
                         pendingExtGrp = ""
                         pendingUserAgent = ""
                         pendingReferer = ""
@@ -251,10 +280,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                 if (!isAllowedUrl(rawUrl) || StreamUrlResolver.containsCredentialPlaceholder(rawUrl)) continue
                 if (acceptStreamUrl != null && !acceptStreamUrl(rawUrl)) continue
 
-                // Enforce Live TV vs Sports Replay scope BEFORE logo/header sanitization on discarded entries
                 val pathBeforeQuery = rawUrl.substringBefore('?')
-                // Curated managers (Dispatcharr) publish only live channels: never reclassify one of them as VOD
-                // (e.g. a group named "Sports Replay") and drop it.
                 val isVodMedia = detectVodEntries && (finiteDuration || SportsReplayFilter.isExplicitReplayCategory(rawGrp) ||
                     VOD_PATH_RE.containsMatchIn(pathBeforeQuery) || VOD_EXT_RE.containsMatchIn(pathBeforeQuery))
                 if (isVodMedia) {
@@ -292,7 +318,8 @@ object M3uStreamParser : M3uStreamParserBase() {
 
                 if (orderIdx >= maxEntries) {
                     truncated = true
-                    break
+                    done = true
+                    return null
                 }
 
                 val logoUrl = logoSanitizer(rawLogo)
@@ -319,29 +346,29 @@ object M3uStreamParser : M3uStreamParserBase() {
                     ""
                 }
 
-                onCandidate(
-                    MappedChannelCandidate(
-                        streamRef = tokenizedRef,
-                        tvgId = tvgId,
-                        tvgName = tvgName,
-                        title = title,
-                        rawGroup = rawGrp,
-                        channelNumber = chNum,
-                        logoUrl = logoUrl,
-                        hasCatchup = hasCatchup,
-                        catchupType = catchupType,
-                        catchupDays = catchupDays,
-                        catchupSource = tokenizedCatchup,
-                        streamUserAgent = streamUa,
-                        streamReferer = streamRefUrl,
-                        sortOrder = orderIdx++,
-                    ),
+                return MappedChannelCandidate(
+                    streamRef = tokenizedRef,
+                    tvgId = tvgId,
+                    tvgName = tvgName,
+                    title = title,
+                    rawGroup = rawGrp,
+                    channelNumber = chNum,
+                    logoUrl = logoUrl,
+                    hasCatchup = hasCatchup,
+                    catchupType = catchupType,
+                    catchupDays = catchupDays,
+                    catchupSource = tokenizedCatchup,
+                    streamUserAgent = streamUa,
+                    streamReferer = streamRefUrl,
+                    sortOrder = orderIdx++,
                 )
             }
-            if (lineCount >= MAX_LINES && !reader.exhausted()) truncated = true
+            if (!truncated && lineCount >= MAX_LINES && !reader.exhausted()) truncated = true
+            done = true
+            return null
         }
 
-        return M3uStreamStats(
+        fun finishStats(): M3uStreamStats = M3uStreamStats(
             discoveredEpgUrls = discoveredEpgUrls,
             discoveredReplays = discoveredReplays,
             parsedCount = orderIdx,
@@ -349,6 +376,72 @@ object M3uStreamParser : M3uStreamParserBase() {
             validHeader = validHeader,
             insecureLiveEntries = insecureLiveEntries,
         )
+
+        override fun close() {
+            reader.close()
+        }
+    }
+
+    suspend fun parseStreamingAsync(
+        source: BufferedSource,
+        redactionCtx: UrlRedactionContext,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        includeSportsReplayVod: Boolean = false,
+        allowPrivateLan: Boolean = true,
+        logoSanitizer: (String?) -> String = StreamUrlResolver::sanitizePublicLogoUrl,
+        channelNumberParser: (String?) -> Int? = ::defaultChannelNumber,
+        acceptStreamUrl: ((String) -> Boolean)? = null,
+        rewriteStreamUrl: ((String) -> String)? = null,
+        detectVodEntries: Boolean = true,
+        onCandidate: suspend (MappedChannelCandidate) -> Unit,
+    ): M3uStreamStats = openStreamSession(
+        source = source,
+        redactionCtx = redactionCtx,
+        maxEntries = maxEntries,
+        includeSportsReplayVod = includeSportsReplayVod,
+        allowPrivateLan = allowPrivateLan,
+        logoSanitizer = logoSanitizer,
+        channelNumberParser = channelNumberParser,
+        acceptStreamUrl = acceptStreamUrl,
+        rewriteStreamUrl = rewriteStreamUrl,
+        detectVodEntries = detectVodEntries,
+    ).use { session ->
+        while (true) {
+            val candidate = session.nextCandidate() ?: break
+            onCandidate(candidate)
+        }
+        session.finishStats()
+    }
+
+    fun parseStreaming(
+        source: BufferedSource,
+        redactionCtx: UrlRedactionContext,
+        maxEntries: Int = DEFAULT_MAX_ENTRIES,
+        includeSportsReplayVod: Boolean = false,
+        allowPrivateLan: Boolean = true,
+        logoSanitizer: (String?) -> String = StreamUrlResolver::sanitizePublicLogoUrl,
+        channelNumberParser: (String?) -> Int? = ::defaultChannelNumber,
+        acceptStreamUrl: ((String) -> Boolean)? = null,
+        rewriteStreamUrl: ((String) -> String)? = null,
+        detectVodEntries: Boolean = true,
+        onCandidate: (MappedChannelCandidate) -> Unit,
+    ): M3uStreamStats = openStreamSession(
+        source = source,
+        redactionCtx = redactionCtx,
+        maxEntries = maxEntries,
+        includeSportsReplayVod = includeSportsReplayVod,
+        allowPrivateLan = allowPrivateLan,
+        logoSanitizer = logoSanitizer,
+        channelNumberParser = channelNumberParser,
+        acceptStreamUrl = acceptStreamUrl,
+        rewriteStreamUrl = rewriteStreamUrl,
+        detectVodEntries = detectVodEntries,
+    ).use { session ->
+        while (true) {
+            val candidate = session.nextCandidate() ?: break
+            onCandidate(candidate)
+        }
+        session.finishStats()
     }
 
     /** Default (digits-only, >= 1) `tvg-chno` / `channel-number` parser. */

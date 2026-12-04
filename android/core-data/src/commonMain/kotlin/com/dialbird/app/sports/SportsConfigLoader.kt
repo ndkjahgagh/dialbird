@@ -1,14 +1,16 @@
 ﻿package com.dialbird.app.sports
 
+
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.runInWriteTransaction
-import kotlinx.coroutines.Dispatchers
+import com.dialbird.app.data.SynchronizedHashMap
+import com.dialbird.app.data.platformIoDispatcher
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import com.dialbird.app.data.SynchronizedHashMap
+
 import kotlin.concurrent.Volatile
 
 class SportsConfigLoader(
@@ -36,15 +38,15 @@ class SportsConfigLoader(
     }
 
     suspend fun ensureTeamsSeeded(db: DialbirdDatabase): SportsConfigBundle {
-        val bundle = withContext(Dispatchers.IO) { loadBundledConfig() }
+        val bundle = withContext(platformIoDispatcher) { loadBundledConfig() }
         val dao = db.myTeamDao()
-        val alreadySeeded = withContext(Dispatchers.IO) {
+        val alreadySeeded = withContext(platformIoDispatcher) {
             prefs != null &&
                 prefs.getInt(PREF_TEAMS_SEEDED_VERSION, 0) == seedVersion &&
                 dao.count() >= bundle.myTeams.size
         }
         if (alreadySeeded) return bundle
-        withContext(Dispatchers.IO) {
+        withContext(platformIoDispatcher) {
             db.runInWriteTransaction {
                 val existing = dao.getAll().associateBy { it.teamKey }
                 val changes = bundle.myTeams.mapIndexedNotNull { index, team ->

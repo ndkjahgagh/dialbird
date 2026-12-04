@@ -48,7 +48,9 @@ object ReplayGuideFilterPolicy {
         minStep: Int,
         maxStep: Int,
     ): Int {
-        val rawStep = Math.floorDiv(programStartSec - slotFloorSec, 1800L).toInt()
-        return rawStep.coerceIn(minStep, maxStep)
+        val diff = programStartSec - slotFloorSec
+        var q = diff / 1800L
+        if (diff < 0L && q * 1800L != diff) q--
+        return q.toInt().coerceIn(minStep, maxStep)
     }
 }

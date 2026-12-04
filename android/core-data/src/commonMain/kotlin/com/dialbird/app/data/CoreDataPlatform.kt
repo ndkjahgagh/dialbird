@@ -2,7 +2,10 @@ package com.dialbird.app.data
 
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CoroutineDispatcher
 import okio.FileSystem
+
+internal expect val platformIoDispatcher: CoroutineDispatcher
 
 internal expect fun platformFileSystem(): FileSystem
 

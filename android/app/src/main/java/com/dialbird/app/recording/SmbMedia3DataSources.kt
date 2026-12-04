@@ -48,7 +48,7 @@ class SmbMedia3DataSource(
     constructor(config: SmbDvrConfig, relativePath: String) : this({ config }, relativePath)
 
     private var currentUri: Uri? = null
-    private var readHandle: SmbRecordingStorage.ReadHandle? = null
+    private var readHandle: SmbRecordingStorageBase.ReadHandle? = null
     private var currentOffset: Long = 0L
     private var bytesRemaining: Long = 0L
     private var opened: Boolean = false

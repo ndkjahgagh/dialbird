@@ -1,5 +1,8 @@
 package com.dialbird.app.data
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import okio.FileSystem
 import platform.Foundation.NSDate
 import platform.Foundation.NSDateFormatter
@@ -18,6 +21,8 @@ import platform.Foundation.localizedStringForCountryCode
 import platform.Foundation.name
 import platform.Foundation.precomposedStringWithCanonicalMapping
 import platform.Foundation.timeZoneWithName
+
+internal actual val platformIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 
 internal actual fun platformFileSystem(): FileSystem = FileSystem.SYSTEM
 

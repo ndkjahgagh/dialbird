@@ -40,68 +40,6 @@ import java.util.UUID
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class LanOnboardingServerCompanionBase()
 
-@Serializable
-data class WebSourceSubmission(
-    val name: String = "",
-    val preset: String = "xtream",
-    val portalUrl: String = "",
-    val portalMac: String = "",
-    val portalUser: String = "",
-    val portalPassword: String = "",
-    val playlistUrl: String = "",
-    val epgUrl: String = "",
-    val exportHeaderName: String = "",
-    val exportHeaderValue: String = "",
-    val xtreamBaseUrl: String = "",
-    val xtreamBackupBaseUrl: String = "",
-    val xtreamUsername: String = "",
-    val xtreamPassword: String = "",
-    val classificationMode: String = "RAW_PROVIDER_SMART_FILTER",
-    val maxConnections: Int = 1,
-    val includeUnmatchedGroups: Boolean = false,
-    val includeSportsReplayVod: Boolean = false,
-    val userAgent: String = "",
-    val hdhomerunHost: String = "",
-    val manualExpiryDate: String = "",
-    // preset "dispatcharr": XC credentials (optional, both or neither) travel in xtreamUsername/xtreamPassword.
-    val dispatcharrUrl: String = "",
-    val dispatcharrProfile: String = "",
-    val autoConnections: Boolean = false,
-)
-
-/** Outcome of mapping a phone-form [WebSourceSubmission] to a source entity + secrets (pure, no I/O). */
-sealed class SourceSubmissionBuild {
-    data class Ok(val entity: PlaylistSourceEntity, val secrets: SourceSecrets) : SourceSubmissionBuild()
-    data class Rejected(val error: String) : SourceSubmissionBuild()
-}
-
-@Serializable
-data class WebJellyfinSubmission(
-    val serverUrl: String = "",
-    val username: String = "",
-    val password: String = "",
-)
-
-@Serializable
-data class WebSmbSubmission(
-    val enabled: Boolean = true,
-    val host: String = "",
-    val share: String = "",
-    val subdir: String = "Dialbird",
-    val username: String = "",
-    val password: String = "",
-    val domain: String = "",
-    val allowUnencryptedSmb2Fallback: Boolean = false,
-)
-
-data class PinCheckResult(
-    val ok: Boolean,
-    val httpStatus: Int = 200,
-    val errorCode: String = "",
-    val message: String = "",
-    val shouldStopSession: Boolean = false,
-)
-
 /**
  * Per-peer key for [LanPinAttemptLimiter]: the FULL remote address (IPv6 scope id dropped).
  *
@@ -284,7 +222,7 @@ class LanOnboardingServer(
     private val onConfigureSmb: (suspend (WebSmbSubmission) -> String)? = null,
     private val editorHandler: LanPlaylistEditorHandler? = null,
     private val editorHtmlProvider: (() -> String)? = null,
-) {
+) : LanOnboardingEndpoint {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val rng = SecureRandom()
     private val activeClientSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
@@ -295,10 +233,10 @@ class LanOnboardingServer(
 
     @Volatile
     private var serverSocket: ServerSocket? = null
-    @Volatile var certificateFingerprint: String = ""
+    @Volatile override var certificateFingerprint: String = ""
         private set
     private var sessionGeneration: Long = 0L
-    @Volatile var currentGeneration: Long = 0L
+    @Volatile override var currentGeneration: Long = 0L
         private set
     private var acceptJob: Job? = null
     private var timeoutJob: Job? = null
@@ -310,7 +248,7 @@ class LanOnboardingServer(
         private set
 
     @Volatile
-    var boundHostIp: String = ""
+    override var boundHostIp: String = ""
         private set
 
     @Volatile
@@ -318,25 +256,25 @@ class LanOnboardingServer(
         private set
 
     @Volatile
-    var activePin: String = ""
+    override var activePin: String = ""
         private set
 
     @Volatile
-    var isRunning: Boolean = false
+    override var isRunning: Boolean = false
         private set
 
-    fun setDefaultLanguage(langTag: String) {
+    override fun setDefaultLanguage(langTag: String) {
         activeDefaultLang = normalizeLanguageTag(langTag) ?: "en"
     }
 
     @Synchronized
-    fun start(
+    override fun start(
         scope: CoroutineScope,
-        port: Int = DEFAULT_PORT,
-        bindHostIp: String? = null,
-        langTag: String? = null,
-        cloneExportMode: Boolean = false,
-        cloneIncludeCredentials: Boolean = false,
+        port: Int,
+        bindHostIp: String?,
+        langTag: String?,
+        cloneExportMode: Boolean,
+        cloneIncludeCredentials: Boolean,
     ): Int {
         stop(notifyTimeout = false)
         this.cloneExportMode = cloneExportMode
@@ -464,13 +402,13 @@ class LanOnboardingServer(
     }
 
     @Synchronized
-    fun stopIfGeneration(expectedGen: Long, notifyTimeout: Boolean = false) {
+    override fun stopIfGeneration(expectedGen: Long, notifyTimeout: Boolean) {
         if (sessionGeneration != expectedGen) return
         stop(notifyTimeout = notifyTimeout)
     }
 
     @Synchronized
-    fun stop(notifyTimeout: Boolean = false) {
+    override fun stop(notifyTimeout: Boolean) {
         val wasRunning = isRunning
         sessionGeneration++
         currentGeneration = sessionGeneration
@@ -1890,7 +1828,7 @@ toggleFields();
     )
 
     companion object : LanOnboardingServerCompanionBase() {
-        const val DEFAULT_PORT = 8787
+        const val DEFAULT_PORT = LanOnboardingDefaults.DEFAULT_PORT
         private const val HANDSHAKE_TIMEOUT_MS = 6_000
         private const val REQUEST_READ_DEADLINE_MS = 15_000L
         private const val MAX_BODY_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES
@@ -1900,68 +1838,20 @@ toggleFields();
         private const val MAX_HEADER_LENGTH = 512
         private const val MAX_DISPATCHARR_PROFILE_LENGTH = 128
 
-        val SUPPORTED_LANGUAGES: List<Pair<String, String>> = listOf(
-            "en" to "English",
-            "es" to "Español",
-            "zh-CN" to "简体中文",
-            "hi" to "हिन्दी",
-            "ar" to "العربية",
-            "pt-BR" to "Português (Brasil)",
-            "fr" to "Français",
-        )
+        val SUPPORTED_LANGUAGES: List<Pair<String, String>> = LanOnboardingDefaults.SUPPORTED_LANGUAGES
 
         /** Placeholder in errPinLockedCooldown / errPinLockedAttempts replaced by [lockoutWaitLabel]. */
-        const val WAIT_PLACEHOLDER = "{wait}"
+        const val WAIT_PLACEHOLDER = LanOnboardingDefaults.WAIT_PLACEHOLDER
 
-        /**
-         * Localized, human-readable remaining lockout wait. The per-peer lockout escalates
-         * (60 s, 120 s, 240 s, 480 s, capped at 10 min), so the message must state the actual wait
-         * rather than a fixed "60s". Up to 90 s it is shown in whole seconds (rounded up, min 1);
-         * longer waits are shown in whole minutes, rounded up so the user never retries too early.
-         */
-        fun lockoutWaitLabel(lang: String?, retryAfterMs: Long): String {
-            val seconds = ((retryAfterMs.coerceAtLeast(0L) + 999L) / 1000L).coerceAtLeast(1L)
-            val useMinutes = seconds > 90L
-            val minutes = (seconds + 59L) / 60L
-            return when (normalizeLanguageTag(lang) ?: "en") {
-                "es" -> if (useMinutes) "$minutes min" else "$seconds s"
-                "zh-CN" -> if (useMinutes) "$minutes 分钟" else "$seconds 秒"
-                "hi" -> if (useMinutes) "$minutes मिनट" else "$seconds सेकंड"
-                "ar" -> if (useMinutes) arabicCount(minutes, "دقيقة واحدة", "دقيقتين", "دقائق", "دقيقة")
-                    else arabicCount(seconds, "ثانية واحدة", "ثانيتين", "ثوانٍ", "ثانية")
-                "pt-BR" -> if (useMinutes) "$minutes min" else "$seconds s"
-                "fr" -> if (useMinutes) "$minutes min" else "$seconds s"
-                else -> if (useMinutes) "$minutes min" else "${seconds}s"
-            }
-        }
-
-        /** Arabic number agreement: 1 and 2 have dedicated forms, 3-10 take the plural, 11+ the singular. */
-        private fun arabicCount(n: Long, one: String, two: String, plural3to10: String, singular11Plus: String): String =
-            when {
-                n == 1L -> one
-                n == 2L -> two
-                n in 3L..10L -> "$n $plural3to10"
-                else -> "$n $singular11Plus"
-            }
+        fun lockoutWaitLabel(lang: String?, retryAfterMs: Long): String =
+            LanOnboardingDefaults.lockoutWaitLabel(lang, retryAfterMs)
 
         /** Fills [template]'s [WAIT_PLACEHOLDER] with the localized remaining wait. */
         fun pinLockoutMessage(template: String, lang: String?, retryAfterMs: Long): String =
-            template.replace(WAIT_PLACEHOLDER, lockoutWaitLabel(lang, retryAfterMs))
+            LanOnboardingDefaults.pinLockoutMessage(template, lang, retryAfterMs)
 
-        fun normalizeLanguageTag(raw: String?): String? {
-            val clean = raw?.trim()?.replace('_', '-')?.lowercase(Locale.US) ?: return null
-            if (clean.isEmpty()) return null
-            return when {
-                clean == "en" || clean.startsWith("en-") -> "en"
-                clean == "es" || clean.startsWith("es-") -> "es"
-                clean == "zh" || clean.startsWith("zh-") -> "zh-CN"
-                clean == "hi" || clean.startsWith("hi-") -> "hi"
-                clean == "ar" || clean.startsWith("ar-") -> "ar"
-                clean == "pt" || clean.startsWith("pt-") -> "pt-BR"
-                clean == "fr" || clean.startsWith("fr-") -> "fr"
-                else -> null
-            }
-        }
+        fun normalizeLanguageTag(raw: String?): String? =
+            LanOnboardingDefaults.normalizeLanguageTag(raw)
 
         fun negotiateLanguage(
             query: String,

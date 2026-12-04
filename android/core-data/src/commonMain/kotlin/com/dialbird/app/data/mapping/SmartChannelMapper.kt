@@ -1483,7 +1483,9 @@ object SmartChannelMapper {
                 ),
             )
         for (ch in sortedCandidates) {
-            winnersByCanon.putIfAbsent(ch.canonicalKey, ch.channelId to ch.sourceId)
+            if (ch.canonicalKey !in winnersByCanon) {
+                winnersByCanon[ch.canonicalKey] = ch.channelId to ch.sourceId
+            }
         }
         return channels.map { ch ->
             val nextVis = resolveDedupTargetVisibility(
@@ -1535,7 +1537,9 @@ object SmartChannelMapper {
                 ),
             )
         for (row in sortedCandidates) {
-            winnersByCanon.putIfAbsent(row.canonicalKey, row.channelId to row.sourceId)
+            if (row.canonicalKey !in winnersByCanon) {
+                winnersByCanon[row.canonicalKey] = row.channelId to row.sourceId
+            }
         }
         val out = ArrayList<Pair<String, String>>()
         for (row in rows) {

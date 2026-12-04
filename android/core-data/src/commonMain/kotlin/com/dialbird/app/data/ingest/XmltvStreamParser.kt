@@ -7,6 +7,7 @@ import com.dialbird.app.data.mapping.NormalizedEpgIdentity
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import okio.BufferedSource
 import okio.buffer
+import okio.use
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class XmltvStreamParserBase()

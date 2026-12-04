@@ -19,6 +19,7 @@ import kotlinx.coroutines.CancellationException
 import okio.BufferedSource
 import okio.IOException
 import okio.buffer
+import okio.use
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -81,8 +82,8 @@ class XtreamClient(
         includeSportsReplayVod: Boolean,
         useBackupDns: Boolean = false,
         maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
-        onAuthenticated: (XtreamAccountInfo) -> Unit = {},
-        onLiveCandidate: (MappedChannelCandidate) -> Unit,
+        onAuthenticated: suspend (XtreamAccountInfo) -> Unit = {},
+        onLiveCandidate: suspend (MappedChannelCandidate) -> Unit,
     ): XtreamStreamingStats {
         val apiBase = StreamUrlResolver.resolveXtreamApiUrl(secrets, useBackupDns)
         val u = urlEncodeFormUtf8(secrets.xtreamUsername)
@@ -118,7 +119,7 @@ class XtreamClient(
             allowPrivateLan = allowLan,
         ).use { resp ->
             val preferredExt = pickPreferredLiveExtension(accountInfo.allowedOutputFormats)
-            parseLiveStreamsStreaming(resp.source, liveCats, maxEntries, liveExtension = preferredExt, onCandidate = onLiveCandidate)
+            parseLiveStreamsStreamingAsync(resp.source, liveCats, maxEntries, liveExtension = preferredExt, onCandidate = onLiveCandidate)
         }
 
         var replayRefreshFailed = false
@@ -523,6 +524,94 @@ class XtreamClient(
             return out
         }
 
+        private fun readNextLiveCandidate(
+            reader: PureJsonReader,
+            categoriesById: Map<String, String>,
+            safeExt: String,
+            orderIdx: Int,
+        ): MappedChannelCandidate? {
+            if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
+                reader.skipValue()
+                return null
+            }
+            var streamId = 0
+            var num: Int? = null
+            var name = ""
+            var catId = ""
+            var icon = ""
+            var epgId = ""
+            var added = 0L
+            var tvArchive = 0
+            var tvArchiveDuration = 0
+
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "stream_id" -> streamId = readFlexibleInt(reader, 0)
+                    "num" -> num = readFlexibleInt(reader, -1).takeIf { it >= 1 }
+                    "name" -> name = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
+                    "category_id" -> catId = readFlexibleString(reader, "").trim()
+                    "stream_icon" -> icon = readFlexibleString(reader, "").trim()
+                    "epg_channel_id" -> epgId = readFlexibleString(reader, "").trim()
+                    "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
+                    "tv_archive" -> tvArchive = readFlexibleInt(reader, 0)
+                    "tv_archive_duration" -> tvArchiveDuration = readFlexibleInt(reader, 0)
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+
+            if (streamId < 1 || name.isEmpty()) return null
+
+            val groupName = categoriesById[catId] ?: ""
+            val safeIcon = StreamUrlResolver.sanitizePublicLogoUrl(icon)
+            val hasCatchup = tvArchive > 0
+            val rawDays = tvArchiveDuration.coerceAtLeast(0)
+            val normalizedDays = if (rawDays > 30) ((rawDays + 12) / 24).coerceIn(1, 30) else rawDays
+
+            return MappedChannelCandidate(
+                streamRef = "xtream:live:${streamId}.$safeExt",
+                tvgId = epgId,
+                tvgName = name,
+                title = name,
+                rawGroup = groupName,
+                channelNumber = num,
+                logoUrl = safeIcon,
+                hasCatchup = hasCatchup,
+                catchupType = if (hasCatchup) "xc" else "",
+                catchupDays = normalizedDays,
+                addedEpochSec = added,
+                sortOrder = orderIdx,
+            )
+        }
+
+        suspend fun parseLiveStreamsStreamingAsync(
+            source: BufferedSource,
+            categoriesById: Map<String, String>,
+            maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
+            liveExtension: String = "ts",
+            onCandidate: suspend (MappedChannelCandidate) -> Unit,
+        ): Int {
+            val safeExt = if (SAFE_EXT_RE.matches(liveExtension)) liveExtension else "ts"
+            var orderIdx = 0
+            val bounded = BoundedBufferedSource(source, MAX_JSON_STREAM_BYTES).buffer()
+            PureJsonReader(bounded, lenient = true).use { reader ->
+                if (reader.peek() != PureJsonToken.BEGIN_ARRAY) {
+                    throw IOException("Xtream get_live_streams did not return a JSON array")
+                }
+                reader.beginArray()
+                while (reader.hasNext()) {
+                    if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
+                    val cand = readNextLiveCandidate(reader, categoriesById, safeExt, orderIdx)
+                    if (cand != null) {
+                        orderIdx++
+                        onCandidate(cand)
+                    }
+                }
+            }
+            return orderIdx
+        }
+
         fun parseLiveStreamsStreaming(
             source: BufferedSource,
             categoriesById: Map<String, String>,
@@ -540,62 +629,11 @@ class XtreamClient(
                 reader.beginArray()
                 while (reader.hasNext()) {
                     if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
-                    if (reader.peek() != PureJsonToken.BEGIN_OBJECT) {
-                        reader.skipValue()
-                        continue
+                    val cand = readNextLiveCandidate(reader, categoriesById, safeExt, orderIdx)
+                    if (cand != null) {
+                        orderIdx++
+                        onCandidate(cand)
                     }
-                    var streamId = 0
-                    var num: Int? = null
-                    var name = ""
-                    var catId = ""
-                    var icon = ""
-                    var epgId = ""
-                    var added = 0L
-                    var tvArchive = 0
-                    var tvArchiveDuration = 0
-
-                    reader.beginObject()
-                    while (reader.hasNext()) {
-                        when (reader.nextName()) {
-                            "stream_id" -> streamId = readFlexibleInt(reader, 0)
-                            "num" -> num = readFlexibleInt(reader, -1).takeIf { it >= 1 }
-                            "name" -> name = IngestRegexes.CR_LF_RE.replace(readFlexibleString(reader, ""), " ").trim()
-                            "category_id" -> catId = readFlexibleString(reader, "").trim()
-                            "stream_icon" -> icon = readFlexibleString(reader, "").trim()
-                            "epg_channel_id" -> epgId = readFlexibleString(reader, "").trim()
-                            "added" -> added = (readFlexibleString(reader, "").toLongOrNull() ?: 0L).coerceAtLeast(0L)
-                            "tv_archive" -> tvArchive = readFlexibleInt(reader, 0)
-                            "tv_archive_duration" -> tvArchiveDuration = readFlexibleInt(reader, 0)
-                            else -> reader.skipValue()
-                        }
-                    }
-                    reader.endObject()
-
-                    if (streamId < 1 || name.isEmpty()) continue
-
-                    val groupName = categoriesById[catId] ?: ""
-                    val safeIcon = StreamUrlResolver.sanitizePublicLogoUrl(icon)
-                    val hasCatchup = tvArchive > 0
-                    // Some panels report archive duration in hours (e.g. 72/168) instead of days
-                    val rawDays = tvArchiveDuration.coerceAtLeast(0)
-                    val normalizedDays = if (rawDays > 30) ((rawDays + 12) / 24).coerceIn(1, 30) else rawDays
-
-                    onCandidate(
-                        MappedChannelCandidate(
-                            streamRef = "xtream:live:${streamId}.$safeExt",
-                            tvgId = epgId,
-                            tvgName = name,
-                            title = name,
-                            rawGroup = groupName,
-                            channelNumber = num,
-                            logoUrl = safeIcon,
-                            hasCatchup = hasCatchup,
-                            catchupType = if (hasCatchup) "xc" else "",
-                            catchupDays = normalizedDays,
-                            addedEpochSec = added,
-                            sortOrder = orderIdx++,
-                        ),
-                    )
                 }
             }
             return orderIdx

@@ -69,7 +69,7 @@ interface SourceSecretProvider {
     fun getSecrets(sourceId: String): SourceSecrets
     fun setSecrets(sourceId: String, secrets: SourceSecrets)
     fun setSecretsBatch(updates: Map<String, SourceSecrets>) {
-        updates.forEach(::setSecrets)
+        for ((sourceId, secrets) in updates) setSecrets(sourceId, secrets)
     }
     fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = emptyMap()
     fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) {}
@@ -78,7 +78,7 @@ interface SourceSecretProvider {
     fun getExtraEpgUrl(id: String): String = ""
     fun setExtraEpgUrl(id: String, url: String) {}
     fun setExtraEpgUrlsBatch(updates: Map<String, String>) {
-        updates.forEach(::setExtraEpgUrl)
+        for ((id, url) in updates) setExtraEpgUrl(id, url)
     }
     fun deleteExtraEpgUrl(id: String) {}
     fun allExtraEpgUrls(): Map<String, String> = emptyMap()
