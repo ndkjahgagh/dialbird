@@ -28,51 +28,6 @@ import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-enum class DispatcharrDvrPrivilege {
-    UNKNOWN,
-    NONE,
-    VIEW,
-    MANAGE,
-}
-
-enum class DispatcharrRecordingStatus {
-    SCHEDULED,
-    RECORDING,
-    COMPLETED,
-    FAILED,
-    STOPPED,
-    UNKNOWN,
-}
-
-data class DispatcharrDvrCapability(
-    val authenticated: Boolean = false,
-    val privilege: DispatcharrDvrPrivilege = DispatcharrDvrPrivilege.UNKNOWN,
-    val userLevel: Int? = null,
-    val errorMessage: String = "",
-)
-
-data class DispatcharrServerChannel(
-    val id: Int,
-    val uuid: String = "",
-    val channelNumber: String = "",
-    val name: String = "",
-    val tvgId: String = "",
-)
-
-data class DispatcharrServerRecording(
-    val id: Long,
-    val channelId: Int,
-    val channelName: String = "",
-    val title: String = "",
-    val startEpochSec: Long = 0L,
-    val endEpochSec: Long = 0L,
-    val status: DispatcharrRecordingStatus = DispatcharrRecordingStatus.UNKNOWN,
-    val errorMessage: String = "",
-    val fileUrl: String = "",
-    val sourceId: String = "",
-    val sourceName: String = "",
-)
-
 /** Pure permission/status parser for Dispatcharr `/api/accounts/users/me/` and recording payloads. */
 object DispatcharrDvrPermissionPolicy {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }

@@ -3,6 +3,8 @@ package com.dialbird.app.data.ingest
 import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicLong
 
+internal expect fun platformUptimeMs(): Long
+
 /**
  * Monotonic calm-moment throttle for background CPU/IO indexing tasks on Android TV so rapid
  * D-pad scrolling never competes with non-urgent catalog/EPG work, bounded by [MAX_PAUSE_MS].
@@ -43,7 +45,7 @@ object CalmWorkGate {
     suspend fun awaitCalm(
         quietMs: Long = DEFAULT_QUIET_MS,
         maxPauseMs: Long = MAX_PAUSE_MS,
-        uptimeProvider: () -> Long = { android.os.SystemClock.uptimeMillis() },
+        uptimeProvider: () -> Long = ::platformUptimeMs,
     ) {
         var waited = 0L
         while (shouldWait(uptimeProvider(), quietMs = quietMs, waitedMs = waited, maxPauseMs = maxPauseMs)) {

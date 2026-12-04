@@ -139,7 +139,7 @@ class Scte35TsScanner(
             }
             val need = TS_PACKET_SIZE - packetFill
             val copyLen = minOf(need, limit - pos)
-            System.arraycopy(data, pos, packetBuf, packetFill, copyLen)
+            data.copyInto(packetBuf, destinationOffset = packetFill, startIndex = pos, endIndex = pos + copyLen)
             packetFill += copyLen
             pos += copyLen
             if (packetFill == TS_PACKET_SIZE) {

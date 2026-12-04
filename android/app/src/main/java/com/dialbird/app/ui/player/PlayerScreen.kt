@@ -41,6 +41,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import com.dialbird.app.i18n.labelRes
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.VerifiedStreamStats
@@ -2410,7 +2411,7 @@ fun PlayerScreen(
                 captionStyle = state.captionStyle,
                 statsForNerdsEnabled = state.showStatsForNerds,
                 allowExternalPlayer = sp.errorCode != PlaybackErrorCode.TRANSPORT_BLOCKED && !state.parent.restricted,
-                aspectLabel = stringResource(sp.aspectMode.labelRes),
+                aspectLabel = stringResource(sp.aspectMode.labelRes()),
                 onZapChannel = { delta ->
                     showTuningModal = false
                     viewModel.zapChannel(delta)
@@ -3272,7 +3273,7 @@ private fun PlayerQuickOptionsDialog(
                 ) {
                     BroadcastLoudnessMode.entries.forEach { mode ->
                         DialbirdActionPill(
-                            label = stringResource(mode.labelRes),
+                            label = stringResource(mode.labelRes()),
                             selected = broadcastLoudnessMode == mode,
                             accentTint = com.dialbird.app.ui.theme.DialbirdGold,
                             enabled = !passthroughActive,
@@ -3293,14 +3294,14 @@ private fun PlayerQuickOptionsDialog(
                 )
                 Row(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     DialbirdActionPill(
-                        stringResource(VideoDecoderMode.HARDWARE.labelRes),
+                        stringResource(VideoDecoderMode.HARDWARE.labelRes()),
                         selected = decoderOverride == VideoDecoderMode.HARDWARE,
                         selectable = true,
                     ) {
                         onSwitchDecoder(VideoDecoderMode.HARDWARE)
                     }
                     DialbirdActionPill(
-                        stringResource(VideoDecoderMode.SOFTWARE.labelRes),
+                        stringResource(VideoDecoderMode.SOFTWARE.labelRes()),
                         selected = decoderOverride == VideoDecoderMode.SOFTWARE,
                         selectable = true,
                     ) {

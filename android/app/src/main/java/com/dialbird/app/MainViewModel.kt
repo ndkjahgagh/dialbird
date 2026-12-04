@@ -112,6 +112,7 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.ProviderQuota
+import com.dialbird.app.recording.forSource
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.RecordingStorage
@@ -160,6 +161,7 @@ import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.ingest.SyncRequests
 import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.i18n.AppLocaleContext
+import com.dialbird.app.i18n.labelRes
 import com.dialbird.app.vm.AndroidLanPlatform
 import com.dialbird.app.vm.LanHost
 import com.dialbird.app.vm.LanOnboardingController
@@ -3796,7 +3798,7 @@ class MainViewModel(
             val existing = db.channelPrefDao().getById(channelId) ?: ChannelPrefEntity(channelId = channelId)
             db.channelPrefDao().upsert(existing.copy(preferredVideoDecoder = mode?.name ?: "AUTO"))
         }
-        showToast(str(R.string.err_channel_decoder_set, mode?.let { str(it.labelRes) } ?: str(R.string.common_auto_global)))
+        showToast(str(R.string.err_channel_decoder_set, mode?.let { str(it.labelRes()) } ?: str(R.string.common_auto_global)))
     }
 
     fun setChannelEpgOffset(channelId: String, offsetMinutes: Int) {
@@ -3815,7 +3817,7 @@ class MainViewModel(
             val existing = db.channelPrefDao().getById(channelId) ?: ChannelPrefEntity(channelId = channelId)
             db.channelPrefDao().upsert(existing.copy(preferredAudioMode = mode?.name ?: "AUTO"))
         }
-        showToast(str(R.string.err_channel_audio_set, mode?.let { str(it.labelRes) } ?: str(R.string.common_auto_global)))
+        showToast(str(R.string.err_channel_audio_set, mode?.let { str(it.labelRes()) } ?: str(R.string.common_auto_global)))
     }
 
     fun setChannelAudioOffsetMs(channelId: String, offsetMs: Int) {
@@ -4075,7 +4077,7 @@ class MainViewModel(
     }
 
     private fun MainUiState.quotaFor(id: String) =
-        com.dialbird.app.recording.ProviderQuota.forSource(id, sources, multiViewBudget.accountBySource)
+        ProviderQuota.forSource(id, sources, multiViewBudget.accountBySource)
 
     fun recordingWillInterruptViewing(channel: ChannelEntity): Boolean =
         com.dialbird.app.recording.StreamCapacity.device.willInterruptViewing(_uiState.value.quotaFor(channel.sourceId))
@@ -5666,7 +5668,7 @@ class MainViewModel(
         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
         _uiState.update { it.copy(singlePlayer = it.singlePlayer.copy(aspectMode = next)) }
         playerPool.applyLiveSettings(0, currentEngineConfig(_uiState.value.singlePlayer.activeChannelId), next)
-        showToast(str(R.string.err_aspect_ratio_set, str(next.labelRes)))
+        showToast(str(R.string.err_aspect_ratio_set, str(next.labelRes())))
     }
 
     fun refreshTrackOptions(slotIndex: Int = 0) {
@@ -5829,7 +5831,7 @@ class MainViewModel(
                 resumePlayback = !_uiState.value.singlePlayer.isPaused,
             )
         }
-        showToast(str(R.string.err_video_decoder_set, str(mode.labelRes)))
+        showToast(str(R.string.err_video_decoder_set, str(mode.labelRes())))
     }
 
     fun retryCurrentStream(forceSoftwareDecoder: Boolean = false, resumePlayback: Boolean = true) {

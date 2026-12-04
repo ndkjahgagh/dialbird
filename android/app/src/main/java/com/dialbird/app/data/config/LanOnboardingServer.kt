@@ -2958,17 +2958,27 @@ toggleFields();
             return ulaFallback ?: "127.0.0.1"
         }
 
-        fun generateQrBitmap(content: String, sizePx: Int = 360): Bitmap? {
+        fun generateQrMatrix(content: String, sizePx: Int = 360): QrMatrix? {
             return runCatching {
                 val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
-                val pixels = IntArray(sizePx * sizePx)
+                val bits = BooleanArray(sizePx * sizePx)
                 for (y in 0 until sizePx) {
                     val rowOffset = y * sizePx
                     for (x in 0 until sizePx) {
-                        pixels[rowOffset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
+                        bits[rowOffset + x] = matrix.get(x, y)
                     }
                 }
-                Bitmap.createBitmap(pixels, sizePx, sizePx, Bitmap.Config.ARGB_8888)
+                QrMatrix(width = sizePx, height = sizePx, bits = bits)
+            }.getOrNull()
+        }
+
+        fun generateQrBitmap(content: String, sizePx: Int = 360): Bitmap? {
+            val qr = generateQrMatrix(content, sizePx) ?: return null
+            return runCatching {
+                val pixels = IntArray(qr.width * qr.height) { idx ->
+                    if (qr.bits[idx]) Color.BLACK else Color.WHITE
+                }
+                Bitmap.createBitmap(pixels, qr.width, qr.height, Bitmap.Config.ARGB_8888)
             }.getOrNull()
         }
     }

@@ -1,6 +1,7 @@
 package com.dialbird.app.ui.settings
 
 import android.content.ClipData
+import com.dialbird.app.i18n.labelRes
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
@@ -682,7 +683,7 @@ fun SettingsScreen(
                 OptionChipGroup(title = stringResource(R.string.settings_theme_mode)) {
                     AppThemeMode.entries.forEach { mode ->
                         DialbirdActionPill(
-                            label = stringResource(if (state.isTvDevice && mode == AppThemeMode.LIGHT) R.string.theme_daylight_tv else mode.labelRes),
+                            label = stringResource(if (state.isTvDevice && mode == AppThemeMode.LIGHT) R.string.theme_daylight_tv else mode.labelRes()),
                             selected = state.themeMode == mode,
                             accentTint = DialbirdGold,
                             selectable = true,
@@ -974,7 +975,7 @@ fun SettingsScreen(
                     subtitle = stringResource(R.string.settings_afr_subtitle),
                 ) {
                     AfrMode.entries.forEach { mode ->
-                        DialbirdActionPill(stringResource(mode.labelRes), selected = state.afrMode == mode, accentTint = DialbirdGold, selectable = true) {
+                        DialbirdActionPill(stringResource(mode.labelRes()), selected = state.afrMode == mode, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAfrMode(mode)
                         }
                     }
@@ -987,7 +988,7 @@ fun SettingsScreen(
                     ) {
                         AfrScope.entries.forEach { scope ->
                             DialbirdActionPill(
-                                label = stringResource(scope.labelRes),
+                                label = stringResource(scope.labelRes()),
                                 selected = state.afrScope == scope,
                                 accentTint = DialbirdGold,
                                 selectable = true,
@@ -1008,7 +1009,7 @@ fun SettingsScreen(
 
                 OptionChipGroup(title = stringResource(R.string.settings_live_buffer_title)) {
                     LiveBufferProfile.entries.forEach { prof ->
-                        DialbirdActionPill(stringResource(prof.labelRes), selected = state.liveBufferProfile == prof, accentTint = DialbirdGold, selectable = true) {
+                        DialbirdActionPill(stringResource(prof.labelRes()), selected = state.liveBufferProfile == prof, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setLiveBufferProfile(prof)
                         }
                     }
@@ -1032,7 +1033,7 @@ fun SettingsScreen(
 
                 OptionChipGroup(title = stringResource(R.string.settings_decoder_title)) {
                     VideoDecoderMode.entries.forEach { mode ->
-                        DialbirdActionPill(stringResource(mode.labelRes), selected = state.videoDecoderMode == mode, accentTint = DialbirdGold, selectable = true) {
+                        DialbirdActionPill(stringResource(mode.labelRes()), selected = state.videoDecoderMode == mode, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setVideoDecoderMode(mode)
                         }
                     }
@@ -1040,7 +1041,7 @@ fun SettingsScreen(
 
                 OptionChipGroup(title = stringResource(R.string.settings_abr_title)) {
                     AbrPolicy.entries.forEach { pol ->
-                        DialbirdActionPill(stringResource(pol.labelRes), selected = state.abrPolicy == pol, accentTint = DialbirdGold, selectable = true) {
+                        DialbirdActionPill(stringResource(pol.labelRes()), selected = state.abrPolicy == pol, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAbrPolicy(pol)
                         }
                     }
@@ -1125,7 +1126,7 @@ fun SettingsScreen(
             ) {
                 OptionChipGroup(title = stringResource(R.string.settings_audio_output_mode)) {
                     AudioOutputMode.entries.forEach { mode ->
-                        DialbirdActionPill(stringResource(mode.labelRes), selected = state.audioOutputMode == mode, accentTint = DialbirdGold, selectable = true) {
+                        DialbirdActionPill(stringResource(mode.labelRes()), selected = state.audioOutputMode == mode, accentTint = DialbirdGold, selectable = true) {
                             viewModel.setAudioOutputMode(mode)
                         }
                     }
@@ -1148,7 +1149,7 @@ fun SettingsScreen(
                 ) {
                     BroadcastLoudnessMode.entries.forEach { mode ->
                         DialbirdActionPill(
-                            label = stringResource(mode.labelRes),
+                            label = stringResource(mode.labelRes()),
                             selected = state.broadcastLoudnessMode == mode,
                             accentTint = DialbirdGold,
                             enabled = state.audioOutputMode != AudioOutputMode.HDMI_PASSTHROUGH,

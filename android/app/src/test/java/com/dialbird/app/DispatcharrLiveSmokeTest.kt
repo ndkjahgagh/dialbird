@@ -8,6 +8,7 @@ import com.dialbird.app.data.ingest.DispatcharrClient
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrIngest
 import com.dialbird.app.data.ingest.DispatcharrUrls
+import com.dialbird.app.data.ingest.fromSecrets
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.XmltvStreamParser
 import com.dialbird.app.data.mapping.SmartChannelMapper

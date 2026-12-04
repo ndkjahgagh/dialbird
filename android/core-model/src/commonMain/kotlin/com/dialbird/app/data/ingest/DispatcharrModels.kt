@@ -1,7 +1,5 @@
 package com.dialbird.app.data.ingest
 
-import com.dialbird.app.data.config.SourceSecrets
-
 /**
  * Resolved connection settings for one Dispatcharr source. Dispatcharr is the single source of truth for
  * channels, numbering, names, groups, logos, EPG mapping, failover and connection limits; Dialbird follows it.
@@ -21,20 +19,7 @@ data class DispatcharrConfig(
     override fun toString(): String =
         "DispatcharrConfig(profileSet=${profile.isNotEmpty()}, xc=$usesXcAuth)"
 
-    companion object {
-        /** null if secrets.dispatcharrUrl is blank/invalid. Takes user/pass from xtreamUsername/xtreamPassword. */
-        fun fromSecrets(secrets: SourceSecrets): DispatcharrConfig? {
-            val raw = secrets.dispatcharrUrl.trim()
-            if (raw.isEmpty()) return null
-            val normalized = DispatcharrUrls.normalizeBaseUrl(raw) ?: return null
-            return DispatcharrConfig(
-                baseUrl = normalized.baseUrl,
-                profile = secrets.dispatcharrProfile.trim().ifEmpty { normalized.profileFromPath },
-                username = secrets.xtreamUsername.trim(),
-                password = secrets.xtreamPassword.trim(),
-            )
-        }
-    }
+    companion object
 }
 
 enum class DispatcharrAuthMode { NONE, XC }
@@ -55,6 +40,51 @@ enum class DispatcharrProbeError {
     /** Dialbird refused the request: a non-private host name resolved to a private-LAN address (use the IP). */
     LAN_ADDRESS_BLOCKED,
 }
+
+enum class DispatcharrDvrPrivilege {
+    UNKNOWN,
+    NONE,
+    VIEW,
+    MANAGE,
+}
+
+enum class DispatcharrRecordingStatus {
+    SCHEDULED,
+    RECORDING,
+    COMPLETED,
+    FAILED,
+    STOPPED,
+    UNKNOWN,
+}
+
+data class DispatcharrDvrCapability(
+    val authenticated: Boolean = false,
+    val privilege: DispatcharrDvrPrivilege = DispatcharrDvrPrivilege.UNKNOWN,
+    val userLevel: Int? = null,
+    val errorMessage: String = "",
+)
+
+data class DispatcharrServerChannel(
+    val id: Int,
+    val uuid: String = "",
+    val channelNumber: String = "",
+    val name: String = "",
+    val tvgId: String = "",
+)
+
+data class DispatcharrServerRecording(
+    val id: Long,
+    val channelId: Int,
+    val channelName: String = "",
+    val title: String = "",
+    val startEpochSec: Long = 0L,
+    val endEpochSec: Long = 0L,
+    val status: DispatcharrRecordingStatus = DispatcharrRecordingStatus.UNKNOWN,
+    val errorMessage: String = "",
+    val fileUrl: String = "",
+    val sourceId: String = "",
+    val sourceName: String = "",
+)
 
 data class DispatcharrProbeResult(
     val ok: Boolean,
@@ -77,5 +107,3 @@ data class DiscoveredDispatcharr(
     val version: String,
     val tunerCount: Int?,
 )
-
-class DispatcharrHttpException(val code: Int) : java.io.IOException("HTTP $code")

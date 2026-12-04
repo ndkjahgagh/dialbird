@@ -27,6 +27,7 @@ import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
 import com.dialbird.app.data.ingest.DispatcharrHttpException
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
+import com.dialbird.app.data.ingest.fromSecrets
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording

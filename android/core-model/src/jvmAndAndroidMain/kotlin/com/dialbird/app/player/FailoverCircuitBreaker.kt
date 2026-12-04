@@ -223,7 +223,8 @@ class FailoverCircuitBreaker(
 
     companion object {
         private const val MAX_TRACKED_URLS = 256
-        internal fun parseRetryAfterMs(value: String?, nowEpochMs: Long): Long? {
+
+        fun parseRetryAfterMs(value: String?, nowEpochMs: Long): Long? {
             val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             if (raw.all { it in '0'..'9' }) {
                 val seconds = raw.toLongOrNull() ?: return Long.MAX_VALUE

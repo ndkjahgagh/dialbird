@@ -4,9 +4,19 @@ import android.content.Context
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
+import com.dialbird.app.NavSection
 import com.dialbird.app.R
+import com.dialbird.app.SportsSubTab
 import com.dialbird.app.data.config.RemoteKeyAction
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.player.AbrPolicy
+import com.dialbird.app.player.AfrMode
+import com.dialbird.app.player.AfrScope
+import com.dialbird.app.player.AudioOutputMode
+import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.LiveBufferProfile
+import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDetailCodes
 import com.dialbird.app.recording.RecordingScheduler
@@ -15,6 +25,7 @@ import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.sports.GameScorecardPolicy
 import com.dialbird.app.sports.GameStatusCategory
 import com.dialbird.app.sports.PrimaryActionKind
+import com.dialbird.app.ui.theme.AppThemeMode
 import java.util.Locale
 import java.util.TimeZone
 
@@ -324,4 +335,104 @@ object DialbirdStringMappers {
         }
         else -> item.detail
     }
+}
+
+@StringRes
+fun NavSection.titleRes(): Int = when (this) {
+    NavSection.HOME -> R.string.nav_home
+    NavSection.TV_GUIDE -> R.string.nav_tv_guide
+    NavSection.SPORTS -> R.string.nav_events
+    NavSection.FAVORITES -> R.string.nav_favorites
+    NavSection.ALL_CHANNELS -> R.string.nav_all_channels
+    NavSection.MULTI_VIEW -> R.string.nav_multi_view
+    NavSection.RECORDINGS -> R.string.nav_recordings
+    NavSection.VOD_LIBRARY -> R.string.nav_on_demand
+    NavSection.SETTINGS -> R.string.nav_settings
+}
+
+@StringRes
+fun NavSection.shortTitleRes(): Int = when (this) {
+    NavSection.TV_GUIDE -> R.string.nav_guide_short
+    NavSection.ALL_CHANNELS -> R.string.nav_channels_short
+    NavSection.VOD_LIBRARY -> R.string.nav_on_demand_short
+    else -> titleRes()
+}
+
+@StringRes
+fun SportsSubTab.labelRes(): Int = when (this) {
+    SportsSubTab.MY_TEAMS -> R.string.nav_sports_my_teams
+    SportsSubTab.GAME_HUB -> R.string.nav_sports_event_guide
+    SportsSubTab.REPLAYS -> R.string.nav_sports_game_replays
+}
+
+@StringRes
+fun SportsSubTab.shortLabelRes(): Int = when (this) {
+    SportsSubTab.REPLAYS -> R.string.nav_sports_replays_short
+    else -> labelRes()
+}
+
+@StringRes
+fun AppThemeMode.labelRes(): Int = when (this) {
+    AppThemeMode.LIGHT -> R.string.theme_clubhouse_light
+    AppThemeMode.DARK_OLED -> R.string.theme_dark_oled
+    AppThemeMode.DARK_CHARCOAL -> R.string.theme_dark_charcoal
+    AppThemeMode.SYSTEM -> R.string.theme_follow_system
+    AppThemeMode.SCHEDULED -> R.string.theme_scheduled
+}
+
+@StringRes
+fun VideoAspectMode.labelRes(): Int = when (this) {
+    VideoAspectMode.FIT -> R.string.player_aspect_fit
+    VideoAspectMode.FILL -> R.string.player_aspect_fill
+    VideoAspectMode.RATIO_16_9 -> R.string.player_aspect_16_9
+    VideoAspectMode.RATIO_4_3 -> R.string.player_aspect_4_3
+}
+
+@StringRes
+fun LiveBufferProfile.labelRes(): Int = when (this) {
+    LiveBufferProfile.FAST_ZAP -> R.string.player_buffer_fast_zap
+    LiveBufferProfile.NORMAL -> R.string.player_buffer_normal
+    LiveBufferProfile.LARGE -> R.string.player_buffer_large
+    LiveBufferProfile.EXTRA_LARGE -> R.string.player_buffer_extra_large
+}
+
+@StringRes
+fun AfrMode.labelRes(): Int = when (this) {
+    AfrMode.OFF -> R.string.player_afr_off
+    AfrMode.SEAMLESS_ONLY -> R.string.player_afr_seamless_only
+    AfrMode.ALWAYS_MATCH -> R.string.player_afr_always_match
+}
+
+@StringRes
+fun AfrScope.labelRes(): Int = when (this) {
+    AfrScope.ALL -> R.string.settings_afr_scope_all
+    AfrScope.VOD_ONLY -> R.string.settings_afr_scope_vod_only
+    AfrScope.LIVE_ONLY -> R.string.settings_afr_scope_live_only
+}
+
+@StringRes
+fun AudioOutputMode.labelRes(): Int = when (this) {
+    AudioOutputMode.AUTO -> R.string.player_audio_auto
+    AudioOutputMode.HDMI_PASSTHROUGH -> R.string.player_audio_hdmi_passthrough
+    AudioOutputMode.SOFTWARE_PCM -> R.string.player_audio_software_pcm
+}
+
+@StringRes
+fun VideoDecoderMode.labelRes(): Int = when (this) {
+    VideoDecoderMode.HARDWARE -> R.string.player_decoder_hardware
+    VideoDecoderMode.SOFTWARE -> R.string.player_decoder_software
+}
+
+@StringRes
+fun AbrPolicy.labelRes(): Int = when (this) {
+    AbrPolicy.AUTO_ABR -> R.string.player_abr_auto
+    AbrPolicy.FORCE_MAX -> R.string.player_abr_force_max
+}
+
+@StringRes
+fun BroadcastLoudnessMode.labelRes(): Int = when (this) {
+    BroadcastLoudnessMode.OFF -> R.string.player_loudness_off
+    BroadcastLoudnessMode.STANDARD -> R.string.player_loudness_standard
+    BroadcastLoudnessMode.SPEECH -> R.string.player_loudness_speech
+    BroadcastLoudnessMode.NIGHT -> R.string.player_loudness_night
 }

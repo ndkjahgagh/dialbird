@@ -172,12 +172,13 @@ android {
 composeCompiler {
     // State slicing (A2): treat read-only collections and a few immutable third-party value types
     // as stable so screens taking UI-state sub-objects can skip. See compose_stability.conf for
-    // the immutability contract. Kotlin 2.0.21 only has the singular property; after a 2.1+
-    // upgrade this becomes stabilityConfigurationFiles.add(...).
-    stabilityConfigurationFile = layout.projectDirectory.file("compose_stability.conf")
+    // the immutability contract.
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_stability.conf"))
 }
 
 dependencies {
+    implementation(project(":core-model"))
+    implementation(project(":core-player-api"))
     constraints {
         implementation("org.bouncycastle:bcprov-jdk18on:1.80") {
             because("G-L2: pin current BouncyCastle JCA provider for SMBJ")

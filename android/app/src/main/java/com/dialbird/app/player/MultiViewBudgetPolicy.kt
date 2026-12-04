@@ -1,4 +1,4 @@
-package com.dialbird.app.player
+﻿package com.dialbird.app.player
 
 import android.app.ActivityManager
 import android.content.Context
@@ -7,25 +7,6 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-
-data class MultiViewTileVideoCap(
-    val maxWidth: Int,
-    val maxHeight: Int,
-    val maxFrameRate: Int,
-    val maxBitrateBps: Int,
-)
-
-data class MultiViewBudget(
-    val sourceConnectionSum: Int,
-    val deviceDecoderCap: Int,
-    val maxConcurrentTiles: Int,
-    val isMultiViewSupported: Boolean,
-    val allowedLayouts: List<String>,
-    val accountBySource: Map<String, String> = emptyMap(),
-) {
-    fun maxTilesForLayout(layout: String): Int =
-        minOf(maxConcurrentTiles, if (layout == "2-split") 2 else 4)
-}
 
 object MultiViewBudgetPolicy {
     /** Maps each saved source to a representative source ID, without retaining credentials in UI state. */

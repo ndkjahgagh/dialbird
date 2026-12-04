@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import com.dialbird.app.LocalIsVoiceSearchAvailable
 import com.dialbird.app.LocalLaunchVoiceSearch
 import com.dialbird.app.NavSection
+import com.dialbird.app.i18n.shortLabelRes
 import java.util.Locale
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -1943,7 +1944,7 @@ private fun SportsSubTabItem(
     onSelect: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val label = stringResource(tab.shortLabelRes)
+    val label = stringResource(tab.shortLabelRes())
     val interactionSource = remember { MutableInteractionSource() }
     val indication = LocalIndication.current
     Box(

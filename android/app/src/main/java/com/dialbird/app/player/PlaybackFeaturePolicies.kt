@@ -1,30 +1,11 @@
 package com.dialbird.app.player
 
-import androidx.annotation.StringRes
-import com.dialbird.app.R
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.sports.GameFeedOption
 import java.util.Locale
-
-enum class AfrScope(@StringRes val labelRes: Int) {
-    ALL(R.string.settings_afr_scope_all),
-    VOD_ONLY(R.string.settings_afr_scope_vod_only),
-    LIVE_ONLY(R.string.settings_afr_scope_live_only);
-
-    fun appliesTo(isLiveStream: Boolean): Boolean = when (this) {
-        ALL -> true
-        VOD_ONLY -> !isLiveStream
-        LIVE_ONLY -> isLiveStream
-    }
-
-    companion object {
-        fun fromString(raw: String?): AfrScope =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: ALL
-    }
-}
 
 /** Pure decisions for auto-playing the next VOD/Jellyfin episode or next Catch-Up broadcast. */
 object UpNextPlaybackPolicy {

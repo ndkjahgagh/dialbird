@@ -9,7 +9,7 @@ import kotlin.math.roundToInt
  * Uses exact media segment `(bytes / mediaDuration)` samples when available (immune to download
  * bursts), falling back to an active playback throughput window from DataSource read transfers.
  */
-internal class StreamBitrateEstimator(
+class StreamBitrateEstimator(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val lock = Any()

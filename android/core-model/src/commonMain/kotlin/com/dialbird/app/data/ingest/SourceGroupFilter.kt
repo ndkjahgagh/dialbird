@@ -2,7 +2,6 @@ package com.dialbird.app.data.ingest
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import java.util.Locale
 
 data class SourceGroupSummary(
     val groupName: String,
@@ -25,7 +24,7 @@ object SourceGroupFilter {
         if (clean.isEmpty() || clean.equals(UNGROUPED_LABEL, ignoreCase = true) || clean == UNGROUPED_KEY) {
             return UNGROUPED_KEY
         }
-        return clean.lowercase(Locale.US)
+        return clean.lowercase()
     }
 
     fun isUngrouped(rawGroup: String): Boolean = normalizeKey(rawGroup) == UNGROUPED_KEY

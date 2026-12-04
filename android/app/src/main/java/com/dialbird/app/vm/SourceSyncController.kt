@@ -20,7 +20,9 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.DiscoveredDispatcharr
 import com.dialbird.app.data.ingest.DiscoveredHdHomeRunTuner
 import com.dialbird.app.data.ingest.DispatcharrClient
+import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrConnectionBudget
+import com.dialbird.app.data.ingest.fromSecrets
 import com.dialbird.app.data.ingest.DispatcharrDvrClient
 import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
 import com.dialbird.app.data.ingest.DispatcharrHttpException
@@ -285,7 +287,7 @@ class SourceSyncController(
             dispatcharrApiPassword = cleanApiPass,
             dispatcharrApiToken = cleanApiToken,
         )
-        val cfg = com.dialbird.app.data.ingest.DispatcharrConfig.fromSecrets(secrets) ?: return@withContext baseProbe
+        val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@withContext baseProbe
         try {
             val cap = DispatcharrDvrClient(IptvHttpClient()).authenticateAndCheckCapability(
                 cfg = cfg,

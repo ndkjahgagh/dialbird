@@ -1,6 +1,8 @@
 package com.dialbird.app.ui
 
 import android.view.KeyEvent
+import com.dialbird.app.i18n.shortTitleRes
+import com.dialbird.app.i18n.titleRes
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.input.key.onKeyEvent
@@ -740,7 +742,7 @@ private fun TvNavigationRail(
                         NavSection.TV_GUIDE -> R.string.nav_guide_short
                         NavSection.VOD_LIBRARY -> R.string.nav_movies_shows
                         NavSection.SPORTS -> R.string.nav_sports
-                        else -> section.titleRes
+                        else -> section.titleRes()
                     },
                 )
                 NavigationItem(
@@ -879,7 +881,7 @@ private fun DialbirdNavigationRail(
             val selected = section == activeSection
             NavigationItem(
                 section = section,
-                label = stringResource(if (compact) section.shortTitleRes else section.titleRes),
+                label = stringResource(if (compact) section.shortTitleRes() else section.titleRes()),
                 selected = selected,
                 stacked = compact,
                 modifier = Modifier.fillMaxWidth(),
@@ -1033,7 +1035,7 @@ private fun PhoneBottomNavBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         phoneTabs.forEach { section ->
-            NavigationItem(section, stringResource(section.shortTitleRes), activeSection == section, stacked = true, modifier = Modifier.weight(1f),
+            NavigationItem(section, stringResource(section.shortTitleRes()), activeSection == section, stacked = true, modifier = Modifier.weight(1f),
                 onClick = { onSelectSection(section) })
         }
         NavigationItem(null, stringResource(R.string.common_more), activeSection in phoneMoreSections,

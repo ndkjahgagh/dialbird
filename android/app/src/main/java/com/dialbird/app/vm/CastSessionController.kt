@@ -22,6 +22,7 @@ import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.StreamCapacity
+import com.dialbird.app.recording.forSource
 import com.dialbird.app.vm.core.CastDevice
 import com.dialbird.app.vm.core.CastPrefs
 import com.dialbird.app.vm.core.DomainController

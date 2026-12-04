@@ -5,18 +5,6 @@ import android.content.Context
 import android.os.Build
 import java.io.File
 
-/**
- * Conservative device memory classification and resource budgeting.
- *
- * Uses `min(totalRamTier, heapClassTier)` so budget TV boxes that ship with 2-3 GB physical RAM
- * but a 128 MB ART heap cap (e.g. older Fire/Android TV sticks) never exceed safe memory limits.
- */
-enum class DeviceMemoryTier {
-    LOW,
-    STANDARD,
-    HIGH,
-}
-
 object DeviceProfile {
     private const val MIB = 1024L * 1024L
 

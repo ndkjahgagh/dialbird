@@ -7,7 +7,7 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /** The per-source AES key lives in the Keystore-protected credential store, outside Room. */
-internal class StreamFieldCipher(encodedKey: String) {
+class StreamFieldCipher(encodedKey: String) {
     private val key = SecretKeySpec(Base64.getDecoder().decode(encodedKey), "AES")
 
     fun seal(value: String): String {

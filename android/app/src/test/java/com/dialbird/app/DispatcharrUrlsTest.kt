@@ -3,6 +3,7 @@ package com.dialbird.app
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrUrls
+import com.dialbird.app.data.ingest.fromSecrets
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

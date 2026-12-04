@@ -1,9 +1,23 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
+
+/** null if secrets.dispatcharrUrl is blank/invalid. Takes user/pass from xtreamUsername/xtreamPassword. */
+fun DispatcharrConfig.Companion.fromSecrets(secrets: SourceSecrets): DispatcharrConfig? {
+    val raw = secrets.dispatcharrUrl.trim()
+    if (raw.isEmpty()) return null
+    val normalized = DispatcharrUrls.normalizeBaseUrl(raw) ?: return null
+    return DispatcharrConfig(
+        baseUrl = normalized.baseUrl,
+        profile = secrets.dispatcharrProfile.trim().ifEmpty { normalized.profileFromPath },
+        username = secrets.xtreamUsername.trim(),
+        password = secrets.xtreamPassword.trim(),
+    )
+}
 
 /**
  * Pure URL helpers for Dispatcharr (https://github.com/Dispatcharr/Dispatcharr).

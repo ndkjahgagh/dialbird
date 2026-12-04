@@ -1,21 +1,10 @@
 package com.dialbird.app.player
 
 import android.content.Context
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.Locale
-
-@Serializable
-data class VerifiedStreamStats(
-    val width: Int,
-    val height: Int,
-    val fps: Int,
-    val hdrFormat: String = "SDR",
-    val titleHash: Int,
-    val observedAtMs: Long,
-)
 
 /**
  * Bounded LRU persistence store (max 500 channels, < 25 KB JSON) recording actually decoded stream

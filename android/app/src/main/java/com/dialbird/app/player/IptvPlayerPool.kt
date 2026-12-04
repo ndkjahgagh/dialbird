@@ -7,7 +7,6 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
-import androidx.annotation.StringRes
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -126,141 +125,37 @@ internal class PresentationFrameRateEstimator {
     }
 }
 
-enum class StreamFormat {
-    AUTO,
-    HLS,
-    DASH,
-    PROGRESSIVE_TS,
-    PROGRESSIVE_GENERIC,
-}
-
-enum class VideoAspectMode(@StringRes val labelRes: Int) {
-    FIT(R.string.player_aspect_fit),
-    FILL(R.string.player_aspect_fill),
-    RATIO_16_9(R.string.player_aspect_16_9),
-    RATIO_4_3(R.string.player_aspect_4_3),
-}
-
-enum class LiveBufferProfile(
-    @StringRes val labelRes: Int,
-    val minMs: Int,
-    val maxMs: Int,
-    val playMs: Int,
-    val rebufferMs: Int,
-    val targetBytes: Int,
-) {
-    FAST_ZAP(R.string.player_buffer_fast_zap, 1_500, 12_000, 400, 1_200, 16 * 1024 * 1024),
-    NORMAL(R.string.player_buffer_normal, 2_500, 22_000, 650, 1_800, 32 * 1024 * 1024),
-    LARGE(R.string.player_buffer_large, 5_000, 40_000, 1_500, 3_500, 48 * 1024 * 1024),
-    EXTRA_LARGE(R.string.player_buffer_extra_large, 8_000, 60_000, 2_500, 5_000, 64 * 1024 * 1024);
-
-    companion object {
-        fun fromString(raw: String?): LiveBufferProfile =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: NORMAL
-    }
-}
-
-enum class AfrMode(@StringRes val labelRes: Int) {
-    OFF(R.string.player_afr_off),
-    SEAMLESS_ONLY(R.string.player_afr_seamless_only),
-    ALWAYS_MATCH(R.string.player_afr_always_match);
-
-    companion object {
-        fun fromString(raw: String?): AfrMode =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: SEAMLESS_ONLY
-    }
-}
-
-enum class AudioOutputMode(@StringRes val labelRes: Int) {
-    AUTO(R.string.player_audio_auto),
-    HDMI_PASSTHROUGH(R.string.player_audio_hdmi_passthrough),
-    SOFTWARE_PCM(R.string.player_audio_software_pcm);
-
-    companion object {
-        fun fromString(raw: String?): AudioOutputMode =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: AUTO
-    }
-}
-
-enum class VideoDecoderMode(@StringRes val labelRes: Int) {
-    HARDWARE(R.string.player_decoder_hardware),
-    SOFTWARE(R.string.player_decoder_software);
-
-    companion object {
-        fun fromString(raw: String?): VideoDecoderMode =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: HARDWARE
-    }
-}
-
-enum class AbrPolicy(@StringRes val labelRes: Int) {
-    AUTO_ABR(R.string.player_abr_auto),
-    FORCE_MAX(R.string.player_abr_force_max);
-
-    companion object {
-        fun fromString(raw: String?): AbrPolicy =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: AUTO_ABR
-    }
-}
-
-enum class PlaybackErrorCode {
-    NONE,
-    RECORDING_HANDOFF,
-    TRANSPORT_BLOCKED,
-    CODEC_EXHAUSTED,
-    UNAVAILABLE,
-}
-
-data class StreamDiagnosticsSnapshot(
-    val videoWidth: Int,
-    val videoHeight: Int,
-    val frameRate: Float,
-    val videoMime: String,
-    val videoCodec: String,
-    val videoBitrateKbps: Int,
-    val bitrateEstimated: Boolean = false,
-    val audioMime: String,
-    val audioChannels: Int,
-    val audioSampleRateHz: Int,
-    val bufferedDurationMs: Long,
-    val droppedFrames: Int,
-    val decoderMode: String,
-    val isLive: Boolean,
-    val playbackSpeed: Float,
-    val hdrFormat: String = "SDR",
-)
-
-data class PlayerEngineConfig(
-    val liveBufferProfile: LiveBufferProfile = LiveBufferProfile.NORMAL,
-    val audioOutputMode: AudioOutputMode = AudioOutputMode.AUTO,
-    val videoDecoderMode: VideoDecoderMode = VideoDecoderMode.HARDWARE,
-    val abrPolicy: AbrPolicy = AbrPolicy.AUTO_ABR,
-    val tunneledPlayback: Boolean = false,
-    val stereoDownmix: Boolean = false,
-    val afrMode: AfrMode = AfrMode.SEAMLESS_ONLY,
-    val audioSyncOffsetMs: Int = 0,
-    val multiViewTileCount: Int = 1,
-    val liveBackBufferMs: Int = 0,
-    val liveTimeshiftSec: Int = 0,
-    val broadcastLoudnessMode: BroadcastLoudnessMode = BroadcastLoudnessMode.OFF,
-)
-
-data class MediaTrackOption(
-    val groupIndex: Int,
-    val trackIndex: Int,
-    val label: String,
-    val language: String,
-    val isSelected: Boolean,
-    val trackType: Int,
-    val rawLabel: String = "",
-    val channelCount: Int = 0,
-    val mimeType: String = "",
-    val isDefault: Boolean = false,
-)
-
 @OptIn(UnstableApi::class)
 class IptvPlayerPool(
     private val context: Context,
 ) {
+    internal val appContext: Context
+        get() = context
+
+    internal interface SlotEventObserver {
+        fun onSlotUpdated(slotIndex: Int) = Unit
+        fun onSlotCuesChanged(slotIndex: Int, cues: List<Cue>) = Unit
+        fun onSlotError(slotIndex: Int, errorCode: PlaybackErrorCode, message: String?) = Unit
+        fun onSlotRemoved(slotIndex: Int) = Unit
+    }
+
+    private val slotEventObservers = java.util.concurrent.CopyOnWriteArrayList<SlotEventObserver>()
+
+    internal fun addSlotEventObserver(observer: SlotEventObserver) {
+        slotEventObservers.addIfAbsent(observer)
+    }
+
+    internal fun removeSlotEventObserver(observer: SlotEventObserver) {
+        slotEventObservers.remove(observer)
+    }
+
+    private fun notifySlotUpdated(slotIndex: Int) {
+        slotEventObservers.forEach { it.onSlotUpdated(slotIndex) }
+    }
+
+    private fun notifySlotError(slotIndex: Int, errorCode: PlaybackErrorCode, message: String?) {
+        slotEventObservers.forEach { it.onSlotError(slotIndex, errorCode, message) }
+    }
     private class InMemoryPlaybackCookieJar : CookieJar {
         private val lock = Any()
         private val store = object : LinkedHashMap<String, MutableList<Cookie>>(16, 0.75f, true) {
@@ -510,6 +405,7 @@ class IptvPlayerPool(
         if (slots.values.none { it !== slot && it.player.playbackState != Player.STATE_IDLE }) {
             playbackCookieJar.clear()
         }
+        notifySlotUpdated(slot.slotIndex)
     }
 
     fun releaseSlot(slotIndex: Int) {
@@ -526,6 +422,7 @@ class IptvPlayerPool(
         removed.frameListener = null
         runCatching { removed.player.clearVideoSurface() }
         runCatching { removed.player.release() }
+        slotEventObservers.forEach { it.onSlotRemoved(slotIndex) }
         onPoolChanged?.invoke()
     }
 
@@ -1037,6 +934,7 @@ class IptvPlayerPool(
                 allowAudio()
                 player.setSeekParameters(if (managed.isLiveStream) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
                 if (managed.currentStreamUrl.isNotBlank()) onFirstVideoFrame?.invoke(slotIndex, managed.currentStreamUrl)
+                notifySlotUpdated(slotIndex)
             }
 
             override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, state: Int) {
@@ -1049,6 +947,7 @@ class IptvPlayerPool(
                     } else if (hasVideo && !videoSelected && !managed.firstFrameRendered) {
                         val msg = AppLocaleContext.wrap(context).getString(R.string.err_unsupported_video_track)
                         stopStream(managed)
+                        notifySlotError(slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                         onStreamUnavailableCode?.invoke(slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                     }
                 }
@@ -1068,6 +967,7 @@ class IptvPlayerPool(
                     )
                 ) {
                     onSeekableChanged?.invoke(slotIndex, player.isCurrentMediaItemSeekable)
+                    notifySlotUpdated(slotIndex)
                 }
             }
 
@@ -1093,6 +993,7 @@ class IptvPlayerPool(
                         managed.videoFpsFloat,
                         managed.displayAspectRatio,
                     )
+                    notifySlotUpdated(slotIndex)
                 }
             }
 
@@ -1101,16 +1002,19 @@ class IptvPlayerPool(
                 managed.bitrateEstimator.setPaused(!playWhenReady)
                 managed.pausedSinceElapsedMs = if (playWhenReady) 0L else android.os.SystemClock.elapsedRealtime()
                 onPlayWhenReadyChanged?.invoke(slotIndex, playWhenReady)
+                notifySlotUpdated(slotIndex)
             }
 
             override fun onTracksChanged(tracks: Tracks) {
                 if (slots[slotIndex] !== managed) return
                 onTracksChanged?.invoke(slotIndex)
+                notifySlotUpdated(slotIndex)
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (slots[slotIndex] !== managed) return
                 onPlaybackStateChanged?.invoke(slotIndex, playbackState)
+                notifySlotUpdated(slotIndex)
                 if (playbackState == Player.STATE_ENDED) {
                     onStreamEnded?.invoke(slotIndex)
                 }
@@ -1119,6 +1023,7 @@ class IptvPlayerPool(
             override fun onCues(cueGroup: CueGroup) {
                 if (slots[slotIndex] !== managed) return
                 onCuesChanged?.invoke(slotIndex, cueGroup.cues)
+                slotEventObservers.forEach { it.onSlotCuesChanged(slotIndex, cueGroup.cues) }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -1126,6 +1031,7 @@ class IptvPlayerPool(
                 managed.renderedChannel.value = null
                 managed.audioConfirmed = false
                 player.volume = 0f
+                notifySlotError(slotIndex, classifyErrorCode(error), error.localizedMessage)
                 onPlayerError?.invoke(slotIndex, error, isCodecResourceExhausted(error))
             }
         })
@@ -1389,10 +1295,12 @@ class IptvPlayerPool(
                 isAudible = { slot.player.playWhenReady && slot.player.volume > 0f }) {
                 stopStream(slot)
                 val handoffMsg = AppLocaleContext.wrap(context).getString(R.string.err_recording_handoff)
+                notifySlotError(slot.slotIndex, PlaybackErrorCode.RECORDING_HANDOFF, handoffMsg)
                 onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.RECORDING_HANDOFF, handoffMsg)
             }
             if (!acquired) {
                 val msg = AppLocaleContext.wrap(context).getString(R.string.err_provider_conn_limit)
+                notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                 onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                 return
             }
@@ -1403,6 +1311,7 @@ class IptvPlayerPool(
             if (quota != null && !ViewerTransport.awaitHandoff(quota.account)) {
                 StreamCapacity.device.release(slot)
                 val msg = AppLocaleContext.wrap(context).getString(R.string.err_prev_stream_closing)
+                notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                 onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                 return@launch
             }
@@ -1415,9 +1324,11 @@ class IptvPlayerPool(
                 val localized = AppLocaleContext.wrap(context)
                 if (transportErr != null) {
                     val msg = transportErr.message ?: localized.getString(R.string.err_provider_requires_https)
+                    notifySlotError(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
                     onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.TRANSPORT_BLOCKED, msg)
                 } else {
                     val msg = localized.getString(R.string.err_portal_open_channel)
+                    notifySlotError(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                     onStreamUnavailableCode?.invoke(slot.slotIndex, PlaybackErrorCode.UNAVAILABLE, msg)
                 }
                 return@launch

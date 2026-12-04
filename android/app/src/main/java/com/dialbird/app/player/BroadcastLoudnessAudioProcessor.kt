@@ -1,13 +1,11 @@
 package com.dialbird.app.player
 
 import androidx.annotation.OptIn
-import androidx.annotation.StringRes
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
-import com.dialbird.app.R
 import java.nio.ByteBuffer
 import kotlin.math.PI
 import kotlin.math.abs
@@ -16,18 +14,6 @@ import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.tanh
-
-enum class BroadcastLoudnessMode(@StringRes val labelRes: Int) {
-    OFF(R.string.player_loudness_off),
-    STANDARD(R.string.player_loudness_standard),
-    SPEECH(R.string.player_loudness_speech),
-    NIGHT(R.string.player_loudness_night);
-
-    companion object {
-        fun fromString(raw: String?): BroadcastLoudnessMode =
-            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: OFF
-    }
-}
 
 /** Pure DSP parameters and sample processor for IPTV broadcast loudness leveling (unit-tested on JVM). */
 internal object BroadcastLoudnessDsp {

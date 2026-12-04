@@ -6,6 +6,9 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
+import com.dialbird.app.data.ingest.DispatcharrConfig
+import com.dialbird.app.data.ingest.DispatcharrUrls
+import com.dialbird.app.data.ingest.fromSecrets
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.ByteArrayOutputStream
@@ -19,18 +22,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicReference
-
-data class ResolvedPlaybackRequest(
-    val url: String,
-    val userAgent: String,
-    val headers: Map<String, String> = emptyMap(),
-    val resolvePortalLink: (() -> ResolvedPlaybackRequest)? = null,
-    val quota: com.dialbird.app.recording.ProviderQuota? = null,
-    val allowPrivateLan: Boolean = true,
-) {
-    /** Call on an IO dispatcher for providers that issue a fresh URL for each tune. */
-    fun materialize(): ResolvedPlaybackRequest = resolvePortalLink?.invoke() ?: this
-}
 
 data class UrlRedactionContext(
     val sourceId: String,
@@ -50,7 +41,7 @@ object StreamUrlResolver {
     const val PLACEHOLDER_XTREAM_USER = "{XU}"
     const val PLACEHOLDER_XTREAM_PASS = "{XP}"
     const val PLACEHOLDER_BASIC_AUTH = "{BASIC_AUTH}"
-    const val DEFAULT_USER_AGENT = "Dialbird/2.5 (Android)"
+    const val DEFAULT_USER_AGENT = UserAgentPresets.DIALBIRD
 
     val PUBLIC_HTTP_HEADERS: Set<String> = setOf(
         "user-agent",
@@ -1427,8 +1418,8 @@ object StreamUrlResolver {
     ): String {
         if (SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR) {
             // Always derived from the Dispatcharr base URL; explicit/discovered EPG URLs are ignored.
-            return com.dialbird.app.data.ingest.DispatcharrConfig.fromSecrets(secrets)
-                ?.let(com.dialbird.app.data.ingest.DispatcharrUrls::epgUrl)
+            return DispatcharrConfig.fromSecrets(secrets)
+                ?.let(DispatcharrUrls::epgUrl)
                 .orEmpty()
         }
         val explicit = secrets.epgUrl.trim()

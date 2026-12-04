@@ -1,6 +1,8 @@
 package com.dialbird.app.ui.theme
 
 import androidx.compose.foundation.LocalIndication
+import com.dialbird.app.i18n.labelRes
+import com.dialbird.app.i18n.titleRes
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.selection.selectable
@@ -649,7 +651,7 @@ fun DialbirdTopUtilityRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = stringResource(state.activeSection.titleRes),
+                    text = stringResource(state.activeSection.titleRes()),
                     fontFamily = sectionTitleFont,
                     color = DialbirdWhite,
                     fontSize = 18.sp,
@@ -671,7 +673,7 @@ fun DialbirdTopUtilityRow(
         } else {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    stringResource(state.activeSection.titleRes),
+                    stringResource(state.activeSection.titleRes()),
                     fontFamily = sectionTitleFont,
                     color = DialbirdWhite,
                     fontSize = if (isPhoneCompact) 21.sp else 23.sp,
@@ -1721,8 +1723,8 @@ fun ChannelContextMenuDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         DialbirdActionPill(stringResource(R.string.common_auto), selected = decMode == null, selectable = true) { onSetDecoderOverride(null) }
-                        DialbirdActionPill(stringResource(VideoDecoderMode.HARDWARE.labelRes), selected = decMode == VideoDecoderMode.HARDWARE, selectable = true) { onSetDecoderOverride(VideoDecoderMode.HARDWARE) }
-                        DialbirdActionPill(stringResource(VideoDecoderMode.SOFTWARE.labelRes), selected = decMode == VideoDecoderMode.SOFTWARE, selectable = true) { onSetDecoderOverride(VideoDecoderMode.SOFTWARE) }
+                        DialbirdActionPill(stringResource(VideoDecoderMode.HARDWARE.labelRes()), selected = decMode == VideoDecoderMode.HARDWARE, selectable = true) { onSetDecoderOverride(VideoDecoderMode.HARDWARE) }
+                        DialbirdActionPill(stringResource(VideoDecoderMode.SOFTWARE.labelRes()), selected = decMode == VideoDecoderMode.SOFTWARE, selectable = true) { onSetDecoderOverride(VideoDecoderMode.SOFTWARE) }
                     }
                 }
 
@@ -1736,7 +1738,7 @@ fun ChannelContextMenuDialog(
                         ) {
                             DialbirdActionPill(stringResource(R.string.common_auto_global), selected = audioMode == null, selectable = true) { onSetAudioModeOverride(null) }
                             CTX_AUDIO_MODES.forEach { mode ->
-                                DialbirdActionPill(stringResource(mode.labelRes), selected = audioMode == mode, accentTint = DialbirdGold, selectable = true) {
+                                DialbirdActionPill(stringResource(mode.labelRes()), selected = audioMode == mode, accentTint = DialbirdGold, selectable = true) {
                                     onSetAudioModeOverride(mode)
                                 }
                             }
