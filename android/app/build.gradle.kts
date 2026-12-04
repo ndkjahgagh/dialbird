@@ -5,7 +5,6 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
-    alias(libs.plugins.ksp)
 }
 
 val localProps = Properties().apply {
@@ -23,12 +22,6 @@ val keystorePropsFile = System.getenv("DIALBIRD_KEYSTORE_PROPS")
     ?: defaultLocalProps
 if (keystorePropsFile.exists()) {
     keystorePropsFile.inputStream().use { keystoreProps.load(it) }
-}
-
-ksp {
-    arg("room.schemaLocation", "$projectDir/schemas")
-    arg("room.incremental", "true")
-    arg("room.generateKotlin", "true")
 }
 
 val enableAbiSplits = providers.gradleProperty("dialbirdAbiSplits").orNull?.equals("true", ignoreCase = true) == true
@@ -165,7 +158,7 @@ android {
     }
 
     sourceSets {
-        getByName("androidTest").assets.srcDirs("$projectDir/schemas")
+        getByName("androidTest").assets.srcDirs("../core-data/schemas")
     }
 }
 
@@ -179,6 +172,7 @@ composeCompiler {
 dependencies {
     implementation(project(":core-model"))
     implementation(project(":core-player-api"))
+    implementation(project(":core-data"))
     constraints {
         implementation("org.bouncycastle:bcprov-jdk18on:1.80") {
             because("G-L2: pin current BouncyCastle JCA provider for SMBJ")
@@ -213,9 +207,6 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.security.crypto)
-    implementation(libs.androidx.room.runtime)
-    implementation(libs.androidx.room.ktx)
-    ksp(libs.androidx.room.compiler)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.coil.compose)
     implementation(libs.zxing.core)

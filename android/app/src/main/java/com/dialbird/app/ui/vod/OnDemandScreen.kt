@@ -87,6 +87,7 @@ import com.dialbird.app.MainViewModel
 import com.dialbird.app.R
 import com.dialbird.app.data.config.JellyfinQualityPreset
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.NonImageArtworkResponseException
 import com.dialbird.app.jellyfin.JellyfinClient
@@ -247,7 +248,7 @@ fun OnDemandScreen(
         if (showJellyfin) viewModel.jellyfinServerOrigin() else null
     }
     val jfImageLoader = remember(context, jfOrigin, state.jellyfin.sessionRevision, showJellyfin) {
-        if (showJellyfin) IptvHttpClient.jellyfinImageLoader(context, jfOrigin) else null
+        if (showJellyfin) AndroidArtworkLoaders.jellyfinImageLoader(context, jfOrigin) else null
     }
     val defaultImageLoader = remember(context) { Coil.imageLoader(context) }
 
@@ -1422,7 +1423,7 @@ private fun JellyfinArtworkBannerSlot(
             onClick = {
                 val keys = artworkHealth.snapshotFailedCacheKeys()
                 if (keys.isNotEmpty()) {
-                    IptvHttpClient.evictJellyfinDiskCacheKeysAsync(context, keys)
+                    AndroidArtworkLoaders.evictJellyfinDiskCacheKeysAsync(context, keys)
                 }
                 onRetryArtwork()
             },
@@ -1542,7 +1543,7 @@ private fun VodPosterArtwork(
                         val code = classifyArtworkFailure(t)
                         val isDecodeFailure = t is IllegalStateException
                         if (isDecodeFailure && !activeCacheKey.isNullOrBlank()) {
-                            IptvHttpClient.evictJellyfinDiskCacheKeysAsync(context, listOf(activeCacheKey))
+                            AndroidArtworkLoaders.evictJellyfinDiskCacheKeysAsync(context, listOf(activeCacheKey))
                         }
                         val canFallbackRaw = fallbackMode == 0 && httpCode == 500 && rawOriginalUrl.isNotBlank() && rawOriginalUrl != activeUrl
                         val canFallbackJpg = fallbackMode == 0 && isDecodeFailure && forceJpgUrl.isNotBlank() && forceJpgUrl != activeUrl

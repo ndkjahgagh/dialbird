@@ -2,7 +2,6 @@ package com.dialbird.app.vm
 
 import android.content.Context
 import android.net.Uri
-import androidx.room.withTransaction
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.PendingForceRemoveRecording
 import com.dialbird.app.R
@@ -21,6 +20,7 @@ import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.ingest.DispatcharrChannelMatcher
 import com.dialbird.app.data.ingest.DispatcharrConfig
 import com.dialbird.app.data.ingest.DispatcharrDvrClient
@@ -33,6 +33,8 @@ import com.dialbird.app.recording.AutoDvrRuleTypes
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
+import com.dialbird.app.recording.evaluateAndSchedule
+import com.dialbird.app.recording.mediaParts
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.DvrPlatform
 import com.dialbird.app.vm.core.SmbDvrSecretStore
@@ -237,7 +239,7 @@ class DvrController(
                 )
                 val indexIds = effectiveIndex.entries.map { it.id }.toSet()
                 val indexById = effectiveIndex.entries.associateBy { it.id }
-                db.withTransaction {
+                db.runInWriteTransaction {
                     for (rec in upserts) {
                         if (com.dialbird.app.recording.RecordingScheduler.isDeleting(rec.id)) continue
                         if (db.recordingDao().find(rec.id)?.status == Recording.DELETING) continue
@@ -246,10 +248,11 @@ class DvrController(
                     if (targetId != null) {
                         // Safely bind legacy smbTargetId == null rows ONLY when corroborated by exact UUID + path in this index.
                         for (owned in local) {
-                            if (owned.smbTargetId.isNullOrBlank() && !owned.smbRelativePath.isNullOrBlank()) {
+                            val ownedRel = owned.smbRelativePath
+                            if (owned.smbTargetId.isNullOrBlank() && !ownedRel.isNullOrBlank()) {
                                 val entry = indexById[owned.id] ?: continue
                                 val expectedRel = if (canonicalSubdir.isEmpty()) entry.fileName else "$canonicalSubdir\\${entry.fileName}"
-                                val ownedClean = SmbRecordingStorage.sanitizeRelativeFilePath(owned.smbRelativePath)
+                                val ownedClean = SmbRecordingStorage.sanitizeRelativeFilePath(ownedRel)
                                 if (ownedClean != null && ownedClean.equals(expectedRel, ignoreCase = true)) {
                                     db.recordingDao().bindCorroboratedSmbTargetId(owned.id, targetId)
                                 }
@@ -452,7 +455,7 @@ class DvrController(
         )
         scope.launch(ioDispatcher) {
             val inserted = configMutex.withLock {
-                db.withTransaction {
+                db.runInWriteTransaction {
                     val existing = db.autoDvrRuleDao().getAll()
                     if (existing.none { it.id == rule.id } && existing.size >= ConfigBackupCodec.MAX_AUTO_DVR_RULES) {
                         false
@@ -479,10 +482,10 @@ class DvrController(
             val enabledTeams = db.myTeamDao().getEnabled()
             if (enabledTeams.isEmpty()) return@launch
             val reachedCap = configMutex.withLock {
-                db.withTransaction {
+                db.runInWriteTransaction {
                     val existingRules = db.autoDvrRuleDao().getAll()
                     val remainingCapacity = (ConfigBackupCodec.MAX_AUTO_DVR_RULES - existingRules.size).coerceAtLeast(0)
-                    if (remainingCapacity == 0) return@withTransaction true
+                    if (remainingCapacity == 0) return@runInWriteTransaction true
                     val existingTeamQueries = existingRules
                         .filter { AutoDvrRuleTypes.normalize(it.ruleType) == AutoDvrRuleTypes.TEAM }
                         .map { it.matchQuery.trim().lowercase(Locale.US) }

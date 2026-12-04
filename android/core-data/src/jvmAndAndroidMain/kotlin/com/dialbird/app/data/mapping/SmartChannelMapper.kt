@@ -1,0 +1,1841 @@
+﻿package com.dialbird.app.data.mapping
+
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DedupRow
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.DispatcharrFailoverPolicy
+import com.dialbird.app.player.VerifiedStreamStats
+import com.dialbird.app.sports.MetroRegionConfig
+import com.dialbird.app.sports.UserMarketPrefs
+import java.security.MessageDigest
+import java.text.Normalizer
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
+import java.util.Locale
+
+data class ClassificationOutcome(
+    val visibility: String, // "visible" | "hidden_pool" | "dropped"
+    val bucket: String,
+)
+
+data class NormalizedEpgIdentity(
+    val countryCode: String?,
+    val baseKey: String,
+    val qualifiedKey: String?,
+)
+
+data class MappedChannelCandidate(
+    val streamRef: String,
+    val tvgId: String,
+    val tvgName: String,
+    val title: String,
+    val rawGroup: String,
+    val channelNumber: Int?,
+    val logoUrl: String,
+    val hasCatchup: Boolean = false,
+    val catchupType: String = "",
+    val catchupDays: Int = 0,
+    val catchupSource: String = "",
+    val streamUserAgent: String = "",
+    val streamReferer: String = "",
+    val addedEpochSec: Long = 0L,
+    val sortOrder: Int = 0,
+    val identityKey: String = "",
+)
+
+object SmartChannelMapper {
+
+    private val SUPERSCRIPT_MAP: Map<Char, Char> = mapOf(
+        '\u00A0' to ' ',
+        'ᴿ' to 'R', 'ᴬ' to 'A', 'ᵂ' to 'W', 'ᴴ' to 'H', 'ᴰ' to 'D', 'ᵁ' to 'U', 'ᴾ' to 'P',
+        'ᵀ' to 'T', 'ᴱ' to 'E', 'ᴮ' to 'B', 'ᴳ' to 'G', 'ᴵ' to 'I', 'ᴶ' to 'J', 'ᴷ' to 'K',
+        'ᴸ' to 'L', 'ᴹ' to 'M', 'ᴺ' to 'N', 'ᴼ' to 'O', 'ᶜ' to 'C', 'ᶦ' to 'I', 'ᵗ' to 'T',
+        'ʸ' to 'Y', 'ᶠ' to 'F', 'ᵖ' to 'P', 'ˢ' to 'S', 'ᵃ' to 'A', 'ᵇ' to 'B', 'ᵈ' to 'D',
+        'ᵉ' to 'E', 'ᵍ' to 'G', 'ʰ' to 'H', 'ʲ' to 'J', 'ᵏ' to 'K', 'ˡ' to 'L', 'ᵐ' to 'M',
+        'ⁿ' to 'N', 'ᵒ' to 'O', 'ʳ' to 'R', 'ᵘ' to 'U', 'ᵛ' to 'V', 'ʷ' to 'W', 'ˣ' to 'X',
+        'ᶻ' to 'Z',
+        '⁰' to '0', '¹' to '1', '²' to '2', '³' to '3', '⁴' to '4',
+        '⁵' to '5', '⁶' to '6', '⁷' to '7', '⁸' to '8', '⁹' to '9',
+        '\u272A' to ' ',
+        '\u24E7' to ' ',
+        '\u2503' to '|',
+    )
+
+    private val MULTI_SPACE_RE = Regex("""\s+""")
+    private val CONTROL_CHARS_RE = Regex("""[\x00-\x1f\x7f]""")
+    private val NON_ALNUM_RE = Regex("""[^A-Z0-9]+""")
+    private val CANONICAL_NON_ALNUM_RE = Regex("""[^\p{L}\p{N}]+""")
+    private val GROUP_SUFFIX_RE = Regex(
+        """(?:\s+(?:RAW|60FPS|30FPS|HD|FHD|UHD|4K|HEVC|VIP))+$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val XTREAM_LIVE_EXT_RE = Regex("""^xtream:live:(\d+)\.[a-z0-9]+$""", RegexOption.IGNORE_CASE)
+    private val HIGH_FPS_TOKENS = listOf("60FPS", "60 FPS", "UHD", "3840P", "2160P", "FHD")
+    private val UHD_TOKENS = listOf("4K", "UHD", "3840P", "2160")
+    private val FHD_NETWORK_FALLBACK_GROUPS = setOf("US| CBS NETWORK", "US| NBC NETWORK")
+
+    private val VISIBLE_CABLE_GROUP_MAP_RAW = mapOf(
+        "US | Sport" to "US Sports",
+        "US | Sports" to "US Sports",
+        "US | Entertaintment" to "US Entertainment",
+        "US | Entertainment" to "US Entertainment",
+        "US | News" to "US News",
+        "US | Movies" to "US Movies",
+        "US | Documentaries" to "US Documentaries",
+        "US | Kids" to "US Kids",
+        "US| SPORTS NETWORK" to "US Sports",
+        "US| MAX ESPN HD/RAW 60FPS" to "US Sports",
+        "US| RSN" to "US Sports",
+        "US| REGIONAL SPORTS" to "US Sports",
+        "US| REGIONAL SPORTS NETWORK" to "US Sports",
+        "US| BALLY SPORTS" to "US Sports",
+        "US| BALLY SPORTS NETWORK" to "US Sports",
+        "US| FANDUEL SPORTS" to "US Sports",
+        "US| FANDUEL SPORTS NETWORK" to "US Sports",
+        "US| NBC SPORTS" to "US Sports",
+        "US| NBC SPORTS NETWORK" to "US Sports",
+        "US| CBS SPORTS" to "US Sports",
+        "US| CBS SPORTS NETWORK" to "US Sports",
+        "US| FOX SPORTS" to "US Sports",
+        "US| FOX SPORTS NETWORK" to "US Sports",
+        "US| YES NETWORK" to "US Sports",
+        "US| NESN" to "US Sports",
+        "US| MASN" to "US Sports",
+        "US| MSG NETWORK" to "US Sports",
+        "US| MARQUEE SPORTS" to "US Sports",
+        "US | RSN" to "US Sports",
+        "US | Regional Sports" to "US Sports",
+        "US| ENTERTAINMENT" to "US Entertainment",
+        "US| NEWS NETWORK" to "US News",
+        "US| MOVIES NETWORK" to "US Movies",
+        "US| CINEMANIA HOLLYWOOD" to "US Movies",
+        "US| HBO MAX NETWORK" to "US Movies",
+        "US| KIDS NETWORK" to "US Kids",
+        "US| DISNEY+ NETWORK" to "US Kids",
+        "US| DOCUMENTARIES" to "US Documentaries",
+        "|US| SPORTS" to "US Sports",
+        "|US| SLING SPORTS" to "US Sports",
+        "|US| SLING FILMRISE" to "US Entertainment",
+        "|US| PRIME SPORTS" to "US Sports",
+        "|US| FANDUEL SPORTS" to "US Sports",
+        "|US| BALLY SPORTS" to "US Sports",
+        "|US| TENNIS PLUS" to "US Sports",
+        "|US| F1" to "US Sports",
+        "|US| WWE" to "US Sports",
+        "|US| ENTERTAINMENT" to "US Entertainment",
+        "|US| METV" to "US Entertainment",
+        "|US| NEWS" to "US News",
+        "|US| MOVIES CHANNELS" to "US Movies",
+        "|US| DOCUMENTARY" to "US Documentaries",
+        "|US| KIDS NETWORK" to "US Kids",
+    )
+    private val VISIBLE_CABLE_GROUP_MAP_NORM: Map<String, String> =
+        VISIBLE_CABLE_GROUP_MAP_RAW.entries.associate { normGroupKey(it.key) to it.value }
+
+    private val UHD_4K_MIXED_GROUPS_NORM = setOf(
+        "4K UHD 3840P", "4K UHD", "UHD 4K", "4K| UHD 3840P",
+        "US| 4K UHD 3840P", "US| 4K UHD", "4K | UHD", "|4K| UHD 3840P",
+    )
+
+    private val US_BROADCAST_GROUPS_NORM = setOf(
+        "US | ABC", "US | CBS", "US | FOX", "US | NBC", "US | CW & PBS",
+        "US | All Locals (Backup)", "US | Locals",
+        "US| ABC NETWORK", "US| CBS NETWORK", "US| FOX NETWORK", "US| NBC NETWORK",
+        "US| CW/MY NETWORK", "US| PBS NETWORK", "US| TV CITY RAW 60FPS",
+        "|US| LOCAL", "|US| LOCAL - ABC", "|US| LOCAL - CBS", "|US| LOCAL - NBC",
+        "|US| LOCAL - FOX", "|US| LOCAL - MISC", "|US| LOCAL - PBS",
+    ).map(::normGroupKey).toSet()
+
+    private val MIXED_US_TV_GROUPS_NORM = setOf(
+        "US| TV RAW 60FPS", "US| PRIME", "|US| USA 60 FPS", "|US| SLING", "|US| PRIME LIVE",
+    ).map(::normGroupKey).toSet()
+
+    private val NFL_TEAMS_LINEAR_GROUPS_NORM = setOf("|US| NFL TEAMS", "US| NFL TEAMS")
+    private val EVENT_3840P_GROUPS_NORM = setOf("|US| EVENT 3840P", "US| EVENT 3840P")
+    private val TEAM_FEED_GROUPS_NORM = setOf(
+        "|US| NBA TEAM", "US| NBA TEAM",
+        "|US| NHL TEAM", "US| NHL TEAM",
+        "|US| MLB TEAMS", "US| MLB TEAMS",
+    ).map(::normGroupKey).toSet()
+
+    private val LIVE_EVENT_GROUPS_NORM = setOf(
+        "|US| SEC NETWORK+", "US| SEC NETWORK+", "|US| SEC PLUS", "US| SEC PLUS",
+        "|US| BTN+", "US| BTN+", "|US| BTN PLUS", "US| BTN PLUS",
+        "|US| ESPN+ DAILY UPDATED", "US| ESPN+ DAILY UPDATED", "|US| ESPN PLUS", "US| ESPN PLUS",
+        "|US| DISNEY + PPV", "US| DISNEY + PPV", "|US| DISNEY PLUS PPV", "US| DISNEY PLUS PPV",
+        "|US| DISNEY+ PPV", "US| DISNEY+ PPV", "|UK| DISNEY+ SPORTS EVENTS", "UK| DISNEY+ SPORTS EVENTS",
+        "|US| AMAZON PRIME EVENTS", "US| AMAZON PRIME EVENTS",
+        "|US| AMAZON PRIME EVENTS B", "US| AMAZON PRIME EVENTS B",
+        "|CA| AMAZON PRIME EVENTS", "CA| AMAZON PRIME EVENTS",
+        "|CA| AMAZON PRIME EVENTS B", "CA| AMAZON PRIME EVENTS B",
+        "|CA| AMAZON PRIME PPV", "CA| AMAZON PRIME PPV",
+        "|UK| AMAZON PRIME EVENTS", "UK| AMAZON PRIME EVENTS",
+        "|US| PEACOCK", "US| PEACOCK", "|US| PEACOCK PPV", "US| PEACOCK PPV",
+        "|US| PARAMOUNT+ EVENT", "US| PARAMOUNT+ EVENT", "|US| PARAMOUNT+ US", "US| PARAMOUNT+ US",
+        "|US| PARAMOUNT PPV", "US| PARAMOUNT PPV", "|US| MAX SPORT", "US| MAX SPORT",
+        "|UK| HBO MAX / TNT EVENT", "UK| HBO MAX / TNT EVENT",
+        "|US| FOX ONE SPORTS PPV", "US| FOX ONE SPORTS PPV",
+        "|US| VICTORY+ PPV", "US| VICTORY+ PPV",
+        "|US| NCAAF", "US| NCAAF", "|US| NCAAB", "US| NCAAB", "|US| NCAAW B", "US| NCAAW B",
+        "|US| NFL", "US| NFL", "|US| NBA PPV", "US| NBA PPV", "|US| NHL", "US| NHL",
+        "|US| MLB", "US| MLB", "|US| MILB", "US| MILB", "|US| WNBA", "US| WNBA",
+        "|US| TENNIS PPV", "US| TENNIS PPV", "|US| UFC", "US| UFC",
+        "|US| BOXING", "US| BOXING", "|US| PAY PER VIEW", "US| PAY PER VIEW",
+        "|US| PPV EVENTS", "US| PPV EVENTS", "|US| SLING PPV", "US| SLING PPV",
+        "|US| DAZN", "US| DAZN", "|US| DAZN EVENT", "US| DAZN EVENT",
+        "|US| FLO SPORTS", "US| FLO SPORTS", "|US| FLO FLSP", "US| FLO FLSP",
+        "|US| FLO RUSH", "US| FLO RUSH", "|US| FLOSPORTS TV", "US| FLOSPORTS TV",
+        "|US| SUPER LEAGUE +", "US| SUPER LEAGUE +", "|US| TRILLER TV", "US| TRILLER TV",
+        "|US| DIRTVISION", "US| DIRTVISION", "|US| CLUBBER", "US| CLUBBER",
+        "|US| WORLD FOOTBALL EVENTS", "US| WORLD FOOTBALL EVENTS",
+        "|US| MLS PPV", "US| MLS PPV", "|US| EXTRA EVENTS", "US| EXTRA EVENTS",
+        "|US| NETFLIX EVENT", "US| NETFLIX EVENT", "|US| UEFA EUROPA LEAGUE", "US| UEFA EUROPA LEAGUE",
+        "|PPV| ALL PPV EVENT", "PPV| ALL PPV EVENT", "|UK| LIVE EVENT", "UK| LIVE EVENT",
+        "|UK| PPV UFC", "UK| PPV UFC", "|UK| OXING EVENT", "UK| OXING EVENT",
+        "|UK| DAZN EVENT", "UK| DAZN EVENT", "|UK| DAZN PPV", "UK| DAZN PPV",
+        "|UK| SKY SPORT + PPV", "UK| SKY SPORT + PPV", "|UK| SKY SPORTS + PPV B", "UK| SKY SPORTS + PPV B",
+        "|UK| TNT SPORTS EVENT", "UK| TNT SPORTS EVENT", "|UK| DISCOVERY PPV", "UK| DISCOVERY PPV",
+        "|UK| EPL PREMIER LEAGUE", "UK| EPL PREMIER LEAGUE",
+        "|UK| EFL CHAMPION SHIP PPV", "UK| EFL CHAMPION SHIP PPV",
+        "|UK| SUPER LEAGUE + EVENT", "UK| SUPER LEAGUE + EVENT",
+        "|CA| TSN+ EVENT", "CA| TSN+ EVENT", "|CA| TSN+ PPV", "CA| TSN+ PPV",
+        "|CA| SN+ EVENT", "CA| SN+ EVENT", "|CA| DAZN PPV", "CA| DAZN PPV",
+        "|CA| DAZN EVENT PPV", "CA| DAZN EVENT PPV", "|CA| FUBO SPORT PPV", "CA| FUBO SPORT PPV",
+        "|CA| AHL PPV", "CA| AHL PPV", "|CA| CFL PPV", "CA| CFL PPV",
+        "|CA| NFL PPV", "CA| NFL PPV", "|CA| HOCKY PPV", "CA| HOCKY PPV",
+        "|EN| STAN EVENTS", "EN| STAN EVENTS",
+        "US| ESPN+ PPV VIP", "US| ESPN PLAY", "US| PARAMOUNT+ PPV",
+        "US| PARAMOUNT+ PPV RAW", "US| PARAMOUNT+ PPV VIP", "US| BTN+ PPV", "US| B1G+ PPV",
+        "US| NFL PACKAGE", "US| NCAAF PACKAGE", "US| NCAAB PACKAGE",
+        "US| NBA PACKAGE", "US| NHL PACKAGE", "US| MLB PACKAGE",
+        "US| MILB TV PPV", "US| WNBA PACKAGE", "US| MLS PPV VIP",
+        "US| DAZN PPV", "US| DIRTVISION PPV", "US| MAX PPV", "US| B/R MAX SPORTS PPV",
+        "US| APPLE TV F1 PPV", "US| TENNIS CHANNEL PLUS", "US| FLO COLLEGE PPV",
+        "US| FLO RACING PPV", "US| FITE TV PPV", "US| NETFLIX PPV",
+        "NA| PPV & LIVE EVENTS", "NA| HOCKEY LEAGUE",
+    ).map(::normGroupKey).toSet()
+
+    private val HIDDEN_UK_CA_SPORTS_GROUPS_NORM = setOf(
+        "CA | Sport", "UK | Sky Sports", "UK | Sky Sports+", "UK | TNT Sport", "UK | Sport",
+        "CA| SPORT", "CA| SPORTSNET", "CA| TSN",
+        "UK| SPORTS", "UK| SPORTS HEVC", "UK| SKY SPORT", "UK| SKY SPORT+",
+        "UK| SKY SPORTS", "UK| SKY SPORTS+", "UK| TNT SPORT", "UK| TNT SPORTS", "UK| PREMIER SPORTS",
+        "|CA| SPORT", "|CA| SPORTSNET PPV", "|UK| SPORTS", "|UK| TNT SPORTS", "|UK| NOW SPORTS",
+        "|EN| PREMIER LEAGUE UHD/HD",
+    ).map(::normGroupKey).toSet()
+
+    private val CALL_SIGN_RE = Regex("""\b([KW][A-Z]{2,3})(?:\d{1,2})?(?:-TV|-DT|-CD|-LP|-D\d+)?\b""")
+    private val KNOWN_ALL_AFFILIATE_CALLSIGNS = setOf(
+        "KDFW", "KXAS", "WFAA", "KTVT", "KERA", "KDAF", "KTXA", "KDFI", "KMPX", "KFWD", "KAZD", "KFAA",
+        "KHOU", "KRIV", "KTRK", "KPRC", "KIAH", "KTXH", "KUHT",
+        "KTBC", "KVUE", "KXAN", "KEYE", "KNVA", "KBVO",
+        "KENS", "KMYS", "KSAT", "WOAI", "KABB", "KLRN",
+        "WCBS", "WNYW", "WNBC", "WABC", "WPIX", "WBZ", "WFXT", "WBTS", "WCVB", "WLVI",
+        "WTXF", "KYW", "WCAU", "WPVI", "KDKA", "WPGH", "WPXI", "WTAE", "WPCW",
+        "WTTG", "WUSA", "WJLA", "WJZ", "WBFF", "WBAL", "WMAR",
+        "WFLD", "WBBM", "WMAQ", "WLS", "WGN", "WJBK", "WWJ", "WDIV", "WXYZ",
+        "KTTV", "KCBS", "KNBC", "KABC", "KTLA", "KTVU", "KPIX", "KNTV", "KGO",
+        "WAGA", "WANF", "WXIA", "WSB", "WFOR", "WSVN", "WTVJ", "WPLG",
+        "KMOV", "KSDK", "KTVI", "KDNL", "KCNC", "KMGH", "KDVR", "KUSA",
+        "KIRO", "KOMO", "KCPQ", "KMSP", "WCCO", "KARE", "KSTP",
+        "WJW", "WOIO", "WKYC", "WEWS", "KMBC", "WDAF", "KCTV", "KSHB",
+        "WBNS", "WSYX", "WCMH", "WKRN", "WSMV", "WTVF", "WZTV",
+        "WRTV", "WTHR", "WXIN", "WTTV", "WISH", "KTVX", "KUTV", "KSTU", "KSL",
+        "WESH", "WFTV", "WKMG", "WOFL", "KGW", "KOIN", "KATU", "KPTV",
+        "WHAS", "WDRB", "WLKY", "WREG", "WMC", "WHBQ", "WLMT",
+        "KSAZ", "KNXV", "KPNX", "KPHO", "KASW", "KFOR", "KOCO", "KWTV", "KOKH",
+    )
+    private val SPANISH_NOISE_RE = Regex(
+        """(?:\b(?:ZZZ-OFFLINE|HECHIZADA|LAT\s+24/7|TELEMUNDO|UNIVISION|UNIMAS|GALAVISION|UNIVERSO|DEPORTES|ESPANOL|PORTUGUES|SUBTITULADO)\b|\(\s*ES\s*\)|\bVIX\+)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TRAILING_LANG_ES_RE = Regex("""\s+ES(?:\s*\(|$)""")
+    private val DIVIDER_PLACEHOLDER_RE = Regex(
+        """(?:#{2,}|✦\s*✦|NO\s+EVENT\s+STREAMING|2098-12-31|\bOFFLINE\b|\bSERVICE\s+INFORMATION\b|\bNO\s+(?:SCHEDULED\s+)?EVENT\b|\(\s*EVENTS?\s+ONLY\s*\)|\[\s*EVENTS?\s+ONLY\s*\]|\(\s*ONLY\s+ON\s+LIVE\s*\)|^[A-Z0-9+/&\s-]+\|\s*\d+\s*-\s*$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CALL_SIGN_STOPLIST = setOf(
+        "WEST", "KIDS", "WEAR", "WILD", "WORK",
+        "WHAT", "WHEN", "WITH", "WELL", "WILL", "WOOD", "WALL", "WORD",
+        "KEEP", "KISS", "KNOW", "WAS", "KIM", "WOO",
+        "WNBA", "WWE", "WTA", "WEC", "WPT", "KBO", "WIFE", "WISE", "WINE",
+    )
+    private val CONTEXT_CALL_SIGNS = setOf("WEEK", "WHO", "WOLF", "WAVE", "WRC", "KING", "WIRE", "WINS")
+    private val CALL_SIGN_NET_CTX_RE = Regex("""\b(?:ABC|CBS|FOX|NBC|CW|PBS|MYNETWORK)\b""", RegexOption.IGNORE_CASE)
+    private val MIXED_SPORTS_NETWORKS = setOf(
+        "ESPN", "ESPN2", "ESPNU", "ESPNEWS", "SEC NETWORK", "ACC NETWORK",
+        "BIG TEN", "BTN", "FS1", "FS2", "NFL REDZONE", "NFL NETWORK",
+        "NBA TV", "MLB NETWORK", "NHL NETWORK", "CBS SPORTS", "CBSSN",
+        "GOLF CHANNEL", "TNT", "TBS", "TRUTV", "USA NETWORK",
+    )
+
+    private val DOC_CHANNEL_RE = Regex(
+        """(?!.*\bDISCOVERY\s+(?:FAMILY|KIDS)\b)\b(?:NATIONAL\s+GEOGRAPHIC|NAT\s*GEO|NATGEO|DISCOVERY(?:\s+(?:CHANNEL|SCIENCE|TURBO|LIFE|ID))?|INVESTIGATION\s+DISCOVERY|ID\s+(?:HD|FHD|4K)|SCIENCE(?:\s+CHANNEL|\s+(?:HD|FHD))?|ANIMAL\s+PLANET|SMITHSONIAN|HISTORY(?:\s+(?:CHANNEL|2))?|AMERICAN\s+HEROES|AHC|DESTINATION\s+AMERICA|LOVE\s+NATURE|CURIOSITY\s*STREAM|TRAVEL\s+CHANNEL|OUTDOOR\s+CHANNEL|SPORTSMAN\s+CHANNEL|MOTOR\s*TREND|VICE(?:\s+TV)?|NASA(?:\s+TV)?)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val NON_ENGLISH_4K_RE = Regex(
+        """(?:\b(?:BEIN|MOVISTAR|DAZN\s+(?:ES|DE|IT|PT)|SKY\s+(?:SPORT\s+)?(?:DE|IT|AT|NZ|CH)|CANAL\+|ELEVEN\s+SPORTS|POLSAT|EUROSPORT\s+(?:PL|DE|ES|FR|IT|NL|RO)|LALIGA\s+TV\s+BAR|COSMOTE|VIASAT|ZDF|ARD|ORF|SRF|RAI|TF1|TELECINCO)\b|^(?:FR|ES|DE|IT|PT|NL|BE|TR|AR|PL|RO|GR|SE|NO|DK|FI|CZ|HU|BG|RS|HR|AL|BR|MX|CO|CL|IN|PK|AF|KU)\s*[|:\-]|\[\s*(?:FR|ES|DE|IT|PT|NL|TR|AR|PL)\s*\])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val UK_CA_4K_SPORTS_RE = Regex(
+        """\b(?:SKY\s+SPORTS?|TNT\s+SPORTS?|PREMIER\s+SPORTS?|SPORTS\s+MAIN\s+EVENT|TSN(?:\d|\b)|SPORTSNET)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val US_SPORTS_4K_RE = Regex(
+        """\b(?:ESPN2?|ESPNU|ESPNEWS|FS1|FS2|CBS\s+SPORTS|CBSSN|NBC\s+SPORTS|NBCSN|FOX\s+SPORTS|NESN|YES\s+NETWORK|MASN|MSG|MARQUEE|BALLY\s+SPORTS|FANDUEL\s+SPORTS|SPECTRUM\s+SPORTS|SEC\s+NETWORK|ACC\s+NETWORK|BIG\s+TEN|BTN|NFL\s+NETWORK|NFL\s+REDZONE|NBA\s+TV|MLB\s+NETWORK|NHL\s+NETWORK|GOLF\s+CHANNEL|TENNIS\s+CHANNEL|(?:FOX|NBC|CBS|ABC)\s+(?:4K(?:\s+UHD)?|UHD|3840P|2160P))\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val US_NEWS_4K_RE = Regex(
+        """\b(?:CNN|FOX\s+NEWS|MSNBC|CNBC|BLOOMBERG|BBC\s+WORLD\s+NEWS|NEWSMAX|C-?SPAN)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val US_MOVIES_4K_RE = Regex(
+        """\b(?:ULTRA\s+CINEMA|ULTRA\s+FILM|HBO2?|SHOWTIME|CINEMAX|STARZ|MGM\+?|PARAMOUNT\s+NETWORK|THE\s+MOVIE\s+CHANNEL|TMC(?:\s+XTRA)?|AMC|FXM|TCM)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val US_ENT_4K_RE = Regex(
+        """\b(?:FXX|FX|USA\s+NETWORK|SYFY|BRAVO|TBS|TNT|TRU\s*TV|HGTV|FOOD\s+NETWORK|TLC)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val MIXED_SPORTS_RSN_RE = Regex(
+        """(?:\b(?:BALLY\s+SPORTS|FANDUEL\s+SPORTS|NBC\s+SPORTS|CBS\s+SPORTS|FOX\s+SPORTS|YES\s+NETWORK|NESN|MSG(?:\s+NETWORK|\s+SPORTSNET)?|MASN|MARQUEE|SNY|ALTITUDE|ROOT\s+SPORTS|SPECTRUM\s+SPORTS|TENNIS\s+CHANNEL|GOLF\s+CHANNEL|BEIN\s+SPORTS\s+USA|SPORTSGRID|WILLOW|MAVTV|FS1|FS2|SPORTS\s+BAY\s+AREA|SPORTS\s+NBC\s+CALIFORNIA)\b|^(?:\|?US\|?\s*)(?:MLB|NBA|NFL|NHL|GOLF)\s+(?:HD|FHD|60FPS|UHD)\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val US_NEWS_MIXED_RE = Regex(
+        """\b(?:CNN|HLN|FOX\s+NEWS|FOX\s+BUSINESS|FOX\s+WEATHER|MSNBC|CNBC|BLOOMBERG|NEWSMAX|NEWSNATION|BBC\s+NEWS|BBC\s+WORLD\s+NEWS|C-?SPAN|WEATHER\s+CHANNEL|ACCUWEATHER|ABC\s+NEWS|CBS\s+NEWS|NBC\s+NEWS|SCRIPPS\s+NEWS)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val US_KIDS_MIXED_RE = Regex(
+        """\b(?:DISNEY(?:\s+(?:CHANNEL|JR|JUNIOR|XD))?|NICKELODEON|NICK\s+JR|NICKTOONS|TEENNICK|CARTOON\s+NETWORK|BOOMERANG|PBS\s+KIDS|UNIVERSAL\s+KIDS|BABY\s+TV|DISCOVERY\s+FAMILY)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val US_MOVIES_MIXED_RE = Regex(
+        """\b(?:HALLMARK\s+MOVIES|SONY\s+MOVIES|SUNDANCE|IFC|REEL\s*Z|LMN|LIFETIME\s+MOVIE)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val US_ENT_MIXED_RE = Regex(
+        """(?:\bE!(?!\w)|\b(?:A&E|A\s+AND\s+E|AMC|BBC\s+AMERICA|BET|BRAVO|CMT|COMEDY\s+CENTRAL|COOKING\s+CHANNEL|COURT\s+TV|FOOD\s+NETWORK|FREEFORM|FXX|FX|FYI|GAME\s+SHOW|GSN|HALLMARK|HGTV|ION|LIFETIME|LOGO|MAGNOLIA|METV|MTV|OWN|OXYGEN|PARAMOUNT\s+NETWORK|POP\s+TV|REVOLT|SYFY|TBS|TLC|TNT|TRU\s*TV|TV\s+LAND|TV\s+ONE|UP\s+TV|USA\s+NETWORK|VH\s*1|WE\s+TV)\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val AFFILIATE_BUCKETS = setOf("Local TV", "Regional TV", "US Local TV", "Hidden US Affiliates")
+
+    private val NETWORK_TOKENS = listOf(
+        "ESPN+", "ESPN2", "ESPNU", "ESPNEWS", "SEC NETWORK+", "SECN+", "SEC NETWORK", "SECN",
+        "ACC NETWORK", "ACCN", "BTN+", "BIG TEN", "BTN", "FS1", "FS2", "NFL REDZONE", "NFL NETWORK",
+        "NBA TV", "MLB NETWORK", "NHL NETWORK", "TNT SPORTS", "TNT", "TBS", "TRUTV", "USA NETWORK",
+        "GOLF CHANNEL", "CBS SPORTS", "CBSSN", "NBC SPORTS", "NBCSN", "FOX ONE", "VICTORY+", "DISNEY+",
+        "PEACOCK", "PARAMOUNT+", "PRIME VIDEO", "AMAZON", "SKY SPORTS", "DAZN",
+        "FOX", "CBS", "NBC", "ABC", "CW", "PBS", "ESPN",
+    )
+    private val NETWORK_PRIORITY: Map<String, Int> = NETWORK_TOKENS.withIndex().associate { it.value to it.index }
+    private val NETWORK_ALIASES = mapOf(
+        "SECN" to "SEC NETWORK",
+        "ACCN" to "ACC NETWORK",
+        "SEC NETWORK+" to "SEC+",
+        "SECN+" to "SEC+",
+        "BIG TEN" to "BTN",
+        "BIG TEN NETWORK" to "BTN",
+        "BIG TEN+" to "BTN+",
+        "CBS SPORTS" to "CBSSN",
+        "CBS SPORTS NETWORK" to "CBSSN",
+        "NBCSN" to "NBC SPORTS",
+        "AMAZON" to "PRIME VIDEO",
+    )
+    private val NETWORK_DETECT_RE = Regex(
+        """\b(?:${NETWORK_TOKENS.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }})(?:\b|(?<=\+)(?!\w))""",
+    )
+    private val NON_AFFILIATE_BRAND_RE = Regex(
+        """\b(?:NBC\s+SPORTS|CBS\s+SPORTS|FOX\s+SPORTS|BALLY\s+SPORTS|FANDUEL\s+SPORTS|FOX\s+(?:NEWS|BUSINESS|WEATHER|SOUL)|(?:ABC|CBS|NBC)\s+NEWS|CNBC|MSNBC|NBCSN|CBSSN|YES\s+NETWORK|NESN|MSG|MASN|MARQUEE|SNY|ALTITUDE|ROOT\s+SPORTS|SPECTRUM\s+SPORTS)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    init {
+        val overlap = LIVE_EVENT_GROUPS_NORM.intersect(VISIBLE_CABLE_GROUP_MAP_NORM.keys)
+        check(overlap.isEmpty()) { "SmartChannelMapper group sets must be disjoint; overlap=$overlap" }
+    }
+    private val FOX_NON_SPORTS_EXCLUSIONS_RE = Regex(
+        """\bFOX\s+(?:NEWS|BUSINESS|WEATHER|SOUL)(?:\s+(?:CHANNEL|NETWORK|MEDIA))?\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val LINEAR_PREFIX_RE = Regex(
+        """^(?:\|(?:US-[PSB]|CA-P|UK\.VIP|USA|US|UK|CA|EN)\|\s*|(?:US-[PSB]|CA-P|UK\.VIP|SLING|PRIME|USA|US|TV|UK|CA|EN|4K|NOW)\s*(?:\||:|-\s)\s*)+""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TRAILING_VARIANT_TAG_RE = Regex("""\(\s*(?:S|P|B|BK|BACKUP|\d+)\s*\)""", RegexOption.IGNORE_CASE)
+    private val QUALITY_NOISE_WORDS = setOf(
+        "RAW", "60FPS", "30FPS", "25FPS", "50FPS", "PAL", "FPS", "60", "30", "FHD", "UHD", "4K",
+        "3840P", "2160P", "1080P", "720P", "480P", "HD", "SD", "HDTV", "HEVC", "H265", "H264",
+        "VIP", "BACKUP", "BACK", "UP", "CHANNEL", "NETWORK", "A1", "A2", "A3", "B1", "B2",
+        "US", "USA", "S", "THE", "NATIONAL", "NATL",
+    )
+    private val UNAMBIGUOUS_NATIONAL_NETS = setOf(
+        "ESPN", "ESPN2", "ESPNU", "ESPNEWS", "SEC NETWORK", "ACC NETWORK", "BTN",
+        "FS1", "FS2", "NFL REDZONE", "NFL NETWORK", "NBA TV", "MLB NETWORK", "NHL NETWORK",
+        "TNT", "TBS", "TRUTV", "USA NETWORK", "GOLF CHANNEL", "CBSSN",
+    )
+    private val REGIONAL_QUALIFIER_RE = Regex(
+        """\b(?:BOSTON|PHILADELPHIA|PHILLY|BAY\s+AREA|CALIFORNIA|CHICAGO|WASHINGTON|NEW\s+YORK|NYC|NEW\s+ENGLAND|DETROIT|OHIO|MIDWEST|SOUTH|SOUTHEAST|SOUTHWEST|NORTH|NORTHWEST|FLORIDA|SUN|ARIZONA|INDIANA|KANSAS\s+CITY|MINNESOTA|OKLAHOMA|WISCONSIN|TEXAS|DALLAS|HOUSTON|MIAMI|ATLANTA|CAROLINA|CLEVELAND|DENVER|COLORADO|PITTSBURGH|SEATTLE|PORTLAND|SACRAMENTO|LOS\s+ANGELES|SAN\s+DIEGO|ST\s+LOUIS|TAMPA|ORLANDO|WEST|PACIFIC|CENTRAL|MOUNTAIN|SNY|NESN|YES|MSG|MARQUEE|MASN|ALTITUDE|ROOT|SPACE\s+CITY|SPECTRUM|VICTORY|FANDUEL|BALLY|REGIONAL|RSN)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val ACTIVE_EVENT_SIGNAL_RE = Regex(
+        """(?:\bvs\.?\b|\bv\.?\b|\bat\b|\bx\b|@|^\s*(?:live|next)\s*\||\(\s*20\d{2}-\d{2}-\d{2}\b|\bufc\s+\d{2,4}\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EMPTY_EVENT_PHRASE_RE = Regex(
+        """(?:\b(?:no\s+(?:live\s+)?(?:event|game|match|stream)|off[\s-]*air|coming\s+soon|starting\s+soon|to\s+be\s+announced|tba|placeholder|standby|stay\s+tuned|only\s+on\s+live)\b|\|\s*upcoming\b|\bupcoming\s*$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ENDED_EVENT_RE = Regex("""^\s*(?:end|ended|off\s*air)\s*\|""", RegexOption.IGNORE_CASE)
+    private val COLON_SLOT_ONLY_RE = Regex("""^\s*:[^:]{1,40}\s*$""")
+    private val TRAILING_EMPTY_DELIM_RE = Regex("""[|:\-]\s*$""")
+    private val GENERIC_EVENT_SLOT_RE = Regex(
+        """^\s*(?:\|?(?:US|UK|CA|EN|PPV)\|?\s*)?(?:(?:SEC\+|SECN\+|ACCNX|B1G\+|BTN\+|ESPN\+|PEACOCK|PARAMOUNT\+|DISNEY\s*\+?|D\+\s*(?:US|UK|CA)?|PRIME(?:\s*[-\s]\s*(?:US|CA|UK))?|MAX(?:\s+US)?|DAZN|FLO(?:\s+RACING|\s+FOOTBALL|\s+HOCKEY|\s+WRESTLING|\s+BASEBALL|\s+SOFTBALL|\s+LIVE|\s+SPORTS|\s*\(FLSP\)|\s+RUSH)?|FLSP|NBA\s+LEAGUE\s+PASS|NFL\s+SUNDAY\s+TICKET|MLB\s+EXTRA\s+INNINGS|NHL\s+CENTER\s+ICE|MLS\s+SEASON\s+PASS|WNBA\s+LEAGUE\s+PASS|PPV|TSN\+|SN\+|SPORTSNET\+|FUBO|AHL|NHL|NBA|MLB|MILB|NCAAF|NCAAB|NCAAW|WNBA|UFC|BOXING(?:\s+TV|\s+PPV)?|DIRTVISION|FLOSPORTS(?:\.TV)?|CLUBBER(?:\s+TV)?|SAUDI\s+PRO\s+LEAGUE|LIVE\s+EVENT|SUPER\s+LEAGUE\s*\+?|VICTORY\+|FOX\s+ONE|MONOMAX|TNT\s+SPORTS|CHL|OHL|WHL|QMJHL|UK\s+SKY\+?\s+SPORT\+?|SKY\s+SPORT\+?|PAY\s+PER\s+VIEW|NBA\s+REPLAY|NFL\s+REPLAY|NHL\s+REPLAY)(?:\s+(?:EVENT|EVENTS|PPV|GAME|PASS|TV|CH|CHANNEL|REPLAY|SPORTS|US|CA|UK|HD|FHD|UHD|4K|\(D\)|X)){0,4}(?:\s*[|:/-]\s*(?:EVENT|GAME|CH|CHANNEL)?)?\s*\d{0,3}(?:\s*(?:HD|FHD|UHD|4K|US|\(D\)|X)){0,3}|US\s*\(P\+\)\s*UEFA\s+EUROPA(?:\s+CONFERENCE)?\s+LEAGUE\s*\d*|NBA\s+EVENT|USA?\s*\|\s*UFC\s+EVENT|US\s*\|\s*EVENT)\s*$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ISO_EVENT_DATE_RE = Regex("""\b(20\d{2})-(\d{2})-(\d{2})\b""")
+    private val MONTH_MAP = mapOf(
+        "jan" to 1, "feb" to 2, "mar" to 3, "apr" to 4, "may" to 5, "jun" to 6,
+        "jul" to 7, "aug" to 8, "sep" to 9, "oct" to 10, "nov" to 11, "dec" to 12,
+    )
+    private val AT_MONTH_DAY_RE = Regex(
+        """(?:@\s*|\(\s*|[-–:|]\s*|\b)(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(\d{1,2})\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SLASH_MONTH_DAY_RE = Regex(
+        """(?:^|[\s(@|:-])(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])(?:/(\d{2,4}))?(?=$|[\s)|:,])""",
+    )
+    private val SLASH_SCORE_AMBIGUOUS = setOf(
+        1 to 2, 1 to 3, 1 to 4, 2 to 3, 3 to 4, 5 to 5, 7 to 12, 9 to 10, 10 to 10,
+    )
+    private val US_24_7_LOOP_RE = Regex("""^(?:\|?[A-Z]{2}\|?\s*)?24/7\b""", RegexOption.IGNORE_CASE)
+    private val RAW_FPS_WORD_RE = Regex("""\bRAW\b""")
+
+    private val BUCKET_ORDER = listOf(
+        "Local TV",
+        "Regional TV",
+        "US Local TV",
+        "US Sports",
+        "Live Events",
+        "US News",
+        "US Entertainment",
+        "US Movies",
+        "US Documentaries",
+        "US Kids",
+    )
+    private val BUCKET_ORDER_RANK: Map<String, Int> = BUCKET_ORDER.withIndex().associate { it.value to it.index }
+    private val BUCKET_UK_CA_RE = Regex("""(?:^|[_/\s-])(?:UK|CA|CAN|CANADA|UK_CA)(?:$|[_/\s-])""")
+
+    /**
+     * Maps canonical smart-filter bucket names to stable localization resource keys while
+     * leaving custom user playlist group names unmapped (`null`) so UI renders them verbatim.
+     */
+    fun bucketResKey(canonicalBucket: String): String? = when (canonicalBucket.trim().lowercase(Locale.US)) {
+        "us sports", "sports" -> "sports"
+        "local tv", "us local tv", "local news" -> "local_news"
+        "regional tv" -> "regional_tv"
+        "live events" -> "live_events"
+        "us news", "news" -> "news"
+        "us movies", "movies" -> "movies"
+        "us entertainment", "entertainment" -> "entertainment"
+        "us kids", "kids" -> "kids"
+        "music" -> "music"
+        "us documentaries", "documentary", "documentaries" -> "documentary"
+        "lifestyle" -> "lifestyle"
+        "international" -> "international"
+        "other", "uncategorized" -> "other"
+        "live tv" -> "live_tv"
+        else -> null
+    }
+
+    private val CANON_ALIAS_RULES: List<Pair<Regex, String>> = listOf(
+        Regex("""\bFOX\s+SPORTS\s+1\b""") to "FS1",
+        Regex("""\bFOX\s+SPORTS\s+2\b""") to "FS2",
+        Regex("""\bFS\s+1\b""") to "FS1",
+        Regex("""\bFS\s+2\b""") to "FS2",
+        Regex("""\bESPN\s+1\b""") to "ESPN",
+        Regex("""\bESPN\s+2\b""") to "ESPN2",
+        Regex("""\bESPN\s+U\b""") to "ESPNU",
+        Regex("""\bESPN\s+NEWS\b""") to "ESPNEWS",
+        Regex("""\bBIG\s+(?:TEN|10)(?:\s+NETWORK)?\b""") to "BTN",
+        Regex("""\bCBS\s+SPORTS(?:\s+NETWORK)?\b""") to "CBSSN",
+        Regex("""\bTURNER\s+CLASSIC\s+MOVIES\b""") to "TCM",
+        Regex("""\bNATIONAL\s+GEOGRAPHIC\b""") to "NAT GEO",
+        Regex("""\bINVESTIGATION\s+DISCOVERY\b""") to "ID",
+        Regex("""\bLIFETIME\s+MOVIES?(?:\s+NETWORK)?\b""") to "LMN",
+        Regex("""\bA\s*(?:&|AND)\s*E\b""") to "AE",
+    )
+    private val LOW_FPS_RE = Regex("""\b(?:30\s*FPS|25\s*FPS|50\s*FPS|PAL|SD)\b""")
+    private val HD_WORD_RE = Regex("""\bHD\b""")
+    private val SD_WORD_RE = Regex("""\bSD\b""")
+    private val EVENT_STRIP_WORDS_RE = Regex(
+        """\b(?:US|UK|CA|EN|PPV|HD|FHD|UHD|4K|EVENT|EVENTS|LIVE|GAME|PASS|TV|CH|CHANNEL|SPORTS|SEC|ESPN|NBA|NFL|MLB|NHL|MLS|WNBA|PEACOCK|PARAMOUNT|PRIME|DISNEY|DAZN|FLSP|FLO|UFC|SECN|ACCNX|B1G|HOCKEY|WRESTLING|BASEBALL|SOFTBALL|RACING|LEAGUE|SUNDAY|TICKET|EXTRA|INNINGS|CENTER|ICE|SEASON)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ALPHA3_RE = Regex("""[A-Za-z]{3,}""")
+    private val PPV_OR_EVENT_COMBINED_RE = Regex("""\b(?:PPV|RED\s+BUTTON|BOX\s+OFFICE|EVENTS)\b|(?<!MAIN\s)\bEVENT\b""", RegexOption.IGNORE_CASE)
+    private val PPV_ONLY_RE = Regex("""\b(?:PPV|BOX\s+OFFICE|EVENTS)\b|(?<!MAIN\s)\bEVENT\b""", RegexOption.IGNORE_CASE)
+    private val NFL_NET_RE = Regex("""\bNFL\s+(?:NETWORK|RED\s*ZONE|NOW|FANTASY\s+ZONE)\b""", RegexOption.IGNORE_CASE)
+    private val NFL_REDZONE_RE = Regex("""\bNFL\s+RED\s*ZONE\b""", RegexOption.IGNORE_CASE)
+    private val SKY_SPORTS_NFL_RE = Regex("""\bSKY\s+SPORTS\s+NFL\b""", RegexOption.IGNORE_CASE)
+    private val NFL_TEAMS_PLAYER_RE = Regex(
+        """\b(?:NFL\s+TEAMS|BEARS|PACKERS|COWBOYS|SEAHAWKS|VIKINGS|CHIEFS|EAGLES|BILLS|LIONS|49ERS|RAVENS|STEELERS|TEXANS|BENGALS|BROWNS|PATRIOTS|DOLPHINS|JETS|TITANS|COLTS|JAGUARS|BRONCOS|CHARGERS|RAIDERS|GIANTS|COMMANDERS|FALCONS|PANTHERS|SAINTS|BUCCANEERS|RAMS|CARDINALS)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SPORTSNET_PLUS_RE = Regex("""(?:^|:|\()\s*SPORTSNET\+""", RegexOption.IGNORE_CASE)
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    private val SHA256_LOCAL = ThreadLocal<MessageDigest>()
+
+    data class PrecompiledMetro(
+        val cityRegex: Regex?,
+        val networkMatchers: List<Triple<Regex, List<Pair<String, Regex>>, String>>,
+    )
+
+    class CompiledMarketMatcher(
+        val hasSelectedMarkets: Boolean,
+        val primaryCallSigns: Set<String>,
+        val regionalCallSigns: Set<String>,
+        val primaryMetros: List<MetroRegionConfig>,
+        val regionalMetros: List<MetroRegionConfig>,
+        val allMetros: List<MetroRegionConfig>,
+        val primaryCityRegexes: List<Pair<MetroRegionConfig, List<Regex>>> = emptyList(),
+        val regionalCityRegexes: List<Pair<MetroRegionConfig, List<Regex>>> = emptyList(),
+        val primaryFlatCallSigns: Map<String, Set<String>> = emptyMap(),
+        val regionalFlatCallSigns: Map<String, Set<String>> = emptyMap(),
+        val precompiledMetros: List<PrecompiledMetro> = emptyList(),
+    )
+
+    private fun compileCityBoundaryRegexes(metro: MetroRegionConfig): List<Regex> =
+        metro.cities.mapNotNull { city ->
+            val cUp = city.trim().uppercase(Locale.US)
+            if (cUp.isEmpty()) null else Regex("""(?<![A-Z0-9])${Regex.escape(cUp)}(?![A-Z0-9])""")
+        }
+
+    private fun precompileMetro(metro: MetroRegionConfig): PrecompiledMetro {
+        val cities = metro.cities
+            .map { it.trim().uppercase(Locale.US) }
+            .filter { it.length >= 3 }
+            .distinct()
+            .sortedByDescending { it.length }
+        val cityRegex = if (cities.isEmpty()) null
+        else Regex("""\b(?:${cities.joinToString("|") { Regex.escape(it) }})\b""")
+        val netMatchers = metro.callSigns.mapNotNull { (net, signs) ->
+            val cleanSigns = signs.map { it.trim().uppercase(Locale.US) }.filter { it.isNotEmpty() }
+            val firstSign = cleanSigns.firstOrNull() ?: return@mapNotNull null
+            val netUp = net.trim().uppercase(Locale.US)
+            if (netUp.isEmpty()) return@mapNotNull null
+            val netRegex = Regex("""\b${Regex.escape(netUp)}\b""")
+            val signRegexes = cleanSigns.map { cs -> cs to Regex("""\b${Regex.escape(cs)}\b""") }
+            Triple(netRegex, signRegexes, firstSign)
+        }
+        return PrecompiledMetro(cityRegex, netMatchers)
+    }
+
+    fun compileMarketMatcher(prefs: UserMarketPrefs): CompiledMarketMatcher {
+        val all = prefs.allMetros
+        val primMetros = all.filter { it.key in prefs.primaryMetroKeys }
+        val regMetros = all.filter {
+            it.key !in prefs.primaryMetroKeys &&
+                (it.key in prefs.regionalMetroKeys || it.region in prefs.enabledRegions)
+        }
+        val primCs = LinkedHashSet<String>()
+        val primFlatMap = HashMap<String, Set<String>>()
+        for (m in primMetros) {
+            val flat = LinkedHashSet<String>()
+            m.callSigns.values.forEach { list -> list.forEach { it.uppercase(Locale.US).let { up -> primCs.add(up); flat.add(up) } } }
+            primFlatMap[m.key] = flat
+        }
+        val regCs = LinkedHashSet<String>()
+        val regFlatMap = HashMap<String, Set<String>>()
+        for (m in regMetros) {
+            val flat = LinkedHashSet<String>()
+            m.callSigns.values.forEach { list -> list.forEach { it.uppercase(Locale.US).let { up -> regCs.add(up); flat.add(up) } } }
+            regFlatMap[m.key] = flat
+        }
+        val primRegexes = primMetros.map { it to compileCityBoundaryRegexes(it) }
+        val regRegexes = regMetros.map { it to compileCityBoundaryRegexes(it) }
+        val orderedMetros = (primMetros + regMetros + all).distinctBy { it.key }
+        val precompiled = orderedMetros.map(::precompileMetro)
+        val configured = prefs.primaryMetroKeys.isNotEmpty() || prefs.regionalMetroKeys.isNotEmpty() || prefs.enabledRegions.isNotEmpty()
+        return CompiledMarketMatcher(
+            hasSelectedMarkets = configured,
+            primaryCallSigns = primCs,
+            regionalCallSigns = regCs,
+            primaryMetros = primMetros,
+            regionalMetros = regMetros,
+            allMetros = all,
+            primaryCityRegexes = primRegexes,
+            regionalCityRegexes = regRegexes,
+            primaryFlatCallSigns = primFlatMap,
+            regionalFlatCallSigns = regFlatMap,
+            precompiledMetros = precompiled,
+        )
+    }
+
+    fun sanitizeMetadataField(text: String?): String {
+        if (text.isNullOrEmpty()) return ""
+        val sb = StringBuilder(text.length)
+        for (ch in text) {
+            val type = Character.getType(ch)
+            when {
+                type == Character.FORMAT.toInt() -> Unit
+                type == Character.CONTROL.toInt() -> sb.append(' ')
+                ch == '"' -> sb.append('\'')
+                else -> sb.append(ch)
+            }
+        }
+        return MULTI_SPACE_RE.replace(sb.toString(), " ").trim()
+    }
+
+    fun normalizeProviderText(text: String?): String {
+        if (text.isNullOrEmpty()) return ""
+        val sb = StringBuilder(text.length)
+        for (ch in text) {
+            sb.append(SUPERSCRIPT_MAP[ch] ?: ch)
+        }
+        val decomposed = Normalizer.normalize(sb.toString(), Normalizer.Form.NFKD)
+        val stripped = StringBuilder(decomposed.length)
+        for (ch in decomposed) {
+            val type = Character.getType(ch)
+            if (type != Character.NON_SPACING_MARK.toInt() &&
+                type != Character.FORMAT.toInt() &&
+                type != Character.CONTROL.toInt()
+            ) {
+                stripped.append(ch)
+            }
+        }
+        return MULTI_SPACE_RE.replace(stripped.toString(), " ").trim()
+    }
+
+    /**
+     * P1-I18N-01: Normalizes display metadata while preserving combining marks and accents
+     * (Devanagari matras, Arabic diacritics, French/Spanish/Portuguese accents, etc.).
+     */
+    fun normalizeDisplayText(text: String?): String {
+        if (text.isNullOrEmpty()) return ""
+        val sb = StringBuilder(text.length)
+        for (ch in text) {
+            sb.append(SUPERSCRIPT_MAP[ch] ?: ch)
+        }
+        val composed = Normalizer.normalize(sb.toString(), Normalizer.Form.NFC)
+        val cleaned = StringBuilder(composed.length)
+        for (ch in composed) {
+            val type = Character.getType(ch)
+            when {
+                type == Character.FORMAT.toInt() -> Unit
+                type == Character.CONTROL.toInt() -> cleaned.append(' ')
+                else -> cleaned.append(ch)
+            }
+        }
+        return MULTI_SPACE_RE.replace(cleaned.toString(), " ").trim()
+    }
+
+    private fun normGroupKey(groupTitle: String): String =
+        normalizeProviderText(groupTitle).uppercase(Locale.US)
+
+    private fun stripGroupQualitySuffix(grpNorm: String): String =
+        GROUP_SUFFIX_RE.replace(grpNorm, "").trim()
+
+    fun normalizeSearchBlob(text: String?): String {
+        val cleaned = normalizeProviderText(text)
+        return NON_ALNUM_RE.replace(cleaned.uppercase(Locale.US), " ").trim()
+    }
+
+    fun canonicalizeBroadcastNetwork(raw: String?): String {
+        val key = (raw ?: "").trim().uppercase(Locale.US)
+        if (key.isEmpty()) return ""
+        return NETWORK_ALIASES[key] ?: key
+    }
+
+    private fun normalizeCanonicalNetworkAliases(text: String): String {
+        var s = text.uppercase(Locale.US)
+        for ((re, rep) in CANON_ALIAS_RULES) {
+            s = re.replace(s, rep)
+        }
+        return s
+    }
+
+    fun hasRegionalQualifier(text: String?): Boolean {
+        if (text.isNullOrBlank()) return false
+        return REGIONAL_QUALIFIER_RE.containsMatchIn(normalizeProviderText(text))
+    }
+
+    fun inferLocalCallSign(
+        title: String,
+        groupTitle: String,
+        marketMatcher: CompiledMarketMatcher? = null,
+    ): String {
+        val precompiled = marketMatcher?.precompiledMetros
+        if (precompiled.isNullOrEmpty()) return ""
+        val combo = normalizeProviderText("$title $groupTitle").uppercase(Locale.US)
+        // Never misclassify cable RSNs / news channels (e.g. "NBC Sports Boston", "Fox News Chicago")
+        // as local over-the-air broadcast affiliates (SP-M1).
+        if (NON_AFFILIATE_BRAND_RE.containsMatchIn(combo)) return ""
+        for (metro in precompiled) {
+            val cityRe = metro.cityRegex ?: continue
+            if (!cityRe.containsMatchIn(combo)) continue
+            for ((netRe, signMatchers, firstSign) in metro.networkMatchers) {
+                for ((cs, csRe) in signMatchers) {
+                    if (csRe.containsMatchIn(combo)) return cs
+                }
+                if (netRe.containsMatchIn(combo)) {
+                    return firstSign
+                }
+            }
+        }
+        return ""
+    }
+
+    fun extractCallSign(title: String, tvgName: String, allowAmbiguous: Boolean = true): String {
+        val combined = normalizeProviderText("$title $tvgName").uppercase(Locale.US)
+        val hasNetCtx = CALL_SIGN_NET_CTX_RE.containsMatchIn(combined)
+        for (m in CALL_SIGN_RE.findAll(combined)) {
+            val cand = m.groupValues[1]
+            if (cand in KNOWN_ALL_AFFILIATE_CALLSIGNS) return cand
+            if (cand in CALL_SIGN_STOPLIST) continue
+            val isParen = "($cand)" in combined
+            if (cand in CONTEXT_CALL_SIGNS && !(isParen || hasNetCtx)) continue
+            if (!allowAmbiguous && !(isParen || hasNetCtx)) continue
+            return cand
+        }
+        return ""
+    }
+
+    fun detectNetwork(groupTitle: String, title: String, tvgName: String): String {
+        var combined = normalizeProviderText("$groupTitle $title $tvgName").uppercase(Locale.US)
+        combined = normalizeCanonicalNetworkAliases(combined)
+        combined = FOX_NON_SPORTS_EXCLUSIONS_RE.replace(combined, " ")
+        val matches = NETWORK_DETECT_RE.findAll(combined).map { it.value }.toList()
+        if (matches.isEmpty()) return ""
+        val best = if (matches.size == 1) matches[0] else matches.minByOrNull { NETWORK_PRIORITY[it] ?: 999 } ?: matches[0]
+        return NETWORK_ALIASES[best] ?: best
+    }
+
+    fun detectQualityMetrics(title: String, tvgName: String, groupTitle: String = ""): Pair<Int, Int> {
+        val txt = normalizeProviderText("$title $tvgName").uppercase(Locale.US)
+        val grp = normalizeProviderText(groupTitle).uppercase(Locale.US)
+        val lowFps = LOW_FPS_RE.containsMatchIn(txt) ||
+            "30FPS" in txt || "25FPS" in txt || "50FPS" in txt
+        var fpsTier = when {
+            !lowFps && (RAW_FPS_WORD_RE.containsMatchIn(txt) || RAW_FPS_WORD_RE.containsMatchIn(grp) ||
+                HIGH_FPS_TOKENS.any { it in txt || it in grp }) -> 2
+            lowFps -> 0
+            else -> 1
+        }
+        val height = when {
+            UHD_TOKENS.any { it in txt } -> {
+                if (!lowFps) fpsTier = maxOf(fpsTier, 2)
+                2160
+            }
+            "FHD" in txt || "1080" in txt -> 1080
+            HD_WORD_RE.containsMatchIn(txt) || "720" in txt -> 720
+            SD_WORD_RE.containsMatchIn(txt) || "480" in txt -> 480
+            UHD_TOKENS.any { it in grp } -> {
+                if (!lowFps) fpsTier = maxOf(fpsTier, 2)
+                2160
+            }
+            "FHD" in grp || "1080" in grp || grp in FHD_NETWORK_FALLBACK_GROUPS -> {
+                if (!lowFps) fpsTier = maxOf(fpsTier, 2)
+                1080
+            }
+            else -> 720
+        }
+        return fpsTier to height
+    }
+
+    private fun isPrimaryMarketAffiliate(
+        cs: String,
+        combinedUp: String,
+        matcher: CompiledMarketMatcher,
+    ): Boolean {
+        if (!matcher.hasSelectedMarkets) return false
+        if (cs.isNotEmpty() && cs in matcher.primaryCallSigns) return true
+        return matcher.primaryCityRegexes.any { (metro, regexes) ->
+            val allowedCs = matcher.primaryFlatCallSigns[metro.key].orEmpty()
+            (cs.isEmpty() || cs in allowedCs) && regexes.any { it.containsMatchIn(combinedUp) }
+        }
+    }
+
+    private fun isRegionalMarketAffiliate(
+        cs: String,
+        combinedUp: String,
+        matcher: CompiledMarketMatcher,
+    ): Boolean {
+        if (!matcher.hasSelectedMarkets) return false
+        if (cs.isNotEmpty() && cs in matcher.regionalCallSigns) return true
+        return matcher.regionalCityRegexes.any { (metro, regexes) ->
+            val allowedCs = matcher.regionalFlatCallSigns[metro.key].orEmpty()
+            (cs.isEmpty() || cs in allowedCs) && regexes.any { it.containsMatchIn(combinedUp) }
+        }
+    }
+
+    private fun classifyAffiliate(
+        cs: String,
+        combinedUp: String,
+        matcher: CompiledMarketMatcher,
+        allowUnconfiguredFallback: Boolean,
+    ): ClassificationOutcome? {
+        if (isPrimaryMarketAffiliate(cs, combinedUp, matcher)) {
+            return ClassificationOutcome("visible", "Local TV")
+        }
+        if (isRegionalMarketAffiliate(cs, combinedUp, matcher)) {
+            return ClassificationOutcome("visible", "Regional TV")
+        }
+        if (!matcher.hasSelectedMarkets && allowUnconfiguredFallback && cs.isNotEmpty()) {
+            return ClassificationOutcome("visible", "US Local TV")
+        }
+        return null
+    }
+
+    private val simpleGroups = mapOf(
+        "SPORTS" to "Sports", "NEWS" to "News", "KIDS" to "Kids", "LIFESTYLE" to "Lifestyle",
+        "INTERNATIONAL" to "International", "ENTERTAINMENT" to "Entertainment",
+        "DOCUMENTARY" to "Documentary", "MUSIC" to "Music", "UNCATEGORIZED" to "Live TV",
+    )
+    private val eventContext = Regex("""(?i)sport|event|fight|boxing|racing|motorsport|espn|ppv|flo[rw]|ufc|dazn|tennis|basketball|football|baseball|wrestling|hockey|soccer|cricket|rugby|college|olympic|grand prix""")
+    private val namedEvent = Regex("""(?i)\b[\p{L}\d][\p{L}\d.'-]*\s+(?:v\.?|vs\.?|versus|at|@)\s+[\p{L}\d]|\b(?:grand prix|fight night|(?:\d+-cylinder|[a-z]+cross) nationals|UFC\s+\d{2,3}|wrestlemania|world (?:cup|series) (?:final|qualifier)|championship (?:final|semifinal))\b""")
+    private val nonEvent = Regex("""(?i)\b(?:24\s*/\s*7|events? only|placeholder|trailers?|preview|countdown|documentary|adult|xxx|porn|erotic|highlights?)\b""")
+
+    fun isEventContext(group: String): Boolean = eventContext.containsMatchIn(group)
+
+    fun isNamedProviderEvent(title: String): Boolean =
+        namedEvent.containsMatchIn(title) && !nonEvent.containsMatchIn(title)
+
+    fun isActiveDynamicEvent(
+        titleClean: String,
+        addedTs: Long = 0L,
+        nowTs: Long = System.currentTimeMillis() / 1000L,
+    ): Boolean {
+        val t = titleClean.trim()
+        if (t.isEmpty()) return false
+        if (SPANISH_NOISE_RE.containsMatchIn(t) || TRAILING_LANG_ES_RE.containsMatchIn(t) || DIVIDER_PLACEHOLDER_RE.containsMatchIn(t)) {
+            return false
+        }
+        if (ENDED_EVENT_RE.containsMatchIn(t) || EMPTY_EVENT_PHRASE_RE.containsMatchIn(t) ||
+            COLON_SLOT_ONLY_RE.matches(t) || TRAILING_EMPTY_DELIM_RE.containsMatchIn(t)
+        ) {
+            return false
+        }
+        if (GENERIC_EVENT_SLOT_RE.matches(t)) return false
+
+        val refDate = Instant.ofEpochSecond(nowTs).atZone(ZoneId.systemDefault()).toLocalDate()
+        val refYear = refDate.year
+
+        fun dayDelta(year: Int, month1Based: Int, day: Int): Int? {
+            if (month1Based !in 1..12 || day !in 1..31) return null
+            val evDate = runCatching { LocalDate.of(year, month1Based, day) }.getOrNull() ?: return null
+            return ChronoUnit.DAYS.between(refDate, evDate).toInt()
+        }
+
+        var hasFreshDate = false
+        val isoM = ISO_EVENT_DATE_RE.find(t)
+        if (isoM != null) {
+            val d = dayDelta(
+                isoM.groupValues[1].toIntOrNull() ?: 0,
+                isoM.groupValues[2].toIntOrNull() ?: 0,
+                isoM.groupValues[3].toIntOrNull() ?: 0,
+            ) ?: return false
+            if (d < -2 || d > 14) return false
+            hasFreshDate = true
+        } else {
+            val monM = AT_MONTH_DAY_RE.find(t)
+            if (monM != null) {
+                val monNum = MONTH_MAP[monM.groupValues[1].lowercase(Locale.US).take(3)] ?: 0
+                val dayNum = monM.groupValues[2].toIntOrNull() ?: 0
+                var bestDelta: Int? = null
+                for (yr in (refYear - 1)..(refYear + 1)) {
+                    val d = dayDelta(yr, monNum, dayNum) ?: continue
+                    if (bestDelta == null || kotlin.math.abs(d) < kotlin.math.abs(bestDelta)) {
+                        bestDelta = d
+                    }
+                }
+                if (bestDelta == null || bestDelta < -2 || bestDelta > 14) return false
+                hasFreshDate = true
+            } else {
+                val slashM = SLASH_MONTH_DAY_RE.find(t)
+                if (slashM != null) {
+                    val monNum = slashM.groupValues[1].toIntOrNull() ?: 0
+                    val dayNum = slashM.groupValues[2].toIntOrNull() ?: 0
+                    val yrRaw = slashM.groupValues[3]
+                    if (yrRaw.isNotEmpty() || (monNum to dayNum) !in SLASH_SCORE_AMBIGUOUS) {
+                        val yrList = if (yrRaw.isNotEmpty()) {
+                            val yi = yrRaw.toIntOrNull() ?: 0
+                            listOf(if (yi < 100) yi + 2000 else yi)
+                        } else {
+                            listOf(refYear - 1, refYear, refYear + 1)
+                        }
+                        var bestDelta: Int? = null
+                        for (yr in yrList) {
+                            val d = dayDelta(yr, monNum, dayNum) ?: continue
+                            if (bestDelta == null || kotlin.math.abs(d) < kotlin.math.abs(bestDelta)) {
+                                bestDelta = d
+                            }
+                        }
+                        if (bestDelta == null || bestDelta < -2 || bestDelta > 14) return false
+                        hasFreshDate = true
+                    }
+                }
+            }
+        }
+
+        if (addedTs > 0L && !hasFreshDate && (nowTs - addedTs) > 10L * 86_400L) {
+            return false
+        }
+        if (ACTIVE_EVENT_SIGNAL_RE.containsMatchIn(t)) return true
+
+        val stripped = EVENT_STRIP_WORDS_RE.replace(t, " ")
+        return ALPHA3_RE.containsMatchIn(stripped)
+    }
+
+    fun classifyChannelGroup(
+        mode: ClassificationMode,
+        includeUnmatchedGroups: Boolean,
+        groupTitle: String,
+        title: String,
+        tvgName: String,
+        addedTs: Long = 0L,
+        nowTs: Long = System.currentTimeMillis() / 1000L,
+        marketMatcher: CompiledMarketMatcher = CompiledMarketMatcher(false, emptySet(), emptySet(), emptyList(), emptyList(), emptyList()),
+    ): ClassificationOutcome {
+        val grpClean = normalizeProviderText(groupTitle)
+        val grpNorm = grpClean.uppercase(Locale.US)
+        val grpBase = stripGroupQualitySuffix(grpNorm)
+        val titleRaw = title.trim()
+        val titleClean = normalizeProviderText(title)
+        val tvgClean = normalizeProviderText(tvgName)
+        val combined = "$titleClean $tvgClean".trim()
+        val combinedUp = combined.uppercase(Locale.US)
+
+        if (mode == ClassificationMode.CURATED_PASSTHROUGH) {
+            if (DIVIDER_PLACEHOLDER_RE.containsMatchIn(titleClean)) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+            val effectiveBucket = grpClean.ifBlank { "Live TV" }
+            return ClassificationOutcome("visible", effectiveBucket)
+        }
+
+        // RAW_PROVIDER_SMART_FILTER mode
+        if (SPANISH_NOISE_RE.containsMatchIn(combined) ||
+            SPANISH_NOISE_RE.containsMatchIn(grpClean) ||
+            TRAILING_LANG_ES_RE.containsMatchIn(titleClean) ||
+            TRAILING_LANG_ES_RE.containsMatchIn(titleRaw)
+        ) {
+            return ClassificationOutcome("dropped", "Dropped")
+        }
+        if (DIVIDER_PLACEHOLDER_RE.containsMatchIn(titleClean) ||
+            (tvgClean.isNotEmpty() && DIVIDER_PLACEHOLDER_RE.containsMatchIn(tvgClean))
+        ) {
+            if (grpNorm !in EVENT_3840P_GROUPS_NORM && grpBase !in EVENT_3840P_GROUPS_NORM) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+        }
+
+        if (isNamedProviderEvent(titleClean) && isEventContext(grpClean) &&
+            isActiveDynamicEvent(titleClean, addedTs, nowTs)) {
+            return ClassificationOutcome("visible", "Live Events")
+        }
+        simpleGroups[grpNorm]?.let { return ClassificationOutcome("visible", it) }
+        if (grpNorm in EVENT_3840P_GROUPS_NORM || grpBase in EVENT_3840P_GROUPS_NORM) {
+            return if (US_SPORTS_4K_RE.containsMatchIn(combined) ||
+                detectNetwork("", titleClean, tvgClean) in MIXED_SPORTS_NETWORKS
+            ) {
+                ClassificationOutcome("visible", "US Sports")
+            } else {
+                ClassificationOutcome("dropped", "Dropped")
+            }
+        }
+
+        if (grpNorm in LIVE_EVENT_GROUPS_NORM || grpBase in LIVE_EVENT_GROUPS_NORM) {
+            if (NFL_REDZONE_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("visible", "US Sports")
+            }
+            if (SKY_SPORTS_NFL_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("hidden_pool", "Hidden UK/CA Sports")
+            }
+            return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs)) {
+                ClassificationOutcome("visible", "Live Events")
+            } else {
+                ClassificationOutcome("dropped", "Dropped")
+            }
+        }
+
+        if ("ESPN+" in combinedUp || PPV_OR_EVENT_COMBINED_RE.containsMatchIn(combined)) {
+            if (grpNorm !in HIDDEN_UK_CA_SPORTS_GROUPS_NORM && grpBase !in HIDDEN_UK_CA_SPORTS_GROUPS_NORM) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+        }
+
+        VISIBLE_CABLE_GROUP_MAP_NORM[grpNorm]?.let { bucket ->
+            if (bucket == "US Movies" && US_24_7_LOOP_RE.containsMatchIn(titleClean)) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+            if (bucket == "US Entertainment" && DOC_CHANNEL_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("visible", "US Documentaries")
+            }
+            return ClassificationOutcome("visible", bucket)
+        }
+        VISIBLE_CABLE_GROUP_MAP_NORM[grpBase]?.let { bucket ->
+            if (bucket == "US Movies" && US_24_7_LOOP_RE.containsMatchIn(titleClean)) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+            if (bucket == "US Entertainment" && DOC_CHANNEL_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("visible", "US Documentaries")
+            }
+            return ClassificationOutcome("visible", bucket)
+        }
+
+        if (grpNorm in NFL_TEAMS_LINEAR_GROUPS_NORM || grpBase in NFL_TEAMS_LINEAR_GROUPS_NORM) {
+            if (NFL_NET_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("visible", "US Sports")
+            }
+            if (NFL_TEAMS_PLAYER_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("hidden_pool", "Hidden US Team Feeds")
+            }
+            return ClassificationOutcome("dropped", "Dropped")
+        }
+
+        if (grpNorm in TEAM_FEED_GROUPS_NORM || grpBase in TEAM_FEED_GROUPS_NORM) {
+            return if (!DIVIDER_PLACEHOLDER_RE.containsMatchIn(titleClean)) {
+                ClassificationOutcome("hidden_pool", "Hidden US Team Feeds")
+            } else {
+                ClassificationOutcome("dropped", "Dropped")
+            }
+        }
+
+        if (grpNorm in UHD_4K_MIXED_GROUPS_NORM || grpBase in UHD_4K_MIXED_GROUPS_NORM) {
+            if (NON_ENGLISH_4K_RE.containsMatchIn(titleClean) || NON_ENGLISH_4K_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+            if (PPV_ONLY_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+            val cs = extractCallSign(titleClean, tvgClean).ifBlank { inferLocalCallSign(titleClean, grpClean, marketMatcher) }
+            classifyAffiliate(cs, combinedUp, marketMatcher, allowUnconfiguredFallback = false)?.let { return it }
+            if (UK_CA_4K_SPORTS_RE.containsMatchIn(combined)) return ClassificationOutcome("hidden_pool", "Hidden UK/CA Sports")
+            if (US_SPORTS_4K_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US Sports")
+            if (US_NEWS_4K_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US News")
+            if (DOC_CHANNEL_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US Documentaries")
+            if (US_MOVIES_4K_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US Movies")
+            if (US_ENT_4K_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US Entertainment")
+            return ClassificationOutcome("dropped", "Dropped")
+        }
+
+        if (grpNorm in US_BROADCAST_GROUPS_NORM || grpBase in US_BROADCAST_GROUPS_NORM) {
+            val cs = extractCallSign(titleClean, tvgClean).ifBlank { inferLocalCallSign(titleClean, grpClean, marketMatcher) }
+            classifyAffiliate(cs, combinedUp, marketMatcher, allowUnconfiguredFallback = true)?.let { return it }
+            if (cs.isEmpty()) {
+                if (detectNetwork("", titleClean, tvgClean) in MIXED_SPORTS_NETWORKS ||
+                    MIXED_SPORTS_RSN_RE.containsMatchIn(combined)
+                ) {
+                    return ClassificationOutcome("visible", "US Sports")
+                }
+                if (US_NEWS_MIXED_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US News")
+            }
+            return ClassificationOutcome("hidden_pool", "Hidden US Affiliates")
+        }
+
+        if (grpNorm in MIXED_US_TV_GROUPS_NORM || grpBase in MIXED_US_TV_GROUPS_NORM) {
+            if ("ESPN+" in combinedUp || PPV_ONLY_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+            val cs = extractCallSign(titleClean, tvgClean, allowAmbiguous = false).ifBlank {
+                inferLocalCallSign(titleClean, grpClean, marketMatcher)
+            }
+            classifyAffiliate(cs, combinedUp, marketMatcher, allowUnconfiguredFallback = false)?.let { return it }
+            if (detectNetwork("", titleClean, tvgClean) in MIXED_SPORTS_NETWORKS ||
+                MIXED_SPORTS_RSN_RE.containsMatchIn(combined)
+            ) {
+                return ClassificationOutcome("visible", "US Sports")
+            }
+            if (DOC_CHANNEL_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US Documentaries")
+            if (US_NEWS_MIXED_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US News")
+            if (US_KIDS_MIXED_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US Kids")
+            if (US_MOVIES_4K_RE.containsMatchIn(combined) || US_MOVIES_MIXED_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("visible", "US Movies")
+            }
+            if (cs.isNotEmpty()) return ClassificationOutcome("hidden_pool", "Hidden US Affiliates")
+            if (US_ENT_MIXED_RE.containsMatchIn(combined)) return ClassificationOutcome("visible", "US Entertainment")
+            return ClassificationOutcome("dropped", "Dropped")
+        }
+
+        if (grpNorm in HIDDEN_UK_CA_SPORTS_GROUPS_NORM || grpBase in HIDDEN_UK_CA_SPORTS_GROUPS_NORM) {
+            if (SPORTSNET_PLUS_RE.containsMatchIn(combined)) {
+                return if (isActiveDynamicEvent(titleClean, addedTs = addedTs, nowTs = nowTs)) {
+                    ClassificationOutcome("visible", "Live Events")
+                } else {
+                    ClassificationOutcome("dropped", "Dropped")
+                }
+            }
+            if (PPV_OR_EVENT_COMBINED_RE.containsMatchIn(combined)) {
+                return ClassificationOutcome("dropped", "Dropped")
+            }
+            return ClassificationOutcome("hidden_pool", "Hidden UK/CA Sports")
+        }
+
+        return if (includeUnmatchedGroups && grpClean.isNotEmpty()) {
+            ClassificationOutcome("visible", grpClean)
+        } else {
+            ClassificationOutcome("dropped", "Dropped")
+        }
+    }
+
+    /**
+     * Source-agnostic canonical key pair `(primaryCanonicalKey, secondaryNetworkKey)` enabling
+     * deduplication AND cross-source failover linking between enabled playlists and providers.
+     */
+    fun canonicalChannelIdentity(
+        channelId: String,
+        title: String,
+        rawGroup: String,
+        bucket: String,
+        visibility: String,
+        callSign: String,
+        network: String,
+        marketMatcher: CompiledMarketMatcher? = null,
+        callSignAlreadyInferred: Boolean = false,
+    ): Pair<String, String> {
+        var cs = callSign.trim().uppercase(Locale.US)
+        val isAffiliateEligibleBucket = bucket in AFFILIATE_BUCKETS || bucket !in BUCKET_ORDER || bucket == "Live TV"
+        if (cs.isEmpty() && isAffiliateEligibleBucket && !callSignAlreadyInferred) {
+            cs = inferLocalCallSign(title, rawGroup, marketMatcher)
+        }
+        if (cs.isNotEmpty() && isAffiliateEligibleBucket) {
+            return "cs:$cs" to ""
+        }
+
+        var cleaned = LINEAR_PREFIX_RE.replace(normalizeProviderText(title).uppercase(Locale.US), "")
+        cleaned = TRAILING_VARIANT_TAG_RE.replace(cleaned, " ")
+        cleaned = normalizeCanonicalNetworkAliases(cleaned)
+        val rawWords = CANONICAL_NON_ALNUM_RE.split(cleaned).filter { it.isNotEmpty() }
+        val filteredWords = rawWords.filter { it !in QUALITY_NOISE_WORDS }
+        // Fallback to raw title tokens when quality-noise stripping empties a legitimate network name
+        // like "USA Network" (SP-L5).
+        val linTok = (if (filteredWords.isNotEmpty()) filteredWords else rawWords).joinToString(" ")
+        val primaryKey = when {
+            linTok.isEmpty() -> "id:$channelId"
+            bucket == "Live Events" -> "ev:$linTok"
+            else -> "lin:$linTok"
+        }
+
+        var secondaryKey = ""
+        val netUp = network.trim().uppercase(Locale.US)
+        if (visibility == "visible" &&
+            bucket != "Live Events" &&
+            netUp in UNAMBIGUOUS_NATIONAL_NETS &&
+            !REGIONAL_QUALIFIER_RE.containsMatchIn(cleaned)
+        ) {
+            secondaryKey = "net:$netUp"
+        }
+        return primaryKey to secondaryKey
+    }
+
+    fun sha256Hex16(sourceId: String, key: String): String {
+        val md = SHA256_LOCAL.get() ?: MessageDigest.getInstance("SHA-256").also { SHA256_LOCAL.set(it) }
+        md.reset()
+        val digest = md.digest("$sourceId|$key".toByteArray(Charsets.UTF_8))
+        val hex = CharArray(16)
+        for (i in 0 until 8) {
+            val v = digest[i].toInt() and 0xFF
+            hex[i * 2] = HEX_CHARS[v ushr 4]
+            hex[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(hex)
+    }
+
+    fun makeDeterministicChannelId(sourceId: String, streamRef: String): String {
+        val stableKey = XTREAM_LIVE_EXT_RE.replace(streamRef, "xtream:live:$1.ts")
+        return "ch_${sha256Hex16(sourceId, stableKey)}"
+    }
+
+    fun streamingMapper(
+        source: PlaylistSourceEntity,
+        nowEpochSec: Long,
+        marketPrefs: UserMarketPrefs,
+    ): (MappedChannelCandidate) -> ChannelEntity? {
+        val matcher = compileMarketMatcher(marketPrefs)
+        val mode = ClassificationMode.fromString(source.classificationMode)
+        return { candidate -> mapCandidateWithMatcher(source, mode, candidate, candidate.sortOrder, nowEpochSec, matcher) }
+    }
+
+    fun mapCandidateToEntity(
+        source: PlaylistSourceEntity,
+        cand: MappedChannelCandidate,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        marketPrefs: UserMarketPrefs = UserMarketPrefs(),
+    ): ChannelEntity? {
+        val matcher = compileMarketMatcher(marketPrefs)
+        return mapCandidateWithMatcher(
+            source = source,
+            mode = ClassificationMode.fromString(source.classificationMode),
+            cand = cand,
+            idx = cand.sortOrder,
+            nowEpochSec = nowEpochSec,
+            marketMatcher = matcher,
+        )
+    }
+
+    private fun mapCandidateWithMatcher(
+        source: PlaylistSourceEntity,
+        mode: ClassificationMode,
+        cand: MappedChannelCandidate,
+        idx: Int,
+        nowEpochSec: Long,
+        marketMatcher: CompiledMarketMatcher,
+    ): ChannelEntity? {
+        val grp = sanitizeMetadataField(normalizeDisplayText(cand.rawGroup)).ifBlank { "Uncategorized" }
+        val tvgId = sanitizeMetadataField(cand.tvgId)
+        val tvgName = sanitizeMetadataField(normalizeDisplayText(cand.tvgName))
+        val title = sanitizeMetadataField(normalizeDisplayText(cand.title.ifBlank { tvgName }.ifBlank { "Untitled" }))
+            .ifBlank { "Untitled" }
+
+        val outcome = classifyChannelGroup(
+            mode = mode,
+            includeUnmatchedGroups = source.includeUnmatchedGroups,
+            groupTitle = grp,
+            title = title,
+            tvgName = tvgName,
+            addedTs = cand.addedEpochSec,
+            nowTs = nowEpochSec,
+            marketMatcher = marketMatcher,
+        )
+        if (outcome.visibility == "dropped") return null
+
+        val channelId = makeDeterministicChannelId(source.id, cand.identityKey.ifBlank { cand.streamRef })
+        val affiliateLookup = outcome.bucket in AFFILIATE_BUCKETS || mode == ClassificationMode.CURATED_PASSTHROUGH
+        var cs = if (affiliateLookup) {
+            extractCallSign(
+                title = title,
+                tvgName = tvgName,
+                allowAmbiguous = (mode == ClassificationMode.RAW_PROVIDER_SMART_FILTER && outcome.bucket in AFFILIATE_BUCKETS),
+            )
+        } else {
+            ""
+        }
+        if (cs.isEmpty() && affiliateLookup) {
+            cs = inferLocalCallSign(title, grp, marketMatcher)
+        }
+        val net = detectNetwork(grp, title, tvgName)
+        val (fpsTier, heightPx) = detectQualityMetrics(title, tvgName, groupTitle = grp)
+        val (canonKey, secNetKey) = canonicalChannelIdentity(
+            channelId = channelId,
+            title = title,
+            rawGroup = grp,
+            bucket = outcome.bucket,
+            visibility = outcome.visibility,
+            callSign = cs,
+            network = net,
+            marketMatcher = marketMatcher,
+            callSignAlreadyInferred = affiliateLookup,
+        )
+        val normBlob = normalizeSearchBlob("$title $tvgName")
+        val paddedBlob = if (normBlob.isNotEmpty()) " $normBlob " else " "
+        val baseOrder = (BUCKET_ORDER_RANK[outcome.bucket] ?: 50) * 1_000_000 + idx.coerceAtMost(999_999)
+
+        return ChannelEntity(
+            channelId = channelId,
+            sourceId = source.id,
+            streamRef = cand.streamRef,
+            tvgId = tvgId,
+            tvgIdLower = tvgId.lowercase(Locale.US).ifEmpty { "dialbird-name:" + channelId },
+            tvgName = tvgName,
+            title = title,
+            rawGroup = grp,
+            bucket = outcome.bucket,
+            visibility = outcome.visibility,
+            channelNumber = cand.channelNumber,
+            logoUrl = cand.logoUrl,
+            callSign = cs,
+            network = net,
+            canonicalKey = canonKey,
+            secondaryNetworkKey = secNetKey,
+            fpsTier = fpsTier,
+            heightPx = heightPx,
+            hasCatchup = cand.hasCatchup,
+            catchupType = cand.catchupType,
+            catchupDays = cand.catchupDays,
+            catchupSource = cand.catchupSource,
+            streamUserAgent = cand.streamUserAgent,
+            streamReferer = cand.streamReferer,
+            normBlob = normBlob,
+            paddedBlob = paddedBlob,
+            sortOrder = baseOrder,
+        )
+    }
+
+    /** canonicalKey prefix of every Dispatcharr row (see [mapDispatcharrCandidate]). */
+    const val DISPATCHARR_CANONICAL_PREFIX: String = "dsp:"
+
+    fun isDispatcharrRow(ch: ChannelEntity): Boolean = ch.canonicalKey.startsWith(DISPATCHARR_CANONICAL_PREFIX)
+
+    private val DISPATCHARR_TEAM_GROUP_RE = Regex("""\bTEAMS?\b""", RegexOption.IGNORE_CASE)
+    private val DISPATCHARR_EVENT_GROUP_RE = Regex("""\b(?:EVENTS?|GAMES?|MATCH(?:ES)?|PPV|LIVE SPORTS?)\b""", RegexOption.IGNORE_CASE)
+    private val DISPATCHARR_TEAM_LEAGUE_RE = Regex("""\b(?:NFL|NBA|NHL|MLB)\b""", RegexOption.IGNORE_CASE)
+    private val SPORTS_SEMANTIC_BUCKETS = setOf("Live Events", "Hidden US Team Feeds", "Hidden UK/CA Sports")
+
+    /**
+     * Hidden, never-displayed sports-matching bucket for a Dispatcharr row. Dispatcharr rows keep the server's
+     * group-title as their visible bucket, but SportsChannelMatcher keys its tiers on Dialbird's semantic buckets
+     * (Live Events / Hidden US Team Feeds / local affiliates). This derives the equivalent semantic class from the
+     * raw metadata so locals, team feeds and event channels still match games. Non-Dispatcharr rows return their
+     * own bucket unchanged.
+     */
+    fun sportsMatchBucket(ch: ChannelEntity): String {
+        if (!isDispatcharrRow(ch)) return ch.bucket
+        val smart = classifyChannelGroup(
+            mode = ClassificationMode.RAW_PROVIDER_SMART_FILTER,
+            includeUnmatchedGroups = true,
+            groupTitle = ch.rawGroup,
+            title = ch.title,
+            tvgName = ch.tvgName,
+        ).bucket
+        return when {
+            smart in SPORTS_SEMANTIC_BUCKETS -> smart
+            ch.callSign.isNotEmpty() && ch.network.isNotEmpty() -> "US Local TV"
+            DISPATCHARR_TEAM_GROUP_RE.containsMatchIn(ch.rawGroup) &&
+                (DISPATCHARR_TEAM_LEAGUE_RE.containsMatchIn(ch.rawGroup) || DISPATCHARR_TEAM_LEAGUE_RE.containsMatchIn(ch.title)) ->
+                "Hidden US Team Feeds"
+            DISPATCHARR_TEAM_GROUP_RE.containsMatchIn(ch.rawGroup) || DISPATCHARR_EVENT_GROUP_RE.containsMatchIn(ch.rawGroup) ->
+                "Live Events"
+            else -> ch.bucket
+        }
+    }
+
+    /** True when [source] is a Dispatcharr-managed source (single source of truth; no smart rewriting). */
+    fun isDispatcharrSource(source: PlaylistSourceEntity?): Boolean =
+        source != null && SourceType.fromString(source.sourceType) == SourceType.DISPATCHARR
+
+    /**
+     * Maps a Dispatcharr candidate WITHOUT any smart renaming/grouping/filtering/dedup: title, tvg-name,
+     * group-title, logo, tvg-chno and M3U order are kept as Dispatcharr publishes them. Call sign, network and
+     * quality metrics are still derived as hidden metadata (sports matching, search, parental, multiview).
+     * canonicalKey is unique per channel ("dsp:<channelId>") so cross-source dedup never touches these rows.
+     */
+    fun mapDispatcharrCandidate(source: PlaylistSourceEntity, cand: MappedChannelCandidate): ChannelEntity {
+        val channelId = makeDeterministicChannelId(source.id, cand.identityKey.ifBlank { cand.streamRef })
+        val tvgId = sanitizeMetadataField(cand.tvgId)
+        val tvgName = sanitizeMetadataField(cand.tvgName)
+        val title = sanitizeMetadataField(cand.title).ifBlank { tvgName }.ifBlank { "Untitled" }
+        val grp = sanitizeMetadataField(cand.rawGroup).ifBlank { "Uncategorized" }
+        val cs = extractCallSign(title = title, tvgName = tvgName, allowAmbiguous = false)
+        val net = detectNetwork(grp, title, tvgName)
+        val (fpsTier, heightPx) = detectQualityMetrics(title, tvgName, groupTitle = grp)
+        val normBlob = normalizeSearchBlob("$title $tvgName")
+        val paddedBlob = if (normBlob.isNotEmpty()) " $normBlob " else " "
+        return ChannelEntity(
+            channelId = channelId,
+            sourceId = source.id,
+            streamRef = cand.streamRef,
+            tvgId = tvgId,
+            tvgIdLower = tvgId.lowercase(Locale.US).ifEmpty { "dialbird-name:" + channelId },
+            tvgName = tvgName,
+            title = title,
+            rawGroup = grp,
+            bucket = grp,
+            visibility = "visible",
+            channelNumber = cand.channelNumber,
+            logoUrl = cand.logoUrl,
+            callSign = cs,
+            network = net,
+            canonicalKey = DISPATCHARR_CANONICAL_PREFIX + channelId,
+            secondaryNetworkKey = "",
+            fpsTier = fpsTier,
+            heightPx = heightPx,
+            hasCatchup = false,
+            catchupType = "",
+            catchupDays = 0,
+            catchupSource = "",
+            streamUserAgent = cand.streamUserAgent,
+            streamReferer = cand.streamReferer,
+            normBlob = normBlob,
+            paddedBlob = paddedBlob,
+            sortOrder = cand.sortOrder.coerceAtLeast(0),
+        )
+    }
+
+    fun buildChannelEntitiesForSource(
+        source: PlaylistSourceEntity,
+        candidates: List<MappedChannelCandidate>,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        marketPrefs: UserMarketPrefs = UserMarketPrefs(),
+    ): List<ChannelEntity> {
+        val mode = ClassificationMode.fromString(source.classificationMode)
+        val marketMatcher = compileMarketMatcher(marketPrefs)
+        val seenIds = HashSet<String>(candidates.size)
+        val out = ArrayList<ChannelEntity>(candidates.size)
+
+        for ((idx, cand) in candidates.withIndex()) {
+            val entity = mapCandidateWithMatcher(source, mode, cand, idx, nowEpochSec, marketMatcher) ?: continue
+            if (seenIds.add(entity.channelId)) {
+                out.add(entity)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Re-evaluates Local TV / Regional TV / Hidden US Affiliates visibility & bucket
+     * on existing channels when the user updates their chosen Markets/Regions in Onboarding or Settings.
+     */
+    fun reclassifyExistingChannels(
+        source: PlaylistSourceEntity,
+        channels: List<ChannelEntity>,
+        marketPrefs: UserMarketPrefs,
+    ): List<ChannelEntity> {
+        if (isDispatcharrSource(source)) return emptyList()
+        if (ClassificationMode.fromString(source.classificationMode) != ClassificationMode.RAW_PROVIDER_SMART_FILTER) {
+            return emptyList()
+        }
+        val matcher = compileMarketMatcher(marketPrefs)
+        val changed = mutableListOf<ChannelEntity>()
+        for (ch in channels) {
+            if (ch.bucket !in AFFILIATE_BUCKETS && ch.bucket != "US Local TV") continue
+            val combinedUp = "${normalizeProviderText(ch.title)} ${normalizeProviderText(ch.tvgName)}".uppercase(Locale.US)
+            val cs = ch.callSign.ifBlank { extractCallSign(ch.title, ch.tvgName) }
+                .ifBlank { inferLocalCallSign(ch.title, ch.rawGroup, matcher) }
+            val nextOutcome = classifyAffiliate(cs, combinedUp, matcher, allowUnconfiguredFallback = true)
+                ?: ClassificationOutcome("hidden_pool", "Hidden US Affiliates")
+            val normalizedVis = if (nextOutcome.visibility == "visible") "visible" else nextOutcome.visibility
+            val nextSortOrder = (BUCKET_ORDER_RANK[nextOutcome.bucket] ?: 50) * 1_000_000 + (ch.sortOrder % 1_000_000)
+            val (nextCanon, nextSecNet) = canonicalChannelIdentity(
+                channelId = ch.channelId,
+                title = ch.title,
+                rawGroup = ch.rawGroup,
+                bucket = nextOutcome.bucket,
+                visibility = normalizedVis,
+                callSign = cs,
+                network = ch.network,
+                marketMatcher = matcher,
+            )
+            if (ch.bucket != nextOutcome.bucket ||
+                (ch.visibility != normalizedVis && ch.visibility != "standby") ||
+                ch.callSign != cs ||
+                ch.sortOrder != nextSortOrder ||
+                ch.canonicalKey != nextCanon
+            ) {
+                changed.add(
+                    ch.copy(
+                        bucket = nextOutcome.bucket,
+                        visibility = normalizedVis,
+                        callSign = cs,
+                        sortOrder = nextSortOrder,
+                        canonicalKey = nextCanon,
+                        secondaryNetworkKey = nextSecNet,
+                    ),
+                )
+            }
+        }
+        return changed
+    }
+
+    private fun resolveDedupTargetVisibility(
+        channelId: String,
+        sourceId: String,
+        canonicalKey: String,
+        visibility: String,
+        bucket: String,
+        winnerIdsByCanon: Map<String, Pair<String, String>>,
+        sourcesById: Map<String, PlaylistSourceEntity>,
+    ): String {
+        if ((visibility != "visible" && visibility != "standby") || bucket == "Live Events") return visibility
+        val winner = winnerIdsByCanon[canonicalKey]
+        val srcMode = sourcesById[sourceId]?.classificationMode
+        return if (winner != null && winner.first != channelId) {
+            if (srcMode == ClassificationMode.CURATED_PASSTHROUGH.name && winner.second == sourceId) {
+                "visible"
+            } else {
+                "standby"
+            }
+        } else {
+            "visible"
+        }
+    }
+
+    /**
+     * Deduplicates visible linear channels across all enabled sources and resets demoted `standby`
+     * peers back to `visible` when a higher-priority source is disabled/deleted or drops a channel.
+     * Prefers [preferredIds] (favorites / customized channels) so user preferences aren't silently stranded (P1-MAP-01).
+     */
+    fun deduplicateAcrossSources(
+        channels: List<ChannelEntity>,
+        sourcesById: Map<String, PlaylistSourceEntity>,
+    ): List<ChannelEntity> = deduplicateAcrossSources(channels, sourcesById, emptySet())
+
+    fun deduplicateAcrossSources(
+        channels: List<ChannelEntity>,
+        sourcesById: Map<String, PlaylistSourceEntity>,
+        preferredIds: Set<String> = emptySet(),
+    ): List<ChannelEntity> {
+        if (channels.isEmpty()) return emptyList()
+        val winnersByCanon = HashMap<String, Pair<String, String>>()
+        val sortedCandidates = channels.asSequence()
+            .filter { (it.visibility == "visible" || it.visibility == "standby") && it.bucket != "Live Events" }
+            .sortedWith(
+                compareBy<ChannelEntity>(
+                    { if (it.channelId in preferredIds) 0 else 1 },
+                    { sourcesById[it.sourceId]?.priority ?: 100 },
+                    { -it.fpsTier },
+                    { -it.heightPx },
+                    { it.channelNumber ?: Int.MAX_VALUE },
+                    { it.title.uppercase(Locale.US) },
+                ),
+            )
+        for (ch in sortedCandidates) {
+            winnersByCanon.putIfAbsent(ch.canonicalKey, ch.channelId to ch.sourceId)
+        }
+        return channels.map { ch ->
+            val nextVis = resolveDedupTargetVisibility(
+                ch.channelId, ch.sourceId, ch.canonicalKey, ch.visibility, ch.bucket, winnersByCanon, sourcesById,
+            )
+            if (nextVis != ch.visibility) ch.copy(visibility = nextVis) else ch
+        }
+    }
+
+    fun computeDeduplicationDiffs(
+        channels: List<ChannelEntity>,
+        sourcesById: Map<String, PlaylistSourceEntity>,
+    ): List<ChannelEntity> = computeDeduplicationDiffs(channels, sourcesById, emptySet())
+
+    fun computeDeduplicationDiffs(
+        channels: List<ChannelEntity>,
+        sourcesById: Map<String, PlaylistSourceEntity>,
+        preferredIds: Set<String> = emptySet(),
+    ): List<ChannelEntity> {
+        if (channels.isEmpty()) return emptyList()
+        val deduped = deduplicateAcrossSources(channels, sourcesById, preferredIds)
+        val out = ArrayList<ChannelEntity>()
+        for (i in channels.indices) {
+            if (channels[i].visibility != deduped[i].visibility) {
+                out.add(deduped[i])
+            }
+        }
+        return out
+    }
+
+    /** Lightweight dedup diff projection (P2-PERF-01) avoiding full [ChannelEntity] cursor hydration. */
+    fun computeDeduplicationRowDiffs(
+        rows: List<DedupRow>,
+        sourcesById: Map<String, PlaylistSourceEntity>,
+        preferredIds: Set<String> = emptySet(),
+    ): List<Pair<String, String>> {
+        if (rows.isEmpty()) return emptyList()
+        val winnersByCanon = HashMap<String, Pair<String, String>>()
+        val sortedCandidates = rows.asSequence()
+            .filter { (it.visibility == "visible" || it.visibility == "standby") && it.bucket != "Live Events" }
+            .sortedWith(
+                compareBy<DedupRow>(
+                    { if (it.channelId in preferredIds) 0 else 1 },
+                    { sourcesById[it.sourceId]?.priority ?: 100 },
+                    { -it.fpsTier },
+                    { -it.heightPx },
+                    { it.channelNumber ?: Int.MAX_VALUE },
+                    { it.title.uppercase(Locale.US) },
+                ),
+            )
+        for (row in sortedCandidates) {
+            winnersByCanon.putIfAbsent(row.canonicalKey, row.channelId to row.sourceId)
+        }
+        val out = ArrayList<Pair<String, String>>()
+        for (row in rows) {
+            val nextVis = resolveDedupTargetVisibility(
+                row.channelId, row.sourceId, row.canonicalKey, row.visibility, row.bucket, winnersByCanon, sourcesById,
+            )
+            if (nextVis != row.visibility) out.add(row.channelId to nextVis)
+        }
+        return out
+    }
+
+    fun isUkCaChannel(ch: ChannelEntity): Boolean {
+        val b = ch.bucket.uppercase(Locale.US)
+        if (BUCKET_UK_CA_RE.containsMatchIn(b)) return true
+        val g = normalizeProviderText(ch.rawGroup).uppercase(Locale.US)
+        return g.startsWith("UK|") || g.startsWith("|UK|") || g.startsWith("UK:") || g.startsWith("UK ") ||
+            g.startsWith("UK-") || g.startsWith("CA|") || g.startsWith("|CA|") || g.startsWith("CA:") ||
+            g.startsWith("CA ") || g.startsWith("CA-") || g.startsWith("CAN|") || g.startsWith("CAN:") ||
+            g.startsWith("CAN ") || g.startsWith("CANADA") || g.startsWith("|EN|") || g.startsWith("EN|")
+    }
+
+    private val COPY_PREFIX_RE = Regex("""^(?:[A-Z]{2,3}\s*[|:\-]\s*)+""")
+    private val COPY_BRACKET_RE = Regex("""[\[(][^\])]{1,32}[\])]""")
+    private val COPY_NOISE_WORD_RE = Regex(
+        """\b(?:4K|UHD|FHD|HD|SD|HEVC|H265|H\.265|H264|H\.264|60FPS|50FPS|30FPS|RAW|VIP|BACKUP|BU|ALT|MIRROR)\b|\b(?:FEED|COPY|BACKUP|CH)\s*\d+\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val COPY_NON_ALNUM_RE = Regex("""[^a-z0-9]+""")
+
+    private val EPG_LEADING_TIER_TAG_SET = setOf(
+        "4K", "UHD", "FHD", "HD", "SD", "HQ", "RAW", "VIP", "HEVC",
+        "60FPS", "50FPS", "30FPS", "1080P", "720P", "2160P", "3840P",
+        "EN", "ENG", "EU", "NA", "PPV",
+    )
+    private val EPG_ID_QUALITY_TOKENS = setOf(
+        "hd", "fhd", "uhd", "4k", "sd", "hq", "hdtv", "hevc", "h265", "h264", "x265", "x264",
+        "raw", "vip", "1080p", "720p", "480p", "2160p", "3840p", "60fps", "50fps", "30fps", "25fps",
+        "backup", "bk", "alt", "mirror",
+    )
+    private val EPG_BRACKET_NOISE_RE = Regex(
+        """[\[(]\s*(?:4K|UHD|FHD|HD|SD|HQ|HDTV|HEVC|H\.?265|H\.?264|X265|X264|(?:60|50|30|25)\s*FPS|RAW|VIP|BACKUP(?:\s*\d+)?|BU|ALT|MIRROR|S|P|B|BK|1080P|720P|480P|2160P|3840P|HDR10?|10BIT|8BIT|US|USA|UK|GB|GBR|CA|CAN|AU|AUS|NZ|FR|FRA|DE|DEU|GER|ES|ESP|IT|ITA|PT|PRT|NL|BR|MX|IN|AR|AE|SA|EN|ENG)\s*[\])]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EPG_QUALITY_NOISE_RE = Regex(
+        """\b(?:4K|UHD|FHD|HD|SD|HQ|HDTV|HEVC|H\.?265|H\.?264|X265|X264|(?:60|50|30|25)\s*FPS|FPS|RAW|VIP|BACKUP(?:\s*\d+)?|MIRROR|1080P|720P|480P|2160P|3840P|HDR10?|10BIT|8BIT)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EPG_LETTER_DIGIT_GAP_RE = Regex("""([a-z])\s+(\d+\b)""")
+    private val EPG_GENERIC_STOPLIST = setOf(
+        "untitled", "offline", "placeholder", "unknown", "channel", "live", "stream", "tv", "backup", "feed", "test",
+    )
+
+    /**
+     * Produces country-aware and country-stripped fallback EPG matching keys from a channel
+     * `tvg-id`, `tvg-name`, display title, or XMLTV `<channel id>` / `<display-name>`.
+     * Pure numeric IDs and `dialbird-name:...` synthetic keys return `null` so only exact matching applies.
+     */
+    fun normalizeEpgIdentity(raw: String?, fallbackCountry: String? = null): NormalizedEpgIdentity? {
+        val clean = normalizeProviderText(raw).trim()
+        if (clean.isEmpty() || clean.startsWith("dialbird-name:", ignoreCase = true)) return null
+
+        var detectedCountry = detectEpgCountryCode(clean)
+        var working = clean
+
+        // Strip leading country/tier/delimiter prefixes (up to 3 layers, e.g. "|US| 4K| ESPN").
+        repeat(3) {
+            val next = stripOneEpgLeadingPrefix(working)
+            if (next == working) return@repeat
+            working = next
+        }
+
+        // Strip trailing ID country/quality suffixes on single-token IDs (e.g. "espn_fhd.us", "bbc1.uk2").
+        if (!working.contains(' ')) {
+            working = stripTrailingIdTags(working) { code ->
+                if (detectedCountry == null) detectedCountry = code
+            }
+        }
+
+        // Preserve "+" semantics ("ESPN+" != "ESPN", "Disney+" != "Disney") before punctuation collapse.
+        working = working.replace("+", " plus ")
+        working = EPG_BRACKET_NOISE_RE.replace(working, " ")
+        working = EPG_QUALITY_NOISE_RE.replace(working, " ")
+        working = stripTrailingCountrySuffix(working) { code ->
+            if (detectedCountry == null) detectedCountry = code
+        }
+
+        var baseKey = COPY_NON_ALNUM_RE.replace(working.lowercase(Locale.US), " ").trim()
+        baseKey = EPG_LETTER_DIGIT_GAP_RE.replace(baseKey, "$1$2")
+        val alnumCount = baseKey.count { it.isLetterOrDigit() }
+        val hasLetter = baseKey.any { it.isLetter() }
+        if (alnumCount < 2 || !hasLetter || baseKey in EPG_GENERIC_STOPLIST) return null
+
+        val resolvedCountry = detectedCountry ?: fallbackCountry?.let { CountryChannelFilter.normalizeCode(it) }
+        val qualifiedKey = resolvedCountry?.let { "${it.lowercase(Locale.ROOT)}|$baseKey" }
+        return NormalizedEpgIdentity(
+            countryCode = resolvedCountry,
+            baseKey = baseKey,
+            qualifiedKey = qualifiedKey,
+        )
+    }
+
+    private fun detectEpgCountryCode(text: String): String? {
+        if (!text.contains(' ')) {
+            CountryChannelFilter.detectFromTvgId(text.lowercase(Locale.ROOT))?.let { return it }
+            val idxSep = maxOf(text.lastIndexOf('_'), text.lastIndexOf('-'))
+            if (idxSep in 2 until text.length - 1) {
+                var tail = text.substring(idxSep + 1)
+                while (tail.isNotEmpty() && tail.last().isDigit()) tail = tail.dropLast(1)
+                if (tail.length in 2..3) {
+                    CountryChannelFilter.countryCodeForAlias(tail.uppercase(Locale.ROOT))?.let { return it }
+                }
+            }
+        }
+        if (!CountryChannelFilter.isProtectedUsPhrase(text.uppercase(Locale.ROOT))) {
+            CountryChannelFilter.detectFromTitle(text)?.let { return it }
+        }
+        // Check trailing bracketed country tag such as "ESPN (US)" or "BBC [UK]"
+        val closeIdx = text.length - 1
+        if (closeIdx >= 3 && (text[closeIdx] == ')' || text[closeIdx] == ']')) {
+            val openChar = if (text[closeIdx] == ')') '(' else '['
+            val openIdx = text.lastIndexOf(openChar, closeIdx - 1)
+            if (openIdx >= 1 && closeIdx - openIdx <= 5) {
+                val inner = text.substring(openIdx + 1, closeIdx).trim().uppercase(Locale.ROOT)
+                CountryChannelFilter.countryCodeForAlias(inner)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun stripOneEpgLeadingPrefix(input: String): String {
+        var s = input.trimStart { it.isWhitespace() || it == '|' || it == ':' || it == '-' || it == '/' || it == '•' || it == '·' || it == '★' }
+        if (s.isEmpty()) return input
+        val afterCountry = CountryChannelFilter.stripLeadingCountryPrefix(s)
+        if (afterCountry != s) return afterCountry.trimStart()
+        val sUp = s.uppercase(Locale.ROOT)
+        if (CountryChannelFilter.isProtectedUsPhrase(sUp)) return s
+        val delimIdx = s.indexOfAny(charArrayOf('|', ':', '-', '/'))
+        if (delimIdx in 2..8) {
+            val rawPrefix = s.substring(0, delimIdx).trim()
+            val prefixUp = rawPrefix.uppercase(Locale.ROOT)
+            val subPrefix = prefixUp.substringBefore('-').trim()
+            val isRegionOrTag = CountryChannelFilter.isKnownCountryAlias(prefixUp) ||
+                CountryChannelFilter.isKnownCountryAlias(subPrefix) ||
+                prefixUp in EPG_LEADING_TIER_TAG_SET
+            if (isRegionOrTag) {
+                val rest = s.substring(delimIdx + 1).trimStart { it.isWhitespace() || it == '|' || it == ':' || it == '-' || it == '/' }
+                if (rest.isNotEmpty()) return rest
+            }
+        }
+        return s
+    }
+
+    private fun stripTrailingIdTags(input: String, onCountry: (String) -> Unit): String {
+        var working = input
+        repeat(3) {
+            val sepIdx = maxOf(working.lastIndexOf('.'), working.lastIndexOf('_'), working.lastIndexOf('-'))
+            if (sepIdx <= 1 || sepIdx >= working.length - 1) return working
+            val sep = working[sepIdx]
+            val rawTail = working.substring(sepIdx + 1)
+            val tailLower = rawTail.lowercase(Locale.ROOT)
+            val prefix = working.substring(0, sepIdx)
+            if (prefix.count { it.isLetterOrDigit() } < 2) return working
+            if (sep == '.') {
+                val tldCountry = CountryChannelFilter.detectFromTvgId(working.lowercase(Locale.ROOT))
+                if (tldCountry != null) {
+                    onCountry(tldCountry)
+                    working = prefix
+                    return@repeat
+                }
+            }
+            if (tailLower in EPG_ID_QUALITY_TOKENS) {
+                working = prefix
+                return@repeat
+            }
+            var alphaTail = rawTail
+            while (alphaTail.isNotEmpty() && alphaTail.last().isDigit()) alphaTail = alphaTail.dropLast(1)
+            val alphaUpper = alphaTail.uppercase(Locale.ROOT)
+            val allowSepCountry = sep == '.' || alphaTail == alphaUpper ||
+                CountryChannelFilter.isSpaceSafeCountryToken(alphaUpper, alphaUpper)
+            val aliasCountry = if (alphaTail.length in 2..3 && allowSepCountry) {
+                CountryChannelFilter.countryCodeForAlias(alphaUpper)
+            } else {
+                null
+            }
+            if (aliasCountry != null) {
+                onCountry(aliasCountry)
+                working = prefix
+                return@repeat
+            }
+            return working
+        }
+        return working
+    }
+
+    private fun stripTrailingCountrySuffix(input: String, onCountry: (String) -> Unit): String {
+        val trimmed = input.trimEnd { it.isWhitespace() || it == '|' || it == ':' || it == '-' || it == '/' }
+        if (trimmed.isEmpty()) return input
+        if (CountryChannelFilter.isProtectedUsPhrase(trimmed.uppercase(Locale.ROOT))) return trimmed
+        val lastSepIdx = trimmed.lastIndexOfAny(charArrayOf(' ', '-', '|', ':'))
+        if (lastSepIdx <= 0 || lastSepIdx >= trimmed.length - 1) return trimmed
+        val sepChar = trimmed[lastSepIdx]
+        val rawTail = trimmed.substring(lastSepIdx + 1).trim()
+        val upperTail = rawTail.uppercase(Locale.ROOT)
+        // Require explicit uppercase token when space-separated so words like "This Is Us" are never stripped.
+        val caseOk = sepChar != ' ' || rawTail == upperTail
+        if (caseOk && rawTail.length in 2..3 && CountryChannelFilter.isSpaceSafeCountryToken(rawTail, upperTail)) {
+            val candidateHead = trimmed.substring(0, lastSepIdx).trimEnd { it.isWhitespace() || it == '-' || it == '|' || it == ':' }
+            if (candidateHead.count { it.isLetterOrDigit() } >= 2 && candidateHead.any { it.isLetter() }) {
+                CountryChannelFilter.countryCodeForAlias(upperTail)?.let(onCountry)
+                return candidateHead
+            }
+        }
+        return trimmed
+    }
+
+    fun normalizeCopyFallbackKey(title: String): String {
+        var clean = normalizeProviderText(title).trim()
+        clean = COPY_PREFIX_RE.replace(clean, "")
+        clean = COPY_BRACKET_RE.replace(clean, " ")
+        clean = COPY_NOISE_WORD_RE.replace(clean, " ")
+        clean = COPY_NON_ALNUM_RE.replace(clean.lowercase(Locale.US), " ").trim()
+        val alnumCount = clean.count { it.isLetterOrDigit() }
+        return if (alnumCount >= 2) clean else ""
+    }
+
+    fun selectFailoverPeers(
+        target: ChannelEntity,
+        candidates: List<ChannelEntity>,
+        sourcesById: Map<String, PlaylistSourceEntity>,
+        triedChannelIds: Set<String> = emptySet(),
+        limit: Int = 4,
+        healthTiers: Map<String, Pair<Int, Int>> = emptyMap(),
+        verifiedStats: Map<String, VerifiedStreamStats> = emptyMap(),
+    ): List<ChannelEntity> {
+        val typeMap = sourcesById.mapValues { it.value.sourceType }
+        val targetCopyKey = normalizeCopyFallbackKey(target.title)
+        val filtered = candidates.filter { cand ->
+            cand.channelId != target.channelId && cand.channelId !in triedChannelIds &&
+                !DispatcharrFailoverPolicy.isRedundantHop(target, cand, typeMap)
+        }
+        val exactSameSrc = mutableListOf<ChannelEntity>()
+        val exactAltSrc = mutableListOf<ChannelEntity>()
+        val copyAltSrc = mutableListOf<ChannelEntity>()
+        val copySameSrc = mutableListOf<ChannelEntity>()
+        val netSameSrc = mutableListOf<ChannelEntity>()
+        val netAltSrc = mutableListOf<ChannelEntity>()
+
+        for (cand in filtered) {
+            val isExact = cand.canonicalKey.isNotEmpty() && cand.canonicalKey == target.canonicalKey
+            val sameSrc = cand.sourceId == target.sourceId
+            val isCopy = !isExact && targetCopyKey.isNotEmpty() && normalizeCopyFallbackKey(cand.title) == targetCopyKey
+            when {
+                isExact && !sameSrc -> exactAltSrc.add(cand)
+                isExact && sameSrc -> exactSameSrc.add(cand)
+                isCopy && !sameSrc -> copyAltSrc.add(cand)
+                isCopy && sameSrc -> copySameSrc.add(cand)
+                !sameSrc -> netAltSrc.add(cand)
+                else -> netSameSrc.add(cand)
+            }
+        }
+
+        fun effHeight(c: ChannelEntity): Int =
+            verifiedStats[c.channelId]?.takeIf { it.titleHash == c.title.hashCode() }?.height ?: c.heightPx
+
+        fun effFps(c: ChannelEntity): Int =
+            verifiedStats[c.channelId]?.takeIf { it.titleHash == c.title.hashCode() }?.fps
+                ?: if (c.fpsTier >= 2) 60 else 30
+
+        val cmp = compareBy<ChannelEntity>(
+            { healthTiers[it.channelId]?.first ?: 0 },
+            { sourcesById[it.sourceId]?.priority ?: 100 },
+            { -effHeight(it) },
+            { -effFps(it) },
+            { it.title.uppercase(Locale.US) },
+        )
+        exactSameSrc.sortWith(cmp)
+        exactAltSrc.sortWith(cmp)
+        copyAltSrc.sortWith(cmp)
+        copySameSrc.sortWith(cmp)
+        netSameSrc.sortWith(cmp)
+        netAltSrc.sortWith(cmp)
+
+        // Pass by health tier (0 healthy -> 1 soft penalty -> 2 dead) across prioritized peer buckets.
+        val ordered = ArrayList<ChannelEntity>(limit)
+        val seen = HashSet<String>()
+        val buckets = listOf(exactAltSrc, exactSameSrc, copyAltSrc, copySameSrc, netAltSrc, netSameSrc)
+        val pickedPerBucket = IntArray(buckets.size)
+        for (tier in 0..2) {
+            for (bIdx in buckets.indices) {
+                for (c in buckets[bIdx]) {
+                    if (ordered.size >= limit || pickedPerBucket[bIdx] >= 2) break
+                    val h = (healthTiers[c.channelId]?.first ?: 0).coerceIn(0, 2)
+                    if (h == tier && seen.add(c.channelId)) {
+                        ordered.add(c)
+                        pickedPerBucket[bIdx]++
+                    }
+                }
+            }
+        }
+        return ordered.take(limit)
+    }
+}

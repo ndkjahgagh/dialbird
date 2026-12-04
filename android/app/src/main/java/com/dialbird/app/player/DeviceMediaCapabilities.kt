@@ -22,28 +22,6 @@ import kotlinx.coroutines.launch
 @UnstableApi
 object DeviceMediaCapabilities {
 
-    data class Snapshot(
-        val videoCodecs: Set<String>,
-        val supportsDolbyVisionDisplay: Boolean,
-        val passthroughAudioCodecs: Set<String>,
-    ) {
-        fun directPlayVideoCodecs(): List<String> {
-            val ordered = listOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video")
-            val filtered = ordered.filter { it in videoCodecs }
-            return if (filtered.isNotEmpty()) filtered else listOf("h264", "hevc", "vp9")
-        }
-
-        fun directPlayAudioCodecs(ffmpegAudioAvailable: Boolean): List<String> {
-            val out = LinkedHashSet<String>()
-            out.addAll(listOf("aac", "mp3", "flac", "opus", "vorbis", "pcm"))
-            out.addAll(passthroughAudioCodecs)
-            if (ffmpegAudioAvailable) {
-                out.addAll(listOf("ac3", "eac3", "dts", "truehd"))
-            }
-            return out.toList()
-        }
-    }
-
     private val prewarmScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile
@@ -109,7 +87,7 @@ object DeviceMediaCapabilities {
         hdrTypes?.any { it == Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION } == true
     }.getOrDefault(false)
 
-    fun get(context: Context): Snapshot {
+    fun get(context: Context): DeviceCapabilitySnapshot {
         val appCtx = context.applicationContext
         val videoCodecs = probeStaticVideoCodecs(appCtx)
         val supportsDv = supportsDolbyVisionDisplay(appCtx)
@@ -117,7 +95,7 @@ object DeviceMediaCapabilities {
             val caps = AudioCapabilities.getCapabilities(appCtx)
             extractPassthroughCodecs(caps)
         }.getOrDefault(emptySet())
-        return Snapshot(
+        return DeviceCapabilitySnapshot(
             videoCodecs = videoCodecs,
             supportsDolbyVisionDisplay = supportsDv,
             passthroughAudioCodecs = passthroughAudio,

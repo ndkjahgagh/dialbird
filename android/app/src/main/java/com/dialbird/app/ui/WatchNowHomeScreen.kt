@@ -52,6 +52,7 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.R
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
@@ -105,7 +106,7 @@ internal fun WatchNowHomeScreen(
     val session = state.jellyfin.sessionRevision
     val server = state.jellyfin.serverUrl
     val imageLoader = remember(context, server, canShowJellyfin, session) {
-        if (canShowJellyfin) IptvHttpClient.jellyfinImageLoader(context, viewModel.jellyfinServerOrigin()) else null
+        if (canShowJellyfin) AndroidArtworkLoaders.jellyfinImageLoader(context, viewModel.jellyfinServerOrigin()) else null
     }
     LaunchedEffect(canShowJellyfin, session) {
         if (canShowJellyfin && state.jellyfin.views.isEmpty()) viewModel.loadJellyfinHome()

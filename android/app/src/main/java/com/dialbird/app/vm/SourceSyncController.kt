@@ -1,6 +1,5 @@
 package com.dialbird.app.vm
 
-import androidx.room.withTransaction
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.R
@@ -17,6 +16,7 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.data.ingest.DiscoveredDispatcharr
 import com.dialbird.app.data.ingest.DiscoveredHdHomeRunTuner
 import com.dialbird.app.data.ingest.DispatcharrClient
@@ -417,7 +417,7 @@ class SourceSyncController(
                 } else {
                     try {
                         secretStore.setExtraEpgUrl(entity.id, cleanUrl)
-                        db.withTransaction {
+                        db.runInWriteTransaction {
                             check(!ui.value.parent.restricted) { str(R.string.parental_access_required) }
                             if (db.extraEpgSourceDao().getAll().size >= ConfigBackupCodec.MAX_EXTRA_EPG_SOURCES) {
                                 throw IllegalStateException("limit")

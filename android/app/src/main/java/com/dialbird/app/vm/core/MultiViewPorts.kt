@@ -3,11 +3,11 @@ package com.dialbird.app.vm.core
 import android.app.Application
 import android.content.SharedPreferences
 import androidx.lifecycle.SavedStateHandle
-import androidx.room.withTransaction
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.MultiViewPresetEntity
+import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.MultiViewBudgetPolicy
 import com.dialbird.app.player.PlayerEngineConfig
@@ -144,7 +144,7 @@ class RoomMultiViewStore(private val dbProvider: () -> DialbirdDatabase) : Multi
 
     override suspend fun savePresetIfRoom(entity: MultiViewPresetEntity, maxPresets: Int): Boolean {
         val db = dbProvider()
-        return db.withTransaction {
+        return db.runInWriteTransaction {
             val existing = db.multiViewPresetDao().getAll()
             if (existing.none { it.id == entity.id } && existing.size >= maxPresets) {
                 false

@@ -14,6 +14,7 @@ import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.NonImageArtworkResponseException
 import com.dialbird.app.data.mapping.SmartChannelMapper
@@ -863,7 +864,7 @@ class V300AuditAndFeaturesRegressionTest {
         val auth = JellyfinClient.buildAuthorizationHeader("TV", "dev-2", token = "tok-xyz")
         IptvHttpClient.setJellyfinArtworkAuth(origin, auth)
         assertEquals(auth, IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
-        IptvHttpClient.shutdownJellyfinImageLoader(null)
+        AndroidArtworkLoaders.shutdownJellyfinImageLoader(null)
         assertNull(IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
         IptvHttpClient.setJellyfinArtworkAuth(origin, auth)
         assertEquals(auth, IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))

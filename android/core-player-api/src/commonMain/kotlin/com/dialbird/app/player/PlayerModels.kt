@@ -200,3 +200,25 @@ data class TextCue(
     val position: Float? = null,
     val size: Float? = null,
 )
+
+data class DeviceCapabilitySnapshot(
+    val videoCodecs: Set<String>,
+    val supportsDolbyVisionDisplay: Boolean,
+    val passthroughAudioCodecs: Set<String>,
+) {
+    fun directPlayVideoCodecs(): List<String> {
+        val ordered = listOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video")
+        val filtered = ordered.filter { it in videoCodecs }
+        return if (filtered.isNotEmpty()) filtered else listOf("h264", "hevc", "vp9")
+    }
+
+    fun directPlayAudioCodecs(ffmpegAudioAvailable: Boolean): List<String> {
+        val out = LinkedHashSet<String>()
+        out.addAll(listOf("aac", "mp3", "flac", "opus", "vorbis", "pcm"))
+        out.addAll(passthroughAudioCodecs)
+        if (ffmpegAudioAvailable) {
+            out.addAll(listOf("ac3", "eac3", "dts", "truehd"))
+        }
+        return out.toList()
+    }
+}

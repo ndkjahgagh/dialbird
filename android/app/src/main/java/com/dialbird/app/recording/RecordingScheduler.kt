@@ -11,11 +11,11 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import androidx.room.withTransaction
 import com.dialbird.app.R
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.MultiViewBudgetPolicy
 import kotlinx.coroutines.*
@@ -430,7 +430,7 @@ object RecordingScheduler {
         )
         val trimmedToRearm = ArrayList<Recording>()
         val priorTrimSnapshots = ArrayList<Recording>()
-        db.withTransaction {
+        db.runInWriteTransaction {
             for (trim in trims) {
                 val cur = dao.find(trim.recordingId) ?: continue
                 if (cur.status != Recording.SCHEDULED) continue
@@ -596,17 +596,18 @@ object RecordingScheduler {
                     claimedDeleting = true
                     var preDeleteError: RecordingRemoveResult? = null
                     if (!forceRemoveRowOnly) {
-                        if (!current.smbRelativePath.isNullOrBlank()) {
+                        val smbRel = current.smbRelativePath
+                        if (!smbRel.isNullOrBlank()) {
                             val smbConfig = CredentialStore.getInstance(context).getSmbDvrConfig()
                             if (!current.matchesSmbConfig(smbConfig)) {
                                 preDeleteError = RecordingRemoveResult.NasTargetMismatch
                             } else {
-                                when (val smbRes = SmbRecordingStorage.deleteRecordingResult(smbConfig, current.smbRelativePath)) {
+                                when (val smbRes = SmbRecordingStorage.deleteRecordingResult(smbConfig, smbRel)) {
                                     is SmbDeleteResult.Failed -> {
                                         preDeleteError = RecordingRemoveResult.StorageDeleteFailed("SMB", smbRes.reason)
                                     }
                                     is SmbDeleteResult.Deleted, is SmbDeleteResult.NotFound -> {
-                                        val cleanRel = SmbRecordingStorage.sanitizeRelativeFilePath(current.smbRelativePath)
+                                        val cleanRel = SmbRecordingStorage.sanitizeRelativeFilePath(smbRel)
                                         val origSubdir = cleanRel?.substringBeforeLast('\\', "").orEmpty()
                                         var removedFromIndex = runCatching {
                                             SmbSharedDvrIndex.removeRecording(smbConfig, current.id, subdirOverride = origSubdir)

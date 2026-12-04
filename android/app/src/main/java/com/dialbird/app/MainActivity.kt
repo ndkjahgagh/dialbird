@@ -53,6 +53,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import coil.Coil
+import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.player.AfrMode
@@ -226,7 +227,7 @@ class MainActivity : AppCompatActivity() {
         volumeControlStream = AudioManager.STREAM_MUSIC
         com.dialbird.app.ui.settings.FeedbackEvents.record(com.dialbird.app.ui.settings.FeedbackEvents.Event.APP_OPENED)
         if (!coilConfigured) {
-            Coil.setImageLoader { IptvHttpClient.createCoilImageLoader(applicationContext) }
+            Coil.setImageLoader { AndroidArtworkLoaders.createCoilImageLoader(applicationContext) }
             coilConfigured = true
         }
         motionEnabledState.value = readMotionEnabled()

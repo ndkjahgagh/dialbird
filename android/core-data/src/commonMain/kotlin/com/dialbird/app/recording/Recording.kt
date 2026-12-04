@@ -1,0 +1,179 @@
+package com.dialbird.app.recording
+
+import androidx.room.ColumnInfo
+import androidx.room.Dao
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.PrimaryKey
+import androidx.room.Query
+import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.data.db.computeSmbTargetId
+import com.dialbird.app.data.db.generateUuid
+import kotlinx.coroutines.flow.Flow
+
+object RecordingDetailCodes {
+    const val AFTER_BOOT = "AFTER_BOOT"
+    const val STOPPED_BY_USER = "STOPPED_BY_USER"
+    const val STORAGE_FALLBACK = "STORAGE_FALLBACK"
+    const val STREAM_ERROR = "STREAM_ERROR"
+    const val NO_SPACE = "NO_SPACE"
+    const val COMPLETED = "COMPLETED"
+    const val PARTIAL = "PARTIAL"
+    const val SCHEDULED = "SCHEDULED"
+    const val ACTIVE = "ACTIVE"
+    const val ANDROID_LIMIT = "ANDROID_LIMIT"
+    const val MISSED_WINDOW = "MISSED_WINDOW"
+    const val INTERRUPTED = "INTERRUPTED"
+    const val SOURCE_DISABLED = "SOURCE_DISABLED"
+    const val PROTECTED_STREAM = "PROTECTED_STREAM"
+    const val FAILOVER_RECOVERED = "FAILOVER_RECOVERED"
+}
+
+enum class RecordingOrigin {
+    THIS_DEVICE,
+    SMB_NAS,
+    DISPATCHARR_SERVER,
+}
+
+enum class RecordingTarget {
+    THIS_DEVICE,
+    DISPATCHARR_SERVER,
+}
+
+@Entity(tableName = "recordings", indices = [Index(value = ["channelId", "startMs"], unique = true)])
+data class Recording(
+    @PrimaryKey val id: String = generateUuid(),
+    val channelId: String,
+    val sourceId: String,
+    val channelTitle: String,
+    val groupKey: String,
+    val feedKey: String,
+    val title: String,
+    val startMs: Long,
+    val endMs: Long,
+    val status: String = SCHEDULED,
+    val detail: String = "",
+    val safDocumentUri: String? = null,
+    @ColumnInfo(defaultValue = "0") val prePaddingMinutes: Int = 0,
+    @ColumnInfo(defaultValue = "0") val postPaddingMinutes: Int = 0,
+    val detailCode: String? = null,
+    val smbRelativePath: String? = null,
+    val adMarkersJson: String? = null,
+    @ColumnInfo(defaultValue = "0") val failoverCount: Int = 0,
+    val originDevice: String? = null,
+    val smbTargetId: String? = null,
+) {
+    companion object {
+        const val SCHEDULED = "Scheduled"
+        const val ACTIVE = "Recording"
+        const val COMPLETE = "Saved"
+        const val PARTIAL = "Partial"
+        const val FAILED = "Failed"
+        const val SKIPPED = "Skipped"
+        const val DELETING = "Deleting"
+        const val NAS_SHARED_SOURCE_ID = "nas_shared"
+        const val PREF_DVR_SAF_TREE_URI = "dvr_saf_tree_uri"
+        const val CHASE_PLAY_MIN_BYTES = 256L * 1024L
+        const val MIN_VALID_TS_BYTES = 188L
+    }
+
+    val isSmbStored: Boolean
+        get() = !smbRelativePath.isNullOrBlank()
+
+    val origin: RecordingOrigin
+        get() = if (isSmbStored) RecordingOrigin.SMB_NAS else RecordingOrigin.THIS_DEVICE
+
+    fun matchesSmbConfig(config: SmbDvrConfig): Boolean {
+        if (smbRelativePath.isNullOrBlank() || smbTargetId.isNullOrBlank()) return false
+        val currentTargetId = computeSmbTargetId(config) ?: return false
+        return smbTargetId == currentTargetId
+    }
+
+    val isExternalStorage: Boolean
+        get() = !safDocumentUri.isNullOrBlank()
+
+    val effectiveStorageLabel: String
+        get() = when {
+            isSmbStored -> "NAS (SMB)"
+            isExternalStorage -> "External (SAF)"
+            else -> "Internal"
+        }
+}
+
+@Dao
+interface RecordingDao {
+    @Query("SELECT * FROM recordings ORDER BY startMs DESC")
+    fun observe(): Flow<List<Recording>>
+
+    @Query("SELECT * FROM recordings ORDER BY startMs DESC")
+    suspend fun getAll(): List<Recording>
+
+    @Query("SELECT * FROM recordings WHERE id=:id")
+    suspend fun find(id: String): Recording?
+
+    /** The row occupying the unique (channelId, startMs) slot, if any. */
+    @Query("SELECT * FROM recordings WHERE channelId=:channelId AND startMs=:startMs LIMIT 1")
+    suspend fun findBySlot(channelId: String, startMs: Long): Recording?
+
+    @Query("SELECT * FROM recordings WHERE status IN ('Scheduled','Recording') AND sourceId != 'nas_shared'")
+    suspend fun pending(): List<Recording>
+
+    @Query("SELECT * FROM recordings WHERE status = 'Deleting'")
+    suspend fun deleting(): List<Recording>
+
+    @Insert
+    suspend fun insert(record: Recording)
+
+    @Query("UPDATE recordings SET status=:next, detail=:detail WHERE id=:id AND status=:expected")
+    suspend fun transition(id: String, expected: String, next: String, detail: String = ""): Int
+
+    @Query("UPDATE recordings SET status=:next, detail=:detail, detailCode=:detailCode WHERE id=:id AND status=:expected")
+    suspend fun transitionWithCode(
+        id: String,
+        expected: String,
+        next: String,
+        detail: String = "",
+        detailCode: String? = null,
+    ): Int
+
+    @Query("UPDATE recordings SET safDocumentUri=:safDocumentUri WHERE id=:id")
+    suspend fun updateSafDocumentUri(id: String, safDocumentUri: String?): Int
+
+    @Query("UPDATE recordings SET smbRelativePath=:smbRelativePath, smbTargetId=:smbTargetId WHERE id=:id")
+    suspend fun updateSmbRelativePath(id: String, smbRelativePath: String?, smbTargetId: String?): Int
+
+    @Query("UPDATE recordings SET smbTargetId=:targetId WHERE smbRelativePath IS NOT NULL AND smbRelativePath != '' AND (smbTargetId IS NULL OR smbTargetId = '')")
+    suspend fun backfillMissingSmbTargetId(targetId: String): Int
+
+    @Query("UPDATE recordings SET smbTargetId=:targetId WHERE id=:id AND (smbTargetId IS NULL OR smbTargetId = '')")
+    suspend fun bindCorroboratedSmbTargetId(id: String, targetId: String): Int
+
+    @Query("UPDATE recordings SET adMarkersJson=:adMarkersJson, failoverCount=:failoverCount WHERE id=:id")
+    suspend fun updateCaptureMetadata(id: String, adMarkersJson: String?, failoverCount: Int): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(record: Recording)
+
+    @Query("SELECT * FROM recordings WHERE smbRelativePath IS NOT NULL AND smbRelativePath != ''")
+    suspend fun getAllSmbStored(): List<Recording>
+
+    @Query("UPDATE recordings SET startMs=:startMs, endMs=:endMs, prePaddingMinutes=:prePad, postPaddingMinutes=:postPad WHERE id=:id AND status='Scheduled'")
+    suspend fun updateScheduledWindow(id: String, startMs: Long, endMs: Long, prePad: Int, postPad: Int): Int
+
+    @Query("UPDATE recordings SET status='Deleting' WHERE id=:id AND status != 'Recording' AND status != 'Deleting'")
+    suspend fun claimDeleting(id: String): Int
+
+    @Query("UPDATE recordings SET status='Deleting' WHERE id=:id AND sourceId = 'nas_shared' AND status = 'Recording'")
+    suspend fun claimDeletingExpiredSharedNas(id: String): Int
+
+    @Query("UPDATE recordings SET status=:restoreStatus WHERE id=:id AND status='Deleting'")
+    suspend fun releaseDeleting(id: String, restoreStatus: String): Int
+
+    @Query("DELETE FROM recordings WHERE id=:id AND status != 'Recording'")
+    suspend fun deleteIdle(id: String): Int
+
+    @Query("DELETE FROM recordings WHERE id=:id AND sourceId = 'nas_shared'")
+    suspend fun deleteSharedIndexCacheRow(id: String): Int
+}

@@ -1,0 +1,65 @@
+package com.dialbird.app.recording
+
+import android.content.Context
+import com.dialbird.app.data.db.AutoDvrRuleEntity
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.sports.GameEventItem
+
+suspend fun AutoDvrRuleEvaluator.evaluateAndSchedule(
+    context: Context,
+    rules: List<AutoDvrRuleEntity>,
+    upcomingPrograms: List<EpgProgramEntity>,
+    channels: List<ChannelEntity>,
+    existingRecordings: List<Recording>,
+    nowSec: Long = System.currentTimeMillis() / 1000L,
+    maxPerRule: Int = 5,
+    matchedGames: List<GameEventItem> = emptyList(),
+    channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+    parentAllows: (ChannelEntity) -> Boolean = { true },
+    teamAliasesByQuery: Map<String, List<String>> = emptyMap(),
+    winningSourceByChannelId: Map<String, String> = emptyMap(),
+    startMode: RecordingStartMode = RecordingStartMode.FOREGROUND,
+    scheduleFn: (suspend (Recording, Int, Int) -> Unit)? = null,
+    trimFn: (suspend (ScheduledWindowTrim) -> Unit)? = null,
+    scheduleWithTrimsFn: suspend (Recording, Int, Int, List<ScheduledWindowTrim>) -> Unit = { item, pre, post, trims ->
+        if (scheduleFn != null) {
+            scheduleFn(item, pre, post)
+            if (trimFn != null) {
+                for (trim in trims) {
+                    try {
+                        trimFn(trim)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } else {
+            RecordingScheduler.schedule(
+                context = context,
+                item = item,
+                prePaddingMinutes = pre,
+                postPaddingMinutes = post,
+                trims = trims,
+                startMode = startMode,
+            )
+        }
+    },
+): AutoDvrEvaluationResult = evaluateAndSchedule(
+    rules = rules,
+    upcomingPrograms = upcomingPrograms,
+    channels = channels,
+    existingRecordings = existingRecordings,
+    nowSec = nowSec,
+    maxPerRule = maxPerRule,
+    matchedGames = matchedGames,
+    channelPrefs = channelPrefs,
+    parentAllows = parentAllows,
+    teamAliasesByQuery = teamAliasesByQuery,
+    winningSourceByChannelId = winningSourceByChannelId,
+    scheduleFn = scheduleFn,
+    trimFn = trimFn,
+    scheduleWithTrimsFn = scheduleWithTrimsFn,
+)

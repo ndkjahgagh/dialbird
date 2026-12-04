@@ -23,7 +23,8 @@ import com.dialbird.app.vm.core.DialbirdCastDevice
 import com.dialbird.app.vm.core.SharedPrefsCastPrefs
 import com.dialbird.app.player.ViewerTransport
 import androidx.core.os.LocaleListCompat
-import androidx.room.withTransaction
+import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import kotlinx.coroutines.sync.withLock
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
@@ -1046,7 +1047,7 @@ class MainViewModel(
         secretStore = secretStore,
         strings = strings,
         persistEnabled = { enabled -> prefs.edit().putBoolean("iptv_vod_enabled", enabled).apply() },
-        repoFactory = { IptvVodRepository(getApplication(), httpClient) },
+        repoFactory = { IptvVodRepository(getApplication<Application>(), httpClient) },
     )
 
     private val sports = SportsController(
@@ -1296,7 +1297,7 @@ class MainViewModel(
             val smbCfg = runCatching { secretStore.getSmbDvrConfig() }.getOrDefault(SmbDvrConfig())
             val jfCfg = runCatching { secretStore.getJellyfinConfig() }.getOrDefault(JellyfinConfig())
             if (recoveredKeystore && !jfCfg.isConfigured) {
-                IptvHttpClient.shutdownJellyfinImageLoader(getApplication())
+                AndroidArtworkLoaders.shutdownJellyfinImageLoader(getApplication())
             }
             syncJellyfinArtworkAuth(jfCfg)
             // Legacy smbTargetId == null rows remain unbound until corroborated by an active NAS index entry.
@@ -2610,24 +2611,26 @@ class MainViewModel(
         if (tvgs.isEmpty()) return emptyMap()
         val padSec = (maxSrcOff + maxChOff) * 60L
         val allTvgs = tvgs.toList()
-        val rows = if (allTvgs.size <= 450) {
-            db.epgProgramDao().getProgramsForTvgsInWindow(
-                tvgIdsLower = allTvgs,
-                windowStartSec = windowStartSec - padSec,
-                windowEndSec = windowEndSec + padSec,
-            )
-        } else {
-            val acc = ArrayList<EpgProgramEntity>()
-            for (chunk in allTvgs.chunked(450)) {
-                acc.addAll(
-                    db.epgProgramDao().getProgramsForTvgsInWindow(
-                        tvgIdsLower = chunk,
-                        windowStartSec = windowStartSec - padSec,
-                        windowEndSec = windowEndSec + padSec,
-                    )
+        val rows = kotlinx.coroutines.runBlocking {
+            if (allTvgs.size <= 450) {
+                db.epgProgramDao().getProgramsForTvgsInWindow(
+                    tvgIdsLower = allTvgs,
+                    windowStartSec = windowStartSec - padSec,
+                    windowEndSec = windowEndSec + padSec,
                 )
+            } else {
+                val acc = ArrayList<EpgProgramEntity>()
+                for (chunk in allTvgs.chunked(450)) {
+                    acc.addAll(
+                        db.epgProgramDao().getProgramsForTvgsInWindow(
+                            tvgIdsLower = chunk,
+                            windowStartSec = windowStartSec - padSec,
+                            windowEndSec = windowEndSec + padSec,
+                        )
+                    )
+                }
+                acc
             }
-            acc
         }
         if (rows.isEmpty()) return emptyMap()
         return GuideSummaryCache.resolveProgramsByChannel(
@@ -3023,7 +3026,7 @@ class MainViewModel(
                     jellyfin.invalidateBrowseForRestriction()
                     vod.clearRepoCacheForRestriction()
                     jellyfin.client?.clearCache()
-                    IptvHttpClient.shutdownJellyfinImageLoader(getApplication())
+                    AndroidArtworkLoaders.shutdownJellyfinImageLoader(getApplication())
                     if (!isTargetAllowedByRules(activeTarget, rules)) {
                         closeSinglePlayer()
                     }
@@ -3672,7 +3675,7 @@ class MainViewModel(
     fun toggleFavorite(channelId: String, channelTitle: String = "") {
         if (!allowsChannelIdWithPrefs(channelId)) return
         viewModelScope.launch(Dispatchers.IO) {
-            val removedExisting = db.withTransaction {
+            val removedExisting = db.runInWriteTransaction {
                 val all = db.favoriteDao().getAll()
                 val existing = all.firstOrNull { it.channelId == channelId }
                 if (existing != null) {
@@ -3714,13 +3717,13 @@ class MainViewModel(
     fun moveFavoriteOrder(channelId: String, delta: Int) {
         val visibleIds = _uiState.value.visibleChannels.mapTo(HashSet()) { it.channelId }
         viewModelScope.launch(Dispatchers.IO) {
-            db.withTransaction {
+            db.runInWriteTransaction {
                 val all = db.favoriteDao().getAll()
                 val visibleFavs = all.filter { it.channelId in visibleIds }.toMutableList()
                 val hiddenFavs = all.filterNot { it.channelId in visibleIds }
                 val idx = visibleFavs.indexOfFirst { it.channelId == channelId }
                 val targetIdx = idx + delta
-                if (idx < 0 || targetIdx !in visibleFavs.indices) return@withTransaction
+                if (idx < 0 || targetIdx !in visibleFavs.indices) return@runInWriteTransaction
                 val item = visibleFavs.removeAt(idx)
                 visibleFavs.add(targetIdx, item)
                 val renumbered = (visibleFavs + hiddenFavs).mapIndexed { i, fav -> fav.copy(sortOrder = i) }
@@ -7922,7 +7925,7 @@ class MainViewModel(
             withContext(Dispatchers.IO) {
                 check(!_uiState.value.parent.restricted) { str(R.string.parental_access_required) }
                 var epgTouched = false
-                db.withTransaction {
+                db.runInWriteTransaction {
                     check(!_uiState.value.parent.restricted) { str(R.string.parental_access_required) }
                     val prefDao = db.channelPrefDao()
                     val favDao = db.favoriteDao()
@@ -7955,8 +7958,9 @@ class MainViewModel(
                 val curSp = _uiState.value.singlePlayer
                 if (curSp.isSinglePlayerOpen && curSp.isLiveStream) {
                     val patchForActive = patches.lastOrNull { it.channelId == curSp.activeChannelId }
-                    if (patchForActive?.customTitle != null) {
-                        val newTitle = patchForActive.customTitle.trim().take(120)
+                    val rawPatchTitle = patchForActive?.customTitle
+                    if (rawPatchTitle != null) {
+                        val newTitle = rawPatchTitle.trim().take(120)
                         if (newTitle.isNotEmpty()) {
                             _uiState.update { cur ->
                                 if (cur.singlePlayer.activeChannelId == curSp.activeChannelId) {
@@ -7976,7 +7980,7 @@ class MainViewModel(
         applyGroupEdits = { patches ->
             withContext(Dispatchers.IO) {
                 check(!_uiState.value.parent.restricted) { str(R.string.parental_access_required) }
-                db.withTransaction {
+                db.runInWriteTransaction {
                     check(!_uiState.value.parent.restricted) { str(R.string.parental_access_required) }
                     val dao = db.groupPrefDao()
                     val existingByKey = dao.getAll().associateBy { it.groupKey }
@@ -8530,7 +8534,7 @@ class MainViewModel(
                     preparedCommit = {
                         check(!_uiState.value.parent.restricted) { str(R.string.parental_access_required) }
                         try {
-                            db.withTransaction {
+                            db.runInWriteTransaction {
                                 restoreDatabaseRows(payload, existingExtraUrls)
                                 secretStore.setSecretsBatch(replacements)
                                 if (extraEpgReplacements.isNotEmpty()) {
@@ -8746,7 +8750,7 @@ class MainViewModel(
                                 } else {
                                     oldJfClient?.clearCache()
                                 }
-                                IptvHttpClient.shutdownJellyfinImageLoader(getApplication())
+                                AndroidArtworkLoaders.shutdownJellyfinImageLoader(getApplication())
                                 restoredJellyfinConfig
                                     ?.takeIf { restoredJfCredGen >= 0L && jellyfin.jellyfinCredentialGen.get() == restoredJfCredGen }
                                     ?.let(::syncJellyfinArtworkAuth)
@@ -9805,7 +9809,8 @@ class MainViewModel(
     }
 
     private fun buildJellyfinPlaybackRequest(plan: JellyfinPlaybackPlan, usingTranscode: Boolean): ResolvedPlaybackRequest {
-        val url = if (usingTranscode && !plan.transcodeHlsUrl.isNullOrBlank()) plan.transcodeHlsUrl else plan.directPlayUrl
+        val txUrl = plan.transcodeHlsUrl
+        val url = if (usingTranscode && !txUrl.isNullOrBlank()) txUrl else plan.directPlayUrl
         val headers = if (plan.authHeaderValue.isNotBlank()) mapOf("Authorization" to plan.authHeaderValue) else emptyMap()
         return ResolvedPlaybackRequest(
             url = url,
@@ -9818,8 +9823,9 @@ class MainViewModel(
     private fun buildJellyfinCastRequest(target: ActivePlaybackTarget.JellyfinItemTarget): ResolvedPlaybackRequest? {
         val cfg = secretStore.getJellyfinConfig()
         if (!cfg.isConfigured) return null
-        val baseUrl = if (target.usingTranscode && !target.plan.transcodeHlsUrl.isNullOrBlank()) {
-            target.plan.transcodeHlsUrl
+        val txUrl = target.plan.transcodeHlsUrl
+        val baseUrl = if (target.usingTranscode && !txUrl.isNullOrBlank()) {
+            txUrl
         } else {
             target.plan.directPlayUrl
         }

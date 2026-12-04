@@ -1,0 +1,100 @@
+package com.dialbird.app.data.ingest
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import com.dialbird.app.R
+import com.dialbird.app.data.config.AndroidSharedPreferencesStore
+import com.dialbird.app.data.config.SourceSecretProvider
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.i18n.AppLocaleContext
+import java.io.InputStream
+
+private const val EXTRA_EPG_SCOPE_PREFS = "dialbird_extra_epg_scope"
+
+fun SyncRepository(
+    db: DialbirdDatabase,
+    secretProvider: SourceSecretProvider,
+    httpClient: IptvHttpClient = IptvHttpClient(),
+    contentResolver: ContentResolver? = null,
+    context: Context?,
+): SyncRepository {
+    val appCtx = context?.applicationContext ?: context
+    val docOpener = contentResolver?.let { resolver ->
+        object : LocalDocumentOpener {
+            override fun hasPersistedReadPermission(uriString: String): Boolean {
+                val uri = Uri.parse(uriString)
+                return resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+            }
+
+            override fun openInputStream(uriString: String): InputStream? =
+                resolver.openInputStream(Uri.parse(uriString))
+        }
+    }
+    val extraEpgPrefs = appCtx?.let { ctx ->
+        AndroidSharedPreferencesStore(ctx.getSharedPreferences(EXTRA_EPG_SCOPE_PREFS, Context.MODE_PRIVATE))
+    }
+    val msgResolver = appCtx?.let(::AndroidSyncMessageResolver)
+    return SyncRepository(
+        db = db,
+        secretProvider = secretProvider,
+        httpClient = httpClient,
+        localDocumentOpener = docOpener,
+        guideHealthStore = appCtx?.let(::GuideHealthStore),
+        extraEpgScopePrefs = extraEpgPrefs,
+        messageResolver = msgResolver,
+    )
+}
+
+private class AndroidSyncMessageResolver(context: Context) : SyncMessageResolver {
+    private val appCtx = context.applicationContext ?: context
+
+    override fun resolveString(key: SyncStringKey, fallback: String, vararg args: Any): String {
+        val wrapped = AppLocaleContext.wrap(appCtx)
+        val resId = when (key) {
+            SyncStringKey.ERR_CREDS_UNAVAILABLE -> R.string.err_sync_creds_unavailable
+            SyncStringKey.ERR_CREDS_UNLOCK_RETRY -> R.string.err_sync_creds_unlock_retry
+            SyncStringKey.ERR_DISPATCHARR_URL_INVALID -> R.string.err_sync_dispatcharr_url_invalid
+            SyncStringKey.ERR_PORTAL_GUIDE_UNAVAILABLE -> R.string.err_sync_portal_guide_unavailable
+            SyncStringKey.ERR_SOURCE_NOT_FOUND -> R.string.err_sync_source_not_found
+            SyncStringKey.ERR_LOCAL_DOC_UNAVAILABLE -> R.string.err_sync_local_doc_unavailable
+            SyncStringKey.ERR_PLAYLIST_DOC_UNAVAILABLE -> R.string.err_sync_playlist_doc_unavailable
+            SyncStringKey.ERR_EMPTY_PLAYLIST -> R.string.err_sync_empty_playlist
+            SyncStringKey.ERR_INVALID_PLAYLIST -> R.string.err_sync_invalid_playlist
+            SyncStringKey.ERR_REPLAY_INCOMPLETE -> R.string.err_sync_replay_incomplete
+            SyncStringKey.ERR_PORTAL_REPLAYS_UNAVAILABLE -> R.string.err_sync_portal_replays_unavailable
+            SyncStringKey.ERR_PLAYLIST_URL_BLANK -> R.string.err_sync_playlist_url_blank
+            SyncStringKey.ERR_PLAYLIST_CATALOG_LIMIT -> R.string.err_sync_playlist_catalog_limit
+            SyncStringKey.ERR_SELECT_DOC_AGAIN -> R.string.err_sync_select_doc_again
+            SyncStringKey.ERR_NO_LIVE_CHANNELS -> R.string.err_sync_no_live_channels
+            SyncStringKey.ERR_EMPTY_XMLTV_RESPONSE -> R.string.err_sync_empty_xmltv_response
+            SyncStringKey.ERR_EMPTY_XMLTV_PRESERVED -> R.string.err_sync_empty_xmltv_preserved
+            SyncStringKey.ERR_EPG_URL_SAFE -> R.string.err_sync_epg_url_safe
+            SyncStringKey.ERR_DISPATCHARR_AUTH -> R.string.err_sync_dispatcharr_auth
+            SyncStringKey.ERR_DISPATCHARR_PROFILE -> R.string.err_sync_dispatcharr_profile
+            SyncStringKey.ERR_NOT_DISPATCHARR -> R.string.source_dispatcharr_err_not_dispatcharr
+            SyncStringKey.ERR_PROVIDER_TIMEOUT -> R.string.err_sync_provider_timeout
+            SyncStringKey.ERR_PROVIDER_CONNECT -> R.string.err_sync_provider_connect
+            SyncStringKey.ERR_PROVIDER_HOST -> R.string.err_sync_provider_host
+            SyncStringKey.ERR_PROVIDER_SSL -> R.string.err_sync_provider_ssl
+            SyncStringKey.ERR_GENERIC_FAILED -> R.string.err_sync_generic_failed
+            SyncStringKey.PLURAL_READ_ENTRIES_NONE_SHOWN,
+            SyncStringKey.PLURAL_INSECURE_LIVE_ENTRIES -> return resolvePlural(key, args.firstOrNull() as? Int ?: 0, fallback, *args)
+        }
+        return if (args.isEmpty()) wrapped.getString(resId) else wrapped.getString(resId, *args)
+    }
+
+    override fun resolvePlural(key: SyncStringKey, count: Int, fallback: String, vararg args: Any): String {
+        val wrapped = AppLocaleContext.wrap(appCtx)
+        val resId = when (key) {
+            SyncStringKey.PLURAL_READ_ENTRIES_NONE_SHOWN -> R.plurals.source_read_entries_none_shown
+            SyncStringKey.PLURAL_INSECURE_LIVE_ENTRIES -> R.plurals.source_insecure_live_entries
+            else -> return resolveString(key, fallback, *args)
+        }
+        return if (args.isEmpty()) {
+            wrapped.resources.getQuantityString(resId, count, count)
+        } else {
+            wrapped.resources.getQuantityString(resId, count, *args)
+        }
+    }
+}

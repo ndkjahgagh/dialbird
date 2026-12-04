@@ -20,3 +20,4 @@ rootProject.name = "Dialbird"
 include(":app")
 include(":core-model")
 include(":core-player-api")
+include(":core-data")

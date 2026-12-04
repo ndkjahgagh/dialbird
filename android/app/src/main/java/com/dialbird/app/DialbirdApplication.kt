@@ -9,9 +9,14 @@ import androidx.work.Configuration
 import coil.Coil
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.player.DeviceMediaCapabilities
 import com.dialbird.app.player.DeviceProfile
+import com.dialbird.app.recording.RecordingScheduler
+import com.dialbird.app.recording.RecordingService
+import com.dialbird.app.recording.SmbSharedDvrIndex
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,6 +32,9 @@ class DialbirdApplication : Application(), Configuration.Provider {
 
     override fun onCreate() {
         super.onCreate()
+        SyncRepository.hasRunningRecordingsHook = RecordingService::hasRunningRecordings
+        SmbSharedDvrIndex.isDeletingHook = RecordingScheduler::isDeleting
+        SmbSharedDvrIndex.isActivelyRecordingHook = RecordingService::isRunning
         StreamUrlResolver.hydrateStrictHttpsPref(this)
         // Warm DeviceMemoryTier & hardware media capability snapshot off Main thread once on startup.
         DeviceMediaCapabilities.prewarm(this)
@@ -65,10 +73,10 @@ class DialbirdApplication : Application(), Configuration.Provider {
         super.onTrimMemory(level)
         // Soft pre-eviction on moderate pressure before RUNNING_LOW forces a full bitmap purge.
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
-            if (IptvHttpClient.isCoilImageLoaderInitialized) {
+            if (AndroidArtworkLoaders.isCoilImageLoaderInitialized) {
                 runCatching { Coil.imageLoader(this).memoryCache?.trimMemory(level) }
             }
-            IptvHttpClient.trimJellyfinImageMemoryCache(level)
+            AndroidArtworkLoaders.trimJellyfinImageMemoryCache(level)
             return
         }
         // Strictly release RAM caches ONLY on memory pressure; never delete disk caches here.
@@ -76,10 +84,10 @@ class DialbirdApplication : Application(), Configuration.Provider {
             level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
         ) {
-            if (IptvHttpClient.isCoilImageLoaderInitialized) {
+            if (AndroidArtworkLoaders.isCoilImageLoaderInitialized) {
                 runCatching { Coil.imageLoader(this).memoryCache?.clear() }
             }
-            IptvHttpClient.clearJellyfinImageMemoryCache()
+            AndroidArtworkLoaders.clearJellyfinImageMemoryCache()
         }
     }
 }

@@ -24,6 +24,7 @@ import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.player.DeviceCapabilitySnapshot
 import com.dialbird.app.player.DeviceMediaCapabilities
 import com.dialbird.app.player.DeviceMemoryTier
 import com.dialbird.app.player.LiveTimeshiftCache
@@ -135,7 +136,7 @@ class V290OptimizationRegressionTest {
                 jsonResponse(req, 200, body)
             }
             .build()
-        val repo = IptvVodRepository(appContext = null, httpClient = IptvHttpClient(fakeHttp))
+        val repo = IptvVodRepository(httpClient = IptvHttpClient(fakeHttp))
         val source = PlaylistSourceEntity(
             id = "xt1",
             name = "Xtream",
@@ -176,7 +177,7 @@ class V290OptimizationRegressionTest {
                 textResponse(chain.request(), 200, m3uBody)
             }
             .build()
-        val repo = IptvVodRepository(appContext = null, httpClient = IptvHttpClient(fakeHttp))
+        val repo = IptvVodRepository(httpClient = IptvHttpClient(fakeHttp))
         val source = PlaylistSourceEntity(
             id = "m3u1",
             name = "M3U",
@@ -357,7 +358,7 @@ class V290OptimizationRegressionTest {
         assertEquals("item-60", page2.items.single().id)
 
         // Dynamic capability profiles without FFmpeg or DTS passthrough
-        val caps = DeviceMediaCapabilities.Snapshot(
+        val caps = DeviceCapabilitySnapshot(
             videoCodecs = setOf("h264", "hevc"),
             supportsDolbyVisionDisplay = false,
             passthroughAudioCodecs = setOf("ac3", "eac3"),

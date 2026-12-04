@@ -13,6 +13,7 @@ import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
+import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.ingest.XtreamClient
@@ -49,7 +50,7 @@ class VodJellyfinAndV280RegressionTest {
         assertFalse(ui.showOnDemandTab)
         assertTrue(ui.multiViewSmartScaling)
         assertFalse(JellyfinConfig().isConfigured)
-        assertFalse(IptvHttpClient.hasJellyfinImageLoader())
+        assertFalse(AndroidArtworkLoaders.hasJellyfinImageLoader())
     }
 
     @Test
