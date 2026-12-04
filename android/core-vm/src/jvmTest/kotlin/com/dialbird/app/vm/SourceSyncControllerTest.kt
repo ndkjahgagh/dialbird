@@ -1,0 +1,759 @@
+package com.dialbird.app.vm
+
+import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.MainUiState
+import com.dialbird.app.cast.CastConnectionState
+import com.dialbird.app.cast.CastSessionUiState
+import com.dialbird.app.data.config.BackgroundSyncScope
+import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StartupCacheStats
+import com.dialbird.app.data.config.StartupCatalogCache
+import com.dialbird.app.data.config.StartupCatalogSnapshot
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.ExtraEpgSourceEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.DispatcharrChangeCheckResult
+import com.dialbird.app.data.ingest.DispatcharrRefreshAction
+import com.dialbird.app.data.ingest.DispatcharrRefreshPolicy
+import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.sports.UserMarketPrefs
+import com.dialbird.app.vm.core.DispatcharrChangeChecker
+import com.dialbird.app.vm.core.PlaybackHost
+import com.dialbird.app.vm.core.SourceSyncPlatform
+import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VmPluralKey
+import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.SyncPreferenceKeys
+import com.dialbird.app.vm.core.SyncPrefs
+import com.dialbird.app.vm.core.UiStateAccess
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SourceSyncControllerTest {
+    private val dispatcher = StandardTestDispatcher()
+
+    @Before fun setUp() { Dispatchers.setMain(dispatcher) }
+    @After fun tearDown() { Dispatchers.resetMain() }
+
+    private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
+        val flow = MutableStateFlow(initial)
+        override val value: MainUiState get() = flow.value
+        override fun update(transform: (MainUiState) -> MainUiState) = flow.update(transform)
+    }
+
+    private class FakeHost : SourceSyncHost {
+        var foreground = true
+        var gen = 0L
+        var settingsOpened = 0
+        var reloads = 0
+        var rebuilds = 0
+        val sportsRefreshes = mutableListOf<Boolean>()
+        var dvrEvals = 0
+        val vodCleared = mutableListOf<String>()
+        override fun openSettings() { settingsOpened++ }
+        override fun isHostForeground() = foreground
+        override fun catalogGen() = gen
+        override fun buildUserMarketPrefs() = UserMarketPrefs()
+        override suspend fun reloadCatalogFromDb() { reloads++ }
+        override fun rebuildEpgAndSportsIndex() { rebuilds++ }
+        override fun refreshSportsData(force: Boolean) { sportsRefreshes += force }
+        override fun evaluateAutoDvrRules() { dvrEvals++ }
+        override fun clearVodSourceCache(sourceId: String) { vodCleared += sourceId }
+    }
+
+    private class FakePlayback : PlaybackHost {
+        override var activeTarget: ActivePlaybackTarget? = null
+        override fun isSinglePlayerOpen() = false
+        override fun closeSinglePlayer() = fail("unexpected")
+        override fun openChannelInSinglePlayer(channel: ChannelEntity, gameId: String?) = fail("unexpected")
+        override fun slot0PositionMs(): Long? = null
+        override fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) = fail("unexpected")
+    }
+
+    private class FakePlatform : SourceSyncPlatform {
+        var cacheClears = 0
+        val saved = mutableListOf<StartupCatalogSnapshot>()
+        var savedStats = StartupCacheStats(exists = true, channelCount = 1)
+        val scheduled = mutableListOf<List<Any?>>()
+        var internet = true
+        var metered = false
+        var internetChecks = 0
+        var playbackActive = false
+        var recordingsRunning = false
+        override fun cancelReminderAlarm(reminderId: String) = fail("unexpected")
+        override fun clearVodReplayCache() = fail("unexpected")
+        override fun clearStartupCache() { cacheClears++ }
+        override fun saveStartupCacheWithStats(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats> {
+            saved += snapshot
+            return true to savedStats
+        }
+        override fun schedulePeriodicSync(intervalHours: Int, enabled: Boolean, allowMetered: Boolean?, forceUpdate: Boolean) {
+            scheduled += listOf(intervalHours, enabled, allowMetered, forceUpdate)
+        }
+        override fun hasInternetCapability(): Boolean { internetChecks++; return internet }
+        override fun isActiveNetworkMetered() = metered
+        override fun isPlaybackActiveOrRecent() = playbackActive
+        override fun hasRunningRecordings() = recordingsRunning
+    }
+
+    private class FakePrefs : SyncPrefs {
+        val values = LinkedHashMap<String, Any>()
+        val removed = mutableListOf<String>()
+        override fun remove(key: String) { removed += key; values.remove(key) }
+        override fun putString(key: String, value: String) { values[key] = value }
+        override fun putBoolean(key: String, value: Boolean) { values[key] = value }
+        override fun putInt(key: String, value: Int) { values[key] = value }
+    }
+
+    private object FakeStrings : Strings {
+        override fun str(key: VmStringKey, vararg args: Any) = if (args.isEmpty()) "${key.name}" else "${key.name}:${args.joinToString(",")}"
+        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
+    }
+
+    private class Env(
+        val c: SourceSyncController,
+        val ui: FakeUi,
+        val host: FakeHost,
+        val platform: FakePlatform,
+        val prefs: FakePrefs,
+        val secrets: InMemorySecretStore,
+        val toasts: ToastController,
+        val parent: CoroutineScope,
+        val repoFactoryCalls: () -> Int,
+    )
+
+    /**
+     * Stands in for SyncRepository.checkDispatcharrSourcesForChanges: each tick it asks the real
+     * [DispatcharrRefreshPolicy] what to do with source "d" (fingerprint [stored] vs [fresh]) under the
+     * controller's live busy predicate, and reports the outcome the way the repository does.
+     */
+    private class FakeChecker : DispatcharrChangeChecker {
+        var stored = "fp-old"
+        var fresh = "fp-new"
+        var lastSyncEpochSec = NOW_SEC
+        var failNext: Exception? = null
+        val busyPerCheck = mutableListOf<Boolean>()
+        var lastBusy: (() -> Boolean)? = null
+        override suspend fun check(
+            globalDefaultUserAgent: String,
+            marketPrefs: UserMarketPrefs,
+            isBusy: () -> Boolean,
+        ): DispatcharrChangeCheckResult {
+            lastBusy = isBusy
+            failNext?.let { failNext = null; throw it }
+            val busy = isBusy()
+            busyPerCheck += busy
+            val action = DispatcharrRefreshPolicy.decide(stored, fresh, true, lastSyncEpochSec, NOW_SEC, busy)
+            if (action == DispatcharrRefreshAction.FULL_SOURCE_SYNC) stored = fresh
+            if (action == DispatcharrRefreshAction.EPG_ONLY) lastSyncEpochSec = NOW_SEC
+            return DispatcharrChangeCheckResult(
+                checkedSources = 1,
+                refreshedSourceIds = if (action == DispatcharrRefreshAction.FULL_SOURCE_SYNC) listOf("d") else emptyList(),
+                epgRefreshedSourceIds = if (action == DispatcharrRefreshAction.EPG_ONLY) listOf("d") else emptyList(),
+                deferredSourceIds = if (action == DispatcharrRefreshAction.DEFER) listOf("d") else emptyList(),
+                errors = emptyList(),
+            )
+        }
+    }
+
+    private fun TestScope.env(initial: MainUiState = MainUiState(), checker: DispatcharrChangeChecker? = null): Env {
+        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+        val ui = FakeUi(initial); val host = FakeHost(); val platform = FakePlatform(); val prefs = FakePrefs()
+        val secrets = InMemorySecretStore()
+        val toasts = ToastController(parent, mainImmediate = dispatcher)
+        var repoCalls = 0
+        val c = SourceSyncController(
+            parent = parent,
+            ui = ui,
+            host = host,
+            playback = FakePlayback(),
+            platform = platform,
+            prefs = prefs,
+            secretStore = secrets,
+            dbProvider = { error("Room must not be touched by these paths") },
+            syncRepositoryFactory = {
+                repoCalls++
+                throw IllegalStateException("no SyncRepository in JVM tests")
+            },
+            configMutex = Mutex(),
+            toasts = toasts,
+            strings = FakeStrings,
+            ioDispatcher = dispatcher,
+            mainImmediate = dispatcher,
+            nowMs = { 1_700_000_000_000L },
+            dispatcharrChangeCheckerOverride = checker,
+        )
+        return Env(c, ui, host, platform, prefs, secrets, toasts, parent) { repoCalls }
+    }
+
+    private fun source(
+        id: String,
+        enabled: Boolean = true,
+        type: SourceType = SourceType.M3U_PLAYLIST,
+        error: String = "",
+    ) = PlaylistSourceEntity(
+        id = id,
+        name = "Source $id",
+        sourceType = type.name,
+        classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+        enabled = enabled,
+        lastSyncError = error,
+    )
+
+    private fun channel(id: String, sourceId: String) =
+        ChannelEntity(channelId = id, sourceId = sourceId, title = "Title $id", tvgIdLower = id, streamRef = "https://x/$id.ts")
+
+    private val restricted = ParentRules(enabled = true, unlocked = false)
+
+    @Test
+    fun idleStatusTextCoversNoSourcesErrorsAndCounts() = runTest(dispatcher) {
+        val e = env()
+        assertEquals("${VmStringKey.COMMON_NO_IPTV_SOURCES_CONFIGURED}", e.c.computeIdleSyncStatusText(listOf(source("a", enabled = false)), 5))
+        assertEquals(
+            "Source b: boom",
+            e.c.computeIdleSyncStatusText(listOf(source("a"), source("b", error = "boom")), 5),
+        )
+        assertEquals(
+            "${VmStringKey.COMMON_SOURCE_STATUS_PAIR}:${VmPluralKey.SOURCES}#2,${VmPluralKey.CHANNELS}#7",
+            e.c.computeIdleSyncStatusText(listOf(source("a"), source("b"), source("c", enabled = false)), 7),
+        )
+    }
+
+    @Test
+    fun beginAndEndSyncAreRefCounted() = runTest(dispatcher) {
+        val e = env(MainUiState(sources = listOf(source("a"))))
+        e.c.beginSync("first")
+        e.c.beginSync("second")
+        assertTrue(e.ui.value.isSyncing)
+        assertEquals("second", e.c.syncStatusText.value)
+        e.c.endSync("ignored while another sync runs")
+        assertTrue(e.ui.value.isSyncing)
+        assertEquals("second", e.c.syncStatusText.value)
+        e.c.endSync()
+        assertFalse(e.ui.value.isSyncing)
+        assertEquals("${VmStringKey.COMMON_SOURCE_STATUS_PAIR}:${VmPluralKey.SOURCES}#1,${VmPluralKey.CHANNELS}#0", e.c.syncStatusText.value)
+        // Never goes negative.
+        e.c.endSync("custom")
+        assertFalse(e.ui.value.isSyncing)
+        assertEquals("custom", e.c.syncStatusText.value)
+        e.c.publishSyncStatusText("published")
+        assertEquals("published", e.c.syncStatusText.value)
+    }
+
+    @Test
+    fun fullSyncFailureEndsWithInterruptedStatusAndToast() = runTest(dispatcher) {
+        val e = env()
+        e.c.syncAllSources()
+        assertTrue(e.c.isSyncRunning)
+        // A second request while the first is queued is ignored.
+        e.c.syncSingleSource("a")
+        runCurrent()
+        assertEquals(1, e.repoFactoryCalls())
+        assertFalse(e.c.isSyncRunning)
+        assertFalse(e.ui.value.isSyncing)
+        assertEquals("${VmStringKey.ERR_SYNC_INTERRUPTED}", e.c.syncStatusText.value)
+        assertEquals("${VmStringKey.ERR_SYNC_COULD_NOT_FINISH}", e.toasts.state.value?.message)
+        assertTrue(e.host.sportsRefreshes.isEmpty())
+        assertEquals(0, e.host.dvrEvals)
+    }
+
+    @Test
+    fun singleAndEpgOnlySyncFailuresDoNotReloadTheCatalog() = runTest(dispatcher) {
+        val e = env()
+        e.c.syncSingleSource("a")
+        runCurrent()
+        assertEquals("${VmStringKey.ERR_SYNC_INTERRUPTED}", e.c.syncStatusText.value)
+        assertEquals(0, e.host.reloads)
+        e.c.syncEpgOnlyNow()
+        runCurrent()
+        assertEquals(2, e.repoFactoryCalls())
+        assertEquals("${VmStringKey.ERR_SYNC_INTERRUPTED}", e.c.syncStatusText.value)
+        assertEquals("${VmStringKey.ERR_SYNC_COULD_NOT_FINISH}", e.toasts.state.value?.message)
+        assertEquals(0, e.host.rebuilds)
+    }
+
+    @Test
+    fun cancelSyncJobCancelsAQueuedSync() = runTest(dispatcher) {
+        val e = env()
+        e.c.syncAllSources()
+        e.c.cancelSyncJob()
+        advanceUntilIdle()
+        assertEquals(0, e.repoFactoryCalls())
+        assertFalse(e.c.isSyncRunning)
+        assertFalse(e.ui.value.isSyncing)
+    }
+
+    @Test
+    fun catchupOffsetsAreClampedPersistedAndRemoved() = runTest(dispatcher) {
+        val e = env()
+        e.c.setSourceCatchupOffsetMinutes("  ", 30)
+        assertTrue(e.prefs.values.isEmpty())
+        e.c.setSourceCatchupOffsetMinutes(" a ", 5000)
+        assertEquals(mapOf("a" to 720), e.ui.value.sourceCatchupOffsets)
+        assertEquals("""{"a":720}""", e.prefs.values["source_catchup_offsets_json"])
+        e.c.setSourceCatchupOffsetMinutes("b", -30)
+        assertEquals(mapOf("a" to 720, "b" to -30), e.ui.value.sourceCatchupOffsets)
+        e.c.setSourceCatchupOffsetMinutes("a", 0)
+        e.c.setSourceCatchupOffsetMinutes("b", 0)
+        assertTrue(e.ui.value.sourceCatchupOffsets.isEmpty())
+        assertEquals(listOf("source_catchup_offsets_json"), e.prefs.removed)
+    }
+
+    @Test
+    fun backgroundSyncPrefsPersistPublishAndReschedule() = runTest(dispatcher) {
+        val e = env()
+        e.c.setBgSyncEnabled(false)
+        assertEquals(false, e.prefs.values[SyncPreferenceKeys.PREF_BG_SYNC_ENABLED])
+        assertFalse(e.ui.value.bgSyncEnabled)
+        runCurrent()
+        assertEquals("${VmStringKey.SETTINGS_BG_SYNC_DISABLED_TOAST}", e.toasts.state.value?.message)
+        assertEquals(listOf(listOf<Any?>(e.ui.value.epgRefreshIntervalHours, false, false, true)), e.platform.scheduled)
+
+        e.c.setBgSyncScope(BackgroundSyncScope.FULL_CATALOG_AND_EPG)
+        assertEquals(BackgroundSyncScope.FULL_CATALOG_AND_EPG.name, e.prefs.values[SyncPreferenceKeys.PREF_BG_SYNC_SCOPE])
+        assertEquals(BackgroundSyncScope.FULL_CATALOG_AND_EPG, e.ui.value.bgSyncScope)
+
+        e.c.setSyncOnLaunch(false)
+        assertEquals(false, e.prefs.values["sync_on_launch"])
+        assertFalse(e.ui.value.syncOnLaunch)
+
+        e.c.setSyncOnMetered(true)
+        assertEquals(true, e.prefs.values["sync_on_metered"])
+        runCurrent()
+        assertEquals(true, e.platform.scheduled.last()[2])
+
+        e.c.setEpgRefreshIntervalHours(10_000)
+        val clamped = e.ui.value.epgRefreshIntervalHours
+        assertEquals(clamped, e.prefs.values["epg_refresh_hours"])
+        runCurrent()
+        assertEquals("${VmStringKey.ERR_BG_REFRESH_SET}:$clamped", e.toasts.state.value?.message)
+        assertEquals(clamped, e.platform.scheduled.last()[0])
+        assertEquals(3, e.platform.scheduled.size)
+    }
+
+    @Test
+    fun startupCacheToggleAndClear() = runTest(dispatcher) {
+        val e = env(MainUiState(startupCacheStats = StartupCacheStats(exists = true)))
+        e.c.setStartupCatalogCacheEnabled(false)
+        assertEquals(false, e.prefs.values[StartupCatalogCache.PREF_ENABLED])
+        assertFalse(e.ui.value.startupCatalogCacheEnabled)
+        runCurrent()
+        assertEquals(1, e.platform.cacheClears)
+        assertEquals(StartupCacheStats(), e.ui.value.startupCacheStats)
+        assertNull(e.toasts.state.value)
+
+        e.c.clearStartupCatalogCache()
+        runCurrent()
+        assertEquals(2, e.platform.cacheClears)
+        assertEquals("${VmStringKey.SETTINGS_STARTUP_CACHE_CLEARED}", e.toasts.state.value?.message)
+    }
+
+    @Test
+    fun startupCacheSaveIsDebouncedAndClearsWhenParentalIsEnabled() = runTest(dispatcher) {
+        val e = env(MainUiState(parent = restricted, sources = listOf(source("a"))))
+        e.c.scheduleStartupCatalogCacheSave()
+        advanceTimeBy(1_000L)
+        e.c.scheduleStartupCatalogCacheSave()
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertEquals(0, e.platform.cacheClears)
+        advanceTimeBy(600L)
+        runCurrent()
+        assertEquals(1, e.platform.cacheClears)
+        assertTrue(e.platform.saved.isEmpty())
+    }
+
+    @Test
+    fun startupCacheSaveWaitsForTheFirstProjectionThenPublishesStats() = runTest(dispatcher) {
+        val ch = channel("c1", "a")
+        val e = env(MainUiState(sources = listOf(source("a")), visibleChannels = listOf(ch)))
+        e.c.scheduleStartupCatalogCacheSave()
+        advanceUntilIdle()
+        assertTrue("catalog not loaded yet", e.platform.saved.isEmpty())
+
+        e.ui.update { it.copy(hasLoadedCatalog = true) }
+        e.c.scheduleStartupCatalogCacheSave()
+        advanceUntilIdle()
+        assertTrue("projection gen is still 0", e.platform.saved.isEmpty())
+
+        e.host.gen = 1L
+        e.c.scheduleStartupCatalogCacheSave()
+        advanceUntilIdle()
+        assertEquals(1, e.platform.saved.size)
+        assertEquals(e.platform.savedStats, e.ui.value.startupCacheStats)
+        assertEquals(0, e.platform.cacheClears)
+    }
+
+    @Test
+    fun extraEpgWritesAreRedirectedWhileRestricted() = runTest(dispatcher) {
+        val e = env(MainUiState(parent = restricted))
+        assertEquals("${VmStringKey.PARENTAL_ACCESS_REQUIRED}", e.c.addExtraEpgSource("Guide", "https://epg.example/x.xml"))
+        e.c.toggleExtraEpgSource("x")
+        e.c.deleteExtraEpgSource("x")
+        advanceUntilIdle()
+        assertEquals(3, e.host.settingsOpened)
+        assertNull(e.toasts.state.value)
+    }
+
+    @Test
+    fun addExtraEpgSourceValidatesUrlAndCap() = runTest(dispatcher) {
+        val e = env()
+        assertEquals("${VmStringKey.ERR_EPG_URL_INVALID}", e.c.addExtraEpgSource("Guide", "  "))
+        assertEquals("${VmStringKey.ERR_EPG_URL_INVALID}", e.c.addExtraEpgSource("Guide", "ftp://epg.example/x.xml"))
+        val full = MainUiState(
+            extraEpgSources = List(com.dialbird.app.data.config.ConfigBackupCodec.MAX_EXTRA_EPG_SOURCES) {
+                com.dialbird.app.data.db.ExtraEpgSourceEntity(id = "x$it", name = "x$it", epgUrl = "")
+            },
+        )
+        e.ui.flow.value = full
+        assertEquals(
+            "${VmStringKey.ERR_LIMIT_EXTRA_EPG_SOURCES}:${com.dialbird.app.data.config.ConfigBackupCodec.MAX_EXTRA_EPG_SOURCES}",
+            e.c.addExtraEpgSource("Guide", "https://epg.example/x.xml"),
+        )
+        assertEquals(0, e.host.settingsOpened)
+    }
+
+    @Test
+    fun extraEpgDisplayHostsUseOnlyTheOrigin() = runTest(dispatcher) {
+        val e = env()
+        e.secrets.setExtraEpgUrl("x1", "https://user:pw@epg.example:8443/path/guide.xml?token=secret")
+        e.secrets.setExtraEpgUrl("x2", "not a url")
+        assertEquals(mapOf("x1" to "https://epg.example"), e.c.buildExtraEpgDisplayHosts())
+        assertEquals("", e.c.extractDisplayOrigin("garbage"))
+    }
+
+    @Test
+    fun persistSourceIsRefusedWhileRestricted() = runTest(dispatcher) {
+        val e = env(MainUiState(parent = restricted))
+        try {
+            e.c.persistSource(source("a"), SourceSecrets())
+            fail("expected the parental check to throw")
+        } catch (expected: IllegalStateException) {
+            assertEquals("${VmStringKey.PARENTAL_ACCESS_REQUIRED}", expected.message)
+        }
+        var saved: Boolean? = null
+        e.c.saveSourceAndSync(source("a"), SourceSecrets()) { saved = it }
+        runCurrent()
+        assertEquals(false, saved)
+        assertEquals("${VmStringKey.ERR_SOURCE_SAVE_FAILED}", e.toasts.state.value?.message)
+        assertEquals(0, e.repoFactoryCalls())
+    }
+
+    @Test
+    fun targetMatchesSourceChecksTheOwningSource() = runTest(dispatcher) {
+        val e = env()
+        val live = ActivePlaybackTarget.LiveChannel(channel("c1", "a"), emptyList(), 0, null, null)
+        assertTrue(e.c.targetMatchesSource(live, "a"))
+        assertFalse(e.c.targetMatchesSource(live, "b"))
+        assertFalse(e.c.targetMatchesSource(null, "a"))
+    }
+
+    @Test
+    fun probeHdHomeRunBaseRejectsInvalidBasesWithoutNetwork() = runTest(dispatcher) {
+        val e = env()
+        assertNull(e.c.probeHdHomeRunBase(""))
+        assertNull(e.c.probeHdHomeRunBase("http://tuner host/../x"))
+    }
+
+    @Test
+    fun syncOnLaunchGates() = runTest(dispatcher) {
+        val off = env(MainUiState(syncOnLaunch = false))
+        off.c.maybeSyncOnLaunch()
+        advanceUntilIdle()
+        assertEquals(0, off.platform.internetChecks)
+
+        val playing = env(MainUiState(syncOnLaunch = true))
+        playing.platform.playbackActive = true
+        playing.c.maybeSyncOnLaunch()
+        advanceUntilIdle()
+        assertEquals(0, playing.platform.internetChecks)
+
+        // No internet / metered: returns before Room is touched (dbProvider would throw).
+        val offline = env(MainUiState(syncOnLaunch = true))
+        offline.platform.internet = false
+        offline.c.maybeSyncOnLaunch()
+        advanceUntilIdle()
+        assertEquals(1, offline.platform.internetChecks)
+
+        val metered = env(MainUiState(syncOnLaunch = true, syncOnMetered = false))
+        metered.platform.metered = true
+        metered.c.maybeSyncOnLaunch()
+        advanceUntilIdle()
+        assertEquals(1, metered.platform.internetChecks)
+        assertFalse(metered.ui.value.isSyncing)
+    }
+
+    @Test
+    fun dispatcharrWatcherOnlyRunsInForegroundAndChecksEnabledUnrestrictedSources() = runTest(dispatcher) {
+        val e = env(MainUiState(sources = listOf(source("m3u"))))
+        e.host.foreground = false
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + 1)
+        assertEquals(0, e.repoFactoryCalls())
+
+        e.host.foreground = true
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + 1)
+        assertEquals("no Dispatcharr source", 0, e.repoFactoryCalls())
+
+        e.ui.update { it.copy(sources = listOf(source("d", type = SourceType.DISPATCHARR)), parent = restricted) }
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals("restricted", 0, e.repoFactoryCalls())
+
+        e.ui.update { it.copy(parent = ParentRules()) }
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        // The check fails (no repository here): it is swallowed and nothing is reloaded.
+        assertEquals(1, e.repoFactoryCalls())
+        assertEquals(0, e.host.reloads)
+
+        // Stopping the watcher ends the checks (the queued sync is cancelled before it runs).
+        e.c.syncAllSources()
+        assertTrue(e.c.isSyncRunning)
+        e.c.cancelSyncJob()
+        e.c.stopDispatcharrWatcher()
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS * 3)
+        assertEquals(1, e.repoFactoryCalls())
+    }
+
+    @Test
+    fun cancellingTheParentStopsTheWatcher() = runTest(dispatcher) {
+        val e = env(MainUiState(sources = listOf(source("d", type = SourceType.DISPATCHARR))))
+        e.c.startDispatcharrWatcherIfNeeded()
+        e.parent.cancel()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS * 2)
+        assertEquals(0, e.repoFactoryCalls())
+    }
+
+    // ---- Dispatcharr change watch: detection, deferral during playback, refresh scheduling ----
+
+    private fun TestScope.dispatcharrEnv(checker: FakeChecker, rules: ParentRules = ParentRules()) =
+        env(MainUiState(sources = listOf(source("d", type = SourceType.DISPATCHARR)), parent = rules), checker)
+
+    @Test
+    fun dispatcharrChangeIsDeferredWhilePlaybackIsActiveAndAppliedOnTheNextIdleTick() = runTest(dispatcher) {
+        val checker = FakeChecker()
+        val e = dispatcharrEnv(checker)
+        e.platform.playbackActive = true
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + 1)
+        assertEquals(listOf(true), checker.busyPerCheck)
+        assertEquals("a deferred change must not reload the catalogue mid-playback", 0, e.host.reloads)
+        assertTrue(e.host.sportsRefreshes.isEmpty())
+        assertEquals("fp-old", checker.stored)
+
+        // Still playing on the next tick: deferred again.
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals(listOf(true, true), checker.busyPerCheck)
+        assertEquals(0, e.host.reloads)
+
+        // Playback ends: the next tick applies the pending change exactly once.
+        e.platform.playbackActive = false
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals(listOf(true, true, false), checker.busyPerCheck)
+        assertEquals(1, e.host.reloads)
+        assertEquals(listOf(false), e.host.sportsRefreshes)
+        assertEquals("fp-new", checker.stored)
+
+        // Unchanged fingerprint and a fresh guide: later ticks do nothing.
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals(4, checker.busyPerCheck.size)
+        assertEquals(1, e.host.reloads)
+        e.c.stopDispatcharrWatcher()
+    }
+
+    @Test
+    fun dispatcharrBusyPredicateCoversPlaybackRecordingsAndCastConnection() = runTest(dispatcher) {
+        val checker = FakeChecker()
+        val e = dispatcharrEnv(checker)
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + 1)
+        val busy = checker.lastBusy!!
+        assertFalse(busy())
+        e.platform.playbackActive = true
+        assertTrue("recent local playback", busy())
+        e.platform.playbackActive = false
+        e.platform.recordingsRunning = true
+        assertTrue("a running recording", busy())
+        e.platform.recordingsRunning = false
+        e.ui.update { it.copy(cast = CastSessionUiState(isSupported = true, connectionState = CastConnectionState.CONNECTING)) }
+        assertTrue("a Cast session that is still connecting", busy())
+        e.ui.update { it.copy(cast = CastSessionUiState(isSupported = true, connectionState = CastConnectionState.CONNECTED)) }
+        assertTrue("an active Cast session", busy())
+        e.ui.update { it.copy(cast = CastSessionUiState(isSupported = true)) }
+        assertFalse(busy())
+        e.c.stopDispatcharrWatcher()
+    }
+
+    @Test
+    fun dispatcharrStaleGuideIsDeferredWhileRecordingThenRefreshedEpgOnly() = runTest(dispatcher) {
+        val checker = FakeChecker().apply {
+            stored = "same"; fresh = "same"
+            lastSyncEpochSec = NOW_SEC - DispatcharrRefreshPolicy.EPG_MAX_AGE_SEC
+        }
+        val e = dispatcharrEnv(checker)
+        e.platform.recordingsRunning = true
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + 1)
+        assertEquals(0, e.host.reloads)
+        e.platform.recordingsRunning = false
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals("an EPG-only refresh also reloads the projected catalogue", 1, e.host.reloads)
+        assertEquals(listOf(false), e.host.sportsRefreshes)
+        assertEquals(NOW_SEC, checker.lastSyncEpochSec)
+        assertEquals("same", checker.stored)
+        e.c.stopDispatcharrWatcher()
+    }
+
+    @Test
+    fun dispatcharrWatcherSurvivesAFailedCheckAndRefreshesOnTheNextTick() = runTest(dispatcher) {
+        val checker = FakeChecker().apply { failNext = IllegalStateException("server offline") }
+        val e = dispatcharrEnv(checker)
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + 1)
+        assertTrue(checker.busyPerCheck.isEmpty())
+        assertEquals(0, e.host.reloads)
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals(listOf(false), checker.busyPerCheck)
+        assertEquals(1, e.host.reloads)
+        assertNull("routine checks never toast", e.toasts.state.value)
+        e.c.stopDispatcharrWatcher()
+    }
+
+    @Test
+    fun dispatcharrWatcherPausesWhileParentalLockIsOnAndResumesAfterUnlock() = runTest(dispatcher) {
+        val checker = FakeChecker()
+        val e = dispatcharrEnv(checker, rules = restricted)
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS + 1)
+        assertTrue("no checks while locked", checker.busyPerCheck.isEmpty())
+
+        // PIN unlock: the next tick checks and applies the change.
+        e.ui.update { it.copy(parent = restricted.copy(unlocked = true)) }
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals(1, checker.busyPerCheck.size)
+        assertEquals(1, e.host.reloads)
+
+        // Re-locking pauses the watcher again without stopping it.
+        e.ui.update { it.copy(parent = restricted) }
+        checker.fresh = "fp-newer"
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals(1, checker.busyPerCheck.size)
+        assertEquals(1, e.host.reloads)
+
+        // Turning parental controls off resumes it.
+        e.ui.update { it.copy(parent = ParentRules()) }
+        advanceTimeBy(DispatcharrRefreshPolicy.FOREGROUND_CHECK_INTERVAL_MS)
+        assertEquals(2, checker.busyPerCheck.size)
+        assertEquals(2, e.host.reloads)
+        e.c.stopDispatcharrWatcher()
+    }
+
+    @Test
+    fun dispatcharrWatcherStartIsIdempotentWhileRunning() = runTest(dispatcher) {
+        val checker = FakeChecker()
+        val e = dispatcharrEnv(checker)
+        e.c.startDispatcharrWatcherIfNeeded()
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS + 1)
+        assertEquals("a second start must not add a second polling loop", 1, checker.busyPerCheck.size)
+        e.c.stopDispatcharrWatcher()
+        e.c.startDispatcharrWatcherIfNeeded()
+        advanceTimeBy(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS - 1)
+        assertEquals("a restart waits for the first-check delay again", 1, checker.busyPerCheck.size)
+        advanceTimeBy(2)
+        assertEquals(2, checker.busyPerCheck.size)
+        e.c.stopDispatcharrWatcher()
+    }
+
+    // ---- Sync-on-launch staleness decision ----
+
+    private fun synced(id: String, lastSyncSec: Long) = source(id).copy(lastSyncEpochSec = lastSyncSec)
+    private fun extra(id: String, lastSyncSec: Long) = ExtraEpgSourceEntity(id = id, name = id, epgUrl = "", lastSyncEpochSec = lastSyncSec)
+
+    @Test
+    fun launchSyncPolicyFreshSourcesNeedNothing() {
+        val fresh = NOW_SEC - 3600L
+        assertEquals(
+            LaunchSyncAction.NONE,
+            LaunchSyncPolicy.decide(listOf(synced("a", fresh)), listOf(extra("x", fresh)), NOW_SEC, 12, BackgroundSyncScope.FULL_CATALOG_AND_EPG),
+        )
+        assertEquals(LaunchSyncAction.NONE, LaunchSyncPolicy.decide(emptyList(), emptyList(), NOW_SEC, 12, BackgroundSyncScope.FULL_CATALOG_AND_EPG))
+    }
+
+    @Test
+    fun launchSyncPolicyNeverSyncedPlaylistForcesFullSyncEvenInEpgOnlyScope() {
+        assertEquals(
+            LaunchSyncAction.FULL_SYNC,
+            LaunchSyncPolicy.decide(listOf(synced("a", 0L)), emptyList(), NOW_SEC, 12, BackgroundSyncScope.EPG_ONLY),
+        )
+    }
+
+    @Test
+    fun launchSyncPolicyStalePlaylistFollowsTheBackgroundScope() {
+        val playlists = listOf(synced("a", NOW_SEC - 12 * 3600L))
+        assertEquals(LaunchSyncAction.FULL_SYNC, LaunchSyncPolicy.decide(playlists, emptyList(), NOW_SEC, 12, BackgroundSyncScope.FULL_CATALOG_AND_EPG))
+        assertEquals(LaunchSyncAction.EPG_ONLY, LaunchSyncPolicy.decide(playlists, emptyList(), NOW_SEC, 12, BackgroundSyncScope.EPG_ONLY))
+    }
+
+    @Test
+    fun launchSyncPolicyStaleExtraEpgAloneOnlyRefreshesTheGuide() {
+        assertEquals(
+            LaunchSyncAction.EPG_ONLY,
+            LaunchSyncPolicy.decide(listOf(synced("a", NOW_SEC - 60L)), listOf(extra("x", 0L)), NOW_SEC, 12, BackgroundSyncScope.FULL_CATALOG_AND_EPG),
+        )
+    }
+
+    @Test
+    fun launchSyncPolicyUsesTheClampedIntervalAndTreatsAClockRollbackAsStale() {
+        // 3 h is not an option and clamps to 2 h or 4 h: 5 h old is stale either way, 1 h old is fresh.
+        assertEquals(
+            LaunchSyncAction.EPG_ONLY,
+            LaunchSyncPolicy.decide(listOf(synced("a", NOW_SEC - 5 * 3600L)), emptyList(), NOW_SEC, 3, BackgroundSyncScope.EPG_ONLY),
+        )
+        assertEquals(
+            LaunchSyncAction.NONE,
+            LaunchSyncPolicy.decide(listOf(synced("a", NOW_SEC - 3600L)), emptyList(), NOW_SEC, 3, BackgroundSyncScope.EPG_ONLY),
+        )
+        // Out-of-range intervals clamp to at most 24 h.
+        assertEquals(
+            LaunchSyncAction.NONE,
+            LaunchSyncPolicy.decide(listOf(synced("a", NOW_SEC - 20 * 3600L)), emptyList(), NOW_SEC, 1_000, BackgroundSyncScope.EPG_ONLY),
+        )
+        // A sync stamp in the future (the clock went backwards) counts as stale.
+        assertEquals(
+            LaunchSyncAction.EPG_ONLY,
+            LaunchSyncPolicy.decide(listOf(synced("a", NOW_SEC + 600L)), emptyList(), NOW_SEC, 12, BackgroundSyncScope.EPG_ONLY),
+        )
+    }
+
+    private companion object {
+        const val NOW_SEC = 1_700_000_000L
+    }
+}

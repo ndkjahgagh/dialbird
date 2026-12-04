@@ -1,0 +1,209 @@
+package com.dialbird.app.vm.core
+
+import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.StartupCacheStats
+import com.dialbird.app.data.config.StartupCatalogSnapshot
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.player.DeviceCapabilitySnapshot
+import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
+import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.PlaybackFailureCategory
+import com.dialbird.app.player.StreamDiagnosticsSnapshot
+import com.dialbird.app.player.VerifiedStreamStats
+import com.dialbird.app.player.VodTrackPreferenceEntry
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.sports.GameEventItem
+import com.dialbird.app.sports.SportsConfigBundle
+import com.dialbird.app.sports.SportsConfigLoader
+import com.dialbird.app.vod.IptvVodRepository
+import java.time.ZoneId
+import java.util.Locale
+
+/** Narrow host hooks for background foreground-service audio (Android handhelds). */
+interface PlaybackServiceHook {
+    val isRunning: Boolean
+    fun update(title: String, subtitle: String, isPlaying: Boolean)
+    fun stop()
+    fun setOnStartPromotionFailedListener(listener: ((Long) -> Unit)?)
+
+    companion object {
+        val NoOp: PlaybackServiceHook = NoOpPlaybackServiceHook
+    }
+}
+
+private object NoOpPlaybackServiceHook : PlaybackServiceHook {
+    override val isRunning: Boolean = false
+    override fun update(title: String, subtitle: String, isPlaying: Boolean) = Unit
+    override fun stop() = Unit
+    override fun setOnStartPromotionFailedListener(listener: ((Long) -> Unit)?) = Unit
+}
+
+/** Narrow host hooks for Android TV Home Channel & Watch Next publishing. */
+interface TvHomeHook {
+    val isSupported: Boolean
+    fun invalidateCache()
+    suspend fun syncHomeChannel(
+        favoriteChannels: List<ChannelEntity>,
+        liveGames: List<GameEventItem>,
+        allEnabledChannels: List<ChannelEntity>,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+    )
+    suspend fun publishWatchNext(
+        progressItems: List<PlaybackProgressEntity>,
+        recordings: List<Recording>,
+        allEnabledChannels: List<ChannelEntity>,
+        liveReplayIds: Set<String>,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+        channelsByIdOverride: Map<String, ChannelEntity>?,
+        channelsByFeedKey: Map<String, List<ChannelEntity>>?,
+        channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+    )
+
+    companion object {
+        val NoOp: TvHomeHook = NoOpTvHomeHook
+    }
+}
+
+private object NoOpTvHomeHook : TvHomeHook {
+    override val isSupported: Boolean = false
+    override fun invalidateCache() = Unit
+    override suspend fun syncHomeChannel(
+        favoriteChannels: List<ChannelEntity>,
+        liveGames: List<GameEventItem>,
+        allEnabledChannels: List<ChannelEntity>,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+    ) = Unit
+    override suspend fun publishWatchNext(
+        progressItems: List<PlaybackProgressEntity>,
+        recordings: List<Recording>,
+        allEnabledChannels: List<ChannelEntity>,
+        liveReplayIds: Set<String>,
+        channelPrefs: Map<String, ChannelPrefEntity>,
+        channelsByIdOverride: Map<String, ChannelEntity>?,
+        channelsByFeedKey: Map<String, List<ChannelEntity>>?,
+        channelsByNormTitle: Map<String, List<ChannelEntity>>?,
+    ) = Unit
+}
+
+/** Narrow locale / timezone adapter so language sync works on Android and headless JVM. */
+interface LocaleHost {
+    fun readEffectiveLanguageTag(): String = readStoredLanguageTag()
+    fun readStoredLanguageTag(): String = ""
+    fun writeStoredLanguageTag(normalizedTag: String) {}
+    fun normalizeLanguageTag(tag: String): String = tag.trim()
+    fun activeLocaleTag(): String = Locale.getDefault().toLanguageTag()
+    fun applyApplicationLocale(normalizedTag: String) {}
+    fun systemZoneId(): ZoneId = ZoneId.systemDefault()
+    fun displayZoneId(useDeviceLocal: Boolean, manualTimezoneId: String): ZoneId =
+        if (useDeviceLocal || manualTimezoneId.isBlank()) {
+            systemZoneId()
+        } else {
+            java.util.TimeZone.getTimeZone(manualTimezoneId.trim()).toZoneId()
+        }
+
+    companion object {
+        val Default: LocaleHost = DefaultLocaleHost
+    }
+}
+
+private object DefaultLocaleHost : LocaleHost
+
+/**
+ * Platform adapter implemented by Android (`AndroidStorePlatformHost`) and defaulted for JVM/Desktop.
+ */
+interface StorePlatformHost {
+    fun isTvDevice(): Boolean = false
+    fun supportsHandheldPip(): Boolean = false
+    fun appVersionName(): String = "jvm"
+    fun elapsedRealtimeMs(): Long = System.currentTimeMillis()
+    fun currentTimeMs(): Long = System.currentTimeMillis()
+
+    fun savedStateGetString(key: String): String? = null
+    fun savedStateSetString(key: String, value: String?) {}
+    fun savedStateGetStringList(key: String): List<String>? = null
+    fun savedStateSetStringList(key: String, value: List<String>?) {}
+
+    fun loadStartupCatalog(enabled: Boolean, parentalEnabled: Boolean): Pair<StartupCatalogSnapshot?, StartupCacheStats> =
+        null to StartupCacheStats()
+    fun clearStartupCatalogCache() {}
+
+    fun readVerifiedStreamStats(): Map<String, VerifiedStreamStats> = emptyMap()
+    fun recordVerifiedStreamStats(
+        channelId: String,
+        title: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        hdrFormat: String,
+    ): Boolean = false
+    fun snapshotVerifiedStreamStats(): Map<String, VerifiedStreamStats> = emptyMap()
+    fun formatVerifiedBadge(stats: VerifiedStreamStats): String = ""
+
+    fun getVodTrackPref(scopeKey: String): VodTrackPreferenceEntry? = null
+    fun saveVodAudioPref(scopeKey: String, option: MediaTrackOption) {}
+    fun saveVodSubtitlePref(scopeKey: String, option: MediaTrackOption?) {}
+
+    fun deviceCapabilities(): DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(
+        videoCodecs = setOf("h264", "hevc", "vp9"),
+        supportsDolbyVisionDisplay = false,
+        passthroughAudioCodecs = emptySet(),
+    )
+
+    fun onLocalPlaybackActiveChanged(active: Boolean) {}
+    fun consumeCredentialStoreCorruptionRecoveryFlag(): Boolean = false
+    fun hasPersistedReadUriPermission(uriString: String): Boolean = false
+    suspend fun reconcileAlarmsAndRecordings() {}
+    fun hydrateStrictHttpsPref(): Boolean = false
+    fun syncStrictHttpsPref(enabled: Boolean) {}
+    fun clearLiveTimeshiftCache() {}
+    fun shutdownJellyfinImageLoader() {}
+
+    fun enrollBiometricKey(): Boolean = false
+    fun deleteBiometricKey() {}
+
+    fun recordSyncFeedbackEvent(completed: Boolean) {}
+
+    fun redactDiagnosticText(raw: String): String = raw
+
+    fun formatRedactedPlaybackDiagnostics(
+        appVersion: String,
+        category: PlaybackFailureCategory,
+        errorCode: PlaybackErrorCode,
+        httpStatusCode: Int?,
+        errorSummary: String?,
+        diag: StreamDiagnosticsSnapshot?,
+        fallbackDecoderMode: String,
+        audioOutputMode: String,
+        loudnessMode: String,
+    ): String = PlaybackDiagnosticsClipboardFormatter.formatRedactedSummary(
+        appVersion = appVersion,
+        category = category,
+        errorCode = errorCode,
+        httpStatusCode = httpStatusCode,
+        errorSummary = errorSummary,
+        diag = diag,
+        fallbackDecoderMode = fallbackDecoderMode,
+        audioOutputMode = audioOutputMode,
+        loudnessMode = loudnessMode,
+        redactor = ::redactDiagnosticText,
+    )
+
+    fun createSyncRepository(
+        db: DialbirdDatabase,
+        secretProvider: com.dialbird.app.data.config.SourceSecretProvider,
+        httpClient: IptvHttpClient,
+    ): SyncRepository = SyncRepository(db = db, secretProvider = secretProvider, httpClient = httpClient)
+
+    fun createVodRepository(httpClient: IptvHttpClient): IptvVodRepository =
+        IptvVodRepository(httpClient = httpClient)
+
+    fun loadSportsConfigBundle(): SportsConfigBundle = SportsConfigLoader().loadBundledConfig()
+}
+
+class JvmStorePlatformHost : StorePlatformHost

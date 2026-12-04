@@ -173,6 +173,7 @@ dependencies {
     implementation(project(":core-model"))
     implementation(project(":core-player-api"))
     implementation(project(":core-data"))
+    implementation(project(":core-vm"))
     constraints {
         implementation("org.bouncycastle:bcprov-jdk18on:1.80") {
             because("G-L2: pin current BouncyCastle JCA provider for SMBJ")

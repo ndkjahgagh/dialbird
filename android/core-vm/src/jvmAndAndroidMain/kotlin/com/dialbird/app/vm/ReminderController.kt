@@ -1,0 +1,292 @@
+package com.dialbird.app.vm
+
+import com.dialbird.app.ReminderBannerState
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.vm.core.DomainController
+import com.dialbird.app.vm.core.ReminderAlarms
+import com.dialbird.app.vm.core.ReminderStore
+import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.UiStateAccess
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** What the reminder domain needs from the rest of MainViewModel. Never called from construction. */
+interface ReminderHost {
+    fun isHostForeground(): Boolean
+    fun isSavedRecordingOpen(): Boolean
+    /** enabledChannelsById[channelId] */
+    fun enabledChannel(channelId: String): ChannelEntity?
+    /** enabledChannelsById.containsKey(channelId) */
+    fun hasEnabledChannel(channelId: String): Boolean
+    /** allowsChannelIdWithPrefs(channelId) */
+    fun allowsChannelId(channelId: String): Boolean
+    /** openChannelInSinglePlayer(channel, gameId) */
+    fun tune(channel: ChannelEntity, gameId: String?)
+}
+
+/**
+ * Foreground reminder watcher, due-reminder banner + 15 s countdown, the foreground alarm
+ * handoff (ForegroundReminderCoordinator) and schedule/cancel/acknowledge.
+ * Moved verbatim from MainViewModel; dispatchers, clock and SDK level are injectable with
+ * production defaults equal to what the VM used.
+ */
+class ReminderController(
+    parent: CoroutineScope,
+    private val ui: UiStateAccess,
+    private val host: ReminderHost,
+    private val store: ReminderStore,
+    private val alarms: ReminderAlarms,
+    private val toasts: ToastController,
+    private val strings: Strings,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) : DomainController(parent) {
+    private var exactAlarmReminderWarned = false
+    private var reminderTickerJob: Job? = null
+    private var reminderCountdownJob: Job? = null
+
+    /**
+     * Seconds left on the active (non-missed) reminder banner's auto-tune countdown, or null when
+     * no countdown is running. Split out of MainUiState (state slicing 2b) so the 1 Hz tick only
+     * recomposes the banner's headline text, not the whole root that collects uiState.
+     */
+    private val _countdown = MutableStateFlow<Int?>(null)
+    val countdown: StateFlow<Int?> = _countdown.asStateFlow()
+
+    private val isHostForeground: Boolean get() = host.isHostForeground()
+    private val savedRecordingOpen: Boolean get() = host.isSavedRecordingOpen()
+
+    private fun showToast(msg: String) = toasts.showToast(msg)
+    private fun str(key: VmStringKey, vararg args: Any): String = strings.str(key, *args)
+
+    fun startReminderWatcher() {
+        reminderTickerJob?.cancel()
+        reminderTickerJob = scope.launch {
+            val nowSec = nowMs() / 1000L
+            withContext(ioDispatcher) { store.pruneExpired(nowSec - 3600L) }
+            while (isHostForeground && !ui.value.isInPictureInPictureMode) {
+                val state = ui.value
+                val now = nowMs() / 1000L
+                if (state.activeReminderBanner == null && !savedRecordingOpen) {
+                    val due = state.reminders.firstOrNull { reminder ->
+                        !reminder.fired && reminder.triggerEpochSec in (now - 3600L)..(now + 15L) &&
+                            (!state.parent.restricted || host.hasEnabledChannel(reminder.channelId))
+                    }
+                    if (due != null) {
+                        val title = host.enabledChannel(due.channelId)?.title
+                        triggerReminderBanner(due, title ?: due.subtitle, missed = due.triggerEpochSec < now - 15L)
+                    }
+                }
+                delay(10_000L)
+            }
+        }
+    }
+
+    /** Replaces the raw `reminderTickerJob?.cancel()` call sites in the VM. */
+    fun stopWatcher() {
+        reminderTickerJob?.cancel()
+    }
+
+    fun syncForegroundReminderHandler() {
+        val canHandle = isHostForeground && !ui.value.isInPictureInPictureMode && !savedRecordingOpen
+        if (canHandle) {
+            alarms.registerForegroundEntityHandler { reminder ->
+                handleForegroundAlarmReminderSync(reminder)
+            }
+            alarms.registerForegroundHandler { reminderId ->
+                handleForegroundAlarmReminderByIdSync(reminderId)
+            }
+        } else {
+            alarms.registerForegroundHandler(null)
+            handoffActiveReminderBannerToNotificationIfNeeded()
+        }
+    }
+
+    internal fun handleForegroundAlarmReminderByIdSync(reminderId: String): Boolean {
+        val rem = ui.value.reminders.firstOrNull { it.reminderId == reminderId } ?: return false
+        return handleForegroundAlarmReminderSync(rem)
+    }
+
+    internal fun handleForegroundAlarmReminderSync(reminder: ReminderEntity): Boolean {
+        if (!isHostForeground || ui.value.isInPictureInPictureMode || savedRecordingOpen) return false
+        return runCatching {
+            kotlinx.coroutines.runBlocking(mainImmediate) {
+                kotlinx.coroutines.withTimeoutOrNull(1_500L) {
+                    if (!isHostForeground || ui.value.isInPictureInPictureMode || savedRecordingOpen) {
+                        return@withTimeoutOrNull false
+                    }
+                    val st = ui.value
+                    if (st.activeReminderBanner?.reminder?.reminderId == reminder.reminderId) {
+                        return@withTimeoutOrNull true
+                    }
+                    if (reminder.fired) return@withTimeoutOrNull false
+                    if (st.parent.restricted && !host.hasEnabledChannel(reminder.channelId)) {
+                        return@withTimeoutOrNull false
+                    }
+                    val title = host.enabledChannel(reminder.channelId)?.title
+                    triggerReminderBanner(reminder, title ?: reminder.subtitle, missed = false)
+                    ui.value.activeReminderBanner?.reminder?.reminderId == reminder.reminderId
+                } ?: false
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun handoffActiveReminderBannerToNotificationIfNeeded() {
+        val activeBanner = ui.value.activeReminderBanner ?: return
+        reminderCountdownJob?.cancel()
+        alarms.activeBannerReminderId = null
+        ui.update { it.copy(activeReminderBanner = null) }
+        _countdown.value = null
+        val reminder = activeBanner.reminder
+        if (reminder.fired) return
+        scope.launch(ioDispatcher) {
+            val current = store.getById(reminder.reminderId) ?: return@launch
+            if (!current.fired) {
+                store.markFired(current.reminderId)
+                val rules = alarms.parentRules()
+                if (rules.restricted && current.channelId.isNotBlank()) {
+                    val channel = store.channelById(current.channelId)
+                    val customGroup = store.customGroupFor(current.channelId)
+                    val blocked = if (channel != null) {
+                        !com.dialbird.app.data.config.ParentalGate.allowsChannel(channel, rules, customGroup)
+                    } else {
+                        true
+                    }
+                    if (blocked) return@launch
+                }
+                alarms.postNotificationNow(current)
+            }
+        }
+    }
+
+    private fun triggerReminderBanner(reminder: ReminderEntity, channelTitle: String, missed: Boolean) {
+        reminderCountdownJob?.cancel()
+        alarms.activeBannerReminderId = reminder.reminderId
+        _countdown.value = if (missed) null else 15
+        ui.update {
+            it.copy(
+                activeReminderBanner = ReminderBannerState(
+                    reminder = reminder,
+                    channelTitle = channelTitle,
+                    missed = missed,
+                )
+            )
+        }
+        if (missed) return
+        reminderCountdownJob = scope.launch {
+            for (sec in 14 downTo 0) {
+                delay(1_000L)
+                val cur = ui.value.activeReminderBanner ?: return@launch
+                if (cur.reminder.reminderId != reminder.reminderId) return@launch
+                _countdown.value = sec
+            }
+            tuneActiveReminderBanner()
+        }
+    }
+
+    fun dismissReminderBanner(acknowledge: Boolean = true) {
+        reminderCountdownJob?.cancel()
+        val banner = ui.value.activeReminderBanner ?: return
+        _countdown.value = null
+        val id = banner.reminder.reminderId
+        if (alarms.activeBannerReminderId == id) {
+            alarms.activeBannerReminderId = null
+        }
+        ui.update { state ->
+            state.copy(activeReminderBanner = null,
+                reminders = if (acknowledge) state.reminders.filterNot { it.reminderId == id } else state.reminders)
+        }
+        if (acknowledge) scope.launch(ioDispatcher) {
+            store.markFired(id)
+            alarms.cancel(id)
+        }
+    }
+
+    fun tuneActiveReminderBanner() {
+        if (!isHostForeground || ui.value.isInPictureInPictureMode || savedRecordingOpen) return
+        val banner = ui.value.activeReminderBanner ?: return
+        dismissReminderBanner()
+        val ch = host.enabledChannel(banner.reminder.channelId)
+        if (ch != null) {
+            host.tune(ch, banner.reminder.gameId.takeIf { it.isNotBlank() })
+        } else {
+            showToast(str(VmStringKey.ERR_REMINDER_TOAST, banner.reminder.title))
+        }
+    }
+
+    fun scheduleReminder(
+        title: String,
+        subtitle: String,
+        channelId: String,
+        gameId: String,
+        triggerEpochSec: Long,
+    ) {
+        if (channelId.isNotBlank() && !host.allowsChannelId(channelId)) return
+        scope.launch(ioDispatcher) {
+            val id = if (gameId.isNotBlank()) "game_$gameId" else "epg_${channelId}_$triggerEpochSec"
+            val entity = ReminderEntity(
+                reminderId = id,
+                title = title,
+                subtitle = subtitle,
+                channelId = channelId,
+                gameId = gameId,
+                triggerEpochSec = triggerEpochSec,
+                fired = false,
+            )
+            store.upsert(entity)
+            val exactScheduled = alarms.schedule(entity)
+            withContext(mainImmediate) {
+                if (!exactScheduled && alarms.warnsOnInexactAlarm() && !exactAlarmReminderWarned) {
+                    exactAlarmReminderWarned = true
+                    showToast(str(VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT))
+                } else {
+                    showToast(str(VmStringKey.ERR_REMINDER_SET, title))
+                }
+            }
+        }
+    }
+
+    fun cancelReminder(reminderId: String) {
+        if (ui.value.activeReminderBanner?.reminder?.reminderId == reminderId) {
+            dismissReminderBanner(acknowledge = false)
+        }
+        scope.launch(ioDispatcher) {
+            store.deleteById(reminderId)
+            alarms.cancel(reminderId)
+        }
+        showToast(str(VmStringKey.ERR_REMINDER_REMOVED))
+    }
+
+    /** The reminder half of MainViewModel.handleReminderDeepLink (a notification tap). */
+    fun acknowledgeFromDeepLink(reminderId: String) {
+        if (reminderId.isNotBlank()) {
+            if (ui.value.activeReminderBanner?.reminder?.reminderId == reminderId) {
+                dismissReminderBanner(acknowledge = false)
+            }
+            scope.launch(ioDispatcher) {
+                store.markFired(reminderId)
+                alarms.cancel(reminderId)
+            }
+        }
+    }
+
+    /**
+     * Non-coroutine release (the scope is already cancelled by the time ViewModel.onCleared runs,
+     * which also cancels the ticker and countdown jobs).
+     */
+    override fun onCleared() {
+        alarms.registerForegroundHandler(null)
+        alarms.activeBannerReminderId = null
+    }
+}

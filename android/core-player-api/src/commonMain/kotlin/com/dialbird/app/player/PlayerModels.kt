@@ -8,6 +8,20 @@ enum class StreamFormat {
     PROGRESSIVE_GENERIC,
 }
 
+fun StreamFormat.alternateLiveFormat(): StreamFormat = when (this) {
+    StreamFormat.PROGRESSIVE_TS, StreamFormat.AUTO -> StreamFormat.HLS
+    StreamFormat.HLS -> StreamFormat.PROGRESSIVE_TS
+    else -> StreamFormat.HLS
+}
+
+object PlaybackConstants {
+    /** Sentinel unset timestamp matching Media3 `C.TIME_UNSET` without Media3 dependency. */
+    const val TIME_UNSET: Long = Long.MIN_VALUE + 1L
+    const val MAX_LIVE_BACK_BUFFER_MS: Int = 120_000
+    const val MIN_PLAYBACK_SPEED: Float = 0.5f
+    const val MAX_PLAYBACK_SPEED: Float = 2.0f
+}
+
 enum class VideoAspectMode {
     FIT,
     FILL,

@@ -6,7 +6,6 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
-import com.dialbird.app.R
 import com.dialbird.app.cast.CastConnectionState
 import com.dialbird.app.cast.CastErrorReason
 import com.dialbird.app.cast.CastMediaPayload
@@ -24,6 +23,8 @@ import com.dialbird.app.vm.core.CastDevice
 import com.dialbird.app.vm.core.CastPrefs
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VmPluralKey
+import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
@@ -179,8 +180,8 @@ class CastSessionControllerTest {
     }
 
     private object FakeStrings : Strings {
-        override fun str(id: Int, vararg args: Any) = if (args.isEmpty()) "$id" else "$id:${args.joinToString(",")}"
-        override fun quantity(id: Int, count: Int, vararg args: Any) = "$id#$count"
+        override fun str(key: VmStringKey, vararg args: Any) = if (args.isEmpty()) "${key.name}" else "${key.name}:${args.joinToString(",")}"
+        override fun quantity(key: VmPluralKey, count: Int, vararg args: Any) = "${key.name}#$count"
     }
 
     private class Env(
@@ -298,7 +299,7 @@ class CastSessionControllerTest {
         e.cast.wireCastControllerIfNeeded()
         e.device.onSessionConnected!!.invoke("Living Room", false)
         runCurrent()
-        assertEquals("${R.string.cast_connected_toast}:Living Room", e.toasts.state.value?.message)
+        assertEquals("${VmStringKey.CAST_CONNECTED_TOAST}:Living Room", e.toasts.state.value?.message)
         e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
     }
 
@@ -315,7 +316,7 @@ class CastSessionControllerTest {
         assertTrue(e.device.calls.contains("disconnect:false:false"))
         assertTrue(e.host.requested.isEmpty())
         runCurrent()
-        assertEquals("${R.string.parental_access_required}", e.toasts.state.value?.message)
+        assertEquals("${VmStringKey.PARENTAL_ACCESS_REQUIRED}", e.toasts.state.value?.message)
         e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
     }
 
@@ -471,10 +472,10 @@ class CastSessionControllerTest {
         assertNull(e.cast.activeCastTarget)
         assertEquals(listOf("false:null:null:false"), e.host.progressCalls)
         runCurrent()
-        assertEquals("${R.string.cast_err_network}", e.toasts.state.value?.message)
+        assertEquals("${VmStringKey.CAST_ERR_NETWORK}", e.toasts.state.value?.message)
         e.device.onMediaError!!.invoke(CastErrorReason.NONE)
         runCurrent()
-        assertEquals("${R.string.cast_err_load_failed}", e.toasts.state.value?.message)
+        assertEquals("${VmStringKey.CAST_ERR_LOAD_FAILED}", e.toasts.state.value?.message)
         assertEquals(1, e.host.progressCalls.size)
         e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
     }
@@ -544,7 +545,7 @@ class CastSessionControllerTest {
         e.cast.confirmCastCredentialWarning()
         assertNull(e.cast.pendingCastTarget)
         runCurrent()
-        assertEquals("${R.string.parental_access_required}", e.toasts.state.value?.message)
+        assertEquals("${VmStringKey.PARENTAL_ACCESS_REQUIRED}", e.toasts.state.value?.message)
         assertFalse(e.cast.hasAcknowledgedCastWarning())
 
         // Handoff allowed, but the pending target is blocked by the channel rules -> Settings.
@@ -670,7 +671,7 @@ class CastSessionControllerTest {
         assertEquals(listOf("stopRemote"), e.device.calls)
         assertTrue(e.device.state.value.isConnected)
         runCurrent()
-        assertEquals("${R.string.cast_paused_for_recording}", e.toasts.state.value?.message)
+        assertEquals("${VmStringKey.CAST_PAUSED_FOR_RECORDING}", e.toasts.state.value?.message)
     }
 
     @Test
@@ -740,7 +741,7 @@ class CastSessionControllerTest {
         assertTrue("local playback resumes instead of closing", e.host.events.contains("resume"))
         assertEquals(0, e.playback.closes)
         runCurrent()
-        assertEquals("${R.string.parental_access_required}", e.toasts.state.value?.message)
+        assertEquals("${VmStringKey.PARENTAL_ACCESS_REQUIRED}", e.toasts.state.value?.message)
 
         // PIN unlock, then the user connects again: the open local item is handed off at its position.
         e.ui.update { it.copy(parent = locked.copy(unlocked = true)) }

@@ -101,6 +101,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.res.stringResource
 import com.dialbird.app.LanSetupUiState
 import com.dialbird.app.R
+import com.dialbird.app.ui.toAndroidBitmap
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.SasEntryResult
@@ -1999,7 +2000,9 @@ fun LanSetupModal(
                 }
             }
             val setupQrDesc = stringResource(R.string.a11y_setup_qr)
-            val qrImageBitmap = remember(lanSetup.qrBitmap) { lanSetup.qrBitmap?.asImageBitmap() }
+            val qrImageBitmap = remember(lanSetup.qrMatrix) {
+                lanSetup.qrMatrix?.toAndroidBitmap()?.asImageBitmap()
+            }
             val qrImage: @Composable () -> Unit = {
                 qrImageBitmap?.let { bmp ->
                     Box(

@@ -1,24 +1,32 @@
 package com.dialbird.app.player
 
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.text.Cue
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.source.BehindLiveWindowException
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.ingest.CredentialTransportException
 import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import com.dialbird.app.recording.StreamCapacity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Android Media3 / ExoPlayer implementation of [PlaybackEngine] delegating to [IptvPlayerPool].
@@ -35,6 +43,7 @@ class AndroidMedia3PlaybackEngine(
     private val lastRequests = LinkedHashMap<Int, ResolvedPlaybackRequest>()
     private val decoderOverrides = LinkedHashMap<Int, VideoDecoderMode?>()
     private val cachedDiagnostics = LinkedHashMap<Int, StreamDiagnosticsSnapshot>()
+    private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
 
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
@@ -45,14 +54,7 @@ class AndroidMedia3PlaybackEngine(
         }
 
         override fun onSlotCuesChanged(slotIndex: Int, cues: List<Cue>) {
-            val mapped = cues.map { cue ->
-                TextCue(
-                    text = cue.text?.toString().orEmpty(),
-                    line = cue.line.takeIf { it != Cue.DIMEN_UNSET },
-                    position = cue.position.takeIf { it != Cue.DIMEN_UNSET },
-                    size = cue.size.takeIf { it != Cue.DIMEN_UNSET },
-                )
-            }
+            val mapped = cues.map(::toTextCue)
             _slots.update { cur ->
                 val prev = cur[slotIndex] ?: PlayerSlotState(slotId = slotIndex)
                 cur + (slotIndex to prev.copy(cues = mapped))
@@ -84,10 +86,108 @@ class AndroidMedia3PlaybackEngine(
 
     init {
         pool.addSlotEventObserver(observer)
+        pool.onPoolChanged = {
+            listeners.forEach { it.onPoolChanged() }
+        }
+        pool.onPlaybackActivityChanged = {
+            listeners.forEach { it.onPlaybackActivityChanged() }
+        }
+        pool.onVideoFormatChanged = { slotIdx, w, h, fps, fpsFloat, dar ->
+            val hdrFmt = pool.getSlot(slotIdx)?.player?.videoFormat?.let { IptvPlayerPool.detectHdrFormat(it) } ?: "SDR"
+            refreshSlotState(slotIdx)
+            listeners.forEach { it.onVideoFormatChanged(slotIdx, w, h, fps, fpsFloat, dar, hdrFmt) }
+        }
+        pool.onFirstVideoFrame = { slotIdx, url ->
+            refreshSlotState(slotIdx)
+            listeners.forEach { it.onFirstVideoFrame(slotIdx, url) }
+        }
+        pool.onPlayWhenReadyChanged = { slotIdx, playWhenReady ->
+            refreshSlotState(slotIdx)
+            listeners.forEach { it.onPlayWhenReadyChanged(slotIdx, playWhenReady) }
+        }
+        pool.onPlaybackStateChanged = { slotIdx, state ->
+            refreshSlotState(slotIdx)
+            val mapped = toSlotPlaybackStatus(state, hasError = pool.getSlot(slotIdx)?.player?.playerError != null)
+            listeners.forEach { it.onPlaybackStatusChanged(slotIdx, mapped) }
+        }
+        pool.onTracksChanged = { slotIdx ->
+            refreshSlotState(slotIdx)
+            listeners.forEach { it.onTracksChanged(slotIdx) }
+        }
+        pool.onCuesChanged = { slotIdx, cues ->
+            val mapped = cues.map(::toTextCue)
+            listeners.forEach { it.onCuesChanged(slotIdx, mapped) }
+        }
+        pool.onSeekableChanged = { slotIdx, isSeekable ->
+            refreshSlotState(slotIdx)
+            listeners.forEach { it.onSeekableChanged(slotIdx, isSeekable) }
+        }
+        pool.onExternalPlaybackCommand = { slotIdx, wantPlay ->
+            listeners.forEach { it.onExternalPlaybackCommand(slotIdx, wantPlay) }
+        }
+        pool.onExternalStopCommand = { slotIdx ->
+            listeners.forEach { it.onExternalStopCommand(slotIdx) }
+        }
+        pool.onStreamEnded = { slotIdx ->
+            refreshSlotState(slotIdx)
+            listeners.forEach { it.onStreamEnded(slotIdx) }
+        }
+        pool.onStreamUnavailableCode = { index, code, message ->
+            listeners.forEach { it.onStreamUnavailable(index, code, message) }
+        }
+        pool.onPlayerError = { slotIdx, error, isCodecExhausted ->
+            val isBehindLive = error.cause is BehindLiveWindowException ||
+                generateSequence<Throwable>(error) { it.cause }.any { it is BehindLiveWindowException }
+            val response = IptvPlayerPool.httpResponse(error)
+            val retryAfter = response?.headerFields?.entries?.firstOrNull {
+                it.key.equals("Retry-After", ignoreCase = true)
+            }?.value?.firstOrNull()
+            val isAudioErr = IptvPlayerPool.isAudioDecoderError(error)
+            val event = SlotErrorEvent(
+                errorCode = IptvPlayerPool.classifyErrorCode(error),
+                rawErrorCode = error.errorCode,
+                localizedMessage = error.localizedMessage,
+                httpStatusCode = response?.responseCode,
+                retryAfterHeader = retryAfter,
+                transportErrorMessage = CredentialTransportException.find(error)?.let { tx ->
+                    tx.message ?: ""
+                },
+                isBehindLiveWindow = isBehindLive,
+                isUnrecognizedFormat = IptvPlayerPool.isUnrecognizedFormatError(error),
+                isAudioDecoderError = isAudioErr,
+                isDecoderFailure = isCodecExhausted || isAudioErr || IptvPlayerPool.isDecoderFailure(error),
+                isCodecResourceExhausted = isCodecExhausted,
+            )
+            refreshSlotState(slotIdx)
+            listeners.forEach { it.onSlotError(slotIdx, event) }
+        }
     }
 
     fun detach() {
         pool.removeSlotEventObserver(observer)
+        pool.onPoolChanged = null
+        pool.onPlaybackActivityChanged = null
+        pool.onVideoFormatChanged = null
+        pool.onFirstVideoFrame = null
+        pool.onPlayWhenReadyChanged = null
+        pool.onPlaybackStateChanged = null
+        pool.onTracksChanged = null
+        pool.onCuesChanged = null
+        pool.onSeekableChanged = null
+        pool.onExternalPlaybackCommand = null
+        pool.onExternalStopCommand = null
+        pool.onStreamEnded = null
+        pool.onStreamUnavailableCode = null
+        pool.onPlayerError = null
+        listeners.clear()
+    }
+
+    override fun addListener(listener: PlaybackEngineListener) {
+        listeners.addIfAbsent(listener)
+    }
+
+    override fun removeListener(listener: PlaybackEngineListener) {
+        listeners.remove(listener)
     }
 
     override fun acquireSlot(slotId: Int): PlayerSlotHandle = synchronized(stateLock) {
@@ -97,6 +197,40 @@ class AndroidMedia3PlaybackEngine(
             _slots.update { it + (slotId to initial) }
         }
         handle
+    }
+
+    override fun hasSlot(slotId: Int): Boolean = pool.getSlot(slotId) != null
+
+    override fun hasActivePlayback(): Boolean = pool.hasActivePlayback()
+
+    override fun supportsSoftwareVideoOrAudioDecoding(): Boolean = pool.supportsSoftwareVideoOrAudioDecoding
+
+    override fun supportsJellyfinFfmpegAudio(): Boolean = pool.supportsJellyfinFfmpegAudio
+
+    override fun setBackgroundAudioOnly(enabled: Boolean) {
+        pool.isBackgroundAudioOnly = enabled
+    }
+
+    override fun setFocusedAudioSlot(slotId: Int) {
+        runOnMain { pool.setFocusedAudioSlot(slotId) }
+    }
+
+    override fun updateCaptionOffsetMs(offsetMs: Long) {
+        pool.updateCaptionOffsetMs(offsetMs)
+    }
+
+    override fun updateAudioSyncOffsetMs(offsetMs: Int) {
+        pool.updateAudioSyncOffsetMs(offsetMs)
+    }
+
+    override fun updateBroadcastLoudnessMode(mode: BroadcastLoudnessMode) {
+        pool.updateBroadcastLoudnessMode(mode)
+    }
+
+    override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
+        runOnMain {
+            pool.applyLiveSettings(slotId, config, aspectMode)
+        }
     }
 
     override fun releaseSlot(slotId: Int) {
@@ -113,6 +247,20 @@ class AndroidMedia3PlaybackEngine(
         _slots.update { it - slotId }
     }
 
+    override fun releaseAll() {
+        synchronized(stateLock) {
+            handles.clear()
+            slotConfigs.clear()
+            lastRequests.clear()
+            decoderOverrides.clear()
+            cachedDiagnostics.clear()
+        }
+        runOnMain {
+            pool.releaseAll()
+        }
+        _slots.value = emptyMap()
+    }
+
     override fun supportsSoftwareVideoDecoder(): Boolean = IptvPlayerPool.hasSoftwareVideoDecoder()
 
     override fun recommendedMaxMultiViewSlots(): Int =
@@ -126,24 +274,34 @@ class AndroidMedia3PlaybackEngine(
         }
     }
 
+    private fun toTextCue(cue: Cue): TextCue = TextCue(
+        text = cue.text?.toString().orEmpty(),
+        line = cue.line.takeIf { it != Cue.DIMEN_UNSET },
+        position = cue.position.takeIf { it != Cue.DIMEN_UNSET },
+        size = cue.size.takeIf { it != Cue.DIMEN_UNSET },
+    )
+
+    private fun toSlotPlaybackStatus(playbackState: Int, hasError: Boolean): SlotPlaybackStatus = when {
+        hasError -> SlotPlaybackStatus.ERROR
+        playbackState == Player.STATE_BUFFERING -> SlotPlaybackStatus.BUFFERING
+        playbackState == Player.STATE_READY -> SlotPlaybackStatus.READY
+        playbackState == Player.STATE_ENDED -> SlotPlaybackStatus.ENDED
+        else -> SlotPlaybackStatus.IDLE
+    }
+
     private fun buildStateFromPool(slotId: Int): PlayerSlotState? {
         val managed = pool.getSlot(slotId) ?: return null
         val player = managed.player
         val playbackState = player.playbackState
         val hasError = player.playerError != null
-        val status = when {
-            hasError -> SlotPlaybackStatus.ERROR
-            playbackState == Player.STATE_BUFFERING -> SlotPlaybackStatus.BUFFERING
-            playbackState == Player.STATE_READY -> SlotPlaybackStatus.READY
-            playbackState == Player.STATE_ENDED -> SlotPlaybackStatus.ENDED
-            else -> SlotPlaybackStatus.IDLE
-        }
+        val status = toSlotPlaybackStatus(playbackState, hasError)
         pool.captureDiagnostics(slotId)?.let { diag ->
             synchronized(stateLock) {
                 cachedDiagnostics[slotId] = diag
             }
         }
         val prev = _slots.value[slotId]
+        val hdrFmt = player.videoFormat?.let { IptvPlayerPool.detectHdrFormat(it) } ?: "SDR"
         return PlayerSlotState(
             slotId = slotId,
             channelId = managed.currentChannelId,
@@ -166,6 +324,18 @@ class AndroidMedia3PlaybackEngine(
             cues = prev?.cues.orEmpty(),
             errorCode = if (hasError) IptvPlayerPool.classifyErrorCode(player.playerError) else PlaybackErrorCode.NONE,
             errorMessage = if (hasError) player.playerError?.localizedMessage else null,
+            prepGen = managed.prepGen,
+            currentStreamUrl = managed.currentStreamUrl,
+            preferExtensionAudio = managed.preferExtensionAudio,
+            hasMediaItem = player.mediaItemCount > 0,
+            hasMediaSession = managed.mediaSession != null,
+            formatFlipAttempted = managed.formatFlipAttempted,
+            audioExtensionRetryAttempted = managed.audioExtensionRetryAttempted,
+            codecRetryAttempted = managed.codecRetryAttempted,
+            backupDnsAttempted = managed.backupDnsAttempted,
+            jellyfinTranscodeFallbackAttempted = managed.jellyfinTranscodeFallbackAttempted,
+            hdrFormat = hdrFmt,
+            isConnecting = managed.portalJob?.isActive == true,
         )
     }
 
@@ -178,6 +348,20 @@ class AndroidMedia3PlaybackEngine(
         _slots.update { it + (slotId to next) }
     }
 
+    private fun buildSubtitleConfigs(config: SlotPlaybackConfig): List<MediaItem.SubtitleConfiguration> =
+        config.externalSubtitles.mapNotNull { sub ->
+            runCatching {
+                val flags = (if (sub.isDefault) C.SELECTION_FLAG_DEFAULT else 0) or
+                    (if (sub.isForced) C.SELECTION_FLAG_FORCED else 0)
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
+                    .setMimeType(sub.mimeType)
+                    .setLanguage(sub.language.ifBlank { null })
+                    .setLabel(sub.label)
+                    .setSelectionFlags(flags)
+                    .build()
+            }.getOrNull()
+        }
+
     private inner class AndroidMedia3SlotHandle(
         private val slotId: Int,
     ) : PlayerSlotHandle {
@@ -185,7 +369,11 @@ class AndroidMedia3PlaybackEngine(
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
             withContext(Dispatchers.Main.immediate) {
                 val decoderOverride = synchronized(stateLock) {
-                    val override = config.videoDecoderOverride ?: decoderOverrides[slotId]
+                    val prevCfg = slotConfigs[slotId]
+                    val sameChannelRetry = prevCfg != null &&
+                        prevCfg.channelId == config.channelId &&
+                        config.preserveTrackOverrides
+                    val override = config.videoDecoderOverride ?: if (sameChannelRetry) decoderOverrides[slotId] else null
                     slotConfigs[slotId] = config.copy(videoDecoderOverride = override)
                     lastRequests[slotId] = request
                     decoderOverrides[slotId] = override
@@ -213,9 +401,11 @@ class AndroidMedia3PlaybackEngine(
                     playWhenReady = config.playWhenReady,
                     startPositionMs = config.startPositionMs ?: C.TIME_UNSET,
                     isVodReplay = config.isVodReplay,
+                    subtitleConfigurations = buildSubtitleConfigs(config),
                     bypassVodDiskCache = config.bypassVodDiskCache,
                     preserveTrackOverrides = config.preserveTrackOverrides,
                 )
+                managed.backupDnsAttempted = config.backupDnsAttempted
                 refreshSlotState(slotId)
             }
         }
@@ -234,6 +424,13 @@ class AndroidMedia3PlaybackEngine(
             }
         }
 
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            runOnMain {
+                pool.getSlot(slotId)?.player?.playWhenReady = playWhenReady
+                refreshSlotState(slotId)
+            }
+        }
+
         override fun seekTo(positionMs: Long) {
             runOnMain {
                 pool.getSlot(slotId)?.player?.seekTo(positionMs)
@@ -242,8 +439,12 @@ class AndroidMedia3PlaybackEngine(
         }
 
         override fun stop() {
+            stop(clearItems = true)
+        }
+
+        override fun stop(clearItems: Boolean) {
             runOnMain {
-                pool.getSlot(slotId)?.let { pool.stopStream(it) }
+                pool.getSlot(slotId)?.let { pool.stopStream(it, clearItems = clearItems) }
                 refreshSlotState(slotId)
             }
         }
@@ -330,13 +531,56 @@ class AndroidMedia3PlaybackEngine(
                             playWhenReady = cfg.playWhenReady,
                             startPositionMs = cfg.startPositionMs ?: C.TIME_UNSET,
                             isVodReplay = cfg.isVodReplay,
+                            subtitleConfigurations = buildSubtitleConfigs(cfg),
                             bypassVodDiskCache = cfg.bypassVodDiskCache,
                             preserveTrackOverrides = cfg.preserveTrackOverrides,
                         )
+                        managed.backupDnsAttempted = cfg.backupDnsAttempted
                     }
                     refreshSlotState(slotId)
                 }
             }
+        }
+
+        override fun currentPositionMs(): Long? =
+            pool.getSlot(slotId)?.player?.currentPosition?.takeIf { it >= 0L }
+
+        override fun durationMs(): Long? =
+            pool.getSlot(slotId)?.player?.duration?.takeIf { it != C.TIME_UNSET && it > 0L }
+
+        override fun bufferedPositionMs(): Long =
+            pool.getSlot(slotId)?.player?.bufferedPosition ?: 0L
+
+        override fun currentLiveOffsetMs(): Long? =
+            pool.getSlot(slotId)?.player?.currentLiveOffset?.takeIf { it != C.TIME_UNSET }
+
+        override fun liveBehindOffsetMs(): Long = pool.liveBehindOffsetMs(slotId)
+
+        override fun jumpToLiveEdge(): Boolean = pool.jumpToLiveEdge(slotId)
+
+        override fun resetRetryFlags() {
+            pool.resetSlotRetryFlags(slotId)
+        }
+
+        override fun markFormatFlipAttempted() {
+            pool.getSlot(slotId)?.formatFlipAttempted = true
+        }
+
+        override fun markAudioExtensionRetryAttempted() {
+            pool.getSlot(slotId)?.audioExtensionRetryAttempted = true
+        }
+
+        override fun markCodecRetryAttempted() {
+            pool.getSlot(slotId)?.codecRetryAttempted = true
+        }
+
+        override fun markJellyfinTranscodeFallbackAttempted() {
+            pool.getSlot(slotId)?.jellyfinTranscodeFallbackAttempted = true
+        }
+
+        override fun ownsCapacityLease(): Boolean {
+            val slot = pool.getSlot(slotId) ?: return false
+            return StreamCapacity.device.owns(slot)
         }
 
         override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot {

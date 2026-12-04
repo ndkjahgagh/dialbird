@@ -68,6 +68,11 @@ data class JellyfinConfig(
 interface SourceSecretProvider {
     fun getSecrets(sourceId: String): SourceSecrets
     fun setSecrets(sourceId: String, secrets: SourceSecrets)
+    fun setSecretsBatch(updates: Map<String, SourceSecrets>) {
+        updates.forEach(::setSecrets)
+    }
+    fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = emptyMap()
+    fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) {}
     fun deleteSecrets(sourceId: String)
     fun allSecrets(): Map<String, SourceSecrets>
     fun getExtraEpgUrl(id: String): String = ""

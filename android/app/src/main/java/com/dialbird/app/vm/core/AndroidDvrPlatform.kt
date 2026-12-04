@@ -1,0 +1,134 @@
+package com.dialbird.app.vm.core
+
+import android.app.Application
+import android.content.SharedPreferences
+import android.net.Uri
+import com.dialbird.app.data.config.CommercialSkipMode
+import com.dialbird.app.data.config.CredentialStore
+import com.dialbird.app.data.config.SmbDvrConfig
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.recording.RecordingRemoveResult
+import com.dialbird.app.recording.RecordingScheduler
+import com.dialbird.app.recording.RecordingService
+import com.dialbird.app.recording.RecordingStartMode
+import com.dialbird.app.recording.RecordingStorage
+import com.dialbird.app.recording.ScheduledWindowTrim
+import com.dialbird.app.recording.SmbRecordingStorage
+import com.dialbird.app.recording.SmbTestResult
+import com.dialbird.app.recording.isChasePlayReady
+import com.dialbird.app.recording.mediaParts
+import com.dialbird.app.recording.resolvePlaybackUris
+
+/** Production [DvrPlatform]: Android SAF/RecordingScheduler/SMB storage bindings. */
+class AndroidDvrPlatform(
+    private val app: Application,
+    private val prefs: SharedPreferences,
+) : DvrPlatform {
+    override fun putDvrPadding(pre: Int, post: Int) {
+        prefs.edit()
+            .putInt("dvr_pre_padding_min", pre)
+            .putInt("dvr_post_padding_min", post)
+            .apply()
+    }
+
+    override fun putCommercialSkipMode(mode: CommercialSkipMode) {
+        prefs.edit().putString("commercial_skip_mode", mode.name).apply()
+    }
+
+    override fun putCommercialJumpSec(sec: Int) {
+        prefs.edit().putInt("commercial_jump_sec", sec).apply()
+    }
+
+    override suspend fun scheduleRecording(item: Recording, prePaddingMinutes: Int, postPaddingMinutes: Int): Recording =
+        RecordingScheduler.schedule(
+            context = app,
+            item = item,
+            prePaddingMinutes = prePaddingMinutes,
+            postPaddingMinutes = postPaddingMinutes,
+        )
+
+    override suspend fun scheduleAutoDvrRecording(
+        item: Recording,
+        prePaddingMinutes: Int,
+        postPaddingMinutes: Int,
+        trims: List<ScheduledWindowTrim>,
+    ) {
+        RecordingScheduler.schedule(
+            context = app,
+            item = item,
+            prePaddingMinutes = prePaddingMinutes,
+            postPaddingMinutes = postPaddingMinutes,
+            trims = trims,
+            startMode = RecordingStartMode.FOREGROUND,
+        )
+    }
+
+    override fun stopRecordingService(recordingId: String) {
+        app.startService(RecordingScheduler.service(app, RecordingScheduler.STOP, recordingId))
+    }
+
+    override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult =
+        RecordingScheduler.remove(app, item, forceRemoveRowOnly = forceRemoveRowOnly)
+
+    override fun clearSafTreeUri() = RecordingStorage.clearSafTreeUri(app)
+
+    override fun readConfiguredSafTreeUri(): String? = RecordingStorage.readSafTreeUri(app)?.toString()
+
+    override fun isValidContentTreeUri(uriString: String): Boolean {
+        val parsed = runCatching { Uri.parse(uriString.trim()) }.getOrNull() ?: return false
+        return parsed.scheme.equals("content", ignoreCase = true)
+    }
+
+    override fun isSafTreeWritable(treeUri: String): Boolean =
+        RecordingStorage.isSafTreeWritable(app, Uri.parse(treeUri))
+
+    override fun persistSafTreeUri(treeUri: String): Boolean =
+        RecordingStorage.persistSafTreeUri(app, Uri.parse(treeUri))
+
+    override fun saveSafTreeUri(treeUri: String) =
+        RecordingStorage.saveSafTreeUri(app, Uri.parse(treeUri))
+
+    override fun describeConfiguredTree(): String? = RecordingStorage.describeConfiguredTree(app)
+
+    override fun resolvePlaybackUris(item: Recording): List<String> =
+        item.resolvePlaybackUris(app).map(Uri::toString)
+
+    override fun isChasePlayReady(item: Recording): Boolean = item.isChasePlayReady(app)
+
+    override fun testSmbConnection(config: SmbDvrConfig): SmbTestResult = SmbRecordingStorage.testConnection(config)
+
+    override fun isRecordingDeleting(recordingId: String): Boolean =
+        RecordingScheduler.isDeleting(recordingId)
+
+    override fun isRecordingServiceRunning(recordingId: String): Boolean =
+        RecordingService.isRunning(recordingId)
+
+    override fun hasLocalMediaParts(recording: Recording): Boolean =
+        recording.mediaParts(app).any { it.isFile && it.length() > 0L }
+
+    override fun readPendingNasManifestRemovals(): List<PendingNasManifestRemoval> =
+        RecordingScheduler.readPendingNasManifestRemovals(app).map {
+            PendingNasManifestRemoval(
+                targetId = it.targetId,
+                subdir = it.subdir,
+                recordingId = it.recordingId,
+            )
+        }
+
+    override fun clearPendingNasManifestRemoval(entry: PendingNasManifestRemoval) {
+        RecordingScheduler.clearPendingNasManifestRemoval(
+            app,
+            RecordingScheduler.PendingNasManifestRemoval(
+                targetId = entry.targetId,
+                subdir = entry.subdir,
+                recordingId = entry.recordingId,
+            ),
+        )
+    }
+}
+
+class CredentialSmbDvrSecretStore(private val store: CredentialStore) : SmbDvrSecretStore {
+    override fun getSmbDvrConfig(): SmbDvrConfig = store.getSmbDvrConfig()
+    override fun setSmbDvrConfig(config: SmbDvrConfig) = store.setSmbDvrConfig(config)
+    override fun clearSmbDvrConfig() = store.clearSmbDvrConfig()
+}

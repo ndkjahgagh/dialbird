@@ -27,13 +27,6 @@ data class PaddedRecordingWindow(
     val postPaddingMinutes: Int,
 )
 
-sealed class RecordingRemoveResult {
-    data object Removed : RecordingRemoveResult()
-    data object BlockedActive : RecordingRemoveResult()
-    data class StorageDeleteFailed(val storage: String, val reason: String) : RecordingRemoveResult()
-    data object NasTargetMismatch : RecordingRemoveResult()
-}
-
 /**
  * Who is asking [RecordingScheduler] to schedule a recording. [BACKGROUND] callers (e.g. the
  * PeriodicSyncWorker's Auto-DVR pass) must not call startForegroundService directly for an

@@ -1,7 +1,12 @@
 package com.dialbird.app.i18n
 
+import android.app.Application
 import android.content.Context
+import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
+import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VmPluralKey
+import com.dialbird.app.vm.core.VmStringKey
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import com.dialbird.app.NavSection
@@ -435,4 +440,288 @@ fun BroadcastLoudnessMode.labelRes(): Int = when (this) {
     BroadcastLoudnessMode.STANDARD -> R.string.player_loudness_standard
     BroadcastLoudnessMode.SPEECH -> R.string.player_loudness_speech
     BroadcastLoudnessMode.NIGHT -> R.string.player_loudness_night
+}
+
+@StringRes
+fun VmStringKey.toAndroidRes(): Int = when (this) {
+    VmStringKey.CAST_CAPACITY_BUSY -> R.string.cast_capacity_busy
+    VmStringKey.CAST_CONNECTED_TOAST -> R.string.cast_connected_toast
+    VmStringKey.CAST_ERR_FORMAT_OR_HEADERS -> R.string.cast_err_format_or_headers
+    VmStringKey.CAST_ERR_LOAD_FAILED -> R.string.cast_err_load_failed
+    VmStringKey.CAST_ERR_NETWORK -> R.string.cast_err_network
+    VmStringKey.CAST_ERR_SESSION_FAILED -> R.string.cast_err_session_failed
+    VmStringKey.CAST_PAUSED_FOR_RECORDING -> R.string.cast_paused_for_recording
+    VmStringKey.CAST_REJECT_DNS_BLOCKED -> R.string.cast_reject_dns_blocked
+    VmStringKey.CAST_REJECT_HDHOMERUN -> R.string.cast_reject_hdhomerun
+    VmStringKey.CAST_REJECT_LOCAL_RECORDING -> R.string.cast_reject_local_recording
+    VmStringKey.CAST_REJECT_TRANSPORT -> R.string.cast_reject_transport
+    VmStringKey.CAST_REJECT_UNSUPPORTED -> R.string.cast_reject_unsupported
+    VmStringKey.COMMON_AUTO_GLOBAL -> R.string.common_auto_global
+    VmStringKey.COMMON_DONE -> R.string.common_done
+    VmStringKey.COMMON_NO_IPTV_SOURCES_CONFIGURED -> R.string.common_no_iptv_sources_configured
+    VmStringKey.COMMON_SOURCE_STATUS_PAIR -> R.string.common_source_status_pair
+    VmStringKey.COMMON_UNDO -> R.string.common_undo
+    VmStringKey.DISPATCHARR_DVR_DELETED_TOAST -> R.string.dispatcharr_dvr_deleted_toast
+    VmStringKey.DISPATCHARR_DVR_ERR_ACTION_FAILED -> R.string.dispatcharr_dvr_err_action_failed
+    VmStringKey.DISPATCHARR_DVR_ERR_CHANNEL_MATCH -> R.string.dispatcharr_dvr_err_channel_match
+    VmStringKey.DISPATCHARR_DVR_ERR_NOT_CONFIGURED -> R.string.dispatcharr_dvr_err_not_configured
+    VmStringKey.DISPATCHARR_DVR_ERR_PERMISSION -> R.string.dispatcharr_dvr_err_permission
+    VmStringKey.DISPATCHARR_DVR_ERR_SCHEDULE_FAILED -> R.string.dispatcharr_dvr_err_schedule_failed
+    VmStringKey.DISPATCHARR_DVR_SCHEDULED_TOAST -> R.string.dispatcharr_dvr_scheduled_toast
+    VmStringKey.DISPATCHARR_DVR_STOPPED_TOAST -> R.string.dispatcharr_dvr_stopped_toast
+    VmStringKey.ERR_ARCHIVE_UNAVAILABLE -> R.string.err_archive_unavailable
+    VmStringKey.ERR_ASPECT_RATIO_SET -> R.string.err_aspect_ratio_set
+    VmStringKey.ERR_AUDIO_TRACK_SET -> R.string.err_audio_track_set
+    VmStringKey.ERR_BACKUP_ID_COLLISION -> R.string.err_backup_id_collision
+    VmStringKey.ERR_BACKUP_INVALID_AUTODVR -> R.string.err_backup_invalid_autodvr
+    VmStringKey.ERR_BACKUP_INVALID_EXTRA_EPG_ID -> R.string.err_backup_invalid_extra_epg_id
+    VmStringKey.ERR_BACKUP_INVALID_HEADER_NAME -> R.string.err_backup_invalid_header_name
+    VmStringKey.ERR_BACKUP_INVALID_JSON -> R.string.err_backup_invalid_json
+    VmStringKey.ERR_BACKUP_INVALID_PORTAL_MAC -> R.string.err_backup_invalid_portal_mac
+    VmStringKey.ERR_BACKUP_INVALID_PRESET_CHANNEL_ID -> R.string.err_backup_invalid_preset_channel_id
+    VmStringKey.ERR_BACKUP_INVALID_PRESET_CHANNELS -> R.string.err_backup_invalid_preset_channels
+    VmStringKey.ERR_BACKUP_INVALID_PRESET_ID -> R.string.err_backup_invalid_preset_id
+    VmStringKey.ERR_BACKUP_INVALID_SMB_SHARE -> R.string.err_backup_invalid_smb_share
+    VmStringKey.ERR_BACKUP_INVALID_SMB_SUBDIR -> R.string.err_backup_invalid_smb_subdir
+    VmStringKey.ERR_BACKUP_INVALID_SOURCE_ID -> R.string.err_backup_invalid_source_id
+    VmStringKey.ERR_BACKUP_INVALID_TEAM_LEAGUE_ENTRY -> R.string.err_backup_invalid_team_league_entry
+    VmStringKey.ERR_BACKUP_INVALID_TEAM_LEAGUES -> R.string.err_backup_invalid_team_leagues
+    VmStringKey.ERR_BACKUP_PLAINTEXT_CREDS_BLOCKED -> R.string.err_backup_plaintext_creds_blocked
+    VmStringKey.ERR_BACKUP_SANITIZED_AUTH_EPG -> R.string.err_backup_sanitized_auth_epg
+    VmStringKey.ERR_BACKUP_SANITIZED_CREDS -> R.string.err_backup_sanitized_creds
+    VmStringKey.ERR_BACKUP_SELECT_LOCAL_DOC -> R.string.err_backup_select_local_doc
+    VmStringKey.ERR_BACKUP_TOO_LARGE -> R.string.err_backup_too_large
+    VmStringKey.ERR_BACKUP_TOO_MANY_AUTODVR -> R.string.err_backup_too_many_autodvr
+    VmStringKey.ERR_BACKUP_TOO_MANY_EXTRA_EPG -> R.string.err_backup_too_many_extra_epg
+    VmStringKey.ERR_BACKUP_TOO_MANY_PRESETS -> R.string.err_backup_too_many_presets
+    VmStringKey.ERR_BACKUP_TOO_MANY_SOURCES -> R.string.err_backup_too_many_sources
+    VmStringKey.ERR_BACKUP_TOO_MANY_TEAMS -> R.string.err_backup_too_many_teams
+    VmStringKey.ERR_BACKUP_UNSAFE_DISPATCHARR_URL -> R.string.err_backup_unsafe_dispatcharr_url
+    VmStringKey.ERR_BACKUP_UNSAFE_EPG_URL -> R.string.err_backup_unsafe_epg_url
+    VmStringKey.ERR_BACKUP_UNSAFE_EXTRA_EPG_URL -> R.string.err_backup_unsafe_extra_epg_url
+    VmStringKey.ERR_BACKUP_UNSAFE_HDHR_HOST -> R.string.err_backup_unsafe_hdhr_host
+    VmStringKey.ERR_BACKUP_UNSAFE_PLAYLIST_URL -> R.string.err_backup_unsafe_playlist_url
+    VmStringKey.ERR_BACKUP_UNSAFE_PORTAL_URL -> R.string.err_backup_unsafe_portal_url
+    VmStringKey.ERR_BACKUP_UNSAFE_SMB_HOST -> R.string.err_backup_unsafe_smb_host
+    VmStringKey.ERR_BACKUP_UNSAFE_TEAM_ENDPOINT -> R.string.err_backup_unsafe_team_endpoint
+    VmStringKey.ERR_BACKUP_UNSAFE_XTREAM_BACKUP_URL -> R.string.err_backup_unsafe_xtream_backup_url
+    VmStringKey.ERR_BACKUP_UNSAFE_XTREAM_URL -> R.string.err_backup_unsafe_xtream_url
+    VmStringKey.ERR_BG_REFRESH_SET -> R.string.err_bg_refresh_set
+    VmStringKey.ERR_CAPTIONS_OFF -> R.string.err_captions_off
+    VmStringKey.ERR_CAPTIONS_TRACK_SET -> R.string.err_captions_track_set
+    VmStringKey.ERR_CATCHUP_EXPIRED -> R.string.err_catchup_expired
+    VmStringKey.ERR_CATCHUP_UNAVAILABLE_ON -> R.string.err_catchup_unavailable_on
+    VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_GLOBAL -> R.string.err_channel_audio_offset_global
+    VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_MS -> R.string.err_channel_audio_offset_ms
+    VmStringKey.ERR_CHANNEL_AUDIO_SET -> R.string.err_channel_audio_set
+    VmStringKey.ERR_CHANNEL_COULD_NOT_PLAY -> R.string.err_channel_could_not_play
+    VmStringKey.ERR_CHANNEL_DECODER_SET -> R.string.err_channel_decoder_set
+    VmStringKey.ERR_CHANNEL_EPG_ID_ASSIGNED -> R.string.err_channel_epg_id_assigned
+    VmStringKey.ERR_CHANNEL_EPG_ID_RESET -> R.string.err_channel_epg_id_reset
+    VmStringKey.ERR_CHANNEL_EPG_OFFSET_SET -> R.string.err_channel_epg_offset_set
+    VmStringKey.ERR_CHANNEL_GROUP_ASSIGNED -> R.string.err_channel_group_assigned
+    VmStringKey.ERR_CHANNEL_GROUP_RESET -> R.string.err_channel_group_reset
+    VmStringKey.ERR_CHANNEL_HID -> R.string.err_channel_hid
+    VmStringKey.ERR_CHANNEL_NAME_RESET -> R.string.err_channel_name_reset
+    VmStringKey.ERR_CHANNEL_NO_LONGER_AVAILABLE -> R.string.err_channel_no_longer_available
+    VmStringKey.ERR_CHANNEL_NUMBER_NOT_FOUND -> R.string.err_channel_number_not_found
+    VmStringKey.ERR_CHANNEL_RENAMED -> R.string.err_channel_renamed
+    VmStringKey.ERR_CHANNEL_RESTORED -> R.string.err_channel_restored
+    VmStringKey.ERR_CHANNEL_UNAVAILABLE -> R.string.err_channel_unavailable
+    VmStringKey.ERR_CHANNEL_UNAVAILABLE_REFRESH -> R.string.err_channel_unavailable_refresh
+    VmStringKey.ERR_DEFAULT_UA_UPDATED -> R.string.err_default_ua_updated
+    VmStringKey.ERR_DVR_EXTERNAL_STORAGE_LABEL -> R.string.err_dvr_external_storage_label
+    VmStringKey.ERR_DVR_FOLDER_INVALID -> R.string.err_dvr_folder_invalid
+    VmStringKey.ERR_DVR_FOLDER_NOT_WRITABLE -> R.string.err_dvr_folder_not_writable
+    VmStringKey.ERR_DVR_FOLDER_SET -> R.string.err_dvr_folder_set
+    VmStringKey.ERR_DVR_STORAGE_RESET -> R.string.err_dvr_storage_reset
+    VmStringKey.ERR_EPG_URL_INVALID -> R.string.err_epg_url_invalid
+    VmStringKey.ERR_EXTERNAL_URL_RESOLVE -> R.string.err_external_url_resolve
+    VmStringKey.ERR_EXTRA_EPG_ADDED -> R.string.err_extra_epg_added
+    VmStringKey.ERR_EXTRA_EPG_REMOVED -> R.string.err_extra_epg_removed
+    VmStringKey.ERR_EXTRA_EPG_SYNC_FAILED -> R.string.err_extra_epg_sync_failed
+    VmStringKey.ERR_EXTRA_EPG_WARNING -> R.string.err_extra_epg_warning
+    VmStringKey.ERR_FAV_ADDED -> R.string.err_fav_added
+    VmStringKey.ERR_FAV_REMOVED -> R.string.err_fav_removed
+    VmStringKey.ERR_FAV_RESTORED -> R.string.err_fav_restored
+    VmStringKey.ERR_HTTP_NOT_FOUND -> R.string.err_http_not_found
+    VmStringKey.ERR_HTTP_RATE_LIMIT -> R.string.err_http_rate_limit
+    VmStringKey.ERR_HTTP_REFUSED -> R.string.err_http_refused
+    VmStringKey.ERR_HTTP_SERVER -> R.string.err_http_server
+    VmStringKey.ERR_KEYSTORE_RECOVERED -> R.string.err_keystore_recovered
+    VmStringKey.ERR_LAN_CONNECT_WIFI -> R.string.err_lan_connect_wifi
+    VmStringKey.ERR_LAN_PIN_LOCKED_SESSION -> R.string.err_lan_pin_locked_session
+    VmStringKey.ERR_LAN_SERVER_OPEN_FAILED -> R.string.err_lan_server_open_failed
+    VmStringKey.ERR_LAN_TIMER_EXPIRED -> R.string.err_lan_timer_expired
+    VmStringKey.ERR_LIMIT_AUTODVR_RULES -> R.string.err_limit_autodvr_rules
+    VmStringKey.ERR_LIMIT_EXTRA_EPG_SOURCES -> R.string.err_limit_extra_epg_sources
+    VmStringKey.ERR_LIMIT_MULTIVIEW_PRESETS -> R.string.err_limit_multiview_presets
+    VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT -> R.string.err_multiview_account_limit
+    VmStringKey.ERR_MULTIVIEW_ADD_BEFORE_PRESET -> R.string.err_multiview_add_before_preset
+    VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE -> R.string.err_multiview_already_on_tile
+    VmStringKey.ERR_MULTIVIEW_BUDGET_ALLOC -> R.string.err_multiview_budget_alloc
+    VmStringKey.ERR_MULTIVIEW_DISABLED_SINGLE -> R.string.err_multiview_disabled_single
+    VmStringKey.ERR_MULTIVIEW_FEWER_SPORTS -> R.string.err_multiview_fewer_sports
+    VmStringKey.ERR_MULTIVIEW_PRESET_EMPTY -> R.string.err_multiview_preset_empty
+    VmStringKey.ERR_MULTIVIEW_PRESET_LOADED -> R.string.err_multiview_preset_loaded
+    VmStringKey.ERR_MULTIVIEW_PRESET_REMOVED -> R.string.err_multiview_preset_removed
+    VmStringKey.ERR_MULTIVIEW_PRESET_SAVED -> R.string.err_multiview_preset_saved
+    VmStringKey.ERR_MULTIVIEW_REQUIRES_TWO -> R.string.err_multiview_requires_two
+    VmStringKey.ERR_MULTIVIEW_UNAVAILABLE -> R.string.err_multiview_unavailable
+    VmStringKey.ERR_NO_BACKUP_FEED -> R.string.err_no_backup_feed
+    VmStringKey.ERR_NO_LIVE_OR_REPLAY -> R.string.err_no_live_or_replay
+    VmStringKey.ERR_PREV_STREAM_CLOSING -> R.string.err_prev_stream_closing
+    VmStringKey.ERR_PROGRAM_OUTSIDE_CATCHUP -> R.string.err_program_outside_catchup
+    VmStringKey.ERR_PROVIDER_HTTPS_STREAM -> R.string.err_provider_https_stream
+    VmStringKey.ERR_RATE_LIMIT_RETRYING -> R.string.err_rate_limit_retrying
+    VmStringKey.ERR_RECORDING_HANDOFF -> R.string.err_recording_handoff
+    VmStringKey.ERR_RECORDING_SCHEDULE_FAILED -> R.string.err_recording_schedule_failed
+    VmStringKey.ERR_RECORDING_SCHEDULED -> R.string.err_recording_scheduled
+    VmStringKey.ERR_RECORDING_STARTED -> R.string.err_recording_started
+    VmStringKey.ERR_RECORDING_UNAVAILABLE -> R.string.err_recording_unavailable
+    VmStringKey.ERR_REMINDER_REMOVED -> R.string.err_reminder_removed
+    VmStringKey.ERR_REMINDER_SET -> R.string.err_reminder_set
+    VmStringKey.ERR_REMINDER_TOAST -> R.string.err_reminder_toast
+    VmStringKey.ERR_REPLAY_FINISHED -> R.string.err_replay_finished
+    VmStringKey.ERR_REPLAY_UNAVAILABLE -> R.string.err_replay_unavailable
+    VmStringKey.ERR_SLEEP_TIMER_CLEARED -> R.string.err_sleep_timer_cleared
+    VmStringKey.ERR_SLEEP_TIMER_FINISHED -> R.string.err_sleep_timer_finished
+    VmStringKey.ERR_SLEEP_TIMER_SET -> R.string.err_sleep_timer_set
+    VmStringKey.ERR_SOURCE_CANNOT_READ -> R.string.err_source_cannot_read
+    VmStringKey.ERR_SOURCE_CHANGE_FAILED -> R.string.err_source_change_failed
+    VmStringKey.ERR_SOURCE_CREDS_UNAVAILABLE -> R.string.err_source_creds_unavailable
+    VmStringKey.ERR_SOURCE_DISABLED -> R.string.err_source_disabled
+    VmStringKey.ERR_SOURCE_REMOVE_FAILED -> R.string.err_source_remove_failed
+    VmStringKey.ERR_SOURCE_REMOVED -> R.string.err_source_removed
+    VmStringKey.ERR_SOURCE_SAVE_FAILED -> R.string.err_source_save_failed
+    VmStringKey.ERR_SOURCE_SYNCED -> R.string.err_source_synced
+    VmStringKey.ERR_START_OVER_NO_PROGRAM -> R.string.err_start_over_no_program
+    VmStringKey.ERR_START_OVER_PARENTAL -> R.string.err_start_over_parental
+    VmStringKey.ERR_START_OVER_UNSUPPORTED -> R.string.err_start_over_unsupported
+    VmStringKey.ERR_STREAM_ENDED -> R.string.err_stream_ended
+    VmStringKey.ERR_STREAM_ENDED_REPEATEDLY -> R.string.err_stream_ended_repeatedly
+    VmStringKey.ERR_STREAM_FAILOVER -> R.string.err_stream_failover
+    VmStringKey.ERR_STREAM_INTERRUPTED_RETRYING -> R.string.err_stream_interrupted_retrying
+    VmStringKey.ERR_SWITCHING_BACKUP_DNS -> R.string.err_switching_backup_dns
+    VmStringKey.ERR_SYNC_COULD_NOT_FINISH -> R.string.err_sync_could_not_finish
+    VmStringKey.ERR_SYNC_ERROR -> R.string.err_sync_error
+    VmStringKey.ERR_SYNC_INTERRUPTED -> R.string.err_sync_interrupted
+    VmStringKey.ERR_SYNC_WARNING -> R.string.err_sync_warning
+    VmStringKey.ERR_SYNCED_EXTRA_EPG -> R.string.err_synced_extra_epg
+    VmStringKey.ERR_SYNCING_EXTRA_EPG -> R.string.err_syncing_extra_epg
+    VmStringKey.ERR_SYNCING_PLAYLISTS_EPG -> R.string.err_syncing_playlists_epg
+    VmStringKey.ERR_SYNCING_SOURCE -> R.string.err_syncing_source
+    VmStringKey.ERR_TV_DECODER_LIMIT_FALLBACK -> R.string.err_tv_decoder_limit_fallback
+    VmStringKey.ERR_UNABLE_OPEN_CHANNEL -> R.string.err_unable_open_channel
+    VmStringKey.ERR_VIDEO_DECODER_SET -> R.string.err_video_decoder_set
+    VmStringKey.GUIDE_CTX_BACKUP_CLEARED -> R.string.guide_ctx_backup_cleared
+    VmStringKey.GUIDE_CTX_BACKUP_SAVED -> R.string.guide_ctx_backup_saved
+    VmStringKey.JELLYFIN_CONNECTED_TOAST -> R.string.jellyfin_connected_toast
+    VmStringKey.JELLYFIN_DISCONNECTED_TOAST -> R.string.jellyfin_disconnected_toast
+    VmStringKey.JELLYFIN_ERR_AUTH_FAILED -> R.string.jellyfin_err_auth_failed
+    VmStringKey.JELLYFIN_ERR_CONNECT_FAILED -> R.string.jellyfin_err_connect_failed
+    VmStringKey.JELLYFIN_ERR_INVALID_URL -> R.string.jellyfin_err_invalid_url
+    VmStringKey.JELLYFIN_ERR_LOAD_FAILED -> R.string.jellyfin_err_load_failed
+    VmStringKey.JELLYFIN_ERR_PLAYBACK_FAILED -> R.string.jellyfin_err_playback_failed
+    VmStringKey.JELLYFIN_ERR_QUICK_CONNECT_DISABLED -> R.string.jellyfin_err_quick_connect_disabled
+    VmStringKey.JELLYFIN_ERR_QUICK_CONNECT_EXPIRED -> R.string.jellyfin_err_quick_connect_expired
+    VmStringKey.JELLYFIN_ERR_USERNAME_REQUIRED -> R.string.jellyfin_err_username_required
+    VmStringKey.JELLYFIN_LABEL -> R.string.jellyfin_label
+    VmStringKey.JELLYFIN_NOT_CONNECTED -> R.string.jellyfin_not_connected
+    VmStringKey.JELLYFIN_TRANSCODE_FALLBACK -> R.string.jellyfin_transcode_fallback
+    VmStringKey.MULTIVIEW_DEFAULT_PRESET_NAME -> R.string.multiview_default_preset_name
+    VmStringKey.PARENTAL_ACCESS_REQUIRED -> R.string.parental_access_required
+    VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL -> R.string.parental_access_required_channel
+    VmStringKey.PARENTAL_ALREADY_ENABLED -> R.string.parental_already_enabled
+    VmStringKey.PARENTAL_BIOMETRIC_UNAVAILABLE -> R.string.parental_biometric_unavailable
+    VmStringKey.PARENTAL_INCORRECT_PIN -> R.string.parental_incorrect_pin
+    VmStringKey.PARENTAL_UNLOCK_BEFORE_EXPORT -> R.string.parental_unlock_before_export
+    VmStringKey.PARENTAL_UPDATE_FAILED -> R.string.parental_update_failed
+    VmStringKey.PLAYER_ASPECT_16_9 -> R.string.player_aspect_16_9
+    VmStringKey.PLAYER_ASPECT_4_3 -> R.string.player_aspect_4_3
+    VmStringKey.PLAYER_ASPECT_FILL -> R.string.player_aspect_fill
+    VmStringKey.PLAYER_ASPECT_FIT -> R.string.player_aspect_fit
+    VmStringKey.PLAYER_AUDIO_AUTO -> R.string.player_audio_auto
+    VmStringKey.PLAYER_AUDIO_HDMI_PASSTHROUGH -> R.string.player_audio_hdmi_passthrough
+    VmStringKey.PLAYER_AUDIO_SOFTWARE_PCM -> R.string.player_audio_software_pcm
+    VmStringKey.PLAYER_CATCHUP_SUBTITLE -> R.string.player_catchup_subtitle
+    VmStringKey.PLAYER_DECODER_HARDWARE -> R.string.player_decoder_hardware
+    VmStringKey.PLAYER_DECODER_SOFTWARE -> R.string.player_decoder_software
+    VmStringKey.PLAYER_DETAILS_COPIED -> R.string.player_details_copied
+    VmStringKey.PLAYER_REPLAY_SUBTITLE -> R.string.player_replay_subtitle
+    VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT -> R.string.recordings_alarm_permission_prompt
+    VmStringKey.RECORDINGS_DELETE_BLOCKED_ACTIVE -> R.string.recordings_delete_blocked_active
+    VmStringKey.RECORDINGS_NAS_SYNC_EMPTY -> R.string.recordings_nas_sync_empty
+    VmStringKey.RECORDINGS_NAS_SYNC_FAILED -> R.string.recordings_nas_sync_failed
+    VmStringKey.RECORDINGS_NAS_SYNC_NOT_CONFIGURED -> R.string.recordings_nas_sync_not_configured
+    VmStringKey.RECORDINGS_NAS_SYNC_UP_TO_DATE -> R.string.recordings_nas_sync_up_to_date
+    VmStringKey.SETTINGS_BACKUP_PASSPHRASE_INVALID -> R.string.settings_backup_passphrase_invalid
+    VmStringKey.SETTINGS_BACKUP_PASSPHRASE_REQUIRED -> R.string.settings_backup_passphrase_required
+    VmStringKey.SETTINGS_BACKUP_RESTORED_WITH_CREDS -> R.string.settings_backup_restored_with_creds
+    VmStringKey.SETTINGS_BG_SYNC_DISABLED_TOAST -> R.string.settings_bg_sync_disabled_toast
+    VmStringKey.SETTINGS_BG_SYNC_ENABLED_TOAST -> R.string.settings_bg_sync_enabled_toast
+    VmStringKey.SETTINGS_BG_SYNC_EPG_DONE -> R.string.settings_bg_sync_epg_done
+    VmStringKey.SETTINGS_BG_SYNC_EPG_RUNNING -> R.string.settings_bg_sync_epg_running
+    VmStringKey.SETTINGS_DVR_SMB_ERR_INVALID_SHARE -> R.string.settings_dvr_smb_err_invalid_share
+    VmStringKey.SETTINGS_DVR_SMB_ERR_INVALID_SUBDIR -> R.string.settings_dvr_smb_err_invalid_subdir
+    VmStringKey.SETTINGS_DVR_SMB_ERR_NON_LAN -> R.string.settings_dvr_smb_err_non_lan
+    VmStringKey.SETTINGS_DVR_SMB_SAVE_FAILED -> R.string.settings_dvr_smb_save_failed
+    VmStringKey.SETTINGS_EXTRA_EPG_DEFAULT_NAME -> R.string.settings_extra_epg_default_name
+    VmStringKey.SETTINGS_SMB_SAVED_TOAST -> R.string.settings_smb_saved_toast
+    VmStringKey.SETTINGS_STARTUP_CACHE_CLEARED -> R.string.settings_startup_cache_cleared
+    VmStringKey.SMB_CONNECTED_ENCRYPTED -> R.string.smb_connected_encrypted
+    VmStringKey.SMB_CONNECTED_LAN -> R.string.smb_connected_lan
+    VmStringKey.SMB_ERR_ACCESS_DENIED -> R.string.smb_err_access_denied
+    VmStringKey.SMB_ERR_AUTH_FAILED -> R.string.smb_err_auth_failed
+    VmStringKey.SMB_ERR_ENCRYPTION_REQUIRED -> R.string.smb_err_encryption_required
+    VmStringKey.SMB_ERR_GENERIC -> R.string.smb_err_generic
+    VmStringKey.SMB_ERR_HOST_UNRESOLVED -> R.string.smb_err_host_unresolved
+    VmStringKey.SMB_ERR_SHARE_NOT_FOUND -> R.string.smb_err_share_not_found
+    VmStringKey.SMB_ERR_TIMEOUT -> R.string.smb_err_timeout
+    VmStringKey.SMB_ERR_UNREACHABLE -> R.string.smb_err_unreachable
+    VmStringKey.SOURCE_DISPATCHARR_DVR_ERR_AUTH -> R.string.source_dispatcharr_dvr_err_auth
+    VmStringKey.SOURCE_DISPATCHARR_DVR_ERR_UNREACHABLE -> R.string.source_dispatcharr_dvr_err_unreachable
+    VmStringKey.SOURCE_GROUPS_FILTER_CLEARED -> R.string.source_groups_filter_cleared
+    VmStringKey.SOURCE_LAN_SAVED_SYNC -> R.string.source_lan_saved_sync
+    VmStringKey.SPORTS_MULTIVIEW_FULL -> R.string.sports_multiview_full
+    VmStringKey.TV_CLONE_ERR_EMPTY -> R.string.tv_clone_err_empty
+    VmStringKey.TV_CLONE_ERR_FAILED -> R.string.tv_clone_err_failed
+    VmStringKey.TV_CLONE_ERR_FINGERPRINT -> R.string.tv_clone_err_fingerprint
+    VmStringKey.TV_CLONE_ERR_HOST -> R.string.tv_clone_err_host
+    VmStringKey.TV_CLONE_ERR_MISMATCH -> R.string.tv_clone_err_mismatch
+    VmStringKey.TV_CLONE_ERR_NETWORK -> R.string.tv_clone_err_network
+    VmStringKey.TV_CLONE_ERR_PIN -> R.string.tv_clone_err_pin
+    VmStringKey.TV_CLONE_ERR_PORT -> R.string.tv_clone_err_port
+    VmStringKey.TV_CLONE_ERR_TOO_LARGE -> R.string.tv_clone_err_too_large
+    VmStringKey.VOD_ERR_LOAD_FAILED -> R.string.vod_err_load_failed
+}
+
+@PluralsRes
+fun VmPluralKey.toAndroidRes(): Int = when (this) {
+    VmPluralKey.CHANNELS -> R.plurals.channels
+    VmPluralKey.COMMON_SYNCED_CHANNELS -> R.plurals.common_synced_channels
+    VmPluralKey.COMMON_SYNCED_LIVE_CHANNELS -> R.plurals.common_synced_live_channels
+    VmPluralKey.FAVORITES -> R.plurals.favorites
+    VmPluralKey.MULTIVIEW_LAYOUT_SUPPORTS_TILES -> R.plurals.multiview_layout_supports_tiles
+    VmPluralKey.MULTIVIEW_LIMITED_TILES_NOTICE -> R.plurals.multiview_limited_tiles_notice
+    VmPluralKey.RECORDINGS_NAS_SYNC_MERGED_PLURAL -> R.plurals.recordings_nas_sync_merged_plural
+    VmPluralKey.SETTINGS_BACKUP_RESTORED_SANITIZED -> R.plurals.settings_backup_restored_sanitized
+    VmPluralKey.SOURCE_GROUPS_FILTER_SAVED_PLURAL -> R.plurals.source_groups_filter_saved_plural
+    VmPluralKey.SOURCES -> R.plurals.sources
+}
+
+/** Production [Strings]: resolves typed KMP keys against the in-app language via [AppLocaleContext]. */
+class AndroidStrings(private val app: Application) : Strings {
+    private fun localizedCtx(): Context = AppLocaleContext.wrap(app)
+
+    override fun str(key: VmStringKey, vararg args: Any): String {
+        val id = key.toAndroidRes()
+        return if (args.isEmpty()) localizedCtx().getString(id) else localizedCtx().getString(id, *args)
+    }
+
+    override fun quantity(key: VmPluralKey, count: Int, vararg args: Any): String {
+        val id = key.toAndroidRes()
+        return if (args.isEmpty()) localizedCtx().resources.getQuantityString(id, count, count)
+        else localizedCtx().resources.getQuantityString(id, count, *args)
+    }
 }

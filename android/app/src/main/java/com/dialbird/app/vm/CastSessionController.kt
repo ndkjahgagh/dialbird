@@ -6,7 +6,6 @@ import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
-import com.dialbird.app.R
 import com.dialbird.app.cast.CastErrorReason
 import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastTargetRef
@@ -28,6 +27,7 @@ import com.dialbird.app.vm.core.CastPrefs
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.PlaybackHost
 import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodEpisodeItem
@@ -425,7 +425,7 @@ class CastSessionController(
                     persistActiveCastRef(null)
                 }
                 cancelCastCredentialWarning()
-                toasts.showToast(strings.str(R.string.parental_access_required))
+                toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             } else {
                 if (isResume) {
                     persistActiveCastRef(null)
@@ -445,7 +445,7 @@ class CastSessionController(
                         host.requestCastForTarget(currentLocal, startPositionMs = posMs)
                     }
                     deviceName.isNotBlank() -> {
-                        toasts.showToast(strings.str(R.string.cast_connected_toast, deviceName))
+                        toasts.showToast(strings.str(VmStringKey.CAST_CONNECTED_TOAST, deviceName))
                     }
                 }
             }
@@ -492,10 +492,10 @@ class CastSessionController(
             pendingResumedCastRef = null
             persistActiveCastRef(null)
             val msg = when (reason) {
-                CastErrorReason.NETWORK_UNREACHABLE -> strings.str(R.string.cast_err_network)
-                CastErrorReason.UNSUPPORTED_FORMAT_OR_HEADERS -> strings.str(R.string.cast_err_format_or_headers)
-                CastErrorReason.SESSION_START_FAILED -> strings.str(R.string.cast_err_session_failed)
-                CastErrorReason.LOAD_FAILED, CastErrorReason.NONE -> strings.str(R.string.cast_err_load_failed)
+                CastErrorReason.NETWORK_UNREACHABLE -> strings.str(VmStringKey.CAST_ERR_NETWORK)
+                CastErrorReason.UNSUPPORTED_FORMAT_OR_HEADERS -> strings.str(VmStringKey.CAST_ERR_FORMAT_OR_HEADERS)
+                CastErrorReason.SESSION_START_FAILED -> strings.str(VmStringKey.CAST_ERR_SESSION_FAILED)
+                CastErrorReason.LOAD_FAILED, CastErrorReason.NONE -> strings.str(VmStringKey.CAST_ERR_LOAD_FAILED)
             }
             toasts.showToast(msg)
         }
@@ -536,7 +536,7 @@ class CastSessionController(
         if (!st.cast.isConnected && !hasAcknowledgedCastWarning() &&
             !ParentalGate.allowsExternalHandoff(st.parent)
         ) {
-            toasts.showToast(strings.str(R.string.parental_access_required))
+            toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
         castController.showRoutePicker(activity, isDarkPalette)
@@ -551,7 +551,7 @@ class CastSessionController(
         if (!host.isHostForeground()) return
         if (!ParentalGate.allowsExternalHandoff(ui.value.parent)) {
             cancelCastCredentialWarning()
-            toasts.showToast(strings.str(R.string.parental_access_required))
+            toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
         val target = pendingCastTarget
@@ -682,7 +682,7 @@ class CastSessionController(
         if (prevTarget != null) {
             ViewerTransport.remoteCastClosed(prevAccount)
         }
-        toasts.showToast(strings.str(R.string.cast_paused_for_recording))
+        toasts.showToast(strings.str(VmStringKey.CAST_PAUSED_FOR_RECORDING))
     }
 
     fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean {

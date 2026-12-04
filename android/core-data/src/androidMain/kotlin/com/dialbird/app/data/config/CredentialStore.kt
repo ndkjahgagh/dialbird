@@ -119,7 +119,7 @@ class CredentialStore(context: Context) : SourceSecretProvider {
         setSecretsBatch(mapOf(sourceId to secrets))
     }
 
-    fun setSecretsBatch(updates: Map<String, SourceSecrets>) {
+    override fun setSecretsBatch(updates: Map<String, SourceSecrets>) {
         if (updates.isEmpty()) return
         synchronized(sharedPrefsLock) {
             val storage = prefs()
@@ -187,7 +187,7 @@ class CredentialStore(context: Context) : SourceSecretProvider {
         allSecretsHydrated = true
     }
 
-    fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = synchronized(sharedPrefsLock) {
+    override fun rawSecretSnapshot(sourceIds: Collection<String>): Map<String, String?> = synchronized(sharedPrefsLock) {
         val storage = prefs()
         val out = LinkedHashMap<String, String?>(sourceIds.size)
         for (id in sourceIds) {
@@ -197,7 +197,7 @@ class CredentialStore(context: Context) : SourceSecretProvider {
         out
     }
 
-    fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) {
+    override fun restoreRawSecretSnapshot(snapshot: Map<String, String?>) {
         if (snapshot.isEmpty()) return
         synchronized(sharedPrefsLock) {
             val storage = prefs()

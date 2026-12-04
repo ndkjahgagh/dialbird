@@ -115,6 +115,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.R
 import com.dialbird.app.SmbDvrUiState
+import com.dialbird.app.ui.toAndroidBitmap
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
@@ -2660,7 +2661,7 @@ fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
     val qrBitmap by produceState<android.graphics.Bitmap?>(initialValue = null, tv, policyAddress) {
         value = if (tv) {
             withContext(Dispatchers.Default) {
-                com.dialbird.app.data.config.LanOnboardingServer.generateQrBitmap(policyAddress, 220)
+                com.dialbird.app.data.config.LanOnboardingServer.generateQrMatrix(policyAddress, 220)?.toAndroidBitmap()
             }
         } else {
             null

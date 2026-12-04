@@ -29,82 +29,88 @@ import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Pure decisions for opt-in handheld background live audio. Kept free of Android types so they can
- * be unit tested; [MediaPlaybackService] and the ViewModel delegate to it.
+ * be unit tested; pure KMP rules delegate to [BackgroundAudioPolicy] in `:core-player-api`.
  */
 object BackgroundPlaybackPolicy {
 
     data class Inputs(
         val isTvDevice: Boolean,
         val backgroundAudioEnabled: Boolean,
-        /** Cast connecting or connected: the receiver plays, there is no local session to keep alive. */
         val castActive: Boolean,
-        /** A temporarily unlocked parental session must never outlive the foreground UI. */
         val parentalUnlocked: Boolean,
         val singlePlayerOpen: Boolean,
         val isLiveStream: Boolean,
         val isPaused: Boolean,
         val hasError: Boolean,
-        /** Content is allowed under the locked parental rules (same gate as PiP). */
         val contentAllowedWhileLocked: Boolean,
         val hasLocalPlayer: Boolean,
-        /** The local player has a Media3 session the service can adopt (single-view slot 0). */
         val hasMediaSession: Boolean,
         val playWhenReady: Boolean,
         val playbackEnded: Boolean,
     )
 
-    /** Whether the app should start [MediaPlaybackService] when the activity leaves the foreground. */
-    fun shouldContinueInBackground(i: Inputs): Boolean {
-        if (i.isTvDevice || !i.backgroundAudioEnabled || i.castActive) return false
-        if (i.parentalUnlocked) return false
-        if (!i.singlePlayerOpen || !i.isLiveStream || i.isPaused || i.hasError) return false
-        if (!i.contentAllowedWhileLocked) return false
-        if (!i.hasLocalPlayer || !i.hasMediaSession) return false
-        return i.playWhenReady && !i.playbackEnded
-    }
+    fun shouldContinueInBackground(i: Inputs): Boolean =
+        BackgroundAudioPolicy.shouldContinueInBackground(
+            BackgroundAudioPolicy.Inputs(
+                isTvDevice = i.isTvDevice,
+                backgroundAudioEnabled = i.backgroundAudioEnabled,
+                castActive = i.castActive,
+                parentalUnlocked = i.parentalUnlocked,
+                singlePlayerOpen = i.singlePlayerOpen,
+                isLiveStream = i.isLiveStream,
+                isPaused = i.isPaused,
+                hasError = i.hasError,
+                contentAllowedWhileLocked = i.contentAllowedWhileLocked,
+                hasLocalPlayer = i.hasLocalPlayer,
+                hasMediaSession = i.hasMediaSession,
+                playWhenReady = i.playWhenReady,
+                playbackEnded = i.playbackEnded,
+            )
+        )
 
     enum class StartDecision { START, REFUSE_NOT_REQUESTED, REFUSE_TELEVISION, REFUSE_NO_SESSION }
 
-    /** Service-side guard for an ACTION_START that already reached onStartCommand. */
-    fun startDecision(startRequested: Boolean, isTelevision: Boolean, hasSession: Boolean): StartDecision = when {
-        !startRequested -> StartDecision.REFUSE_NOT_REQUESTED
-        isTelevision -> StartDecision.REFUSE_TELEVISION
-        !hasSession -> StartDecision.REFUSE_NO_SESSION
-        else -> StartDecision.START
-    }
+    fun startDecision(startRequested: Boolean, isTelevision: Boolean, hasSession: Boolean): StartDecision =
+        when (BackgroundAudioPolicy.startDecision(startRequested, isTelevision, hasSession)) {
+            BackgroundAudioPolicy.StartDecision.START -> StartDecision.START
+            BackgroundAudioPolicy.StartDecision.REFUSE_NOT_REQUESTED -> StartDecision.REFUSE_NOT_REQUESTED
+            BackgroundAudioPolicy.StartDecision.REFUSE_TELEVISION -> StartDecision.REFUSE_TELEVISION
+            BackgroundAudioPolicy.StartDecision.REFUSE_NO_SESSION -> StartDecision.REFUSE_NO_SESSION
+        }
 
-    /** Same heuristic as MainActivity.isTvDevice (TV UI mode, leanback, legacy TV, or a touchless D-pad box). */
     fun isTelevisionLike(
         uiModeTelevision: Boolean,
         hasLeanback: Boolean,
         hasLegacyTelevision: Boolean,
         hasTouchscreen: Boolean,
         dpadNavigation: Boolean,
-    ): Boolean = uiModeTelevision || hasLeanback || hasLegacyTelevision || (!hasTouchscreen && dpadNavigation)
+    ): Boolean = BackgroundAudioPolicy.isTelevisionLike(
+        uiModeTelevision = uiModeTelevision,
+        hasLeanback = hasLeanback,
+        hasLegacyTelevision = hasLegacyTelevision,
+        hasTouchscreen = hasTouchscreen,
+        dpadNavigation = dpadNavigation,
+    )
 
-    /** Whether a failed FGS promotion callback belongs to the current active handoff. */
     fun shouldFallbackOnPromotionFailure(
         failedAttemptId: Long,
         activeAttemptId: Long,
         isHostForeground: Boolean,
         backgroundLiveAudioActive: Boolean,
-    ): Boolean = failedAttemptId > 0L &&
-        failedAttemptId == activeAttemptId &&
-        !isHostForeground &&
-        backgroundLiveAudioActive
+    ): Boolean = BackgroundAudioPolicy.shouldFallbackOnPromotionFailure(
+        failedAttemptId = failedAttemptId,
+        activeAttemptId = activeAttemptId,
+        isHostForeground = isHostForeground,
+        backgroundLiveAudioActive = backgroundLiveAudioActive,
+    )
 
-    /** The session is only handed to the service (and thus the media notification) while it is active. */
-    fun shouldExposeSession(serviceActive: Boolean, hasSession: Boolean): Boolean = serviceActive && hasSession
+    fun shouldExposeSession(serviceActive: Boolean, hasSession: Boolean): Boolean =
+        BackgroundAudioPolicy.shouldExposeSession(serviceActive, hasSession)
 
-    const val MISSING_SESSION_STOP_GRACE_MS = 10_000L
-    const val IDLE_STOP_GRACE_MS = 30_000L
-    const val ERROR_STOP_GRACE_MS = 120_000L
+    const val MISSING_SESSION_STOP_GRACE_MS = BackgroundAudioPolicy.MISSING_SESSION_STOP_GRACE_MS
+    const val IDLE_STOP_GRACE_MS = BackgroundAudioPolicy.IDLE_STOP_GRACE_MS
+    const val ERROR_STOP_GRACE_MS = BackgroundAudioPolicy.ERROR_STOP_GRACE_MS
 
-    /**
-     * How long the running service waits before stopping itself, or null to keep running.
-     * A stopped/ended player or a vanished session means playback stopped; the grace covers slot
-     * rebuilds (new session published right after the old one is withdrawn) and error recovery.
-     */
     fun serviceStopDelayMs(hasSession: Boolean, playbackState: Int, hasPlayerError: Boolean): Long? = when {
         !hasSession -> MISSING_SESSION_STOP_GRACE_MS
         playbackState == Player.STATE_IDLE && hasPlayerError -> ERROR_STOP_GRACE_MS
