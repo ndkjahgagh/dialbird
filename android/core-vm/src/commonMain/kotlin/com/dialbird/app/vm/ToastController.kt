@@ -3,10 +3,13 @@ package com.dialbird.app.vm
 import com.dialbird.app.ToastAction
 import com.dialbird.app.ToastState
 import com.dialbird.app.vm.core.DomainController
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +24,7 @@ class ToastController(
     parent: CoroutineScope,
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) : DomainController(parent) {
+    private val lock = SynchronizedObject()
     private val _state = MutableStateFlow<ToastState?>(null)
     val state: StateFlow<ToastState?> = _state.asStateFlow()
 
@@ -29,7 +33,8 @@ class ToastController(
     private var toastDismissPaused: Boolean = false
 
     fun setToastDismissPaused(paused: Boolean) {
-        scope.launch(mainImmediate) {
+        synchronized(lock) {
+            if (toastDismissPaused == paused) return
             toastDismissPaused = paused
             val activeToast = _state.value
             if (!paused && activeToast != null) {
@@ -38,8 +43,10 @@ class ToastController(
                 toastJob?.cancel()
                 toastJob = scope.launch(mainImmediate) {
                     delay(durationMs)
-                    if (!toastDismissPaused && toastSeq == seq) {
-                        _state.value = null
+                    synchronized(lock) {
+                        if (!toastDismissPaused && toastSeq == seq) {
+                            _state.value = null
+                        }
                     }
                 }
             }
@@ -47,38 +54,64 @@ class ToastController(
     }
 
     fun showToast(msg: String, action: ToastAction? = null) {
-        scope.launch(mainImmediate) {
+        val (seq, durationMs) = synchronized(lock) {
             toastJob?.cancel()
             toastDismissPaused = false
-            val seq = ++toastSeq
+            val nextSeq = ++toastSeq
             _state.value = ToastState(msg, action)
-            val durationMs = if (action != null) 6_000L else 3_200L
-            toastJob = scope.launch(mainImmediate) {
-                delay(durationMs)
+            nextSeq to if (action != null) 6_000L else 3_200L
+        }
+        val timerJob = scope.launch(mainImmediate) {
+            delay(durationMs)
+            synchronized(lock) {
                 if (!toastDismissPaused && toastSeq == seq) {
                     _state.value = null
                 }
             }
         }
+        synchronized(lock) {
+            if (toastSeq == seq) {
+                toastJob = timerJob
+            } else {
+                timerJob.cancel()
+            }
+        }
     }
 
     fun invokeToastAction() {
-        scope.launch(mainImmediate) {
-            val act = _state.value?.action ?: return@launch
+        val act = synchronized(lock) {
+            val current = _state.value?.action ?: return
             toastJob?.cancel()
+            toastJob = null
             toastDismissPaused = false
             toastSeq++
             _state.value = null
+            current
+        }
+        scope.launch(mainImmediate) {
             act.onAction()
         }
     }
 
     fun dismissToast() {
-        scope.launch(mainImmediate) {
+        synchronized(lock) {
             toastJob?.cancel()
+            toastJob = null
             toastDismissPaused = false
             toastSeq++
             _state.value = null
         }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        synchronized(lock) {
+            toastJob?.cancel()
+            toastJob = null
+            toastDismissPaused = false
+            toastSeq++
+            _state.value = null
+        }
+        scope.cancel()
     }
 }

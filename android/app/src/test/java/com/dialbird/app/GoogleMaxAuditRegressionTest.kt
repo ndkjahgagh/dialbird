@@ -35,13 +35,9 @@ import com.dialbird.app.sports.TeamCompetitor
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.settings.redactFeedbackText
 import kotlinx.coroutines.runBlocking
-import okhttp3.Call
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
-import okhttp3.EventListener
-import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,7 +46,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
-import java.io.IOException
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.time.ZoneId
@@ -62,6 +57,7 @@ class GoogleMaxAuditRegressionTest {
 
     @After
     fun tearDown() {
+        ViewerTransport.resetForTests()
         StreamUrlResolver.resetConfiguredSecretsForTest()
     }
 
@@ -503,10 +499,15 @@ class GoogleMaxAuditRegressionTest {
 
     @Test
     fun viewerTransport_scopedCaptureClosedDoesNotDelayUnrelatedAccount() = runBlocking {
-        ViewerTransport.captureClosed("account_A_scoped_test")
-        val startNs = System.nanoTime()
-        assertTrue(ViewerTransport.awaitHandoff("account_B_scoped_test"))
-        val elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
-        assertTrue("Expected unrelated account not to wait for 1500ms capture settle window, elapsed=$elapsedMs ms", elapsedMs < 500L)
+        ViewerTransport.resetForTests()
+        try {
+            ViewerTransport.captureClosed("account_A_scoped_test")
+            val handedOff = withTimeoutOrNull(1_000L) {
+                ViewerTransport.awaitHandoff("account_B_scoped_test")
+            }
+            assertEquals(true, handedOff)
+        } finally {
+            ViewerTransport.resetForTests()
+        }
     }
 }

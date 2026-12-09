@@ -21,6 +21,10 @@ fun interface DispatcharrChangeChecker {
     ): DispatcharrChangeCheckResult
 }
 
+interface SuspendStartupCatalogWriter {
+    suspend fun persistStartupCache(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats>
+}
+
 interface SourceSyncPlatform {
     fun cancelReminderAlarm(reminderId: String)
     fun clearVodReplayCache()

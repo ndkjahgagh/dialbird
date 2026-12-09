@@ -4,6 +4,7 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.usePinned
+import okio.IOException
 import platform.posix.arc4random_buf
 
 internal actual object PlatformAesGcm {
@@ -19,14 +20,24 @@ internal actual object PlatformAesGcm {
         return bytes
     }
 
-    actual fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray): ByteArray {
-        AppleAesGcmBridge.delegate?.let { return it.seal(keyBytes, iv, plaintext) }
-        return PureAes256Gcm.seal(keyBytes, iv, plaintext)
+    actual fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
+        if (aad.isEmpty()) {
+            AppleAesGcmBridge.delegate?.let { delegate ->
+                return delegate.seal(keyBytes, iv, plaintext)
+                    ?: throw IllegalStateException("AES-GCM encryption failed")
+            }
+        }
+        return PureAes256Gcm.seal(keyBytes, iv, plaintext, aad)
     }
 
-    actual fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray {
-        AppleAesGcmBridge.delegate?.let { return it.open(keyBytes, iv, ciphertextWithTag) }
-        return PureAes256Gcm.open(keyBytes, iv, ciphertextWithTag)
+    actual fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray {
+        if (aad.isEmpty()) {
+            AppleAesGcmBridge.delegate?.let { delegate ->
+                return delegate.open(keyBytes, iv, ciphertextWithTag)
+                    ?: throw IOException("AES-GCM decryption/authentication failed")
+            }
+        }
+        return PureAes256Gcm.open(keyBytes, iv, ciphertextWithTag, aad)
     }
 }
 

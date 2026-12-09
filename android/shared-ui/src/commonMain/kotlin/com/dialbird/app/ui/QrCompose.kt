@@ -27,11 +27,11 @@ fun QrMatrixCanvas(
         },
     ) {
         drawRect(color = Color.White)
-        if (matrix.width <= 0 || matrix.height <= 0 || matrix.bits.size < matrix.width * matrix.height) return@Canvas
+        val totalBits = matrix.width.toLong() * matrix.height.toLong()
+        if (matrix.width <= 0 || matrix.height <= 0 || matrix.bits.size.toLong() < totalBits) return@Canvas
         val cellW = size.width / matrix.width.toFloat()
         val cellH = size.height / matrix.height.toFloat()
-        val drawW = ceil(cellW)
-        val drawH = ceil(cellH)
+        val cellSize = Size(ceil(cellW), ceil(cellH))
         for (y in 0 until matrix.height) {
             val rowOffset = y * matrix.width
             for (x in 0 until matrix.width) {
@@ -39,7 +39,7 @@ fun QrMatrixCanvas(
                     drawRect(
                         color = Color.Black,
                         topLeft = Offset(x * cellW, y * cellH),
-                        size = Size(drawW, drawH),
+                        size = cellSize,
                     )
                 }
             }

@@ -6,6 +6,8 @@ import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexSecretStore
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.SmbDvrConfig
@@ -13,6 +15,10 @@ import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogSnapshot
+import com.dialbird.app.data.config.TmdbConfig
+import com.dialbird.app.data.config.TmdbSecretStore
+import com.dialbird.app.data.config.UserSyncConfig
+import com.dialbird.app.data.config.UserSyncSecretStore
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ReminderEntity
@@ -166,6 +172,17 @@ class JvmJellyfinPlatform(
     override fun elapsedRealtime(): Long = storePlatform.elapsedRealtimeMs()
 }
 
+class JvmPlexPlatform(
+    private val storePlatform: StorePlatformHost,
+) : PlexPlatform {
+    override fun platformName(): String = runtimePlatformName
+    override fun clearPlexArtworkAuth() = IptvHttpClient.clearPlexArtworkAuth()
+    override fun setPlexArtworkAuth(origin: ParsedHttpUrl, token: String) =
+        IptvHttpClient.setPlexArtworkAuth(origin.toString(), token)
+    override fun deviceModel(): String? = "JVM"
+    override fun elapsedRealtime(): Long = storePlatform.elapsedRealtimeMs()
+}
+
 class JvmReminderAlarms(
     private val parental: ParentalControls,
 ) : ReminderAlarms {
@@ -204,7 +221,13 @@ class JvmLanPlatform(
     override fun pullBackupJson(host: String, port: Int, pin: String, expectedFingerprintPrefix: String): String = ""
 }
 
-class InMemorySecretStore : SourceSecretProvider, SmbDvrSecretStore, JellyfinSecretStore {
+class InMemorySecretStore :
+    SourceSecretProvider,
+    SmbDvrSecretStore,
+    JellyfinSecretStore,
+    PlexSecretStore,
+    TmdbSecretStore,
+    UserSyncSecretStore {
     private val json = kotlinx.serialization.json.Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -214,6 +237,9 @@ class InMemorySecretStore : SourceSecretProvider, SmbDvrSecretStore, JellyfinSec
     private val pendingDelete = SynchronizedVmSet<String>()
     @Volatile private var smbConfig = SmbDvrConfig()
     @Volatile private var jellyfinConfig = JellyfinConfig()
+    @Volatile private var plexConfig = PlexConfig()
+    @Volatile private var tmdbConfig = TmdbConfig()
+    @Volatile private var userSyncConfig = UserSyncConfig()
 
     override fun getSecrets(sourceId: String): SourceSecrets = secrets[sourceId] ?: SourceSecrets()
     override fun setSecrets(sourceId: String, secrets: SourceSecrets) { this.secrets[sourceId] = secrets }
@@ -243,4 +269,13 @@ class InMemorySecretStore : SourceSecretProvider, SmbDvrSecretStore, JellyfinSec
     override fun getJellyfinConfig(): JellyfinConfig = jellyfinConfig
     override fun setJellyfinConfig(config: JellyfinConfig) { jellyfinConfig = config }
     override fun clearJellyfinConfig() { jellyfinConfig = JellyfinConfig() }
+    override fun getPlexConfig(): PlexConfig = plexConfig
+    override fun setPlexConfig(config: PlexConfig) { plexConfig = config }
+    override fun clearPlexConfig() { plexConfig = PlexConfig() }
+    override fun getTmdbConfig(): TmdbConfig = tmdbConfig
+    override fun setTmdbConfig(config: TmdbConfig) { tmdbConfig = config }
+    override fun clearTmdbConfig() { tmdbConfig = TmdbConfig() }
+    override fun getUserSyncConfig(): UserSyncConfig = userSyncConfig
+    override fun setUserSyncConfig(config: UserSyncConfig) { userSyncConfig = config }
+    override fun clearUserSyncConfig() { userSyncConfig = UserSyncConfig() }
 }

@@ -1,5 +1,6 @@
 package com.dialbird.app.vm
 
+import com.dialbird.app.vm.core.SuspendStartupCatalogWriter
 import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.data.config.BackgroundSyncPolicy
@@ -11,6 +12,7 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
@@ -55,6 +57,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -116,6 +119,7 @@ class SourceSyncController(
     private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val nowMs: () -> Long = { vmCurrentTimeMs() },
     dispatcharrChangeCheckerOverride: DispatcharrChangeChecker? = null,
+    private val httpClient: IptvHttpClient = IptvHttpClient(),
 ) : DomainController(parent) {
     val syncRepository by lazy { syncRepositoryFactory() }
 
@@ -160,6 +164,27 @@ class SourceSyncController(
         syncJob?.cancel()
     }
 
+    /** Module gating: cancel active IPTV sync/watcher jobs without killing [scope]. */
+    fun shutdownForModuleDisabled() {
+        syncJob?.cancel()
+        syncJob = null
+        dispatcharrWatchJob?.cancel()
+        dispatcharrWatchJob = null
+        startupCacheSaveJob?.cancel()
+        startupCacheSaveJob = null
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        syncJob?.cancel()
+        syncJob = null
+        dispatcharrWatchJob?.cancel()
+        dispatcharrWatchJob = null
+        startupCacheSaveJob?.cancel()
+        startupCacheSaveJob = null
+        scope.cancel()
+    }
+
     /** onBackgroundStop: stop the foreground-only Dispatcharr watcher. */
     fun stopDispatcharrWatcher() {
         dispatcharrWatchJob?.cancel()
@@ -168,11 +193,13 @@ class SourceSyncController(
 
     fun computeIdleSyncStatusText(sources: List<PlaylistSourceEntity>, visibleCount: Int): String {
         val enabled = sources.filter { it.enabled }
+        val errSources = enabled.filter { it.lastSyncError.isNotBlank() }
         return when {
             enabled.isEmpty() -> str(VmStringKey.COMMON_NO_IPTV_SOURCES_CONFIGURED)
-            enabled.any { it.lastSyncError.isNotBlank() } -> {
-                val errSrc = enabled.first { it.lastSyncError.isNotBlank() }
-                "${errSrc.name}: ${errSrc.lastSyncError}"
+            errSources.isNotEmpty() -> {
+                val first = errSources.first()
+                if (errSources.size == 1) "${first.name}: ${first.lastSyncError}"
+                else "${first.name}: ${first.lastSyncError} (+${errSources.size - 1})"
             }
             else -> str(
                 VmStringKey.COMMON_SOURCE_STATUS_PAIR,
@@ -189,6 +216,7 @@ class SourceSyncController(
                 extraEpgUrls = secretStore.allExtraEpgUrls().values,
                 smbDvrConfig = secretStore.getSmbDvrConfig(),
                 jellyfinConfig = secretStore.getJellyfinConfig(),
+                plexConfig = secretStore.getPlexConfig(),
             )
         }
     }
@@ -210,7 +238,7 @@ class SourceSyncController(
 
     suspend fun migrateLegacyExtraEpgUrlsLocked() {
         configMutex.withLock {
-            runCatching {
+            runSuspendCatching {
                 val all = db.extraEpgSourceDao().getAll()
                 val legacy = all.filter { it.epgUrl.isNotBlank() }
                 if (legacy.isEmpty()) return
@@ -235,6 +263,7 @@ class SourceSyncController(
 
     fun maybeSyncOnLaunch() {
         val st = ui.value
+        if (!st.enabledModules.iptvLive) return
         if (!st.syncOnLaunch) return
         if (platform.isPlaybackActiveOrRecent()) return
         scope.launch(ioDispatcher) {
@@ -262,7 +291,7 @@ class SourceSyncController(
     }
 
     suspend fun discoverHdHomeRunTuners(): List<DiscoveredHdHomeRunTuner> = withContext(ioDispatcher) {
-        runCatching { HdHomeRunClient().discoverLanTunersAsync() }.getOrDefault(emptyList())
+        runSuspendCatching { HdHomeRunClient(httpClient).discoverLanTunersAsync() }.getOrDefault(emptyList())
     }
 
     /** Source editor "Test connection" for a Dispatcharr server (never throws except cancellation). */
@@ -275,7 +304,7 @@ class SourceSyncController(
         apiPassword: String = "",
         apiToken: String = "",
     ): DispatcharrProbeResult = withContext(ioDispatcher) {
-        val baseProbe = DispatcharrClient(IptvHttpClient()).probeAsync(rawUrl, profile, username, password, ui.value.defaultUserAgent)
+        val baseProbe = DispatcharrClient(httpClient).probeAsync(rawUrl, profile, username, password, ui.value.defaultUserAgent)
         if (!baseProbe.ok) return@withContext baseProbe
         val cleanApiUser = apiUsername.trim()
         val cleanApiPass = apiPassword.trim()
@@ -294,7 +323,7 @@ class SourceSyncController(
         )
         val cfg = DispatcharrConfig.fromSecrets(secrets) ?: return@withContext baseProbe
         try {
-            val cap = DispatcharrDvrClient(IptvHttpClient()).authenticateAndCheckCapability(
+            val cap = DispatcharrDvrClient(httpClient).authenticateAndCheckCapability(
                 cfg = cfg,
                 secrets = secrets,
                 userAgent = ui.value.defaultUserAgent,
@@ -331,7 +360,7 @@ class SourceSyncController(
             if (pin.port == LanArtworkOriginPolicy.DEFAULT_WEB_PORT_KEY) pin.host else HdHomeRunClient.formatAuthority(pin.host, pin.port)
         }
         try {
-            DispatcharrClient(IptvHttpClient()).discoverOnLanAsync(candidates, ui.value.defaultUserAgent)
+            DispatcharrClient(httpClient).discoverOnLanAsync(candidates, ui.value.defaultUserAgent)
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (_: Exception) {
@@ -347,7 +376,7 @@ class SourceSyncController(
         // Runs when the user presses Save on an HDHomeRun source: keep it short so an offline tuner never stalls Save.
         return try {
             withTimeoutOrNull(4_000L) {
-                withContext(ioDispatcher) { HdHomeRunClient().fetchDiscoverInfoAsync(base, ua) }
+                withContext(ioDispatcher) { HdHomeRunClient(httpClient).fetchDiscoverInfoAsync(base, ua) }
             }
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
@@ -356,6 +385,7 @@ class SourceSyncController(
         }
     }
 
+    @Throws(Exception::class)
     suspend fun fetchSourceAvailableGroups(sourceId: String): List<SourceGroupSummary> = withContext(ioDispatcher) {
         val src = db.playlistSourceDao().getById(sourceId) ?: return@withContext emptyList()
         val sec = secretStore.getSecrets(sourceId)
@@ -363,11 +393,20 @@ class SourceSyncController(
     }
 
     fun updateSourceIncludedGroups(sourceId: String, selectedGroups: Collection<String>) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         val encoded = SourceGroupFilter.encodeAllowedGroups(selectedGroups)
         scope.launch {
             syncJob?.cancel()
+            var blockedByParental = false
             withContext(ioDispatcher) {
                 configMutex.withLock {
+                    if (ui.value.isMutationRestricted) {
+                        blockedByParental = true
+                        return@withLock
+                    }
                     SyncRepository.globalSyncMutex.withLock {
                         val existing = db.playlistSourceDao().getById(sourceId) ?: return@withLock
                         db.playlistSourceDao().upsert(
@@ -380,6 +419,10 @@ class SourceSyncController(
                     }
                 }
             }
+            if (blockedByParental) {
+                showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+                return@launch
+            }
             showToast(
                 if (encoded == null) str(VmStringKey.SOURCE_GROUPS_FILTER_CLEARED)
                 else quantity(VmPluralKey.SOURCE_GROUPS_FILTER_SAVED_PLURAL, selectedGroups.size)
@@ -389,7 +432,7 @@ class SourceSyncController(
     }
 
     fun addExtraEpgSource(name: String, url: String): String? {
-        if (ui.value.parent.restricted) {
+        if (ui.value.isMutationRestricted) {
             host.openSettings()
             return str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
         }
@@ -412,7 +455,7 @@ class SourceSyncController(
         scope.launch(ioDispatcher) {
             var blockedByParental = false
             val saved = configMutex.withLock {
-                if (ui.value.parent.restricted) {
+                if (ui.value.isMutationRestricted) {
                     blockedByParental = true
                     return@withLock false
                 }
@@ -423,7 +466,7 @@ class SourceSyncController(
                     try {
                         secretStore.setExtraEpgUrl(entity.id, cleanUrl)
                         db.runInWriteTransaction {
-                            check(!ui.value.parent.restricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                            check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                             if (db.extraEpgSourceDao().getAll().size >= ConfigBackupCodec.MAX_EXTRA_EPG_SOURCES) {
                                 throw IllegalStateException("limit")
                             }
@@ -435,7 +478,7 @@ class SourceSyncController(
                         runCatching { secretStore.deleteExtraEpgUrl(entity.id) }
                         if (e.message == "limit") {
                             false
-                        } else if (ui.value.parent.restricted) {
+                        } else if (ui.value.isMutationRestricted) {
                             blockedByParental = true
                             false
                         } else {
@@ -458,25 +501,25 @@ class SourceSyncController(
             withContext(mainImmediate) {
                 ui.update { it.copy(extraEpgDisplayHosts = extraHosts) }
             }
+            showToast(str(VmStringKey.ERR_EXTRA_EPG_ADDED, cleanName))
             val syncedErr = syncExtraEpgSourcesLocked(listOf(entity))
             withContext(mainImmediate) {
                 host.rebuildEpgAndSportsIndex()
                 if (syncedErr != null) showToast(str(VmStringKey.ERR_EXTRA_EPG_WARNING, syncedErr))
             }
         }
-        showToast(str(VmStringKey.ERR_EXTRA_EPG_ADDED, cleanName))
         return null
     }
 
     fun toggleExtraEpgSource(id: String) {
-        if (ui.value.parent.restricted) {
+        if (ui.value.isMutationRestricted) {
             host.openSettings()
             return
         }
         scope.launch(ioDispatcher) {
             var blockedByParental = false
             val needsSync = configMutex.withLock {
-                if (ui.value.parent.restricted) {
+                if (ui.value.isMutationRestricted) {
                     blockedByParental = true
                     return@withLock null
                 }
@@ -499,14 +542,14 @@ class SourceSyncController(
     }
 
     fun deleteExtraEpgSource(id: String) {
-        if (ui.value.parent.restricted) {
+        if (ui.value.isMutationRestricted) {
             host.openSettings()
             return
         }
         scope.launch(ioDispatcher) {
             var blockedByParental = false
             configMutex.withLock {
-                if (ui.value.parent.restricted) {
+                if (ui.value.isMutationRestricted) {
                     blockedByParental = true
                     return@withLock
                 }
@@ -528,8 +571,8 @@ class SourceSyncController(
                 ui.update { it.copy(extraEpgDisplayHosts = extraHosts) }
                 host.rebuildEpgAndSportsIndex()
             }
+            showToast(str(VmStringKey.ERR_EXTRA_EPG_REMOVED))
         }
-        showToast(str(VmStringKey.ERR_EXTRA_EPG_REMOVED))
     }
 
     fun syncExtraEpgSourcesNow() {
@@ -646,19 +689,24 @@ class SourceSyncController(
     }
 
     fun setSourceCatchupOffsetMinutes(sourceId: String, offsetMinutes: Int) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         val cleanId = sourceId.trim()
         if (cleanId.isEmpty()) return
         val clamped = offsetMinutes.coerceIn(-720, 720)
+        lateinit var persisted: Map<String, Int>
         ui.update { cur ->
             val nextMap = cur.sourceCatchupOffsets.toMutableMap()
             if (clamped == 0) nextMap.remove(cleanId) else nextMap[cleanId] = clamped
-            val persisted = nextMap.toMap()
-            if (persisted.isEmpty()) {
-                prefs.remove("source_catchup_offsets_json")
-            } else {
-                prefs.putString("source_catchup_offsets_json", prefJson.encodeToString(persisted))
-            }
+            persisted = nextMap.toMap()
             cur.copy(sourceCatchupOffsets = persisted)
+        }
+        if (persisted.isEmpty()) {
+            prefs.remove("source_catchup_offsets_json")
+        } else {
+            prefs.putString("source_catchup_offsets_json", prefJson.encodeToString(persisted))
         }
     }
 
@@ -706,11 +754,28 @@ class SourceSyncController(
             beginSync(str(VmStringKey.ERR_SYNCING_SOURCE))
             try {
                 val err = syncRepository.syncSingleSource(sourceId, ui.value.defaultUserAgent, host.buildUserMarketPrefs())
+                val srcName = if (err != null) {
+                    ui.value.sources.firstOrNull { it.id == sourceId }?.name
+                        ?: try {
+                            withContext(ioDispatcher) { db.playlistSourceDao().getById(sourceId)?.name }
+                        } catch (cancel: kotlinx.coroutines.CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            null
+                        }.orEmpty()
+                } else {
+                    ""
+                }
+                val displayErr = if (err != null && srcName.isNotBlank() && !err.startsWith("$srcName:")) {
+                    "$srcName: $err"
+                } else {
+                    err
+                }
                 host.reloadCatalogFromDb()
-                host.recordSyncEvent(completed = err == null)
-                endSync(err)
-                if (err != null) {
-                    showToast(str(VmStringKey.ERR_SYNC_ERROR, err))
+                host.recordSyncEvent(completed = displayErr == null)
+                endSync(displayErr)
+                if (displayErr != null) {
+                    showToast(str(VmStringKey.ERR_SYNC_ERROR, displayErr))
                 } else {
                     showToast(str(VmStringKey.ERR_SOURCE_SYNCED))
                 }
@@ -740,10 +805,11 @@ class SourceSyncController(
         } else {
             rawSource
         }
+        check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
         withContext(mainImmediate) { syncJob?.cancel() }
         withContext(ioDispatcher) {
             configMutex.withLock {
-                check(!ui.value.parent.restricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                 SyncRepository.globalSyncMutex.withLock {
                 if (ConfigBackupCodec.isReservedSourceId(source.id)) {
                     throw IllegalArgumentException(str(VmStringKey.ERR_BACKUP_INVALID_SOURCE_ID))
@@ -760,7 +826,9 @@ class SourceSyncController(
                 val cleanIncomingSecrets = StreamUrlResolver.sanitizeSecretsForSourceType(srcTypeEnum, secrets)
                 val sameType = existing?.sourceType == source.sourceType
                 val sameXtream = existing?.sourceType == SourceType.XTREAM.name &&
-                    previous.xtreamBaseUrl == cleanIncomingSecrets.xtreamBaseUrl && previous.xtreamUsername == cleanIncomingSecrets.xtreamUsername
+                    previous.xtreamBaseUrl == cleanIncomingSecrets.xtreamBaseUrl &&
+                    previous.xtreamUsername == cleanIncomingSecrets.xtreamUsername &&
+                    previous.xtreamPassword == cleanIncomingSecrets.xtreamPassword
                 val samePlaylist = sameType && when (srcTypeEnum) {
                     SourceType.XTREAM -> sameXtream
                     SourceType.STALKER -> previous.portalUrl == cleanIncomingSecrets.portalUrl && previous.portalMac == cleanIncomingSecrets.portalMac
@@ -776,12 +844,13 @@ class SourceSyncController(
                 val sameAuthHeaders = previous.exportHeaderName == cleanIncomingSecrets.exportHeaderName &&
                     previous.exportHeaderValue == cleanIncomingSecrets.exportHeaderValue
                 val sameFilterSettings = existing != null &&
-                    existing.classificationMode == source.classificationMode &&
+                    ClassificationMode.fromString(existing.classificationMode) == ClassificationMode.fromString(source.classificationMode) &&
                     existing.includeUnmatchedGroups == source.includeUnmatchedGroups &&
                     existing.includeSportsReplayVod == source.includeSportsReplayVod &&
-                    existing.includedGroupsJson == source.includedGroupsJson
+                    SourceGroupFilter.parseAllowedKeys(existing.includedGroupsJson) == SourceGroupFilter.parseAllowedKeys(source.includedGroupsJson)
                 val keepPlaylistCache = samePlaylist && sameFilterSettings && sameAuthHeaders
                 val sameEpg = samePlaylist && sameAuthHeaders && previous.epgUrl == cleanIncomingSecrets.epgUrl
+                val keepEpgCache = sameEpg && sameFilterSettings
                 val knownLimit = existing?.providerConnectionLimit?.takeIf { sameXtream }
                 val requested = (cleanIncomingSecrets.configuredMaxConnections ?: source.maxConnections).coerceIn(1, ProviderQuota.DEVICE_LIMIT)
                 // DISPATCHARR: configuredMaxConnections null = Auto (follow Dispatcharr's TunerCount at each sync).
@@ -792,14 +861,28 @@ class SourceSyncController(
                     dispatcharrTunerLimit,
                     existing?.maxConnections?.takeIf { samePlaylist },
                 )
+                val reboundEndpoints = if (srcTypeEnum == SourceType.XTREAM && existing?.sourceType == SourceType.XTREAM.name && !sameXtream) {
+                    StreamUrlResolver.resolveXtreamEditorEndpoints(
+                        previous = previous,
+                        primaryUrl = cleanIncomingSecrets.xtreamBaseUrl,
+                        username = cleanIncomingSecrets.xtreamUsername,
+                        password = cleanIncomingSecrets.xtreamPassword,
+                        backupUrl = cleanIncomingSecrets.xtreamBackupBaseUrl,
+                        fallbackUrls = cleanIncomingSecrets.xtreamFallbackBaseUrls,
+                    )
+                } else {
+                    null
+                }
                 val mergedSecrets = cleanIncomingSecrets.copy(
+                    xtreamBackupBaseUrl = reboundEndpoints?.backupBaseUrl ?: cleanIncomingSecrets.xtreamBackupBaseUrl,
+                    xtreamFallbackBaseUrls = reboundEndpoints?.fallbackBaseUrls ?: cleanIncomingSecrets.xtreamFallbackBaseUrls,
                     configuredMaxConnections = if (isDispatcharr) dispatcharrOverride else requested,
                     streamStorageKey = cleanIncomingSecrets.streamStorageKey.ifBlank { previous.streamStorageKey },
-                    epgCacheScope = if (sameEpg) cleanIncomingSecrets.epgCacheScope.ifBlank { previous.epgCacheScope } else "",
+                    epgCacheScope = if (keepEpgCache) cleanIncomingSecrets.epgCacheScope.ifBlank { previous.epgCacheScope } else "",
                     discoveredEpgUrls = if (samePlaylist && cleanIncomingSecrets.discoveredEpgUrls.isEmpty()) previous.discoveredEpgUrls else cleanIncomingSecrets.discoveredEpgUrls,
                 )
                 withContext(kotlinx.coroutines.NonCancellable) {
-                    check(!ui.value.parent.restricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                    check(!ui.value.isMutationRestricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
                     secretStore.setSecrets(source.id, mergedSecrets)
                     try {
                         db.playlistSourceDao().upsert(source.copy(
@@ -821,8 +904,8 @@ class SourceSyncController(
                             accountExpiryEpochSec = if (sameXtream) existing?.accountExpiryEpochSec else null,
                             playlistEtag = if (keepPlaylistCache) existing?.playlistEtag.orEmpty() else "",
                             playlistLastModified = if (keepPlaylistCache) existing?.playlistLastModified.orEmpty() else "",
-                            epgEtag = if (sameEpg) existing?.epgEtag.orEmpty() else "",
-                            epgLastModified = if (sameEpg) existing?.epgLastModified.orEmpty() else "",
+                            epgEtag = if (keepEpgCache) existing?.epgEtag.orEmpty() else "",
+                            epgLastModified = if (keepEpgCache) existing?.epgLastModified.orEmpty() else "",
                             serverTimezone = if (sameXtream) existing?.serverTimezone.orEmpty() else "",
                             manualExpiryEpochSec = com.dialbird.app.data.config.SourceExpiryPolicy.sanitizeEpochSec(source.manualExpiryEpochSec),
                         ))
@@ -856,21 +939,26 @@ class SourceSyncController(
     }
 
     fun deleteSource(sourceId: String) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         scope.launch {
             syncJob?.cancel()
+            var blockedByParental = false
             try {
                 configMutex.withLock {
-                    withContext(ioDispatcher) {
+                    if (ui.value.isMutationRestricted) {
+                        blockedByParental = true
+                        return@withLock
+                    }
+                    val remindersToCancel = withContext(ioDispatcher) {
                         val srcChannelIds = db.channelDao().getBySource(sourceId).map { it.channelId }.toSet()
-                        if (srcChannelIds.isNotEmpty()) {
-                            for (rem in db.reminderDao().getPending()) {
-                                if (rem.channelId in srcChannelIds) {
-                                    platform.cancelReminderAlarm(rem.reminderId)
-                                }
-                            }
-                        }
+                        if (srcChannelIds.isEmpty()) emptyList()
+                        else db.reminderDao().getPending().filter { it.channelId in srcChannelIds }.map { it.reminderId }
                     }
                     syncRepository.deleteSource(sourceId)
+                    remindersToCancel.forEach(platform::cancelReminderAlarm)
                     withContext(ioDispatcher) { refreshActiveConfiguredSecrets() }
                 }
             } catch (cancel: kotlinx.coroutines.CancellationException) {
@@ -879,22 +967,29 @@ class SourceSyncController(
                 showToast(str(VmStringKey.ERR_SOURCE_REMOVE_FAILED))
                 return@launch
             }
+            if (blockedByParental) {
+                showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+                return@launch
+            }
             if (ui.value.singlePlayer.isSinglePlayerOpen && ui.value.singlePlayer.activeSourceId == sourceId) {
                 playback.closeSinglePlayer()
             }
             playback.stopCastPlaybackIfMatches { targetMatchesSource(it, sourceId) }
             host.clearVodSourceCache(sourceId)
+            lateinit var nextOffsets: Map<String, Int>
             ui.update { cur ->
-                val nextOffsets = cur.sourceCatchupOffsets - sourceId
+                nextOffsets = cur.sourceCatchupOffsets - sourceId
+                cur.copy(
+                    sourceCatchupOffsets = nextOffsets,
+                    iptvVod = if (cur.iptvVod.selectedSourceId == sourceId) IptvVodUiState() else cur.iptvVod,
+                )
+            }
+            withContext(ioDispatcher) {
                 if (nextOffsets.isEmpty()) {
                     prefs.remove("source_catchup_offsets_json")
                 } else {
                     prefs.putString("source_catchup_offsets_json", prefJson.encodeToString(nextOffsets))
                 }
-                cur.copy(
-                    sourceCatchupOffsets = nextOffsets,
-                    iptvVod = if (cur.iptvVod.selectedSourceId == sourceId) IptvVodUiState() else cur.iptvVod,
-                )
             }
             platform.clearVodReplayCache()
             clearStartupCacheSilently()
@@ -905,16 +1000,29 @@ class SourceSyncController(
     }
 
     fun toggleSourceEnabled(source: PlaylistSourceEntity, enabled: Boolean) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         scope.launch {
             syncJob?.cancel()
+            var blockedByParental = false
             try {
                 configMutex.withLock {
+                    if (ui.value.isMutationRestricted) {
+                        blockedByParental = true
+                        return@withLock
+                    }
                     syncRepository.setSourceEnabled(source.id, enabled)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
                 showToast(str(VmStringKey.ERR_SOURCE_CHANGE_FAILED))
+                return@launch
+            }
+            if (blockedByParental) {
+                showToast(str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
                 return@launch
             }
             if (!enabled) {
@@ -934,7 +1042,9 @@ class SourceSyncController(
         is ActivePlaybackTarget.CatchupProgram -> target.channel.sourceId == sourceId
         is ActivePlaybackTarget.ReplayVod -> target.replay.sourceId == sourceId
         is ActivePlaybackTarget.IptvVodItem -> target.item.sourceId == sourceId
-        is ActivePlaybackTarget.JellyfinItemTarget, null -> false
+        is ActivePlaybackTarget.JellyfinItemTarget,
+        is ActivePlaybackTarget.PlexItemTarget,
+        null -> false
     }
 
     fun reschedulePeriodicSyncAsync(forceUpdate: Boolean = true) {
@@ -942,7 +1052,7 @@ class SourceSyncController(
         scope.launch(ioDispatcher) {
             platform.schedulePeriodicSync(
                 intervalHours = st.epgRefreshIntervalHours,
-                enabled = st.bgSyncEnabled,
+                enabled = st.bgSyncEnabled && (st.enabledModules.iptvLive || st.enabledModules.plex),
                 allowMetered = st.syncOnMetered,
                 forceUpdate = forceUpdate,
             )
@@ -950,6 +1060,10 @@ class SourceSyncController(
     }
 
     fun setBgSyncEnabled(enabled: Boolean) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         prefs.putBoolean(SyncPreferenceKeys.PREF_BG_SYNC_ENABLED, enabled)
         ui.update { it.copy(bgSyncEnabled = enabled) }
         reschedulePeriodicSyncAsync(forceUpdate = true)
@@ -962,22 +1076,38 @@ class SourceSyncController(
     }
 
     fun setBgSyncScope(scope: BackgroundSyncScope) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         prefs.putString(SyncPreferenceKeys.PREF_BG_SYNC_SCOPE, scope.name)
         ui.update { it.copy(bgSyncScope = scope) }
     }
 
     fun setSyncOnLaunch(enabled: Boolean) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         prefs.putBoolean("sync_on_launch", enabled)
         ui.update { it.copy(syncOnLaunch = enabled) }
     }
 
     fun setSyncOnMetered(enabled: Boolean) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         prefs.putBoolean("sync_on_metered", enabled)
         ui.update { it.copy(syncOnMetered = enabled) }
         reschedulePeriodicSyncAsync(forceUpdate = true)
     }
 
     fun setEpgRefreshIntervalHours(hours: Int) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         val safe = BackgroundSyncPolicy.clampIntervalHours(hours)
         prefs.putInt("epg_refresh_hours", safe)
         ui.update { it.copy(epgRefreshIntervalHours = safe) }
@@ -986,6 +1116,10 @@ class SourceSyncController(
     }
 
     fun setStartupCatalogCacheEnabled(enabled: Boolean) {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         prefs.putBoolean(StartupCatalogCache.PREF_ENABLED, enabled)
         ui.update { it.copy(startupCatalogCacheEnabled = enabled) }
         if (!enabled) {
@@ -996,6 +1130,10 @@ class SourceSyncController(
     }
 
     fun clearStartupCatalogCache() {
+        if (ui.value.isMutationRestricted) {
+            host.openSettings()
+            return
+        }
         startupCacheSaveJob?.cancel()
         scope.launch(ioDispatcher) {
             platform.clearStartupCache()
@@ -1017,11 +1155,18 @@ class SourceSyncController(
     }
 
     fun scheduleStartupCatalogCacheSave() {
+        if (!ui.value.enabledModules.iptvLive) {
+            clearStartupCacheSilently()
+            return
+        }
         startupCacheSaveJob?.cancel()
         startupCacheSaveJob = scope.launch(ioDispatcher) {
             delay(1_500L)
             val st = ui.value
-            if (st.parent.enabled || !st.startupCatalogCacheEnabled || st.sources.isEmpty()) {
+            val profileCacheDisallowed = st.activeProfile.isKidsProfile ||
+                !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
+                !st.activeProfile.countryFilterJson.isNullOrBlank()
+            if (st.parent.enabled || profileCacheDisallowed || !st.startupCatalogCacheEnabled || st.sources.isEmpty()) {
                 platform.clearStartupCache()
                 withContext(mainImmediate) {
                     ui.update { it.copy(startupCacheStats = StartupCacheStats()) }
@@ -1036,8 +1181,13 @@ class SourceSyncController(
                 favoriteOrderIds = st.favoriteOrderIds,
                 recentChannelIds = st.recentChannelIds,
                 epgByChannelId = st.epgByChannelId,
+                profileId = st.activeProfile.id,
             )
-            val (_, stats) = platform.saveStartupCacheWithStats(snapshot)
+            val (_, stats) = if (platform is SuspendStartupCatalogWriter) {
+                platform.persistStartupCache(snapshot)
+            } else {
+                platform.saveStartupCacheWithStats(snapshot)
+            }
             withContext(mainImmediate) {
                 ui.update { it.copy(startupCacheStats = stats) }
             }
@@ -1055,6 +1205,7 @@ class SourceSyncController(
      * start, or be added later) or parental controls are restricted. No toasts on routine checks.
      */
     fun startDispatcharrWatcherIfNeeded() {
+        if (!ui.value.enabledModules.iptvLive) return
         if (!host.isHostForeground() || dispatcharrWatchJob?.isActive == true) return
         dispatcharrWatchJob = scope.launch {
             delay(DispatcharrRefreshPolicy.FIRST_CHECK_DELAY_MS)

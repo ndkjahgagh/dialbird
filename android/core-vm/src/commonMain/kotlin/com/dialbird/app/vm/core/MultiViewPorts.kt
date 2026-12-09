@@ -1,5 +1,7 @@
 package com.dialbird.app.vm.core
 
+import kotlinx.coroutines.job
+import kotlinx.coroutines.CoroutineStart
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
@@ -11,9 +13,13 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlayerSlotState
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /**
@@ -28,6 +34,7 @@ interface TileSlot {
     val currentStreamUrl: String
     val currentFormat: StreamFormat
     val preferExtensionAudio: Boolean
+    val formatFlipAttempted: Boolean get() = false
     val status: SlotPlaybackStatus
     val isConnecting: Boolean
     val hasError: Boolean
@@ -118,19 +125,31 @@ class PlaybackEngineTilePlayback(
 
     private val slotConfigs = SynchronizedVmMap<Int, PlayerEngineConfig>()
     private val preferExtAudioMap = SynchronizedVmMap<Int, Boolean>()
+    private val multiViewSlotFlags = SynchronizedVmMap<Int, Boolean>()
+    private val slotOpenJobs = SynchronizedVmMap<Int, Job>()
+    private val slotOpenGens = SynchronizedVmMap<Int, Long>()
+    private val nextOpenGen = VmAtomicLong(0L)
+    private val slotCacheLock = SynchronizedObject()
+    private val cachedSlots = HashMap<Int, EngineTileSlot>()
+
+    private fun cachedSlotFor(slotIndex: Int, fallbackMultiView: Boolean = true): EngineTileSlot =
+        synchronized(slotCacheLock) {
+            cachedSlots.getOrPut(slotIndex) { EngineTileSlot(slotIndex, fallbackMultiView) }
+        }
 
     private inner class EngineTileSlot(
         override val slotIndex: Int,
         private val fallbackMultiView: Boolean = true,
     ) : TileSlot {
         private val st: PlayerSlotState? get() = engine.slots.value[slotIndex]
-        override val isMultiViewMode: Boolean get() = st?.isMultiView ?: fallbackMultiView
+        override val isMultiViewMode: Boolean get() = multiViewSlotFlags[slotIndex] ?: st?.isMultiView ?: fallbackMultiView
         override val prepGen: Long get() = st?.prepGen ?: 0L
         override val currentChannelId: String get() = st?.channelId.orEmpty()
         override val currentStreamUrl: String get() = st?.currentStreamUrl.orEmpty()
         override val currentFormat: StreamFormat get() = st?.format ?: StreamFormat.AUTO
         override val preferExtensionAudio: Boolean
             get() = st?.preferExtensionAudio ?: (preferExtAudioMap[slotIndex] == true)
+        override val formatFlipAttempted: Boolean get() = st?.formatFlipAttempted ?: false
         override val status: SlotPlaybackStatus get() = st?.status ?: SlotPlaybackStatus.IDLE
         override val isConnecting: Boolean get() = st?.isConnecting ?: false
         override val hasError: Boolean get() = st?.status == SlotPlaybackStatus.ERROR
@@ -138,33 +157,50 @@ class PlaybackEngineTilePlayback(
     }
 
     override fun getSlot(slotIndex: Int): TileSlot? =
-        if (engine.hasSlot(slotIndex)) EngineTileSlot(slotIndex) else null
+        if (engine.hasSlot(slotIndex)) {
+            cachedSlotFor(slotIndex)
+        } else {
+            synchronized(slotCacheLock) { cachedSlots.remove(slotIndex) }
+            null
+        }
 
     override fun releaseUnusedBeforeAllocate(keepSlots: Set<Int>) {
-        engine.slots.value.keys
+        val knownSlots = LinkedHashSet<Int>().apply {
+            addAll(engine.slots.value.keys)
+            addAll(slotOpenJobs.snapshot().keys)
+            addAll(multiViewSlotFlags.snapshot().keys)
+            synchronized(slotCacheLock) { addAll(cachedSlots.keys) }
+        }
+        knownSlots
             .filter { it !in keepSlots }
-            .forEach { slotId ->
-                slotConfigs.remove(slotId)
-                preferExtAudioMap.remove(slotId)
-                engine.releaseSlot(slotId)
-            }
+            .forEach(::releaseSlot)
     }
 
     override fun stopStream(slot: TileSlot, clearItems: Boolean) {
+        slotOpenJobs.remove(slot.slotIndex)?.cancel()
+        slotOpenGens[slot.slotIndex] = nextOpenGen.incrementAndGet()
         engine.acquireSlot(slot.slotIndex).stop(clearItems)
     }
 
     override fun releaseSlot(slotIndex: Int) {
+        slotOpenJobs.remove(slotIndex)?.cancel()
+        slotOpenGens[slotIndex] = nextOpenGen.incrementAndGet()
+        multiViewSlotFlags.remove(slotIndex)
         slotConfigs.remove(slotIndex)
         preferExtAudioMap.remove(slotIndex)
+        synchronized(slotCacheLock) { cachedSlots.remove(slotIndex) }
         engine.releaseSlot(slotIndex)
     }
 
     override fun releaseMultiViewSlots() {
-        engine.slots.value.entries
-            .filter { it.value.isMultiView }
-            .map { it.key }
-            .forEach { releaseSlot(it) }
+        val mvSlots = LinkedHashSet<Int>()
+        for ((slotId, state) in engine.slots.value) {
+            if (state.isMultiView) mvSlots.add(slotId)
+        }
+        for ((slotId, isMv) in multiViewSlotFlags.snapshot()) {
+            if (isMv) mvSlots.add(slotId)
+        }
+        mvSlots.forEach(::releaseSlot)
     }
 
     override fun setFocusedAudioSlot(focusedSlotIndex: Int) {
@@ -184,8 +220,9 @@ class PlaybackEngineTilePlayback(
     ): TileSlot {
         slotConfigs[slotIndex] = config
         preferExtAudioMap[slotIndex] = preferExtensionAudio
+        multiViewSlotFlags[slotIndex] = isMultiView
         engine.acquireSlot(slotIndex)
-        return EngineTileSlot(slotIndex, fallbackMultiView = isMultiView)
+        return cachedSlotFor(slotIndex, fallbackMultiView = isMultiView)
     }
 
     override fun playStream(
@@ -195,20 +232,37 @@ class PlaybackEngineTilePlayback(
         isLive: Boolean,
         forcedFormat: StreamFormat,
     ) {
-        val handle = engine.acquireSlot(slot.slotIndex)
+        val slotId = slot.slotIndex
+        slotOpenJobs.remove(slotId)?.cancel()
+        val gen = nextOpenGen.incrementAndGet()
+        slotOpenGens[slotId] = gen
+        val isMv = slot.isMultiViewMode
+        multiViewSlotFlags[slotId] = isMv
+        val handle = engine.acquireSlot(slotId)
         val cfg = SlotPlaybackConfig(
             channelId = channelId,
             isLive = isLive,
-            isMultiView = slot.isMultiViewMode,
+            isMultiView = isMv,
             forcedFormat = forcedFormat,
             playWhenReady = true,
             preferExtensionAudio = slot.preferExtensionAudio,
-            enableMediaSession = !slot.isMultiViewMode,
-            engineConfig = slotConfigs[slot.slotIndex] ?: PlayerEngineConfig(),
+            enableMediaSession = !isMv,
+            engineConfig = slotConfigs[slotId] ?: PlayerEngineConfig(),
         )
-        scope.launch(mainImmediate) {
-            handle.open(request, cfg)
+        val job = scope.launch(mainImmediate, start = CoroutineStart.LAZY) {
+            try {
+                if (slotOpenGens[slotId] != gen) return@launch
+                handle.open(request, cfg)
+                ensureActive()
+                if (slotOpenGens[slotId] != gen) {
+                    handle.stop(clearItems = true)
+                }
+            } finally {
+                slotOpenJobs.remove(slotId, coroutineContext.job)
+            }
         }
+        slotOpenJobs[slotId] = job
+        job.start()
     }
 
     override fun resetSlotRetryFlags(slotIndex: Int) {

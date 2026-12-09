@@ -105,7 +105,7 @@ class LanOnboardingControllerTest {
     private val restricted = ParentRules(enabled = true, unlocked = false)
 
     private fun TestScope.env(initial: MainUiState = MainUiState()): Env {
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ui = FakeUi(initial); val host = FakeHost(); val platform = FakePlatform()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         val c = LanOnboardingController(
@@ -255,6 +255,10 @@ class LanOnboardingControllerTest {
         val e = env()
         e.c.setDefaultLanguage("es")
         e.c.onCleared()
+        e.c.onCleared()
+        assertFalse(e.ui.value.lanSetup.isActive)
+        assertEquals(0, e.host.settingsOpened)
+        assertNull(e.toasts.state.value)
         e.parent.cancel()
     }
 }

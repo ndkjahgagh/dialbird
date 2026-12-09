@@ -1,13 +1,17 @@
 package com.dialbird.app.vm
 
 import com.dialbird.app.NavSection
+import com.dialbird.app.SportsHubUiState
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.sports.FeedHealthStore
+import com.dialbird.app.sports.GameBoxScore
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.LeagueMeta
+import com.dialbird.app.sports.LeagueStandings
 import com.dialbird.app.sports.MyTeamCard
 import com.dialbird.app.sports.ScoreAlertMonitor
 import com.dialbird.app.sports.SportsChannelMatcher
@@ -17,16 +21,20 @@ import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.SportsPrefs
 import com.dialbird.app.vm.core.SportsTeamStore
-import com.dialbird.app.vm.core.SynchronizedVmMap
 import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.VmAtomicLong
 import com.dialbird.app.vm.core.VmAtomicReference
 import com.dialbird.app.vm.core.vmCurrentTimeMs
 import com.dialbird.app.vm.core.vmIoDispatcher
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -40,12 +48,18 @@ interface SportsHost {
     fun isHostForeground(): Boolean
     /** catalogProjectionGen.get() */
     fun catalogGen(): Long
-    /** The VM's queryChannelPrograms(candidates, windowStartSec, windowEndSec) (Room read, called off-Main). */
+    /** Synchronous fallback for tests/fakes; production hosts implement [queryChannelProgramsAsync]. */
     fun queryChannelPrograms(
         channels: List<ChannelEntity>,
         windowStartSec: Long,
         windowEndSec: Long,
-    ): Map<String, List<EpgProgramEntity>>
+    ): Map<String, List<EpgProgramEntity>> = emptyMap()
+    /** Suspend DB-backed EPG lookup used during off-Main sports matching without `runBlocking`. */
+    suspend fun queryChannelProgramsAsync(
+        channels: List<ChannelEntity>,
+        windowStartSec: Long,
+        windowEndSec: Long,
+    ): Map<String, List<EpgProgramEntity>> = queryChannelPrograms(channels, windowStartSec, windowEndSec)
     fun scheduleTvHomeChannelSync()
     fun reclassifyLocalChannelsAsync()
 }
@@ -95,14 +109,37 @@ class SportsController(
         val awayName: String,
         val broadcasts: List<String>,
     )
+    private class BoundedLruMap<K, V>(private val maxEntries: Int) {
+        private val lock = SynchronizedObject()
+        private val entries = LinkedHashMap<K, V>(64)
+
+        operator fun get(key: K): V? = synchronized(lock) {
+            val existing = entries.remove(key) ?: return@synchronized null
+            entries[key] = existing
+            existing
+        }
+
+        operator fun set(key: K, value: V) {
+            synchronized(lock) {
+                entries.remove(key)
+                entries[key] = value
+                while (entries.size > maxEntries) {
+                    val oldest = entries.keys.firstOrNull() ?: break
+                    entries.remove(oldest)
+                }
+            }
+        }
+    }
+
     private val sportsReplaysGen = VmAtomicLong(0L)
-    private val sportsMatchCacheRef = VmAtomicReference<Pair<SportsMatchEnv, SynchronizedVmMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>>?>(null)
+    private val sportsMatchCacheRef = VmAtomicReference<Pair<SportsMatchEnv, BoundedLruMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>>?>(null)
     @Volatile private var cachedEffectiveDmaDirectory: Map<String, Map<String, List<String>>> = emptyMap()
     @Volatile private var cachedSportsMatcherKey: Int = 0
     @Volatile private var cachedSportsMatcher: SportsChannelMatcher? = null
 
-    private var sportsBundle: SportsConfigBundle = SportsConfigBundle()
-    private var lastEspnSnapshot: EspnFetchSnapshot? = null
+    @Volatile private var sportsBundle: SportsConfigBundle = SportsConfigBundle()
+    @Volatile private var lastEspnSnapshot: EspnFetchSnapshot? = null
+    private val matcherLock = SynchronizedObject()
     /** The sports catalogue index (failover peers, matching). Written by the VM, read off-Main. */
     @Volatile var catalogIndex: SportsChannelMatcher.CatalogIndex? = null
 
@@ -113,6 +150,10 @@ class SportsController(
     private var scoreAlertDismissJob: Job? = null
     private var scoreAlertPollJob: Job? = null
     private var liveSportsTickerJob: Job? = null
+    private var standingsJob: Job? = null
+    private var boxScoreJob: Job? = null
+    private val standingsGen = VmAtomicLong(0L)
+    private val boxScoreGen = VmAtomicLong(0L)
 
     /** sportsReplaysGen.incrementAndGet() (replays observer). */
     fun bumpReplaysGen() {
@@ -133,6 +174,52 @@ class SportsController(
     fun stopLiveTicker() {
         liveSportsTickerJob?.cancel()
         liveSportsTickerJob = null
+    }
+
+    /** Module gating: cancel all active sports jobs without killing [scope] so it can be re-enabled live. */
+    fun shutdownForModuleDisabled() {
+        sportsJob?.cancel()
+        sportsJob = null
+        sportsMatchJob?.cancel()
+        sportsMatchJob = null
+        scoreAlertDismissJob?.cancel()
+        scoreAlertDismissJob = null
+        scoreAlertPollJob?.cancel()
+        scoreAlertPollJob = null
+        liveSportsTickerJob?.cancel()
+        liveSportsTickerJob = null
+        standingsJob?.cancel()
+        standingsJob = null
+        boxScoreJob?.cancel()
+        boxScoreJob = null
+        scoreAlertMonitor.reset()
+        ui.update { cur ->
+            cur.copy(
+                games = emptyList(),
+                myTeams = emptyList(),
+                activeScoreAlert = null,
+                sports = SportsHubUiState(),
+            )
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        sportsJob?.cancel()
+        sportsJob = null
+        sportsMatchJob?.cancel()
+        sportsMatchJob = null
+        scoreAlertDismissJob?.cancel()
+        scoreAlertDismissJob = null
+        scoreAlertPollJob?.cancel()
+        scoreAlertPollJob = null
+        liveSportsTickerJob?.cancel()
+        liveSportsTickerJob = null
+        standingsJob?.cancel()
+        standingsJob = null
+        boxScoreJob?.cancel()
+        boxScoreJob = null
+        scope.cancel()
     }
 
     /**
@@ -167,6 +254,7 @@ class SportsController(
     }
 
     fun toggleRegionSelection(region: String) {
+        if (ui.value.isMutationRestricted) return
         val current = ui.value.selectedRegions.toMutableSet()
         val wasSelected = region in current
         if (wasSelected) current.remove(region) else current.add(region)
@@ -180,6 +268,7 @@ class SportsController(
     }
 
     fun toggleMetroSelection(metroKey: String) {
+        if (ui.value.isMutationRestricted) return
         val updatedMetros = ui.value.selectedMetros.toMutableSet()
         val added = updatedMetros.add(metroKey)
         if (!added) updatedMetros.remove(metroKey)
@@ -207,6 +296,7 @@ class SportsController(
     }
 
     fun setEnabledLeagues(leagues: Set<String>) {
+        if (ui.value.isMutationRestricted) return
         prefs.putEnabledLeagues(leagues)
         ui.update { cur ->
             val nextSelected = if (cur.selectedLeague in leagues || cur.selectedLeague == "all") {
@@ -231,6 +321,7 @@ class SportsController(
     }
 
     fun toggleMyTeamEnabled(teamKey: String, enabled: Boolean) {
+        if (ui.value.isMutationRestricted) return
         scope.launch(ioDispatcher) {
             store.setTeamEnabled(teamKey, enabled)
         }
@@ -238,14 +329,14 @@ class SportsController(
 
     private fun isScoreAlertPollingEligible(): Boolean {
         val st = ui.value
-        return host.isHostForeground() && st.scoreAlertsEnabled && st.singlePlayer.isSinglePlayerOpen && !st.parent.restricted
+        return st.enabledModules.effectiveSports && host.isHostForeground() && st.scoreAlertsEnabled && st.singlePlayer.isSinglePlayerOpen && !st.effectiveParentRules.restricted
     }
 
     fun updateScoreAlertPolling() {
         if (!isScoreAlertPollingEligible()) {
             scoreAlertPollJob?.cancel()
             scoreAlertPollJob = null
-            if (ui.value.parent.restricted) {
+            if (ui.value.effectiveParentRules.restricted) {
                 resetScoreAlertsForRestriction()
             } else if (!ui.value.singlePlayer.isSinglePlayerOpen) {
                 scoreAlertMonitor.reset()
@@ -281,6 +372,7 @@ class SportsController(
     }
 
     fun setScoreAlertsEnabled(enabled: Boolean) {
+        if (ui.value.isMutationRestricted) return
         prefs.putScoreAlertsEnabled(enabled)
         scoreAlertMonitor.reset()
         scoreAlertDismissJob?.cancel()
@@ -289,6 +381,7 @@ class SportsController(
     }
 
     fun setScoreAlertsSpoilerSafe(spoilerSafe: Boolean) {
+        if (ui.value.isMutationRestricted) return
         prefs.putScoreAlertsSpoilerSafe(spoilerSafe)
         ui.update { it.copy(scoreAlertsSpoilerSafe = spoilerSafe) }
     }
@@ -315,7 +408,7 @@ class SportsController(
     }
 
     fun startLiveSportsTicker() {
-        if (!sportsForeground) return
+        if (!sportsForeground || !ui.value.enabledModules.effectiveSports) return
         liveSportsTickerJob?.cancel()
         liveSportsTickerJob = scope.launch {
             while (true) {
@@ -328,6 +421,7 @@ class SportsController(
     }
 
     fun refreshSportsData(force: Boolean = false) {
+        if (!ui.value.enabledModules.effectiveSports) return
         if (!sportsForeground && !isScoreAlertPollingEligible()) return
         sportsJob?.cancel()
         sportsJob = scope.launch {
@@ -354,6 +448,7 @@ class SportsController(
     }
 
     fun recomputeMatchedSports() {
+        if (!ui.value.enabledModules.effectiveSports) return
         sportsMatchJob?.cancel()
         val snap = lastEspnSnapshot ?: return
         val idx = catalogIndex
@@ -365,16 +460,18 @@ class SportsController(
                 sportsConfigLoader.buildEffectiveDmaDirectory(sportsBundle).also { cachedEffectiveDmaDirectory = it }
             }
             val teamsKey = teamConfigs.hashCode()
-            val matcher = cachedSportsMatcher?.takeIf { cachedSportsMatcherKey == teamsKey }
-                ?: SportsChannelMatcher(
-                    myTeams = teamConfigs,
-                    dmaDirectory = effDma,
-                    feedHealthStore = feedHealthStore,
-                    allMetros = sportsBundle.regions,
-                ).also {
-                    cachedSportsMatcherKey = teamsKey
-                    cachedSportsMatcher = it
-                }
+            val matcher = synchronized(matcherLock) {
+                cachedSportsMatcher?.takeIf { cachedSportsMatcherKey == teamsKey }
+                    ?: SportsChannelMatcher(
+                        myTeams = teamConfigs,
+                        dmaDirectory = effDma,
+                        feedHealthStore = feedHealthStore,
+                        allMetros = sportsBundle.regions,
+                    ).also {
+                        cachedSportsMatcherKey = teamsKey
+                        cachedSportsMatcher = it
+                    }
+            }
             val nowMs = clock()
             val nowSec = nowMs / 1000L
 
@@ -392,35 +489,8 @@ class SportsController(
             val activeCache = if (cachePair != null && cachePair.first == env) {
                 cachePair.second
             } else {
-                SynchronizedVmMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>().also {
+                BoundedLruMap<SportsMatchGameKey, SportsChannelMatcher.MatchedFeedAttachment>(MAX_MATCH_CACHE_ENTRIES).also {
                     sportsMatchCacheRef.set(env to it)
-                }
-            }
-            val matched = HashMap<String, GameEventItem>()
-            fun enrich(game: GameEventItem): GameEventItem {
-                ensureActive()
-                if (idx == null) return game
-                return matched.getOrPut(game.gameId) {
-                    val gameKey = SportsMatchGameKey(
-                        gameId = game.gameId,
-                        league = game.league,
-                        startTs = game.startTs,
-                        isCompleted = game.isCompleted,
-                        title = game.title,
-                        shortTitle = game.shortTitle,
-                        homeId = game.homeTeam.espnId,
-                        homeName = game.homeTeam.name,
-                        awayId = game.awayTeam.espnId,
-                        awayName = game.awayTeam.name,
-                        broadcasts = game.broadcastNetworks,
-                    )
-                    val attachment = activeCache[gameKey] ?: matcher.matchFeeds(game, idx, nowMs) { candidates ->
-                        host.queryChannelPrograms(candidates, game.startTs - 1800L, game.startTs + 14_400L)
-                    }.also { computed ->
-                        if (activeCache.size > 400) activeCache.clear()
-                        activeCache[gameKey] = computed
-                    }
-                    attachment.applyTo(game)
                 }
             }
             val rawLeagueEvents = if (leagueKey == "all") {
@@ -440,15 +510,111 @@ class SportsController(
                     true
                 }
             }
+            val teamRelevantByKey = teamConfigs.associate { mt ->
+                val sched = snap.teamSchedules[mt.key].orEmpty()
+                mt.key to sched.filter { g ->
+                    !g.isCompleted || (nowSec - g.startTs) <= 7L * 86_400L
+                }
+            }
+            val preloadedByChannelId: Map<String, List<EpgProgramEntity>> = if (idx != null && idx.queryProgramsOnDemand) {
+                val uncachedGames = buildList {
+                    addAll(filteredEvents)
+                    teamRelevantByKey.values.forEach(::addAll)
+                }.distinctBy { it.gameId }.filter { g ->
+                    val gk = SportsMatchGameKey(
+                        gameId = g.gameId,
+                        league = g.league,
+                        startTs = g.startTs,
+                        isCompleted = g.isCompleted,
+                        title = g.title,
+                        shortTitle = g.shortTitle,
+                        homeId = g.homeTeam.espnId,
+                        homeName = g.homeTeam.name,
+                        awayId = g.awayTeam.espnId,
+                        awayName = g.awayTeam.name,
+                        broadcasts = g.broadcastNetworks,
+                    )
+                    activeCache[gk] == null
+                }
+                if (uncachedGames.isEmpty()) {
+                    emptyMap()
+                } else {
+                    val candMap = LinkedHashMap<String, ChannelEntity>()
+                    idx.byCallSign.values.forEach { list -> list.forEach { candMap[it.channelId] = it } }
+                    idx.visibleByNetwork.values.forEach { list -> list.forEach { candMap[it.channelId] = it } }
+                    idx.ukCaEpgChannels.forEach { candMap[it.channelId] = it }
+                    val sportsBuckets = setOf(
+                        "Live Events",
+                        "Hidden UK/CA Sports",
+                        "Hidden US Team Feeds",
+                        "US Sports",
+                        "Sports",
+                        "Regional TV",
+                        "Local TV",
+                        "US Local TV",
+                    )
+                    for (ch in idx.channels) {
+                        if (idx.matchBucket(ch) in sportsBuckets) {
+                            candMap[ch.channelId] = ch
+                        }
+                    }
+                    if (candMap.isEmpty()) {
+                        emptyMap()
+                    } else {
+                        val winStart = uncachedGames.minOf { it.startTs } - 1_800L
+                        val winEnd = uncachedGames.maxOf { it.startTs } + 14_400L
+                        val loaded = HashMap<String, List<EpgProgramEntity>>()
+                        for (batch in candMap.values.chunked(160)) {
+                            ensureActive()
+                            loaded.putAll(host.queryChannelProgramsAsync(batch, winStart, winEnd))
+                        }
+                        loaded
+                    }
+                }
+            } else {
+                emptyMap()
+            }
+            val matched = HashMap<String, GameEventItem>()
+            fun enrich(game: GameEventItem): GameEventItem {
+                ensureActive()
+                if (idx == null) return game
+                return matched.getOrPut(game.gameId) {
+                    val gameKey = SportsMatchGameKey(
+                        gameId = game.gameId,
+                        league = game.league,
+                        startTs = game.startTs,
+                        isCompleted = game.isCompleted,
+                        title = game.title,
+                        shortTitle = game.shortTitle,
+                        homeId = game.homeTeam.espnId,
+                        homeName = game.homeTeam.name,
+                        awayId = game.awayTeam.espnId,
+                        awayName = game.awayTeam.name,
+                        broadcasts = game.broadcastNetworks,
+                    )
+                    val gWinStart = game.startTs - 1_800L
+                    val gWinEnd = game.startTs + 14_400L
+                    val attachment = activeCache[gameKey] ?: matcher.matchFeeds(game, idx, nowMs) { candidates ->
+                        buildMap(candidates.size) {
+                            for (c in candidates) {
+                                val rows = preloadedByChannelId[c.channelId]?.filter {
+                                    it.endEpochSec > gWinStart && it.startEpochSec < gWinEnd
+                                }
+                                if (!rows.isNullOrEmpty()) put(c.channelId, rows)
+                            }
+                        }
+                    }.also { computed ->
+                        activeCache[gameKey] = computed
+                    }
+                    attachment.applyTo(game)
+                }
+            }
             val enrichedGames = filteredEvents.map { g ->
                 enrich(g)
             }
 
             val teamCards = teamConfigs.map { mt ->
-                val sched = snap.teamSchedules[mt.key].orEmpty()
-                val relevant = sched.filter { g ->
-                    !g.isCompleted || (nowSec - g.startTs) <= 7L * 86_400L
-                }.map { g ->
+                val relevant = teamRelevantByKey[mt.key].orEmpty().map { g ->
                     enrich(g)
                 }
                 val live = relevant.firstOrNull { it.isLive && !it.isCompleted }
@@ -470,7 +636,7 @@ class SportsController(
             withContext(mainImmediate) {
                 val curSt = ui.value
                 val enabledTeamKeys = teamConfigs.mapTo(HashSet()) { it.key }
-                val scoreAlert = if (curSt.scoreAlertsEnabled && curSt.singlePlayer.isSinglePlayerOpen && !curSt.parent.restricted && enabledTeamKeys.isNotEmpty()) {
+                val scoreAlert = if (curSt.scoreAlertsEnabled && curSt.singlePlayer.isSinglePlayerOpen && !curSt.effectiveParentRules.restricted && enabledTeamKeys.isNotEmpty()) {
                     val alertCandidates = (enrichedGames + teamCards.mapNotNull { it.liveGame } + snap.allEvents).distinctBy { it.gameId }
                     scoreAlertMonitor.evaluate(
                         games = alertCandidates,
@@ -479,14 +645,14 @@ class SportsController(
                         spoilerSafe = curSt.scoreAlertsSpoilerSafe,
                     )
                 } else {
-                    if (curSt.parent.restricted) {
+                    if (curSt.effectiveParentRules.restricted) {
                         // Keep the monitor baseline-free while locked (see resetScoreAlertsForRestriction).
                         scoreAlertMonitor.reset()
                         scoreAlertDismissJob?.cancel()
                     }
                     null
                 }
-                val keepPrevAlert = !curSt.parent.restricted
+                val keepPrevAlert = !curSt.effectiveParentRules.restricted
                 ui.update {
                     it.copy(
                         games = enrichedGames,
@@ -508,5 +674,269 @@ class SportsController(
                 host.scheduleTvHomeChannelSync()
             }
         }
+    }
+
+    private fun resolveSportPath(sportSlug: String, leagueSlug: String): String {
+        val cleanSport = sportSlug.trim().trim('/')
+        val cleanLeague = leagueSlug.trim().trim('/')
+        if (cleanSport.isEmpty()) {
+            return sportsBundle.scoreboards.firstOrNull { it.key.equals(cleanLeague, ignoreCase = true) }?.sportPath
+                ?: cleanLeague
+        }
+        return if ('/' in cleanSport) cleanSport else "$cleanSport/$cleanLeague"
+    }
+
+    fun loadLeagueStandings(
+        sportSlug: String,
+        leagueSlug: String,
+        forceRefresh: Boolean = false,
+    ): Job? {
+        if (!ui.value.enabledModules.effectiveSports || ui.value.effectiveParentRules.restricted) {
+            ui.update { cur ->
+                cur.copy(sports = cur.sports.copy(isLoadingStandings = false, standingsError = null))
+            }
+            return null
+        }
+        standingsJob?.cancel()
+        val myGen = standingsGen.incrementAndGet()
+        val job = scope.launch {
+            loadLeagueStandingsInternal(myGen, sportSlug, leagueSlug, forceRefresh)
+        }
+        standingsJob = job
+        return job
+    }
+
+    private suspend fun loadLeagueStandingsInternal(
+        myGen: Long,
+        sportSlug: String,
+        leagueSlug: String,
+        forceRefresh: Boolean = false,
+    ): LeagueStandings? {
+        val st = ui.value
+        if (!st.enabledModules.effectiveSports || st.effectiveParentRules.restricted) return null
+        val cleanLeague = leagueSlug.trim().lowercase()
+        val sportPath = resolveSportPath(sportSlug, leagueSlug)
+        if (cleanLeague.isEmpty() || sportPath.isEmpty()) return null
+        val leagueLabel = sportsBundle.scoreboards.firstOrNull { it.key.equals(cleanLeague, ignoreCase = true) }?.label
+            ?: cleanLeague.uppercase()
+        withContext(mainImmediate) {
+            if (standingsGen.get() == myGen) {
+                ui.update { cur ->
+                    cur.copy(sports = cur.sports.copy(isLoadingStandings = true, standingsError = null))
+                }
+            }
+        }
+        return try {
+            val loaded = withContext(ioDispatcher) {
+                espnClient.fetchLeagueStandings(
+                    leagueKey = cleanLeague,
+                    leagueLabel = leagueLabel,
+                    sportPath = sportPath,
+                    forceRefresh = forceRefresh,
+                )
+            }
+            if (standingsGen.get() != myGen) return null
+            withContext(mainImmediate) {
+                if (standingsGen.get() != myGen || !ui.value.enabledModules.effectiveSports || ui.value.effectiveParentRules.restricted) {
+                    return@withContext null
+                }
+                ui.update { cur ->
+                    if (loaded != null) {
+                        cur.copy(
+                            sports = cur.sports.copy(
+                                standingsByLeague = putBoundedCacheEntry(
+                                    cur.sports.standingsByLeague,
+                                    cleanLeague,
+                                    loaded,
+                                    MAX_STANDINGS_CACHE_ENTRIES,
+                                ),
+                                activeStandings = loaded,
+                                isLoadingStandings = false,
+                                standingsError = null,
+                            ),
+                        )
+                    } else {
+                        cur.copy(
+                            sports = cur.sports.copy(
+                                isLoadingStandings = false,
+                                standingsError = "Standings unavailable for $leagueLabel",
+                            ),
+                        )
+                    }
+                }
+                loaded
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            val scrubbed = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(t.message.orEmpty())
+                .ifBlank { "Standings failed to load" }
+            if (standingsGen.get() == myGen) {
+                withContext(mainImmediate) {
+                    if (standingsGen.get() == myGen) {
+                        ui.update { cur ->
+                            cur.copy(
+                                sports = cur.sports.copy(
+                                    isLoadingStandings = false,
+                                    standingsError = scrubbed,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            null
+        } finally {
+            withContext(NonCancellable + mainImmediate) {
+                if (standingsGen.get() == myGen && ui.value.sports.isLoadingStandings) {
+                    ui.update { cur ->
+                        if (!cur.sports.isLoadingStandings) cur
+                        else cur.copy(sports = cur.sports.copy(isLoadingStandings = false))
+                    }
+                }
+            }
+        }
+    }
+
+    fun loadGameBoxScore(
+        sportSlug: String,
+        leagueSlug: String,
+        eventId: String,
+        forceRefresh: Boolean = false,
+    ): Job? {
+        if (!ui.value.enabledModules.effectiveSports || ui.value.effectiveParentRules.restricted) {
+            ui.update { cur ->
+                cur.copy(sports = cur.sports.copy(isLoadingBoxScore = false, boxScoreError = null))
+            }
+            return null
+        }
+        boxScoreJob?.cancel()
+        val myGen = boxScoreGen.incrementAndGet()
+        val job = scope.launch {
+            loadGameBoxScoreInternal(myGen, sportSlug, leagueSlug, eventId, forceRefresh)
+        }
+        boxScoreJob = job
+        return job
+    }
+
+    private suspend fun loadGameBoxScoreInternal(
+        myGen: Long,
+        sportSlug: String,
+        leagueSlug: String,
+        eventId: String,
+        forceRefresh: Boolean = false,
+    ): GameBoxScore? {
+        val st = ui.value
+        if (!st.enabledModules.effectiveSports || st.effectiveParentRules.restricted) return null
+        val cleanLeague = leagueSlug.trim().lowercase()
+        val cleanEventId = eventId.trim()
+        val sportPath = resolveSportPath(sportSlug, leagueSlug)
+        if (cleanLeague.isEmpty() || cleanEventId.isEmpty() || sportPath.isEmpty()) return null
+        val matchedGame = st.games.firstOrNull {
+            it.espnEventId == cleanEventId || it.gameId == cleanEventId || it.gameId == "${cleanLeague}_$cleanEventId"
+        }
+        withContext(mainImmediate) {
+            if (boxScoreGen.get() == myGen) {
+                ui.update { cur ->
+                    cur.copy(sports = cur.sports.copy(isLoadingBoxScore = true, boxScoreError = null))
+                }
+            }
+        }
+        return try {
+            val loaded = withContext(ioDispatcher) {
+                espnClient.fetchGameBoxScore(
+                    gameId = matchedGame?.gameId ?: "${cleanLeague}_$cleanEventId",
+                    espnEventId = cleanEventId,
+                    leagueKey = cleanLeague,
+                    sportPath = sportPath,
+                    isLive = matchedGame?.isLive ?: true,
+                    isCompleted = matchedGame?.isCompleted ?: false,
+                    forceRefresh = forceRefresh,
+                )
+            }
+            if (boxScoreGen.get() != myGen) return null
+            withContext(mainImmediate) {
+                if (boxScoreGen.get() != myGen || !ui.value.enabledModules.effectiveSports || ui.value.effectiveParentRules.restricted) {
+                    return@withContext null
+                }
+                ui.update { cur ->
+                    if (loaded != null) {
+                        cur.copy(
+                            sports = cur.sports.copy(
+                                boxScoresByEventId = putBoundedCacheEntry(
+                                    cur.sports.boxScoresByEventId,
+                                    cleanEventId,
+                                    loaded,
+                                    MAX_BOX_SCORE_CACHE_ENTRIES,
+                                ),
+                                activeBoxScore = loaded,
+                                isLoadingBoxScore = false,
+                                boxScoreError = null,
+                            ),
+                        )
+                    } else {
+                        cur.copy(
+                            sports = cur.sports.copy(
+                                isLoadingBoxScore = false,
+                                boxScoreError = "Box score unavailable",
+                            ),
+                        )
+                    }
+                }
+                loaded
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            val scrubbed = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(t.message.orEmpty())
+                .ifBlank { "Box score failed to load" }
+            if (boxScoreGen.get() == myGen) {
+                withContext(mainImmediate) {
+                    if (boxScoreGen.get() == myGen) {
+                        ui.update { cur ->
+                            cur.copy(
+                                sports = cur.sports.copy(
+                                    isLoadingBoxScore = false,
+                                    boxScoreError = scrubbed,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            null
+        } finally {
+            withContext(NonCancellable + mainImmediate) {
+                if (boxScoreGen.get() == myGen && ui.value.sports.isLoadingBoxScore) {
+                    ui.update { cur ->
+                        if (!cur.sports.isLoadingBoxScore) cur
+                        else cur.copy(sports = cur.sports.copy(isLoadingBoxScore = false))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun <K, V> putBoundedCacheEntry(
+        existing: Map<K, V>,
+        key: K,
+        value: V,
+        maxEntries: Int,
+    ): Map<K, V> {
+        val next = LinkedHashMap<K, V>(existing.size + 1)
+        next.putAll(existing)
+        next.remove(key)
+        next[key] = value
+        while (next.size > maxEntries) {
+            val oldest = next.keys.firstOrNull() ?: break
+            next.remove(oldest)
+        }
+        return next
+    }
+
+    private companion object {
+        const val MAX_MATCH_CACHE_ENTRIES = 400
+        const val MAX_STANDINGS_CACHE_ENTRIES = 64
+        const val MAX_BOX_SCORE_CACHE_ENTRIES = 256
     }
 }

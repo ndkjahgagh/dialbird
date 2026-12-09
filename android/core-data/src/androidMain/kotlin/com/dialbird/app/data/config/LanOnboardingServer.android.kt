@@ -44,7 +44,7 @@ actual open class LanOnboardingServerCompanionBase {
                 }
             }
         }
-        val ifaceIp = LanOnboardingServer.resolveLocalLanIp(ulaFallbackFallback = ulaFallback)
+        val ifaceIp = LanOnboardingServer.resolveLocalLanIp(initialUlaFallback = ulaFallback)
         if (!ifaceIp.isNullOrBlank() && ifaceIp != "127.0.0.1") {
             return ifaceIp
         }

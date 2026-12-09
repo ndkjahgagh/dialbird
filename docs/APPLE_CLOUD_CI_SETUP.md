@@ -1,9 +1,11 @@
-# Dialbird Apple Cloud CI & TestFlight Setup (Zero Local Mac Required)
+# Dialbird Apple CI & TestFlight Setup
 
-Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top Shelf extension**) builds, runs unit tests, archives `.ipa` bundles, and uploads directly to **TestFlight** using GitHub Actions `macos-15` runners — no local Mac or Xcode installation is required.
+Dialbird's unified Apple Multiplatform app (**iPhone, iPad, and Apple TV + Top Shelf extension**, `v3.4.0 / 340`) supports both:
+- **GitLab Static and Native CI (`.gitlab-ci.yml`):** GitLab runs the static catalog and licensing checks on Linux. Provision a macOS runner tagged `macos-self-hosted` with Xcode, both simulator runtimes, Python 3, and XcodeGen. The native job runs for Apple/KMP changes in merge requests and on the default branch, and for every `v*` tag. The GitLab release job requires the native iOS and tvOS tests to pass. `ENABLE_SELF_HOSTED_MACOS=true` enables optional manual checks on other branches.
+- **GitHub Mirror Free macOS Runners (`.github/workflows/apple-ci.yml`):** Automated `macos-15` simulator verification on pushes to `main`, `v*` tags, and PRs touching `apple/**` or `android/core-*` (plus manual `workflow_dispatch`), which compiles `DialbirdCore.xcframework`, runs `Dialbird-iOS` + `Dialbird-tvOS` simulator tests, and uploads to TestFlight when explicitly dispatched with `release_testflight = true`.
 
-## 1. What Runs Automatically Without Any Secrets
-Every push or pull request touching `apple/`, `android/core-*`, or `.github/workflows/apple-ci.yml` executes the `apple-core-and-xcode-test` job on `macos-15`:
+## 1. Automated Verification Without Any Secrets
+[`.github/workflows/apple-ci.yml`](../.github/workflows/apple-ci.yml) runs `apple-core-and-xcode-test` automatically on `main`, `v*` tags, Apple/KMP PRs, and manual `workflow_dispatch` (with `release_testflight = false`) on `macos-15`:
 - Runs Kotlin Multiplatform common + Apple simulator unit tests (`:core-model:allTests`, `:core-player-api:allTests`, `:core-data:iosSimulatorArm64Test`, `:core-data:tvosSimulatorArm64Test`, `:core-vm:iosSimulatorArm64Test`, `:core-vm:tvosSimulatorArm64Test`).
 - Assembles `DialbirdCore.xcframework` via Gradle + Touchlab SKIE (`iosArm64`, `iosSimulatorArm64`, `tvosArm64`, `tvosSimulatorArm64`).
 - Generates `Dialbird.xcodeproj` from [project.yml](../apple/project.yml) via `XcodeGen`, fetching `MPVKit` and `AMSMB2`.
@@ -14,7 +16,7 @@ Every push or pull request touching `apple/`, `android/core-*`, or `.github/work
    - App Group: `group.com.dialbird.app`
    - Primary App ID (iOS + tvOS): `com.dialbird.app` (enable **App Groups** -> attach `group.com.dialbird.app`)
    - Top Shelf Extension App ID (tvOS): `com.dialbird.app.TopShelfExtension` (enable **App Groups** -> attach `group.com.dialbird.app`)
-   - Optional (recommended once approved by Apple): apply for the restricted **Networking Multicast** (`com.apple.developer.networking.multicast`) entitlement for both bundle IDs so LAN UDP SSDP/HDHomeRun discovery works reliably on iOS 17+/tvOS 17+ App Store builds.
+   - **Networking Multicast** (`com.apple.developer.networking.multicast`): apply for this restricted entitlement **only on `com.dialbird.app` (iOS + tvOS)** — never on `com.dialbird.app.TopShelfExtension` (Top Shelf only reads the App Group `UserDefaults` snapshot). Physical iOS 14+ / tvOS 17+ App Store/TestFlight builds require this entitlement for raw UDP broadcast discovery (HDHomeRun, Jellyfin LAN, and TV Quick Clone). `apple-ci.yml` automatically inspects `Dialbird_iOS.mobileprovision` and `Dialbird_tvOS.mobileprovision` during `testflight-release`: when approved it signs with `Dialbird.entitlements` / `DialbirdTV.entitlements`, and if a provisioning profile lacks approval yet it falls back to `Dialbird-NoMulticast.entitlements` / `DialbirdTV-NoMulticast.entitlements` with a CI warning.
 2. In **App Store Connect**:
    - Create one app record matching bundle ID `com.dialbird.app` (supports iOS, iPadOS, and tvOS under the same Apple app record).
    - Generate an **App Store Connect API Key** (`App Manager` role) and note its **Key ID**, **Issuer ID**, and download the `.p8` file.
@@ -36,7 +38,9 @@ Add these under **GitHub Repository -> Settings -> Secrets and variables -> Acti
 | `APPLE_PROFILE_TOPSHELF_BASE64` | Base64-encoded tvOS App Store `.mobileprovision` for `com.dialbird.app.TopShelfExtension` |
 
 ## 4. Publishing a TestFlight Build
-- Either push a tag `v*` (e.g., `v3.2.0-apple1`) OR open **GitHub -> Actions -> Apple Multiplatform CI & TestFlight -> Run workflow** with `release_testflight = true`.
+- Review and publish the corresponding native source and relink ZIP for the release commit at a publicly accessible HTTPS URL. Use the Apple native inventory in `apple/Dialbird/Resources/Licenses/APPLE-NATIVE-INVENTORY.json`. Include the pinned source trees, release patches, build scripts and configuration for the listed components. Include iOS and tvOS relink inputs and instructions covering replacement of the libraries and a test build for each platform. Test those instructions with the release toolchain before distributing the app.
+- Put a `MANIFEST.json` at the ZIP root with the full `app_revision` SHA and the inventory's `packages` and `package_revisions` objects. The `sources` object maps every inventory `source_components` ID to its ZIP entry. The `relink` object has `ios` and `tvos` entries. The `instructions` entry identifies the relink instructions. The `distribution_reviews` object maps each inventory review ID to a public release record. Record the review of the pinned uavs3d terms, including Section V and applicable registration, before supplying the `uavs3d` entry. Each entry has a relative `path` and a lowercase `sha256` for that file. Each source and relink entry can be an archive of files.
+- Open **GitHub → Actions → Apple Multiplatform CI & TestFlight → Run workflow** on that commit with `release_testflight = true`, `native_materials_url` and `native_materials_sha256`. The workflow checks the downloaded materials and adds their URL and digest to the in-app licenses. It inspects both signed exports against the approved native inventory and runs App Store Connect validation on both before uploading the verified IPAs. The workflow removes temporary signing credentials on exit.
 - Install **TestFlight** from the App Store on iPhone, iPad, and Apple TV to install Dialbird over-the-air.
 
 ## 5. Pairing with Windows Desktop Closed-App DVR

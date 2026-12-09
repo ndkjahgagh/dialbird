@@ -47,6 +47,8 @@ data class MappedChannelCandidate(
     val addedEpochSec: Long = 0L,
     val sortOrder: Int = 0,
     val identityKey: String = "",
+    val drmScheme: String = "",
+    val drmLicenseRef: String = "",
 )
 
 object SmartChannelMapper {
@@ -757,7 +759,7 @@ object SmartChannelMapper {
         if (cs.isNotEmpty() && cs in matcher.primaryCallSigns) return true
         return matcher.primaryCityRegexes.any { (metro, regexes) ->
             val allowedCs = matcher.primaryFlatCallSigns[metro.key].orEmpty()
-            (cs.isEmpty() || cs in allowedCs) && regexes.any { it.containsMatchIn(combinedUp) }
+            cs.isNotEmpty() && cs in allowedCs && regexes.any { it.containsMatchIn(combinedUp) }
         }
     }
 
@@ -770,7 +772,7 @@ object SmartChannelMapper {
         if (cs.isNotEmpty() && cs in matcher.regionalCallSigns) return true
         return matcher.regionalCityRegexes.any { (metro, regexes) ->
             val allowedCs = matcher.regionalFlatCallSigns[metro.key].orEmpty()
-            (cs.isEmpty() || cs in allowedCs) && regexes.any { it.containsMatchIn(combinedUp) }
+            cs.isNotEmpty() && cs in allowedCs && regexes.any { it.containsMatchIn(combinedUp) }
         }
     }
 
@@ -1262,6 +1264,8 @@ object SmartChannelMapper {
             normBlob = normBlob,
             paddedBlob = paddedBlob,
             sortOrder = baseOrder,
+            drmScheme = cand.drmScheme,
+            drmLicenseRef = cand.drmLicenseRef,
         )
     }
 
@@ -1352,6 +1356,8 @@ object SmartChannelMapper {
             normBlob = normBlob,
             paddedBlob = paddedBlob,
             sortOrder = cand.sortOrder.coerceAtLeast(0),
+            drmScheme = cand.drmScheme,
+            drmLicenseRef = cand.drmLicenseRef,
         )
     }
 
@@ -1398,13 +1404,14 @@ object SmartChannelMapper {
             val nextOutcome = classifyAffiliate(cs, combinedUp, matcher, allowUnconfiguredFallback = true)
                 ?: ClassificationOutcome("hidden_pool", "Hidden US Affiliates")
             val normalizedVis = if (nextOutcome.visibility == "visible") "visible" else nextOutcome.visibility
+            val nextVisibility = if (ch.visibility == "standby" && normalizedVis == "visible") "standby" else normalizedVis
             val nextSortOrder = (BUCKET_ORDER_RANK[nextOutcome.bucket] ?: 50) * 1_000_000 + (ch.sortOrder % 1_000_000)
             val (nextCanon, nextSecNet) = canonicalChannelIdentity(
                 channelId = ch.channelId,
                 title = ch.title,
                 rawGroup = ch.rawGroup,
                 bucket = nextOutcome.bucket,
-                visibility = normalizedVis,
+                visibility = nextVisibility,
                 callSign = cs,
                 network = ch.network,
                 marketMatcher = matcher,
@@ -1418,7 +1425,7 @@ object SmartChannelMapper {
                 changed.add(
                     ch.copy(
                         bucket = nextOutcome.bucket,
-                        visibility = normalizedVis,
+                        visibility = nextVisibility,
                         callSign = cs,
                         sortOrder = nextSortOrder,
                         canonicalKey = nextCanon,

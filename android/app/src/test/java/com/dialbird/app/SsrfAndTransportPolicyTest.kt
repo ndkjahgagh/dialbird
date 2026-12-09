@@ -242,7 +242,7 @@ class SsrfAndTransportPolicyTest {
                 )
             )
         } finally {
-            StreamUrlResolver.updateActiveConfiguredSecrets(emptyList())
+            StreamUrlResolver.resetConfiguredSecretsForTest()
         }
     }
 

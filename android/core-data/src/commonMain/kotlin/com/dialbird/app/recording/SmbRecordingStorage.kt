@@ -3,6 +3,7 @@ package com.dialbird.app.recording
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.net.DialbirdIpUtils
+import com.dialbird.app.data.net.LanHostAddressPolicy
 import com.dialbird.app.data.platformNormalizeNfkd
 import kotlinx.datetime.Clock
 import okio.IOException
@@ -63,6 +64,11 @@ interface SmbPlatformTransport {
         maxAttempts: Int,
         block: (SmbIndexSession) -> Boolean,
     ): Boolean
+    fun <T> withProcessShareLock(
+        lockKey: String,
+        fallback: (() -> T) -> T,
+        block: () -> T,
+    ): T = fallback(block)
 }
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
@@ -140,52 +146,20 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
         }
     }
 
+    internal fun <T> withProcessShareLock(
+        lockKey: String,
+        fallback: (() -> T) -> T,
+        block: () -> T,
+    ): T = transport.withProcessShareLock(lockKey, fallback, block)
+
     data class ParsedHostPort(
         val host: String,
         val port: Int,
     )
 
-    fun parseHostAndPort(rawHost: String): ParsedHostPort? {
-        var trimmed = rawHost.trim()
-        if (trimmed.isEmpty()) return null
-        if (trimmed.any { it.isWhitespace() || it.code < 0x20 } ||
-            '/' in trimmed || '\\' in trimmed || '@' in trimmed || '?' in trimmed || '#' in trimmed
-        ) {
-            return null
-        }
-
-        var port = DEFAULT_SMB_PORT
-        if (trimmed.startsWith("[")) {
-            val closeIdx = trimmed.indexOf(']')
-            if (closeIdx <= 1) return null
-            val inside = trimmed.substring(1, closeIdx)
-            val tail = trimmed.substring(closeIdx + 1)
-            if (tail.isNotEmpty()) {
-                if (!tail.startsWith(":")) return null
-                port = tail.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-            }
-            trimmed = inside
-        } else {
-            val firstColon = trimmed.indexOf(':')
-            val lastColon = trimmed.lastIndexOf(':')
-            if (firstColon > 0 && firstColon == lastColon) {
-                val parsedPort = trimmed.substring(lastColon + 1).toIntOrNull()
-                if (parsedPort != null && parsedPort in 1..65535) {
-                    port = parsedPort
-                    trimmed = trimmed.substring(0, lastColon)
-                } else {
-                    return null
-                }
-            }
-        }
-
-        val zoneIdx = trimmed.indexOf('%')
-        if (zoneIdx >= 0) trimmed = trimmed.substring(0, zoneIdx)
-        while (trimmed.endsWith('.')) trimmed = trimmed.dropLast(1)
-        val normalized = trimmed.lowercase()
-        if (normalized.isEmpty()) return null
-        return ParsedHostPort(normalized, port)
-    }
+    fun parseHostAndPort(rawHost: String): ParsedHostPort? =
+        LanHostAddressPolicy.parseHostAndPort(rawHost, DEFAULT_SMB_PORT)
+            ?.let { (host, port) -> ParsedHostPort(host, port) }
 
     /**
      * Strict LAN/Private-IP address guard: permits RFC1918 (10/8, 172.16/12, 192.168/16),
@@ -193,41 +167,13 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
      * Refuses public WAN IPs, loopback, unspecified, multicast, and cloud metadata endpoints.
      */
     fun isAllowedLanAddressBytes(bytes: ByteArray): Boolean {
-        if (bytes.size == 4) {
-            val a0 = bytes[0].toInt() and 0xFF
-            val a1 = bytes[1].toInt() and 0xFF
-            val a2 = bytes[2].toInt() and 0xFF
-            val a3 = bytes[3].toInt() and 0xFF
-            if (a0 == 0 || a0 == 127 || a0 >= 224) return false
-            if (a0 == 169 && a1 == 254 && a2 == 169 && a3 == 254) return false
-            if (a0 == 100 && a1 == 100 && a2 == 100 && a3 == 200) return false
-            return when {
-                a0 == 10 -> true
-                a0 == 172 && a1 in 16..31 -> true
-                a0 == 192 && a1 == 168 -> true
-                a0 == 100 && a1 in 64..127 -> true
-                a0 == 169 && a1 == 254 -> true
-                else -> false
-            }
+        if (bytes.size == 16 && (0..9).all { bytes[it] == 0.toByte() } &&
+            bytes[10] == 0.toByte() && bytes[11] == 0.toByte() &&
+            !(0..14).all { bytes[it] == 0.toByte() }
+        ) {
+            return DialbirdIpUtils.isAllowedLanAddressBytes(byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15]))
         }
-        if (bytes.size == 16) {
-            if ((0..14).all { bytes[it] == 0.toByte() } && (bytes[15] == 0.toByte() || bytes[15] == 1.toByte())) {
-                return false
-            }
-            val b0 = bytes[0].toInt() and 0xFF
-            val b1 = bytes[1].toInt() and 0xFF
-            if (b0 == 0xFF) return false
-            val isV4MappedOrCompat = (0..9).all { bytes[it] == 0.toByte() } &&
-                ((bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()) ||
-                    (bytes[10] == 0.toByte() && bytes[11] == 0.toByte()))
-            if (isV4MappedOrCompat) {
-                return isAllowedLanAddressBytes(byteArrayOf(bytes[12], bytes[13], bytes[14], bytes[15]))
-            }
-            if (bytes.contentEquals(AWS_IPV6_METADATA_BYTES)) return false
-            // fc00::/7 (Unique Local Address) or fe80::/10 (Link-Local)
-            return (b0 and 0xFE) == 0xFC || (b0 == 0xFE && (b1 and 0xC0) == 0x80)
-        }
-        return false
+        return DialbirdIpUtils.isAllowedLanAddressBytes(bytes)
     }
 
     internal fun isAllowedLanSmbHostWithResolver(
@@ -249,14 +195,11 @@ object SmbRecordingStorage : SmbRecordingStorageBase() {
 
         if (!HOSTNAME_RE.matches(normalized)) return false
 
-        val isLocalMdns = normalized.endsWith(".local") && normalized.length > ".local".length
-        val isSingleLabelLan = '.' !in normalized && normalized.any { it in 'a'..'z' }
-
         val resolved = resolver(normalized)
         if (resolved != null && resolved.isNotEmpty()) {
             return resolved.all { isAllowedLanAddressBytes(it) }
         }
-        return isLocalMdns || isSingleLabelLan
+        return LanHostAddressPolicy.isAllowedLanHostString(normalized)
     }
 
     fun isAllowedLanSmbHost(host: String): Boolean =

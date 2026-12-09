@@ -16,7 +16,7 @@ struct RecordingsView: View {
             VStack(alignment: .leading, spacing: 20) {
                 headerRow(st)
 
-                if let companion = model.companionClient.currentServer {
+                if model.isCompanionPaired, let companion = model.companionClient.currentServer, !model.isCompanionReplayLocked {
                     companionSection(companion)
                 }
 
@@ -39,16 +39,18 @@ struct RecordingsView: View {
                 if !st.dispatcharrRecordings.isEmpty {
                     sectionTitle(model.loc("recordings_target_dispatcharr"))
                     ForEach(st.dispatcharrRecordings, id: \.id) { drec in
-                        dispatcharrRecordingRow(drec, tz: tz)
+                        dispatcharrRecordingRow(drec, state: st, tz: tz)
                     }
                 }
 
                 // Auto-DVR Rules
-                sectionTitle(model.loc("settings_dvr_title"))
+                sectionTitle(model.loc("recordings_auto_dvr_title", Int64(st.autoDvrRules.count)))
                 HStack(spacing: 10) {
-                    TextField("Keyword / Show Title", text: $newRuleKeyword)
-                        .textFieldStyle(.roundedBorder)
+                    TextField(model.loc("recordings_auto_dvr_query_keyword"), text: $newRuleKeyword)
+                        .dialbirdTextFieldStyle()
+                        .disabled(st.isMutationRestricted)
                     Button(model.loc("common_add")) {
+                        guard !st.isMutationRestricted else { return }
                         let clean = newRuleKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !clean.isEmpty else { return }
                         model.store.addAutoDvrRule(
@@ -63,6 +65,7 @@ struct RecordingsView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(theme.accent)
+                    .disabled(st.isMutationRestricted)
                 }
 
                 ForEach(st.autoDvrRules, id: \.id) { rule in
@@ -77,15 +80,21 @@ struct RecordingsView: View {
                             Spacer()
                             Toggle("", isOn: Binding(
                                 get: { rule.enabled },
-                                set: { model.store.toggleAutoDvrRule(id: rule.id, enabled: $0) }
+                                set: {
+                                    guard !st.isMutationRestricted else { return }
+                                    model.store.toggleAutoDvrRule(id: rule.id, enabled: $0)
+                                }
                             ))
                             .labelsHidden()
+                            .disabled(st.isMutationRestricted)
                             Button(role: .destructive) {
+                                guard !st.isMutationRestricted else { return }
                                 model.store.deleteAutoDvrRule(id: rule.id)
                             } label: {
                                 Image(systemName: "trash").foregroundStyle(theme.error)
                             }
                             .buttonStyle(.plain)
+                            .disabled(st.isMutationRestricted)
                         }
                     }
                 }
@@ -103,8 +112,13 @@ struct RecordingsView: View {
             )
         ) {
             Button(model.loc("recordings_remove_list_only"), role: .destructive) {
+                guard !st.isMutationRestricted else {
+                    model.store.dismissForceRemoveRecording()
+                    return
+                }
                 model.store.confirmForceRemoveRecordingFromList()
             }
+            .disabled(st.isMutationRestricted)
             Button(model.loc("common_cancel"), role: .cancel) {
                 model.store.dismissForceRemoveRecording()
             }
@@ -113,19 +127,11 @@ struct RecordingsView: View {
                 Text("\(pending.recording.title) (\(pending.storageLabel))")
             }
         }
-        #if os(tvOS)
         .fullScreenCover(item: $activeSavedPlayback) { target in
             SavedRecordingPlayerSheet(target: target) {
                 activeSavedPlayback = nil
             }
         }
-        #else
-        .fullScreenCover(item: $activeSavedPlayback) { target in
-            SavedRecordingPlayerSheet(target: target) {
-                activeSavedPlayback = nil
-            }
-        }
-        #endif
     }
 
     @ViewBuilder
@@ -160,12 +166,12 @@ struct RecordingsView: View {
                 HStack {
                     Image(systemName: "desktopcomputer")
                         .foregroundStyle(theme.liveGreen)
-                    Text("LAN DVR Companion: \(server.friendlyName) (\(server.host):\(server.port))")
+                    Text("\(model.loc("companion_title")): \(server.friendlyName) (\(server.host):\(server.port))")
                         .font(DialbirdTheme.font(14, weight: .bold))
                         .foregroundStyle(theme.textPrimary)
                     Spacer()
                     if let status = model.companionStatus {
-                        Text("\(status.activeCount) active · \(status.scheduledCount) scheduled")
+                        Text(model.loc("companion_status_counts", Int64(status.activeCount), Int64(status.scheduledCount)))
                             .font(DialbirdTheme.font(12, weight: .medium))
                             .foregroundStyle(theme.accentText)
                     }
@@ -179,9 +185,27 @@ struct RecordingsView: View {
                                 .foregroundStyle(theme.textMuted)
                         }
                         Spacer()
-                        if item.streamReady, let loop = model.companionClient.playbackLoopbackUrl(recordingId: item.id, partIndex: 0) {
+                        if item.streamReady {
                             Button(model.loc("common_play")) {
-                                activeSavedPlayback = SavedRecordingTarget(id: item.id, title: item.title, urls: [loop], recording: nil, headers: [:])
+                                // Re-check at tap time and mint the loopback URL lazily: profile, DVR module,
+                                // or parental lock may have changed since render.
+                                let currentState = model.uiState
+                                guard currentState.enabledModules.effectiveDvr,
+                                      model.canAccessCompanionRecording(item) else { return }
+                                guard let loop = model.companionClient.playbackLoopbackUrl(recordingId: item.id, partIndex: 0) else {
+                                    model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
+                                    return
+                                }
+                                activeSavedPlayback = SavedRecordingTarget(
+                                    id: item.id,
+                                    title: item.title,
+                                    urls: [loop],
+                                    ownerProfileId: currentState.activeProfile.id,
+                                    recording: nil,
+                                    companionItem: item,
+                                    dispatcharrRecording: nil,
+                                    headers: [:]
+                                )
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(theme.accent)
@@ -192,8 +216,59 @@ struct RecordingsView: View {
         }
     }
 
+    static func hasPlayableMediaSource(
+        _ rec: Recording,
+        hasPairedCompanion: Bool,
+        isCompanionReplayLocked: Bool = false
+    ) -> Bool {
+        let hasDirectStorage = !(rec.smbRelativePath ?? "").isEmpty || !(rec.safDocumentUri ?? "").isEmpty
+        let hasCompanionSource = !isCompanionReplayLocked &&
+            (rec.originDevice?.contains("Companion") == true || hasPairedCompanion)
+        return hasDirectStorage || hasCompanionSource
+    }
+
+    static func isCompanionLoopbackUrl(_ rawUrl: String?) -> Bool {
+        guard let rawUrl,
+              let url = URL(string: rawUrl),
+              url.scheme?.lowercased() == "http",
+              url.host == "127.0.0.1" else {
+            return false
+        }
+        let segments = url.path.split(separator: "/").map(String.init)
+        return segments.count == 4 && Int(segments[2]) != nil && segments[3] == "stream.ts"
+    }
+
+    static func isSavedPlaybackAuthorized(
+        ownerProfileId: String,
+        activeProfileId: String,
+        effectiveDvr: Bool,
+        usesCompanionStream: Bool,
+        companionPaired: Bool,
+        isCompanionReplayLocked: Bool,
+        canAccessSource: Bool = true
+    ) -> Bool {
+        guard effectiveDvr,
+              !ownerProfileId.isEmpty,
+              activeProfileId == ownerProfileId,
+              canAccessSource else {
+            return false
+        }
+        if usesCompanionStream {
+            guard !isCompanionReplayLocked && companionPaired else {
+                return false
+            }
+        }
+        return true
+    }
+
     @ViewBuilder
     private func recordingRow(_ rec: Recording, state st: MainUiState, tz: TimeZone) -> some View {
+        let hasMediaSource = Self.hasPlayableMediaSource(
+            rec,
+            hasPairedCompanion: model.isCompanionPaired,
+            isCompanionReplayLocked: model.isCompanionReplayLocked
+        )
+
         DialbirdSurfaceCard(padding: 14) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -219,39 +294,42 @@ struct RecordingsView: View {
                 }
                 Spacer()
                 if rec.status == Recording.Companion.shared.ACTIVE {
-                    if model.store.canChasePlayRecording(item: rec) {
+                    if hasMediaSource {
                         Button(model.loc("recordings_play_chase_play")) {
-                            openSavedRecording(rec)
+                            openSavedRecordingAsync(rec, requireChasePlayReady: true)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(theme.accent)
                     }
                     Button(model.loc("common_stop")) {
+                        guard !st.isMutationRestricted else { return }
                         model.store.stopRecording(item: rec)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(st.isMutationRestricted)
                 } else {
-                    let uris = model.store.resolveRecordingPlaybackUriStrings(item: rec)
-                    if !uris.isEmpty {
+                    if hasMediaSource {
                         Button(model.loc("common_play")) {
-                            openSavedRecording(rec, preloadedUris: uris)
+                            openSavedRecordingAsync(rec, requireChasePlayReady: false)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(theme.accent)
                     }
                     Button(role: .destructive) {
+                        guard !st.isMutationRestricted else { return }
                         model.store.removeRecording(item: rec)
                     } label: {
                         Image(systemName: "trash").foregroundStyle(theme.error)
                     }
                     .buttonStyle(.plain)
+                    .disabled(st.isMutationRestricted)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func dispatcharrRecordingRow(_ rec: DispatcharrServerRecording, tz: TimeZone) -> some View {
+    private func dispatcharrRecordingRow(_ rec: DispatcharrServerRecording, state st: MainUiState, tz: TimeZone) -> some View {
         DialbirdSurfaceCard(padding: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
@@ -264,14 +342,34 @@ struct RecordingsView: View {
                 }
                 Spacer()
                 Button(model.loc("common_play")) {
+                    let requestedProfileId = model.uiState.activeProfile.id
                     Task {
                         if let resolved = try? await model.store.resolveDispatcharrRecordingPlayback(rec: rec) {
                             let url = resolved.first ?? ""
                             let hdrs = (resolved.second as? [String: String]) ?? [:]
-                            let title = (resolved.third as String?) ?? rec.title
-                            if !url.isEmpty {
-                                activeSavedPlayback = SavedRecordingTarget(id: "d:\(rec.id)", title: title, urls: [url], recording: nil, headers: hdrs)
+                            let title = rec.title.isEmpty ? rec.channelName : rec.title
+                            let currentState = model.uiState
+                            guard !url.isEmpty,
+                                  currentState.enabledModules.effectiveDvr,
+                                  currentState.activeProfile.id == requestedProfileId,
+                                  model.store.canAccessDispatcharrRecording(item: rec),
+                                  ParentalGate.shared.allowsVodCategory(
+                                      categoryName: rec.title,
+                                      rules: currentState.effectiveParentRules,
+                                      contentRating: ParentalGate.shared.CATEGORY_ONLY_RATING
+                                  ) else {
+                                return
                             }
+                            activeSavedPlayback = SavedRecordingTarget(
+                                id: "d:\(rec.id)",
+                                title: title,
+                                urls: [url],
+                                ownerProfileId: requestedProfileId,
+                                recording: nil,
+                                companionItem: nil,
+                                dispatcharrRecording: rec,
+                                headers: hdrs
+                            )
                         }
                     }
                 }
@@ -279,22 +377,56 @@ struct RecordingsView: View {
                 .tint(theme.accent)
 
                 Button(role: .destructive) {
+                    guard !st.isMutationRestricted else { return }
                     model.store.deleteDispatcharrRecording(rec: rec)
                 } label: {
                     Image(systemName: "trash").foregroundStyle(theme.error)
                 }
                 .buttonStyle(.plain)
+                .disabled(st.isMutationRestricted)
             }
         }
     }
 
-    private func openSavedRecording(_ rec: Recording, preloadedUris: [String]? = nil) {
-        let uris = preloadedUris ?? model.store.resolveRecordingPlaybackUriStrings(item: rec)
-        guard !uris.isEmpty else {
-            model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
-            return
+    private func openSavedRecordingAsync(_ rec: Recording, requireChasePlayReady: Bool) {
+        let store = model.store
+        let requestedProfileId = model.uiState.activeProfile.id
+        Task {
+            let (ready, uris) = await Task.detached(priority: .userInitiated) {
+                let isReady = !requireChasePlayReady || store.canChasePlayRecording(item: rec)
+                let resolved = isReady ? store.resolveRecordingPlaybackUriStrings(item: rec) : []
+                return (isReady, resolved)
+            }.value
+            let currentState = model.uiState
+            guard currentState.enabledModules.effectiveDvr,
+                  currentState.activeProfile.id == requestedProfileId,
+                  store.canAccessRecording(item: rec) else {
+                return
+            }
+            let companionBlocked = model.isCompanionReplayLocked || !model.isCompanionPaired
+            let usableUris = companionBlocked ? uris.filter { !Self.isCompanionLoopbackUrl($0) } : uris
+            let hasDirectStorage = !(rec.smbRelativePath ?? "").isEmpty || !(rec.safDocumentUri ?? "").isEmpty
+            if !hasDirectStorage && companionBlocked {
+                return
+            }
+            if !uris.isEmpty && usableUris.isEmpty {
+                return
+            }
+            guard ready, !usableUris.isEmpty else {
+                store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
+                return
+            }
+            activeSavedPlayback = SavedRecordingTarget(
+                id: rec.id,
+                title: rec.title,
+                urls: usableUris,
+                ownerProfileId: requestedProfileId,
+                recording: rec,
+                companionItem: nil,
+                dispatcharrRecording: nil,
+                headers: [:]
+            )
         }
-        activeSavedPlayback = SavedRecordingTarget(id: rec.id, title: rec.title, urls: uris, recording: rec, headers: [:])
     }
 
     @ViewBuilder
@@ -309,8 +441,29 @@ private struct SavedRecordingTarget: Identifiable {
     let id: String
     let title: String
     let urls: [String]
+    let ownerProfileId: String
     let recording: Recording?
+    let companionItem: CompanionRecordingItem?
+    let dispatcharrRecording: DispatcharrServerRecording?
     let headers: [String: String]
+
+    func usesCompanionStream(partIndex: Int) -> Bool {
+        if companionItem != nil {
+            return true
+        }
+        if dispatcharrRecording != nil {
+            return false
+        }
+        let activeUrl = (partIndex >= 0 && partIndex < urls.count) ? urls[partIndex] : urls.first
+        if RecordingsView.isCompanionLoopbackUrl(activeUrl) {
+            return true
+        }
+        if let rec = recording {
+            let hasDirectStorage = !(rec.smbRelativePath ?? "").isEmpty || !(rec.safDocumentUri ?? "").isEmpty
+            return !hasDirectStorage
+        }
+        return false
+    }
 }
 
 private struct SavedRecordingPlayerSheet: View {
@@ -318,6 +471,38 @@ private struct SavedRecordingPlayerSheet: View {
     let target: SavedRecordingTarget
     let onClose: () -> Void
     @State private var isPaused = false
+    @State private var currentPartIndex = 0
+    @State private var hasClosed = false
+
+    private var isPlaybackAuthorized: Bool {
+        let st = model.uiState
+        let canAccessSource: Bool = {
+            if let companionItem = target.companionItem {
+                return model.canAccessCompanionRecording(companionItem)
+            }
+            if let drec = target.dispatcharrRecording {
+                return model.store.canAccessDispatcharrRecording(item: drec) &&
+                    ParentalGate.shared.allowsVodCategory(
+                        categoryName: drec.title,
+                        rules: st.effectiveParentRules,
+                        contentRating: ParentalGate.shared.CATEGORY_ONLY_RATING
+                    )
+            }
+            if let rec = target.recording {
+                return model.store.canAccessRecording(item: rec)
+            }
+            return false
+        }()
+        return RecordingsView.isSavedPlaybackAuthorized(
+            ownerProfileId: target.ownerProfileId,
+            activeProfileId: st.activeProfile.id,
+            effectiveDvr: st.enabledModules.effectiveDvr,
+            usesCompanionStream: target.usesCompanionStream(partIndex: currentPartIndex),
+            companionPaired: model.isCompanionPaired,
+            isCompanionReplayLocked: model.isCompanionReplayLocked,
+            canAccessSource: canAccessSource
+        )
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -325,67 +510,173 @@ private struct SavedRecordingPlayerSheet: View {
             VideoSlotSurface(slotId: 0, engine: model.playbackEngine, aspectMode: model.uiState.singlePlayer.aspectMode)
                 .ignoresSafeArea()
 
-            HStack(spacing: 12) {
-                Button(model.loc("common_close")) {
-                    closePlayback()
+            VStack {
+                HStack(spacing: 12) {
+                    Button(model.loc("common_close")) {
+                        closePlayback()
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Text(target.title)
+                        .font(DialbirdTheme.font(16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    if target.urls.count > 1 {
+                        Text(model.loc("recordings_part_label", Int64(currentPartIndex + 1), Int64(target.urls.count)))
+                            .font(DialbirdTheme.font(12, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.white.opacity(0.18)))
+                    }
+
+                    Spacer()
+
+                    Button("-15s") {
+                        seekRelative(deltaMs: -15_000)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button(isPaused ? model.loc("common_play") : model.loc("common_pause")) {
+                        togglePlayPause()
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("+30s") {
+                        seekRelative(deltaMs: 30_000)
+                    }
+                    .buttonStyle(.bordered)
+
+                    if target.urls.count > 1 {
+                        if currentPartIndex > 0 {
+                            Button(model.loc("common_back")) {
+                                switchPart(to: currentPartIndex - 1)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        if currentPartIndex + 1 < target.urls.count {
+                            Button(model.loc("common_continue")) {
+                                switchPart(to: currentPartIndex + 1)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-
-                Text(target.title)
-                    .font(DialbirdTheme.font(16, weight: .bold))
-                    .foregroundStyle(.white)
-
+                .padding(20)
                 Spacer()
-
-                Button(isPaused ? model.loc("common_play") : model.loc("common_pause")) {
-                    let slot = model.playbackEngine.acquireSlot(slotId: 0)
-                    if isPaused { slot.play() } else { slot.pause() }
-                    isPaused.toggle()
-                }
-                .buttonStyle(.bordered)
             }
-            .padding(20)
+        }
+        .onChange(of: isPlaybackAuthorized, initial: true) { _, allowed in
+            if !allowed {
+                closePlayback()
+            }
         }
         .onAppear {
+            guard isPlaybackAuthorized else {
+                closePlayback()
+                return
+            }
             model.store.setSavedRecordingOpen(open: true)
-            let url = target.urls.first ?? ""
-            let req = AppleModelBuilders.shared.makePlaybackRequest(
-                url: url,
-                userAgent: model.uiState.defaultUserAgent,
-                headers: target.headers
-            )
-            let startMs: KotlinLong? = target.recording.map {
-                let saved = model.store.getSavedWatchProgressMs(itemType: "recording", itemId: $0.id)
-                return KotlinLong(value: saved)
-            }
-            let cfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
-                recordingId: target.id,
-                startPositionMs: startMs,
-                engineConfig: model.store.currentEngineConfig(channelId: nil),
-                aspectMode: model.uiState.singlePlayer.aspectMode
-            )
-            Task {
-                let handle = model.playbackEngine.acquireSlot(slotId: 0)
-                try? await handle.open(request: req, config: cfg)
-            }
+            openPart(index: 0, useSavedStartPos: true)
         }
         .onDisappear {
             closePlayback()
         }
+        #if os(tvOS)
+        .onPlayPauseCommand {
+            togglePlayPause()
+        }
+        .onMoveCommand { direction in
+            switch direction {
+            case .left: seekRelative(deltaMs: -15_000)
+            case .right: seekRelative(deltaMs: 30_000)
+            default: break
+            }
+        }
+        .onExitCommand {
+            closePlayback()
+        }
+        #endif
+    }
+
+    private func openPart(index: Int, useSavedStartPos: Bool) {
+        guard !hasClosed, isPlaybackAuthorized else {
+            closePlayback()
+            return
+        }
+        guard index >= 0 && index < target.urls.count else { return }
+        let url = target.urls[index]
+        let req = AppleModelBuilders.shared.makePlaybackRequest(
+            url: url,
+            userAgent: model.uiState.defaultUserAgent,
+            headers: target.headers
+        )
+        let startMs: KotlinLong? = (useSavedStartPos && target.recording != nil && model.uiState.activeProfile.id == target.ownerProfileId) ? target.recording.map {
+            let saved = model.store.getSavedWatchProgressMs(itemType: "recording", itemId: $0.id)
+            return KotlinLong(value: saved)
+        } : nil
+        let cfg = AppleModelBuilders.shared.makeRecordingPlaybackConfig(
+            recordingId: target.id,
+            startPositionMs: startMs,
+            engineConfig: model.store.currentEngineConfig(channelId: nil),
+            aspectMode: model.uiState.singlePlayer.aspectMode
+        )
+        Task {
+            guard !hasClosed, isPlaybackAuthorized else {
+                closePlayback()
+                return
+            }
+            let handle = model.playbackEngine.acquireSlot(slotId: 0)
+            // Route through AppleSlotOpener (@Throws): makePlaybackRequest builds a static request URL,
+            // and PlayerSlotHandle.open has no @Throws in common Kotlin, so wrapping it ensures any
+            // Kotlin exception during slot open surfaces as a Swift error instead of aborting.
+            do {
+                try await AppleSlotOpener.shared.openSlot(handle: handle, request: req, config: cfg)
+            } catch {
+                model.store.showToast(msg: model.loc("err_recording_unavailable"), action: nil)
+            }
+            if !hasClosed && !isPlaybackAuthorized {
+                closePlayback()
+            }
+        }
+    }
+
+    private func switchPart(to newIndex: Int) {
+        guard newIndex >= 0 && newIndex < target.urls.count else { return }
+        currentPartIndex = newIndex
+        isPaused = false
+        openPart(index: newIndex, useSavedStartPos: false)
+    }
+
+    private func togglePlayPause() {
+        let slot = model.playbackEngine.acquireSlot(slotId: 0)
+        if isPaused { slot.play() } else { slot.pause() }
+        isPaused.toggle()
+    }
+
+    private func seekRelative(deltaMs: Int64) {
+        let slot = model.playbackEngine.acquireSlot(slotId: 0)
+        let cur = slot.currentPositionMs()?.int64Value ?? 0
+        slot.seekTo(positionMs: max(0, cur + deltaMs))
     }
 
     private func closePlayback() {
+        guard !hasClosed else { return }
+        hasClosed = true
         let handle = model.playbackEngine.acquireSlot(slotId: 0)
         if let rec = target.recording {
             let pos = handle.currentPositionMs()?.int64Value ?? 0
             let dur = handle.durationMs()?.int64Value ?? 0
+            let isLast = currentPartIndex >= max(0, target.urls.count - 1)
             model.store.saveRecordingWatchProgress(
                 recording: rec,
                 positionMs: pos,
                 durationMs: dur,
-                partIndex: 0,
+                partIndex: Int32(currentPartIndex),
                 partPositionMs: pos,
-                isLastPart: true
+                isLastPart: isLast,
+                profileId: target.ownerProfileId
             )
         }
         model.playbackEngine.releaseSlot(slotId: 0)

@@ -1,26 +1,68 @@
 package com.dialbird.app.i18n
 
-import java.awt.ComponentOrientation
+import java.time.chrono.IsoChronology
+import java.time.format.DateTimeFormatterBuilder
+import java.time.format.FormatStyle
 import java.util.Locale
 
+private val DAY_FIRST_LANGS = setOf("ar", "es", "fr", "hi", "pt")
+private val DAY_FIRST_EN_REGIONS = setOf("AU", "GB", "IE", "IN", "NZ", "SG", "ZA")
+
 actual object PlatformI18n {
-    actual fun isRtlLocale(languageTag: String): Boolean = runCatching {
-        val locale = Locale.forLanguageTag(languageTag)
-        !ComponentOrientation.getOrientation(locale).isLeftToRight
-    }.getOrDefault(false)
+    actual fun isRtlLocale(languageTag: String): Boolean {
+        val tag = languageTag.trim()
+        return if (tag.isEmpty()) {
+            DialbirdLocales.isRtlLocale(Locale.getDefault())
+        } else {
+            DialbirdLocales.normalizeTag(tag) == "ar"
+        }
+    }
 
     actual fun bestDateTimePattern(
         languageTag: String,
         skeleton: String,
         fallbackPattern: String,
-    ): String = when (skeleton) {
-        "Hm" -> "HH:mm"
-        "hm" -> "h:mm a"
-        "EEEMMMd" -> "EEE, MMM d"
-        "yMMMd" -> "MMM d, yyyy"
-        "EEEMMMdHmz" -> "EEE, MMM d, HH:mm z"
-        "EEEMMMdhmz" -> "EEE, MMM d, h:mm a z"
-        else -> fallbackPattern
+    ): String {
+        val locale = DialbirdLocales.resolveLocaleForTag(languageTag)
+        val lang = locale.language.lowercase(Locale.ROOT)
+        val region = locale.country.uppercase(Locale.ROOT)
+        val isDayFirst = lang in DAY_FIRST_LANGS || (lang == "en" && region in DAY_FIRST_EN_REGIONS)
+
+        val pattern24 = "HH:mm"
+        val pattern12 = if (lang == "zh") "ah:mm" else "h:mm a"
+        val dayDatePattern = when {
+            lang == "zh" -> "M月d日 EEE"
+            lang == "pt" -> "EEE, d 'de' MMM"
+            isDayFirst -> "EEE, d MMM"
+            else -> "EEE, MMM d"
+        }
+
+        return when (skeleton) {
+            "Hm" -> pattern24
+            "hm" -> pattern12
+            "Hmz" -> "$pattern24 z"
+            "hmz" -> "$pattern12 z"
+            "jm" -> runCatching {
+                DateTimeFormatterBuilder.getLocalizedDateTimePattern(
+                    null,
+                    FormatStyle.SHORT,
+                    IsoChronology.INSTANCE,
+                    locale,
+                )
+            }.getOrNull().orEmpty().ifBlank { fallbackPattern }
+            "EEEMMMd" -> dayDatePattern
+            "yMMMd" -> runCatching {
+                DateTimeFormatterBuilder.getLocalizedDateTimePattern(
+                    FormatStyle.MEDIUM,
+                    null,
+                    IsoChronology.INSTANCE,
+                    locale,
+                )
+            }.getOrNull().orEmpty().ifBlank { if (isDayFirst) "d MMM y" else "MMM d, yyyy" }
+            "EEEMMMdHmz" -> if (lang == "zh") "$dayDatePattern $pattern24 z" else "$dayDatePattern, $pattern24 z"
+            "EEEMMMdhmz" -> if (lang == "zh") "$dayDatePattern $pattern12 z" else "$dayDatePattern, $pattern12 z"
+            else -> fallbackPattern
+        }
     }
 
     actual fun bidiWrap(text: String, isRtl: Boolean): String {

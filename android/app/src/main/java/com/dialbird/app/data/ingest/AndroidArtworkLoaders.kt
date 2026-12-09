@@ -5,16 +5,20 @@ import coil3.ImageLoader
 import coil3.annotation.ExperimentalCoilApi
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
-import coil3.request.CachePolicy
 import coil3.request.allowHardware
 import coil3.request.allowRgb565
 import coil3.request.crossfade
+import coil3.request.maxBitmapSize
+import coil3.size.Precision
+import coil3.size.Size
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.player.DeviceProfile
 import com.dialbird.app.ui.dialbirdOkHttpFetcherFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
@@ -25,56 +29,105 @@ import java.io.File
 object AndroidArtworkLoaders {
     private const val JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache_v2"
     private const val LEGACY_JELLYFIN_DISK_CACHE_DIR = "jellyfin_image_cache"
+    internal const val MIN_MAIN_COIL_RAM_BYTES = 4L * 1024L * 1024L
+    internal const val MIN_JELLYFIN_COIL_RAM_BYTES = 2L * 1024L * 1024L
+    internal const val MAX_DECODED_ARTWORK_WIDTH_PX = 1920
+    internal const val MAX_DECODED_ARTWORK_HEIGHT_PX = 1080
+
+    /** Halves the baseline Coil RAM budget to avoid TV OOMs alongside 4K video decode buffers. */
+    internal fun halvedCoilMemoryCacheBytes(baseBudgetBytes: Int): Long =
+        (baseBudgetBytes.toLong().coerceAtLeast(0L) / 2L).coerceAtLeast(MIN_MAIN_COIL_RAM_BYTES)
+
+    /** Secondary Jellyfin artwork loader budget is halved alongside the primary Coil cache. */
+    internal fun halvedJellyfinMemoryCacheBytes(baseBudgetBytes: Int): Long =
+        (halvedCoilMemoryCacheBytes(baseBudgetBytes) / 2L).coerceAtLeast(MIN_JELLYFIN_COIL_RAM_BYTES)
 
     @Volatile
     var isCoilImageLoaderInitialized: Boolean = false
         private set
 
     private val jellyfinLoaderLock = Any()
-    private val diskCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val diskCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+    private class JellyfinLoaderEntry(
+        val loader: ImageLoader,
+        val pinnedOrigin: HttpUrl,
+    )
 
     @Volatile
-    private var jellyfinImageLoaderRef: ImageLoader? = null
+    private var pendingJellyfinCacheCleanup: Job? = null
 
     @Volatile
-    private var jellyfinPinnedOriginRef: HttpUrl? = null
+    private var jellyfinLoaderEntry: JellyfinLoaderEntry? = null
 
-    fun hasJellyfinImageLoader(): Boolean = jellyfinImageLoaderRef != null
+    fun hasJellyfinImageLoader(): Boolean = jellyfinLoaderEntry != null
 
     fun trimJellyfinImageMemoryCache(@Suppress("UNUSED_PARAMETER") level: Int) {
-        jellyfinImageLoaderRef?.memoryCache?.let { cache ->
+        jellyfinLoaderEntry?.loader?.memoryCache?.let { cache ->
             runCatching { cache.trimToSize((cache.maxSize / 2L).coerceAtLeast(0L)) }
         }
     }
 
     fun clearJellyfinImageMemoryCache() {
-        jellyfinImageLoaderRef?.let { loader ->
+        jellyfinLoaderEntry?.loader?.let { loader ->
             runCatching { loader.memoryCache?.clear() }
         }
     }
 
-    private fun rotateJellyfinDiskCacheToTrashLocked(appCtx: Context): File? {
-        val cacheDir = File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR)
-        if (!cacheDir.exists()) return null
-        val trash = File(appCtx.cacheDir, "jellyfin_image_cache_trash_${System.nanoTime()}")
-        if (cacheDir.renameTo(trash)) return trash
-        runCatching { cacheDir.deleteRecursively() }
-        return null
+    fun setPlexArtworkAuth(origin: ParsedHttpUrl, token: String) {
+        IptvHttpClient.setPlexArtworkAuth(origin.toString(), token)
     }
 
-    private fun deleteJellyfinTrashAsync(appCtx: Context, primaryTrash: File?) {
-        diskCleanupScope.launch {
-            if (primaryTrash != null) {
-                runCatching { primaryTrash.deleteRecursively() }
+    fun clearPlexArtworkAuth() {
+        IptvHttpClient.clearPlexArtworkAuth()
+    }
+
+    private fun rotateJellyfinCacheDirsForAsyncPurge(appCtx: Context): List<File> {
+        val trashDirs = ArrayList<File>(2)
+        val stamp = System.nanoTime()
+        listOf(
+            File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR),
+            File(appCtx.cacheDir, LEGACY_JELLYFIN_DISK_CACHE_DIR),
+        ).forEachIndexed { idx, dir ->
+            if (dir.exists()) {
+                val trash = File(appCtx.cacheDir, "jellyfin_image_cache_trash_${stamp}_$idx")
+                if (dir.renameTo(trash)) {
+                    trashDirs.add(trash)
+                } else {
+                    trashDirs.add(dir)
+                }
+            }
+        }
+        return trashDirs
+    }
+
+    private fun scheduleJellyfinCachePurgeAsync(
+        appCtx: Context,
+        preRotatedTargets: List<File> = emptyList(),
+    ): Job {
+        val prev = pendingJellyfinCacheCleanup
+        val job = diskCleanupScope.launch {
+            prev?.join()
+            for (target in preRotatedTargets) {
+                if (target.exists()) {
+                    runCatching { target.deleteRecursively() }
+                }
+            }
+            val cacheDir = File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR)
+            if (preRotatedTargets.isEmpty() && cacheDir.exists()) {
+                runCatching { cacheDir.deleteRecursively() }
             }
             val legacyDir = File(appCtx.cacheDir, LEGACY_JELLYFIN_DISK_CACHE_DIR)
-            if (legacyDir.exists()) {
+            if (preRotatedTargets.isEmpty() && legacyDir.exists()) {
                 runCatching { legacyDir.deleteRecursively() }
             }
             appCtx.cacheDir
                 .listFiles { f -> f.isDirectory && f.name.startsWith("jellyfin_image_cache_trash_") }
                 ?.forEach { leftover -> runCatching { leftover.deleteRecursively() } }
         }
+        pendingJellyfinCacheCleanup = job
+        return job
     }
 
     @OptIn(ExperimentalCoilApi::class)
@@ -88,7 +141,7 @@ object AndroidArtworkLoaders {
             .distinct()
             .toList()
         if (cleanKeys.isEmpty()) return
-        val loader = jellyfinImageLoaderRef ?: return
+        val loader = jellyfinLoaderEntry?.loader ?: return
         for (k in cleanKeys) {
             runCatching { loader.memoryCache?.remove(MemoryCache.Key(k)) }
         }
@@ -102,19 +155,18 @@ object AndroidArtworkLoaders {
 
     fun shutdownJellyfinImageLoader(context: Context? = null) {
         val appCtx = context?.applicationContext
-        val trashDir = synchronized(jellyfinLoaderLock) {
+        synchronized(jellyfinLoaderLock) {
             IptvHttpClient.clearJellyfinArtworkAuth()
-            val prev = jellyfinImageLoaderRef
-            jellyfinImageLoaderRef = null
-            jellyfinPinnedOriginRef = null
+            val prev = jellyfinLoaderEntry?.loader
+            jellyfinLoaderEntry = null
             if (prev != null) {
                 runCatching { prev.memoryCache?.clear() }
                 runCatching { prev.shutdown() }
             }
-            if (appCtx != null) rotateJellyfinDiskCacheToTrashLocked(appCtx) else null
-        }
-        if (appCtx != null) {
-            deleteJellyfinTrashAsync(appCtx, trashDir)
+            if (appCtx != null) {
+                val rotated = rotateJellyfinCacheDirsForAsyncPurge(appCtx)
+                scheduleJellyfinCachePurgeAsync(appCtx, rotated)
+            }
         }
     }
 
@@ -122,62 +174,57 @@ object AndroidArtworkLoaders {
     fun jellyfinImageLoader(context: Context, allowedOrigin: HttpUrl?): ImageLoader? {
         if (allowedOrigin == null) return null
         if (!StreamUrlResolver.isSafeHttpUrl(allowedOrigin.toString())) return null
-        val existing = jellyfinImageLoaderRef
-        val existingOrigin = jellyfinPinnedOriginRef
-        if (existing != null && existingOrigin != null && IptvHttpClient.sameOrigin(existingOrigin, allowedOrigin)) {
-            return existing
+        val entry = jellyfinLoaderEntry
+        if (entry != null && IptvHttpClient.sameOrigin(entry.pinnedOrigin, allowedOrigin)) {
+            return entry.loader
         }
         val appCtx = context.applicationContext
-        val trashDir: File?
         val created: ImageLoader
         synchronized(jellyfinLoaderLock) {
-            val cur = jellyfinImageLoaderRef
-            val curOrigin = jellyfinPinnedOriginRef
-            if (cur != null && curOrigin != null && IptvHttpClient.sameOrigin(curOrigin, allowedOrigin)) {
-                return cur
+            val curEntry = jellyfinLoaderEntry
+            if (curEntry != null && IptvHttpClient.sameOrigin(curEntry.pinnedOrigin, allowedOrigin)) {
+                return curEntry.loader
             }
-            if (cur != null) {
-                runCatching { cur.memoryCache?.clear() }
-                runCatching { cur.shutdown() }
+            if (curEntry != null) {
+                runCatching { curEntry.loader.memoryCache?.clear() }
+                runCatching { curEntry.loader.shutdown() }
+                val rotated = rotateJellyfinCacheDirsForAsyncPurge(appCtx)
+                scheduleJellyfinCachePurgeAsync(appCtx, rotated)
             }
-            trashDir = if (cur != null) rotateJellyfinDiskCacheToTrashLocked(appCtx) else null
-            val diskCapBytes = DeviceProfile.budgetedDiskCacheBytes(
-                cacheDir = appCtx.cacheDir,
-                maxCapBytes = 40L * 1024L * 1024L,
-                minFreeBytes = 200L * 1024L * 1024L,
-            )
             created = ImageLoader.Builder(appCtx)
                 .components {
                     add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createJellyfinArtworkHttpClient(allowedOrigin) })
                 }
-                .allowHardware(false)
-                .allowRgb565(false)
+                .allowHardware(true)
+                .allowRgb565(true)
+                .precision(Precision.INEXACT)
+                .maxBitmapSize(Size(MAX_DECODED_ARTWORK_WIDTH_PX, MAX_DECODED_ARTWORK_HEIGHT_PX))
                 .fetcherCoroutineContext(Dispatchers.IO.limitedParallelism(3))
                 .decoderCoroutineContext(Dispatchers.Default.limitedParallelism(2))
                 .memoryCache {
                     MemoryCache.Builder()
-                        .maxSizeBytes((DeviceProfile.coilMemoryCacheBytes(appCtx) / 2).coerceAtLeast(4 * 1024 * 1024).toLong())
+                        .maxSizeBytes(halvedJellyfinMemoryCacheBytes(DeviceProfile.coilMemoryCacheBytes(appCtx)))
                         .build()
                 }
-                .apply {
+                .diskCache {
+                    val diskCapBytes = DeviceProfile.budgetedDiskCacheBytes(
+                        cacheDir = appCtx.cacheDir,
+                        maxCapBytes = 40L * 1024L * 1024L,
+                        minFreeBytes = 200L * 1024L * 1024L,
+                    )
                     if (diskCapBytes > 0L) {
-                        diskCache {
-                            DiskCache.Builder()
-                                .directory(File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR).toOkioPath())
-                                .maxSizeBytes(diskCapBytes)
-                                .build()
-                        }
+                        DiskCache.Builder()
+                            .directory(File(appCtx.cacheDir, JELLYFIN_DISK_CACHE_DIR).toOkioPath())
+                            .maxSizeBytes(diskCapBytes)
+                            .build()
                     } else {
-                        diskCache { null }
-                        diskCachePolicy(CachePolicy.DISABLED)
+                        null
                     }
                 }
                 .crossfade(false)
                 .build()
-            jellyfinImageLoaderRef = created
-            jellyfinPinnedOriginRef = allowedOrigin
+            jellyfinLoaderEntry = JellyfinLoaderEntry(created, allowedOrigin)
         }
-        deleteJellyfinTrashAsync(appCtx, trashDir)
         return created
     }
 
@@ -185,11 +232,6 @@ object AndroidArtworkLoaders {
     fun createCoilImageLoader(context: Context): ImageLoader {
         isCoilImageLoaderInitialized = true
         val appCtx = context.applicationContext
-        val diskCapBytes = DeviceProfile.budgetedDiskCacheBytes(
-            cacheDir = appCtx.cacheDir,
-            maxCapBytes = 100L * 1024L * 1024L,
-            minFreeBytes = 200L * 1024L * 1024L,
-        )
         return ImageLoader.Builder(appCtx)
             .components {
                 add(dialbirdOkHttpFetcherFactory { IptvHttpClient.createArtworkHttpClient() })
@@ -198,24 +240,28 @@ object AndroidArtworkLoaders {
             .decoderCoroutineContext(Dispatchers.Default.limitedParallelism(2))
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizeBytes(DeviceProfile.coilMemoryCacheBytes(appCtx).toLong())
+                    .maxSizeBytes(halvedCoilMemoryCacheBytes(DeviceProfile.coilMemoryCacheBytes(appCtx)))
                     .build()
             }
-            .apply {
+            .diskCache {
+                val diskCapBytes = DeviceProfile.budgetedDiskCacheBytes(
+                    cacheDir = appCtx.cacheDir,
+                    maxCapBytes = 100L * 1024L * 1024L,
+                    minFreeBytes = 200L * 1024L * 1024L,
+                )
                 if (diskCapBytes > 0L) {
-                    diskCache {
-                        DiskCache.Builder()
-                            .directory(File(appCtx.cacheDir, "image_cache").toOkioPath())
-                            .maxSizeBytes(diskCapBytes)
-                            .build()
-                    }
+                    DiskCache.Builder()
+                        .directory(File(appCtx.cacheDir, "image_cache").toOkioPath())
+                        .maxSizeBytes(diskCapBytes)
+                        .build()
                 } else {
-                    diskCache { null }
-                    diskCachePolicy(CachePolicy.DISABLED)
+                    null
                 }
             }
             .allowRgb565(true)
             .allowHardware(true)
+            .precision(Precision.INEXACT)
+            .maxBitmapSize(Size(MAX_DECODED_ARTWORK_WIDTH_PX, MAX_DECODED_ARTWORK_HEIGHT_PX))
             .crossfade(false)
             .build()
     }

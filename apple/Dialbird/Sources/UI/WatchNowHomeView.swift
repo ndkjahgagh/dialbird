@@ -7,94 +7,252 @@ struct WatchNowHomeView: View {
 
     var body: some View {
         let st = model.uiState
-        let channelById = Dictionary(uniqueKeysWithValues: st.visibleChannels.map { ($0.channelId, $0) })
-        let favoriteChannels = st.favoriteOrderIds.compactMap { channelById[$0] }
-        let recentChannels = st.recentChannelIds.compactMap { channelById[$0] }.prefix(10)
-        let liveGames = st.games.filter { $0.isLive }.prefix(8)
+        let mods = st.enabledModules
+        let showIptv = mods.iptvLive
+        let showSports = mods.effectiveSports
+        let vodParentalLocked = st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays
+        let showPlex = mods.plex && !vodParentalLocked && !st.plex.homeSessionLocked
+
+        let channelById = showIptv
+            ? Dictionary(uniqueKeysWithValues: st.visibleChannels.map { ($0.channelId, $0) })
+            : [:]
+        let favoriteChannels = showIptv ? st.favoriteOrderIds.compactMap { channelById[$0] } : []
+        let recentChannels = showIptv ? Array(st.recentChannelIds.compactMap { channelById[$0] }.prefix(10)) : []
+        let liveGames = showSports ? Array(st.games.filter { $0.isLive }.prefix(8)) : []
+
+        let plexContinueItems: [PlexMediaItem] = {
+            guard showPlex else { return [] }
+            let cwHubs = st.plex.hubs.filter {
+                let id = $0.hubIdentifier.lowercased()
+                return id.contains("continue") || id.contains("ondeck") || id.contains("resume")
+            }
+            let raw = cwHubs.isEmpty
+                ? st.plex.hubs.flatMap(\.items).filter { $0.viewOffsetMs > 0 }
+                : cwHubs.flatMap(\.items)
+            var seen = Set<String>()
+            return raw.filter { seen.insert($0.ratingKey).inserted }.prefix(12).map { $0 }
+        }()
+        let plexRecentItems: [PlexMediaItem] = {
+            guard showPlex else { return [] }
+            let continueKeys = Set(plexContinueItems.map(\.ratingKey))
+            let recentHubs = st.plex.hubs.filter {
+                let id = $0.hubIdentifier.lowercased()
+                return id.contains("recent") || id.contains("newly")
+            }
+            let raw = recentHubs.isEmpty ? st.plex.hubs.flatMap(\.items) : recentHubs.flatMap(\.items)
+            var seen = Set<String>()
+            return raw.filter { !continueKeys.contains($0.ratingKey) && seen.insert($0.ratingKey).inserted }.prefix(15).map { $0 }
+        }()
+
+        let activeWatchlist = (mods.hasAnyVod && !vodParentalLocked)
+            ? st.vodWatchlist.filter { !$0.deleted }
+            : []
+        let unifiedCw = st.unifiedContinueWatching
 
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                headerRow(st)
+            if st.simpleTvMode {
+                simpleTvHomeContent(
+                    st,
+                    favoriteChannels: favoriteChannels,
+                    recentChannels: recentChannels,
+                    unifiedCw: unifiedCw,
+                    mods: mods,
+                    vodParentalLocked: vodParentalLocked
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 22) {
+                    headerRow(st)
 
-                if st.visibleChannels.isEmpty && !st.isSyncing {
-                    emptyLibraryPrompt(st)
-                }
-
-                if !st.continueWatching.isEmpty {
-                    sectionHeader(model.loc("vod_continue_watching"), icon: "play.circle.fill")
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
-                            ForEach(st.continueWatching, id: \.itemKey) { item in
-                                continueWatchingCard(item)
-                            }
-                        }
-                        .padding(.horizontal, 2)
+                    if showIptv && st.visibleChannels.isEmpty && !st.isSyncing {
+                        emptyLibraryPrompt(st)
                     }
-                }
 
-                if !favoriteChannels.isEmpty {
-                    sectionHeader(model.loc("home_on_now_favorites"), icon: "star.fill")
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
-                            ForEach(favoriteChannels, id: \.channelId) { ch in
-                                channelShortcutCard(ch, state: st)
-                            }
-                        }
-                        .padding(.horizontal, 2)
-                    }
-                }
-
-                if !recentChannels.isEmpty {
-                    sectionHeader(model.loc("home_on_now"), icon: "clock.arrow.circlepath")
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 12) {
-                            ForEach(Array(recentChannels), id: \.channelId) { ch in
-                                channelShortcutCard(ch, state: st)
-                            }
-                        }
-                        .padding(.horizontal, 2)
-                    }
-                }
-
-                if !liveGames.isEmpty {
-                    sectionHeader(model.loc("sports_live_now"), icon: "sportscourt.fill")
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
-                        ForEach(Array(liveGames), id: \.gameId) { game in
-                            Button {
-                                model.store.openGameInSinglePlayer(game: game, feedIndex: 0, originTeamKey: nil)
-                            } label: {
-                                DialbirdSurfaceCard {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack {
-                                            Text(game.leagueLabel)
-                                                .font(DialbirdTheme.font(11, weight: .bold))
-                                                .foregroundStyle(theme.liveGreen)
-                                            Spacer()
-                                            Text(game.statusDetail)
-                                                .font(DialbirdTheme.font(11, weight: .medium))
-                                                .foregroundStyle(theme.textMuted)
-                                        }
-                                        Text(game.title)
-                                            .font(DialbirdTheme.font(14, weight: .semibold))
-                                            .foregroundStyle(theme.textPrimary)
-                                            .lineLimit(2)
-                                        if let net = game.broadcastNetworks.first {
-                                            Text(net)
-                                                .font(DialbirdTheme.font(11))
-                                                .foregroundStyle(theme.textSubtle)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if !unifiedCw.isEmpty && (showIptv || mods.hasAnyVod || mods.effectiveDvr) {
+                        sectionHeader(model.loc("home_continue_watching_title"), icon: "play.circle.fill")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(unifiedCw, id: \.key) { item in
+                                    unifiedContinueWatchingCard(item)
                                 }
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 2)
+                        }
+                    } else if !st.continueWatching.isEmpty && (showIptv || mods.iptvVod || mods.jellyfin) {
+                        sectionHeader(model.loc("vod_continue_watching"), icon: "play.circle.fill")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(st.continueWatching, id: \.itemKey) { item in
+                                    continueWatchingCard(item)
+                                }
+                            }
+                            .padding(.horizontal, 2)
                         }
                     }
-                }
 
-                quickJumpStrip(st)
+                    if !activeWatchlist.isEmpty {
+                        sectionHeader(model.loc("home_watchlist_title"), icon: "bookmark.fill")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(activeWatchlist, id: \.itemKey) { wItem in
+                                    watchlistCard(wItem)
+                                }
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                    }
+
+                    if showPlex {
+                        if !st.plex.isConfigured {
+                            plexSetupPrompt()
+                        } else {
+                            if !plexContinueItems.isEmpty {
+                                sectionHeader(model.loc("home_plex_continue_watching"), icon: "play.circle.fill")
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 12) {
+                                        ForEach(plexContinueItems, id: \.ratingKey) { item in
+                                            Button {
+                                                model.openPlexItemDetail(item)
+                                            } label: {
+                                                PlexPosterCard(item: item, plex: st.plex)
+                                                    .frame(width: st.isTvDevice ? 165 : 140)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 2)
+                                }
+                            }
+
+                            if !plexRecentItems.isEmpty {
+                                sectionHeader(model.loc("home_plex_recently_added"), icon: "sparkles.tv.fill")
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 12) {
+                                        ForEach(plexRecentItems, id: \.ratingKey) { item in
+                                            Button {
+                                                model.openPlexItemDetail(item)
+                                            } label: {
+                                                PlexPosterCard(item: item, plex: st.plex)
+                                                    .frame(width: st.isTvDevice ? 165 : 140)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 2)
+                                }
+                            }
+                        }
+                    }
+
+                    if mods.hasAnyVod && !vodParentalLocked && !st.vodDownloads.isEmpty {
+                        sectionHeader(model.loc("home_plex_downloads"), icon: "arrow.down.circle.fill")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(st.vodDownloads.prefix(8), id: \.downloadId) { dl in
+                                    PlexOfflineDownloadRowCard(download: dl, isKidsRestricted: st.isKidsModeRestricted)
+                                        .frame(width: 260)
+                                }
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                    }
+
+                    if !favoriteChannels.isEmpty {
+                        sectionHeader(model.loc("home_on_now_favorites"), icon: "star.fill")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(favoriteChannels, id: \.channelId) { ch in
+                                    channelShortcutCard(ch, state: st)
+                                }
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                    }
+
+                    if !recentChannels.isEmpty {
+                        sectionHeader(model.loc("home_on_now"), icon: "clock.arrow.circlepath")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(recentChannels, id: \.channelId) { ch in
+                                    channelShortcutCard(ch, state: st)
+                                }
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                    }
+
+                    if !liveGames.isEmpty {
+                        sectionHeader(model.loc("sports_live_now"), icon: "sportscourt.fill")
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 12)], spacing: 12) {
+                            ForEach(liveGames, id: \.gameId) { game in
+                                Button {
+                                    model.store.openGameInSinglePlayer(game: game, feedIndex: 0, originTeamKey: nil)
+                                } label: {
+                                    DialbirdSurfaceCard {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack {
+                                                Text(game.leagueLabel)
+                                                    .font(DialbirdTheme.font(11, weight: .bold))
+                                                    .foregroundStyle(theme.liveGreen)
+                                                Spacer()
+                                                Text(game.statusDetail)
+                                                    .font(DialbirdTheme.font(11, weight: .medium))
+                                                    .foregroundStyle(theme.textMuted)
+                                            }
+                                            Text(game.title)
+                                                .font(DialbirdTheme.font(14, weight: .semibold))
+                                                .foregroundStyle(theme.textPrimary)
+                                                .lineLimit(2)
+                                            if let net = game.broadcastNetworks.first {
+                                                Text(net)
+                                                    .font(DialbirdTheme.font(11))
+                                                    .foregroundStyle(theme.textSubtle)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    quickJumpStrip(st)
+                }
+                .padding(20)
             }
-            .padding(20)
+        }
+        .onAppear {
+            _ = model.store.refreshUnifiedContinueWatching()
+        }
+        .task(id: "\(showSports)-\(st.effectiveParentRules.restricted)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
+            let entries = liveGames.map { g in
+                TopShelfSportsEntry(
+                    gameId: g.gameId,
+                    title: g.title,
+                    leagueLabel: g.leagueLabel,
+                    statusDetail: g.statusDetail,
+                    channelId: g.primaryChannelId ?? g.feeds.first?.channelId,
+                    artworkUrl: nil
+                )
+            }
+            TopShelfSportsStore.sync(
+                sportsEnabled: showSports,
+                parentalRestricted: st.effectiveParentRules.restricted,
+                games: entries
+            )
+        }
+        .task(id: "\(showPlex)-\(st.plex.isConfigured)-\(st.plex.activeHomeUserUuid)") {
+            if showPlex && st.plex.isConfigured && st.plex.hubs.isEmpty && !st.plex.isLoadingHome {
+                model.loadPlexHomeHubs(forceRefresh: false)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { st.plex.detailItem != nil },
+            set: { if !$0 { model.dismissPlexDetail() } }
+        )) {
+            if let plexItem = st.plex.detailItem {
+                PlexDetailSheet(item: plexItem)
+            }
         }
     }
 
@@ -105,18 +263,53 @@ struct WatchNowHomeView: View {
                 Text(model.loc("nav_home"))
                     .font(DialbirdTheme.font(26, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
-                Text(model.syncStatusText)
-                    .font(DialbirdTheme.font(13))
-                    .foregroundStyle(theme.textMuted)
+                if st.enabledModules.iptvLive {
+                    Text(model.syncStatusText)
+                        .font(DialbirdTheme.font(13))
+                        .foregroundStyle(theme.textMuted)
+                } else if st.enabledModules.plex {
+                    Text(st.plex.isConfigured ? st.plex.serverName : model.loc("plex_not_connected"))
+                        .font(DialbirdTheme.font(13))
+                        .foregroundStyle(theme.textMuted)
+                }
             }
             Spacer()
-            Button {
-                model.store.syncAllSources()
-            } label: {
-                DialbirdPill(title: model.loc("common_sync_now"), isSelected: st.isSyncing, icon: "arrow.clockwise")
+            if st.enabledModules.iptvLive {
+                Button {
+                    model.store.syncAllSources()
+                } label: {
+                    DialbirdPill(title: model.loc("common_sync_now"), isSelected: st.isSyncing, icon: "arrow.clockwise")
+                }
+                .buttonStyle(.plain)
+                .disabled(st.isSyncing)
+            } else if st.enabledModules.plex && st.plex.isConfigured {
+                Button {
+                    model.loadPlexHomeHubs(forceRefresh: true)
+                } label: {
+                    DialbirdPill(title: model.loc("common_refresh"), isSelected: st.plex.isLoadingHome, icon: "arrow.clockwise")
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-            .disabled(st.isSyncing)
+        }
+    }
+
+    @ViewBuilder
+    private func plexSetupPrompt() -> some View {
+        DialbirdSurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(model.loc("home_plex_setup_title"))
+                    .font(DialbirdTheme.font(17, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(model.loc("home_plex_setup_subtitle"))
+                    .font(DialbirdTheme.font(13))
+                    .foregroundStyle(theme.textMuted)
+                Button(model.loc("home_plex_open_btn")) {
+                    model.store.selectSection(section: .vodLibrary)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(theme.accent)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -158,7 +351,8 @@ struct WatchNowHomeView: View {
                         .foregroundStyle(theme.accentText)
                     Spacer()
                     Button {
-                        model.store.clearWatchProgress(itemKey: item.itemKey)
+                        let pid = item.profileId.isEmpty ? model.uiState.activeProfile.id : item.profileId
+                        model.store.clearWatchProgress(itemKey: item.itemKey, profileId: pid)
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(theme.textSubtle)
@@ -226,23 +420,242 @@ struct WatchNowHomeView: View {
 
     @ViewBuilder
     private func quickJumpStrip(_ st: MainUiState) -> some View {
+        let mods = st.enabledModules
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 10) {
-                Button { model.store.selectSection(section: .tvGuide) } label: {
-                    DialbirdPill(title: model.loc("nav_tv_guide"), icon: "tv")
-                }.buttonStyle(.plain)
-                Button { model.store.selectSection(section: .multiView) } label: {
-                    DialbirdPill(title: model.loc("nav_multi_view"), icon: "square.grid.2x2")
-                }.buttonStyle(.plain)
-                Button { model.store.selectSection(section: .recordings) } label: {
-                    DialbirdPill(title: model.loc("nav_recordings"), icon: "record.circle")
-                }.buttonStyle(.plain)
-                if st.showOnDemandTab {
+                if mods.iptvLive {
+                    Button { model.store.selectSection(section: .tvGuide) } label: {
+                        DialbirdPill(title: model.loc("nav_tv_guide"), icon: "tv")
+                    }.buttonStyle(.plain)
+                    if st.multiViewBudget.isMultiViewSupported {
+                        Button { model.store.selectSection(section: .multiView) } label: {
+                            DialbirdPill(title: model.loc("nav_multi_view"), icon: "square.grid.2x2")
+                        }.buttonStyle(.plain)
+                    }
+                }
+                if mods.effectiveSports {
+                    Button { model.store.selectSection(section: .sports) } label: {
+                        DialbirdPill(title: model.loc("nav_sports"), icon: "sportscourt")
+                    }.buttonStyle(.plain)
+                }
+                if mods.effectiveDvr {
+                    Button { model.store.selectSection(section: .recordings) } label: {
+                        DialbirdPill(title: model.loc("nav_recordings"), icon: "record.circle")
+                    }.buttonStyle(.plain)
+                }
+                if st.showOnDemandTab && mods.hasAnyVod {
+                    let promotePlex = mods.isPlexOnly || (mods.pinPlexRail && mods.plex)
+                    Button { model.store.selectSection(section: .vodLibrary) } label: {
+                        DialbirdPill(
+                            title: model.loc(promotePlex ? "plex_label" : "nav_on_demand"),
+                            icon: promotePlex ? "play.rectangle.on.rectangle.fill" : "film.stack"
+                        )
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func simpleTvHomeContent(
+        _ st: MainUiState,
+        favoriteChannels: [ChannelEntity],
+        recentChannels: [ChannelEntity],
+        unifiedCw: [UnifiedContinueWatchingItem],
+        mods: EnabledAppModules,
+        vodParentalLocked: Bool
+    ) -> some View {
+        let primaryChannels = favoriteChannels.isEmpty ? recentChannels : favoriteChannels
+        VStack(alignment: .leading, spacing: 24) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.loc("home_simple_tv_title"))
+                        .font(DialbirdTheme.font(28, weight: .bold))
+                        .foregroundStyle(theme.textPrimary)
+                    Text(model.syncStatusText)
+                        .font(DialbirdTheme.font(13))
+                        .foregroundStyle(theme.textMuted)
+                }
+                Spacer()
+                if !st.isKidsModeRestricted {
+                    Button {
+                        model.store.setSimpleTvMode(enabled: false)
+                    } label: {
+                        DialbirdPill(title: model.loc("home_simple_tv_exit"), icon: "rectangle.grid.2x2")
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if !primaryChannels.isEmpty {
+                sectionHeader(
+                    favoriteChannels.isEmpty ? model.loc("home_on_now") : model.loc("home_on_now_favorites"),
+                    icon: "tv.fill"
+                )
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: st.isTvDevice ? 260 : 210), spacing: 14)], spacing: 14) {
+                    ForEach(primaryChannels.prefix(12), id: \.channelId) { ch in
+                        Button {
+                            let nowSec = Int64(Date().timeIntervalSince1970)
+                            let curProg = st.epgByChannelId[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                            model.store.openChannelInSinglePlayer(
+                                channel: ch,
+                                feedOptions: [],
+                                activeFeedIdx: 0,
+                                gameId: nil,
+                                originTeamKey: nil,
+                                guideProgramStartSec: curProg.map { KotlinLong(value: $0.startEpochSec) }
+                            )
+                        } label: {
+                            DialbirdSurfaceCard(padding: 16) {
+                                HStack(spacing: 12) {
+                                    ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 48)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
+                                            .font(DialbirdTheme.font(16, weight: .bold))
+                                            .foregroundStyle(theme.textPrimary)
+                                            .lineLimit(2)
+                                        Text(ch.bucket)
+                                            .font(DialbirdTheme.font(12))
+                                            .foregroundStyle(theme.textMuted)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if !unifiedCw.isEmpty {
+                sectionHeader(model.loc("home_continue_watching_title"), icon: "play.circle.fill")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(unifiedCw.prefix(8), id: \.key) { item in
+                            unifiedContinueWatchingCard(item)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 14) {
+                if mods.iptvLive {
+                    Button { model.store.selectSection(section: .tvGuide) } label: {
+                        DialbirdPill(title: model.loc("nav_tv_guide"), isSelected: true, icon: "tv")
+                    }.buttonStyle(.plain)
+                }
+                if st.showOnDemandTab && mods.hasAnyVod && !vodParentalLocked {
                     Button { model.store.selectSection(section: .vodLibrary) } label: {
                         DialbirdPill(title: model.loc("nav_on_demand"), icon: "film.stack")
                     }.buttonStyle(.plain)
                 }
+                Button { model.store.selectSection(section: .settings) } label: {
+                    DialbirdPill(title: model.loc("nav_settings"), icon: "gearshape")
+                }.buttonStyle(.plain)
             }
+        }
+        .padding(22)
+    }
+
+    @ViewBuilder
+    private func unifiedContinueWatchingCard(_ item: UnifiedContinueWatchingItem) -> some View {
+        let pct = min(1.0, max(0.0, Double(item.completionPercent) / 100.0))
+        DialbirdSurfaceCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(continueWatchingSourceLabel(item.source))
+                        .font(DialbirdTheme.font(10, weight: .bold))
+                        .foregroundStyle(theme.accentText)
+                    Spacer()
+                    Text("\(item.completionPercent)%")
+                        .font(DialbirdTheme.font(10, weight: .semibold))
+                        .foregroundStyle(theme.textMuted)
+                }
+                Text(item.title)
+                    .font(DialbirdTheme.font(14, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2)
+                if !item.subtitle.isEmpty {
+                    Text(item.subtitle)
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+                        .lineLimit(1)
+                }
+                ProgressView(value: pct)
+                    .tint(theme.accent)
+                HStack(spacing: 8) {
+                    Button(model.loc("common_resume")) {
+                        model.store.openUnifiedContinueWatchingItem(item: item, startOver: false)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(theme.accent)
+                    Button(model.loc("vod_play_from_start")) {
+                        model.store.openUnifiedContinueWatchingItem(item: item, startOver: true)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .frame(width: 248, alignment: .leading)
+        }
+    }
+
+    private func continueWatchingSourceLabel(_ source: ContinueWatchingSource) -> String {
+        switch source {
+        case .plex: return "PLEX"
+        case .jellyfin: return "JELLYFIN"
+        case .dvrRecording: return "DVR"
+        case .offlineVod: return "OFFLINE"
+        case .replay: return "REPLAY"
+        case .catchup: return "CATCH-UP"
+        default: return "VOD"
+        }
+    }
+
+    @ViewBuilder
+    private func watchlistCard(_ item: VodWatchlistItem) -> some View {
+        DialbirdSurfaceCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(item.itemKind.uppercased())
+                        .font(DialbirdTheme.font(10, weight: .bold))
+                        .foregroundStyle(theme.accentText)
+                    Spacer()
+                    Button {
+                        _ = model.store.toggleVodWatchlist(item: item)
+                    } label: {
+                        Image(systemName: "bookmark.slash")
+                            .foregroundStyle(theme.textSubtle)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button {
+                    let kindLower = item.itemKind.lowercased()
+                    if kindLower == "jellyfin" {
+                        model.store.selectOnDemandSource(sourceKey: "jellyfin")
+                    } else if kindLower == "plex" {
+                        model.store.selectOnDemandSource(sourceKey: "plex")
+                    } else if !item.sourceId.isEmpty {
+                        model.store.selectOnDemandSource(sourceKey: item.sourceId)
+                    }
+                    model.store.selectSection(section: .vodLibrary)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title)
+                            .font(DialbirdTheme.font(14, weight: .semibold))
+                            .foregroundStyle(theme.textPrimary)
+                            .lineLimit(2)
+                        if !item.year.isEmpty {
+                            Text(item.year)
+                                .font(DialbirdTheme.font(11))
+                                .foregroundStyle(theme.textMuted)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(width: 200, alignment: .leading)
         }
     }
 

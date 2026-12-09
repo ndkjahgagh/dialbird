@@ -1,0 +1,1152 @@
+import SwiftUI
+import DialbirdCore
+
+enum PlexBadgeHelper {
+    static func routeTierLabelKey(_ tier: PlexRouteTier) -> String {
+        switch tier {
+        case .offline: return "plex_route_offline"
+        case .lanSmb: return "plex_route_lan_smb"
+        case .lanHttp: return "plex_route_lan"
+        case .tailscale: return "plex_route_tailscale"
+        case .wan: return "plex_route_wan"
+        default: return "plex_route_wan"
+        }
+    }
+
+    static func playbackModeLabelKey(_ mode: PlexPlaybackMode) -> String {
+        switch mode {
+        case .auto: return "plex_mode_auto"
+        case .forceDirectPlay: return "plex_mode_direct_play"
+        case .forceDirectStream: return "plex_mode_direct_stream"
+        case .controlledTranscode: return "plex_mode_transcode"
+        default: return "plex_mode_auto"
+        }
+    }
+
+    static func formatBadges(for item: PlexMediaItem) -> [String] {
+        var badges: [String] = []
+        func appendUnique(_ tag: String) {
+            if !tag.isEmpty && !badges.contains(tag) {
+                badges.append(tag)
+            }
+        }
+        if !item.editionTitle.isEmpty {
+            appendUnique(item.editionTitle)
+        }
+        guard let ver = item.primaryMedia else { return badges }
+        if ver.height >= 2000 || ver.width >= 3800 {
+            appendUnique("4K")
+        } else if ver.height >= 1000 || ver.width >= 1900 {
+            appendUnique("1080p")
+        } else if ver.height >= 700 || ver.width >= 1200 {
+            appendUnique("720p")
+        }
+        let streams = item.primaryPart?.streams ?? []
+        if let vStream = streams.first(where: { $0.isVideo }) {
+            if vStream.isDolbyVision {
+                appendUnique("DV")
+            } else if vStream.colorTransfer.caseInsensitiveCompare("smpte2084") == .orderedSame ||
+                        vStream.colorSpace.caseInsensitiveCompare("bt2020nc") == .orderedSame {
+                appendUnique("HDR10")
+            }
+        }
+        let audioCodec = (streams.first(where: { $0.isAudio && $0.selected })?.codec
+            ?? streams.first(where: { $0.isAudio })?.codec
+            ?? ver.audioCodec).lowercased()
+        if audioCodec.contains("truehd") {
+            appendUnique("TrueHD")
+        } else if audioCodec.contains("dts") && (audioCodec.contains("hd") || audioCodec.contains("ma") || audioCodec.contains("x")) {
+            appendUnique("DTS-HD")
+        } else if audioCodec.contains("dts") {
+            appendUnique("DTS")
+        } else if audioCodec.contains("eac3") {
+            appendUnique("EAC3")
+        } else if audioCodec.contains("ac3") {
+            appendUnique("AC3")
+        } else if audioCodec.contains("aac") {
+            appendUnique("AAC")
+        }
+        if streams.contains(where: { $0.isSubtitle && $0.isImageSubtitle }) {
+            appendUnique("PGS")
+        }
+        if streams.contains(where: { $0.isSubtitle && $0.isAssSubtitle }) {
+            appendUnique("ASS")
+        }
+        if ver.bitrateKbps >= 1_000 {
+            let mbps = Double(ver.bitrateKbps) / 1_000.0
+            let formatted = mbps >= 10.0 ? "\(Int(mbps)) Mbps" : String(format: "%.1f Mbps", mbps)
+            appendUnique(formatted)
+        }
+        return badges
+    }
+
+    static func artworkUrl(
+        for item: PlexMediaItem,
+        plex: PlexUiState,
+        maxWidth: Int32 = 400,
+        maxHeight: Int32 = 600
+    ) -> String {
+        let rawPath = !item.thumb.isEmpty ? item.thumb : (!item.parentThumb.isEmpty ? item.parentThumb : item.grandparentThumb)
+        guard !rawPath.isEmpty, !plex.activeBaseUrl.isEmpty else { return "" }
+        return PlexClient.Companion.shared.buildImageUrl(
+            baseUrl: plex.activeBaseUrl,
+            thumbOrArtPath: rawPath,
+            token: "",
+            maxWidth: maxWidth,
+            maxHeight: maxHeight
+        )
+    }
+
+    static func streamLabel(_ stream: PlexMediaStream) -> String {
+        let primary = stream.extendedDisplayTitle.isEmpty ? stream.displayTitle : stream.extendedDisplayTitle
+        if !primary.isEmpty { return primary }
+        let lang = !stream.language.isEmpty
+            ? stream.language
+            : (!stream.languageCode.isEmpty ? stream.languageCode.uppercased() : "Track")
+        let codec = stream.codec.uppercased()
+        return codec.isEmpty ? lang : "\(lang) · \(codec)"
+    }
+}
+
+struct PlexQuickSignInCard: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    var showManualSetupOption: Bool = true
+    @State private var showManual = false
+    @State private var manualUrl = ""
+    @State private var manualToken = ""
+    @State private var manualName = ""
+    @State private var manualMachineId = ""
+    @State private var manualBusy = false
+
+    var body: some View {
+        let plex = model.uiState.plex
+        DialbirdSurfaceCard(padding: 18) {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(model.loc("plex_sign_in_title"))
+                    .font(DialbirdTheme.font(18, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(model.loc("plex_sign_in_subtitle", plex.pinLinkUrl))
+                    .font(DialbirdTheme.font(13))
+                    .foregroundStyle(theme.textMuted)
+
+                if plex.isConfigured {
+                    let srvName = plex.serverName.isEmpty ? model.loc("plex_label") : plex.serverName
+                    let userName = plex.username.isEmpty ? (plex.activeHomeUserTitle.isEmpty ? "Plex" : plex.activeHomeUserTitle) : plex.username
+                    Text(model.loc("settings_plex_status_connected", srvName, userName))
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.liveGreen)
+                }
+
+                if !plex.pinCode.isEmpty {
+                    HStack(spacing: 16) {
+                        if let qrImg = model.makeQrCodeImage(for: plex.pinLinkUrl, dimension: 140) {
+                            Image(uiImage: qrImg)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 120, height: 120)
+                                .padding(6)
+                                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white))
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(plex.pinCode)
+                                .font(.system(size: 32, weight: .heavy, design: .monospaced))
+                                .tracking(5)
+                                .foregroundStyle(theme.accentText)
+                            Text(model.loc("plex_pin_waiting", plex.pinLinkUrl))
+                                .font(DialbirdTheme.font(12))
+                                .foregroundStyle(theme.textMuted)
+                            if !plex.pinExpiresAtText.isEmpty {
+                                Text(model.loc("plex_pin_expires", plex.pinExpiresAtText))
+                                    .font(DialbirdTheme.font(11))
+                                    .foregroundStyle(theme.textSubtle)
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(theme.canvas.opacity(0.65)))
+                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(theme.accent.opacity(0.4), lineWidth: 1))
+                }
+
+                if let err = plex.errorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(DialbirdTheme.font(12, weight: .medium))
+                        .foregroundStyle(theme.error)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        model.startPlexPinAuth()
+                    } label: {
+                        DialbirdPill(
+                            title: model.loc("plex_get_pin_btn"),
+                            isSelected: plex.pinCode.isEmpty,
+                            icon: "qrcode"
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(plex.isBusy)
+
+                    if plex.isSigningIn || !plex.pinCode.isEmpty {
+                        Button(model.loc("common_cancel")) {
+                            model.cancelPlexAuth()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    if showManualSetupOption {
+                        Button {
+                            withAnimation { showManual.toggle() }
+                        } label: {
+                            DialbirdPill(title: model.loc("plex_manual_setup_toggle"), isSelected: showManual, icon: "server.rack")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if showManualSetupOption && showManual {
+                    VStack(alignment: .leading, spacing: 10) {
+                        TextField(model.loc("plex_server_url_label"), text: $manualUrl)
+                            .dialbirdTextFieldStyle()
+                            .autocorrectionDisabled()
+                        SecureField(model.loc("plex_token_label"), text: $manualToken)
+                            .dialbirdTextFieldStyle()
+                        TextField(model.loc("plex_server_name_label"), text: $manualName)
+                            .dialbirdTextFieldStyle()
+                            .autocorrectionDisabled()
+                        TextField(model.loc("plex_machine_id_label"), text: $manualMachineId)
+                            .dialbirdTextFieldStyle()
+                            .autocorrectionDisabled()
+                        Button(model.loc("plex_connect_manual_btn")) {
+                            manualBusy = true
+                            Task {
+                                _ = await model.configurePlexServerManually(
+                                    baseUrl: manualUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    token: manualToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    serverName: manualName.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    machineId: manualMachineId.trimmingCharacters(in: .whitespacesAndNewlines)
+                                )
+                                manualBusy = false
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                        .disabled(manualBusy || manualUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(theme.canvas.opacity(0.55)))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onAppear {
+            if manualUrl.isEmpty {
+                manualUrl = plex.activeBaseUrl
+            }
+            if manualName.isEmpty {
+                manualName = plex.serverName
+            }
+            if manualMachineId.isEmpty {
+                manualMachineId = plex.serverMachineId
+            }
+        }
+    }
+}
+
+struct PlexHomePinSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let user: PlexHomeUser
+
+    @State private var pin = ""
+    @State private var errorMessage = ""
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(model.loc("plex_home_pin_title")) {
+                    Text(model.loc("plex_home_pin_body", user.title))
+                        .font(DialbirdTheme.font(13))
+                        .foregroundStyle(.secondary)
+                    SecureField(model.loc("plex_home_pin_hint"), text: $pin)
+                        #if !os(tvOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                    if !errorMessage.isEmpty {
+                        Text(errorMessage)
+                            .font(DialbirdTheme.font(12))
+                            .foregroundStyle(.red)
+                    }
+                    Button(model.loc("common_confirm")) {
+                        submit()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || pin.count != 4)
+                }
+            }
+            .navigationTitle(model.loc("plex_home_pin_title"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_cancel")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        busy = true
+        errorMessage = ""
+        Task {
+            let ok = await model.switchPlexHomeUser(userUuid: user.uuid, pin: pin)
+            busy = false
+            if ok {
+                dismiss()
+            } else {
+                errorMessage = model.loc("plex_err_home_switch_failed")
+            }
+        }
+    }
+}
+
+struct PlexPosterCard: View {
+    @Environment(\.dialbirdTheme) private var theme
+    let item: PlexMediaItem
+    let plex: PlexUiState
+
+    private var subtitleText: String {
+        if item.type.caseInsensitiveCompare("episode") == .orderedSame {
+            let epTag: String
+            if let s = item.parentIndex?.intValue, let e = item.index?.intValue {
+                epTag = "S\(s)E\(e)"
+            } else {
+                epTag = ""
+            }
+            return [item.grandparentTitle, epTag].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        return item.year.map { "\($0)" } ?? ""
+    }
+
+    private var progressFraction: Double {
+        if item.durationMs > 0 && item.viewOffsetMs > 0 {
+            return min(1.0, max(0.0, Double(item.viewOffsetMs) / Double(item.durationMs)))
+        }
+        return item.isWatched ? 1.0 : 0.0
+    }
+
+    var body: some View {
+        let imageUrl = PlexBadgeHelper.artworkUrl(for: item, plex: plex)
+        let ratingVal = item.audienceRating?.floatValue ?? item.rating?.floatValue ?? 0
+        DialbirdSurfaceCard(padding: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .topTrailing) {
+                    ZStack(alignment: .bottom) {
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(theme.pillIdle)
+                        if !imageUrl.isEmpty, URL(string: imageUrl) != nil {
+                            DialbirdAsyncImage(urlString: imageUrl, contentMode: .fill) {
+                                Image(systemName: "film")
+                                    .font(.system(size: 28))
+                                    .foregroundStyle(theme.textSubtle)
+                            }
+                        } else {
+                            Image(systemName: "film")
+                                .font(.system(size: 28))
+                                .foregroundStyle(theme.textSubtle)
+                        }
+                        if progressFraction > 0 && progressFraction < 1.0 {
+                            ProgressView(value: progressFraction)
+                                .tint(theme.accent)
+                                .padding(6)
+                        }
+                    }
+                    if ratingVal > 0 {
+                        Text(String(format: "★ %.1f", ratingVal))
+                            .font(DialbirdTheme.font(10, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.black.opacity(0.78)))
+                            .foregroundStyle(.yellow)
+                            .padding(6)
+                    }
+                }
+                .frame(height: 155)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                Text(item.title)
+                    .font(DialbirdTheme.font(13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(2)
+                Text(subtitleText)
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct PlexLibraryContentView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+
+    @State private var searchDraft = ""
+    @State private var showDownloadsOnly = false
+    @State private var pendingPinUser: PlexHomeUser?
+
+    private let playModeOrder: [PlexPlaybackMode] = [
+        .auto,
+        .forceDirectPlay,
+        .forceDirectStream,
+        .controlledTranscode,
+    ]
+
+    var body: some View {
+        let st = model.uiState
+        let plex = st.plex
+        let plexDownloads = st.vodDownloads.filter { $0.sourceId == "plex" }
+
+        Group {
+            if !plex.isConfigured {
+                ScrollView {
+                    PlexQuickSignInCard()
+                        .padding(18)
+                }
+            } else {
+                VStack(spacing: 10) {
+                    connectedHeaderBar(plex: plex)
+                    homeUsersBar(plex: plex)
+                    if !plex.homeSessionLocked {
+                        sectionPillsBar(plex: plex, downloadCount: plexDownloads.count)
+                        if !showDownloadsOnly {
+                            searchBar(plex: plex)
+                        }
+                    }
+
+                    if let err = plex.errorMessage, !err.isEmpty {
+                        Text(err)
+                            .font(DialbirdTheme.font(12, weight: .medium))
+                            .foregroundStyle(theme.error)
+                            .padding(.horizontal, 18)
+                    }
+
+                    bodyContent(st: st, plex: plex, plexDownloads: plexDownloads)
+                }
+            }
+        }
+        .task(id: "\(plex.isConfigured)-\(plex.activeHomeUserUuid)-\(plex.homeUsersHydrated)-\(plex.homeSessionLocked)") {
+            if plex.isConfigured {
+                if plex.homeUsers.isEmpty || !plex.homeUsersHydrated {
+                    model.loadPlexHomeUsers()
+                }
+                if !plex.homeSessionLocked && plex.hubs.isEmpty && !plex.isLoadingHome {
+                    model.loadPlexHomeHubs(forceRefresh: false)
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { pendingPinUser != nil },
+            set: { if !$0 { pendingPinUser = nil } }
+        )) {
+            if let user = pendingPinUser {
+                PlexHomePinSheet(user: user)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func connectedHeaderBar(plex: PlexUiState) -> some View {
+        let routeTitle: String = {
+            if let tier = plex.activeRouteTier {
+                return model.loc(
+                    "plex_route_latency_badge",
+                    model.loc(PlexBadgeHelper.routeTierLabelKey(tier)),
+                    Int64(max(0, plex.activeRouteLatencyMs))
+                )
+            }
+            return model.loc("plex_race_route_btn")
+        }()
+        let modeTitle = model.loc(
+            "plex_play_mode_label",
+            model.loc(PlexBadgeHelper.playbackModeLabelKey(plex.preferredPlaybackMode))
+        )
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                Text(plex.serverName.isEmpty ? model.loc("plex_label") : plex.serverName)
+                    .font(DialbirdTheme.font(18, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+
+                Button {
+                    model.racePlexEndpoints(forceRefresh: true)
+                } label: {
+                    DialbirdPill(
+                        title: routeTitle,
+                        isSelected: plex.activeRouteTier == .lanSmb || plex.activeRouteTier == .lanHttp,
+                        icon: plex.activeRouteTier == .lanSmb ? "externaldrive.connected.to.line.below.fill" : "network"
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(plex.homeSessionLocked)
+
+                Button {
+                    let idx = playModeOrder.firstIndex(of: plex.preferredPlaybackMode) ?? 0
+                    let next = playModeOrder[(idx + 1) % playModeOrder.count]
+                    model.setPlexPreferredPlaybackMode(next)
+                } label: {
+                    DialbirdPill(
+                        title: modeTitle,
+                        isSelected: plex.preferredPlaybackMode != .auto,
+                        icon: "play.square.stack"
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(plex.homeSessionLocked)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+        }
+    }
+
+    @ViewBuilder
+    private func homeUsersBar(plex: PlexUiState) -> some View {
+        if plex.homeUsers.count > 1 || (plex.homeSessionLocked && !plex.homeUsers.isEmpty) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Text(model.loc("plex_home_users_label"))
+                        .font(DialbirdTheme.font(12, weight: .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    ForEach(plex.homeUsers, id: \.uuid) { user in
+                        let isActive = user.uuid == plex.activeHomeUserUuid || (plex.activeHomeUserUuid.isEmpty && user.admin)
+                        Button {
+                            if user.protected {
+                                pendingPinUser = user
+                            } else {
+                                Task { _ = await model.switchPlexHomeUser(userUuid: user.uuid, pin: nil) }
+                            }
+                        } label: {
+                            DialbirdPill(
+                                title: user.title,
+                                isSelected: isActive,
+                                icon: user.protected ? "lock.fill" : "person.fill"
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sectionPillsBar(plex: PlexUiState, downloadCount: Int) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    showDownloadsOnly = false
+                    searchDraft = ""
+                    model.searchPlex("")
+                    model.selectPlexSection(nil)
+                } label: {
+                    DialbirdPill(
+                        title: model.loc("plex_tab_home"),
+                        isSelected: !showDownloadsOnly && plex.selectedSectionKey == nil && plex.searchQuery.isEmpty
+                    )
+                }
+                .buttonStyle(.plain)
+
+                ForEach(plex.sections, id: \.key) { sec in
+                    Button {
+                        showDownloadsOnly = false
+                        searchDraft = ""
+                        model.searchPlex("")
+                        model.selectPlexSection(sec.key)
+                    } label: {
+                        DialbirdPill(
+                            title: sec.title,
+                            isSelected: !showDownloadsOnly && plex.selectedSectionKey == sec.key && plex.searchQuery.isEmpty
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    showDownloadsOnly = true
+                } label: {
+                    let dlLabel = downloadCount > 0
+                        ? "\(model.loc("plex_tab_downloads")) (\(downloadCount))"
+                        : model.loc("plex_tab_downloads")
+                    DialbirdPill(title: dlLabel, isSelected: showDownloadsOnly, icon: "arrow.down.circle")
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 18)
+        }
+    }
+
+    @ViewBuilder
+    private func searchBar(plex: PlexUiState) -> some View {
+        HStack(spacing: 8) {
+            TextField(model.loc("plex_search_placeholder"), text: $searchDraft)
+                .dialbirdTextFieldStyle()
+                .onSubmit { model.searchPlex(searchDraft) }
+
+            Button {
+                model.searchPlex(searchDraft)
+            } label: {
+                DialbirdPill(title: model.loc("plex_search_btn"), isSelected: !searchDraft.isEmpty, icon: "magnifyingglass")
+            }
+            .buttonStyle(.plain)
+
+            if !plex.searchQuery.isEmpty || !searchDraft.isEmpty {
+                Button(model.loc("common_clear")) {
+                    searchDraft = ""
+                    model.searchPlex("")
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(.horizontal, 18)
+    }
+
+    @ViewBuilder
+    private func bodyContent(st: MainUiState, plex: PlexUiState, plexDownloads: [VodDownloadEntity]) -> some View {
+        if plex.homeSessionLocked {
+            Spacer()
+            VStack(spacing: 12) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(theme.accent)
+                Text(model.loc("plex_home_users_label"))
+                    .font(DialbirdTheme.font(15, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                if plex.homeUsers.isEmpty {
+                    Button(model.loc("settings_plex_switch_user_btn")) {
+                        model.loadPlexHomeUsers()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(theme.accent)
+                } else {
+                    Button(model.loc("settings_plex_switch_user_btn")) {
+                        if let target = plex.homeUsers.first(where: { $0.protected }) ?? plex.homeUsers.first {
+                            if target.protected {
+                                pendingPinUser = target
+                            } else {
+                                Task { _ = await model.switchPlexHomeUser(userUuid: target.uuid, pin: nil) }
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(theme.accent)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            Spacer()
+        } else if showDownloadsOnly {
+            if plexDownloads.isEmpty {
+                Spacer()
+                Text(model.loc("vod_no_items_found"))
+                    .font(DialbirdTheme.font(14))
+                    .foregroundStyle(theme.textMuted)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 12)], spacing: 12) {
+                        ForEach(plexDownloads, id: \.downloadId) { dl in
+                            PlexOfflineDownloadRowCard(download: dl, isKidsRestricted: st.isKidsModeRestricted)
+                        }
+                    }
+                    .padding(18)
+                }
+            }
+        } else if plex.isLoadingHome || plex.isLoadingItems {
+            Spacer()
+            ProgressView()
+            Spacer()
+        } else if !plex.searchQuery.isEmpty {
+            itemsGrid(items: plex.searchResults, plex: plex, hasMore: false) {}
+        } else if let secKey = plex.selectedSectionKey {
+            itemsGrid(items: plex.sectionItems, plex: plex, hasMore: plex.sectionHasMore) {
+                model.loadPlexSectionItems(sectionKey: secKey, offset: Int(plex.sectionNextOffset))
+            }
+        } else if plex.hubs.isEmpty {
+            Spacer()
+            Text(model.loc("plex_empty_hubs"))
+                .font(DialbirdTheme.font(14))
+                .foregroundStyle(theme.textMuted)
+            Spacer()
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    ForEach(plex.hubs, id: \.hubIdentifier) { hub in
+                        if !hub.items.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(hub.title)
+                                    .font(DialbirdTheme.font(17, weight: .bold))
+                                    .foregroundStyle(theme.textPrimary)
+                                    .padding(.horizontal, 18)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 12) {
+                                        ForEach(hub.items, id: \.ratingKey) { item in
+                                            Button {
+                                                model.openPlexItemDetail(item)
+                                            } label: {
+                                                PlexPosterCard(item: item, plex: plex)
+                                                    .frame(width: st.isTvDevice ? 165 : 140)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 18)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func itemsGrid(items: [PlexMediaItem], plex: PlexUiState, hasMore: Bool, onLoadMore: @escaping () -> Void) -> some View {
+        if items.isEmpty {
+            Spacer()
+            Text(model.loc("plex_empty_hubs"))
+                .font(DialbirdTheme.font(14))
+                .foregroundStyle(theme.textMuted)
+            Spacer()
+        } else {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 12)], spacing: 12) {
+                    ForEach(items, id: \.ratingKey) { item in
+                        Button {
+                            model.openPlexItemDetail(item)
+                        } label: {
+                            PlexPosterCard(item: item, plex: plex)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(18)
+
+                if hasMore {
+                    Button(model.loc("plex_load_more"), action: onLoadMore)
+                        .buttonStyle(.bordered)
+                        .padding(.bottom, 18)
+                }
+            }
+        }
+    }
+}
+
+struct PlexOfflineDownloadRowCard: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    let download: VodDownloadEntity
+    let isKidsRestricted: Bool
+
+    var body: some View {
+        let isCompleted = download.status == VodDownloadEntity.companion.STATUS_COMPLETED
+        let isActive = download.status == VodDownloadEntity.companion.STATUS_DOWNLOADING
+            || download.status == VodDownloadEntity.companion.STATUS_QUEUED
+        let bytesStr = ByteCountFormatter.string(fromByteCount: download.bytesDownloaded, countStyle: .file)
+        let totalStr = download.totalBytes > 0
+            ? ByteCountFormatter.string(fromByteCount: download.totalBytes, countStyle: .file)
+            : ""
+
+        DialbirdSurfaceCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(download.title)
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(download.downloadMode)
+                        .font(DialbirdTheme.font(10, weight: .bold))
+                        .foregroundStyle(theme.accentText)
+                }
+                if download.totalBytes > 0 && !isCompleted {
+                    ProgressView(value: Double(min(download.bytesDownloaded, download.totalBytes)), total: Double(download.totalBytes))
+                        .tint(theme.accent)
+                }
+                Text(totalStr.isEmpty ? bytesStr : "\(bytesStr) / \(totalStr)")
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+                HStack(spacing: 8) {
+                    if isCompleted {
+                        Button(model.loc("vod_play_offline_btn")) {
+                            model.playOfflineDownload(downloadId: download.downloadId)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                    } else if isActive {
+                        Button(model.loc("vod_download_pause_btn")) {
+                            model.pauseVodDownload(downloadId: download.downloadId)
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button(model.loc("common_resume")) {
+                            model.resumeVodDownload(downloadId: download.downloadId)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                    }
+                    if !isKidsRestricted {
+                        Button(model.loc("common_delete"), role: .destructive) {
+                            model.deleteVodDownload(downloadId: download.downloadId)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct PlexDetailSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dialbirdTheme) private var theme
+    let item: PlexMediaItem
+
+    @State private var selectedAudioId: Int64?
+    @State private var selectedSubId: Int64?
+    @State private var selectedMode: PlexPlaybackMode = .auto
+    @State private var initializedTargetKey = ""
+
+    var body: some View {
+        let st = model.uiState
+        let plex = st.plex
+        let isShowOrSeason = item.type.caseInsensitiveCompare("show") == .orderedSame
+            || item.type.caseInsensitiveCompare("season") == .orderedSame
+        let children = plex.detailChildren
+        let playableTarget = isShowOrSeason
+            ? children.first(where: { $0.type.caseInsensitiveCompare("episode") == .orderedSame })
+            : item
+        let streams = playableTarget?.primaryPart?.streams ?? []
+        let audioStreams = streams.filter { $0.isAudio }
+        let subtitleStreams = streams.filter { $0.isSubtitle }
+        let badges = playableTarget.map { PlexBadgeHelper.formatBadges(for: $0) } ?? PlexBadgeHelper.formatBadges(for: item)
+
+        let seriesKey: String = {
+            if item.type.caseInsensitiveCompare("show") == .orderedSame { return item.ratingKey }
+            if !item.grandparentRatingKey.isEmpty { return item.grandparentRatingKey }
+            if !item.parentRatingKey.isEmpty && item.type.caseInsensitiveCompare("season") == .orderedSame { return item.parentRatingKey }
+            return ""
+        }()
+        let seriesTitle: String = {
+            if item.type.caseInsensitiveCompare("show") == .orderedSame { return item.title }
+            if !item.grandparentTitle.isEmpty { return item.grandparentTitle }
+            if !item.parentTitle.isEmpty && item.type.caseInsensitiveCompare("season") == .orderedSame { return item.parentTitle }
+            return item.title
+        }()
+        let existingRule = seriesKey.isEmpty ? nil : plex.smartRules.first {
+            $0.seriesRatingKey == seriesKey && (plex.serverMachineId.isEmpty || $0.serverMachineId == plex.serverMachineId)
+        }
+
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(alignment: .top, spacing: 14) {
+                        PlexPosterCard(item: item, plex: plex)
+                            .frame(width: 130)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(item.title)
+                                .font(DialbirdTheme.font(20, weight: .bold))
+                            let metaParts = [
+                                item.year.map { "\($0)" },
+                                item.contentRating.isEmpty ? nil : item.contentRating,
+                                item.durationMs >= 60_000 ? "\(item.durationMs / 60_000)m" : nil,
+                            ].compactMap { $0 }
+                            if !metaParts.isEmpty {
+                                Text(metaParts.joined(separator: " · "))
+                                    .font(DialbirdTheme.font(13))
+                                    .foregroundStyle(.secondary)
+                            }
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    if let tier = plex.activeRouteTier {
+                                        DialbirdPill(title: model.loc(PlexBadgeHelper.routeTierLabelKey(tier)), isSelected: tier == .lanSmb)
+                                    }
+                                    ForEach(badges, id: \.self) { badge in
+                                        Text(badge)
+                                            .font(DialbirdTheme.font(10, weight: .bold))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(Capsule().fill(theme.accent.opacity(0.16)))
+                                            .foregroundStyle(theme.accentText)
+                                    }
+                                }
+                            }
+                            if !item.summary.isEmpty {
+                                Text(item.summary)
+                                    .font(DialbirdTheme.font(13))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(5)
+                            }
+                        }
+                    }
+
+                    if plex.isLoadingDetail {
+                        ProgressView().frame(maxWidth: .infinity)
+                    }
+
+                    if let target = playableTarget {
+                        let hasResume = target.viewOffsetMs > 0
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                Button(hasResume ? model.loc("common_resume") : model.loc("common_play")) {
+                                    let idx = children.firstIndex(where: { $0.ratingKey == target.ratingKey })
+                                    let nextEp = idx.flatMap { ($0 + 1 < children.count) ? children[$0 + 1] : nil }
+                                    model.dismissPlexDetail()
+                                    model.openPlexPlayback(
+                                        item: target,
+                                        nextEpisode: nextEp,
+                                        episodeQueue: children,
+                                        startOver: false,
+                                        modeOverride: selectedMode,
+                                        selectedAudioStreamId: selectedAudioId,
+                                        selectedSubtitleStreamId: selectedSubId
+                                    )
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(theme.accent)
+
+                                if hasResume {
+                                    Button(model.loc("player_start_over")) {
+                                        let idx = children.firstIndex(where: { $0.ratingKey == target.ratingKey })
+                                        let nextEp = idx.flatMap { ($0 + 1 < children.count) ? children[$0 + 1] : nil }
+                                        model.dismissPlexDetail()
+                                        model.openPlexPlayback(
+                                            item: target,
+                                            nextEpisode: nextEp,
+                                            episodeQueue: children,
+                                            startOver: true,
+                                            modeOverride: selectedMode,
+                                            selectedAudioStreamId: selectedAudioId,
+                                            selectedSubtitleStreamId: selectedSubId
+                                        )
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+
+                                ForEach([PlexPlaybackMode.auto, .forceDirectPlay, .forceDirectStream, .controlledTranscode], id: \.self) { mode in
+                                    Button {
+                                        selectedMode = mode
+                                    } label: {
+                                        DialbirdPill(title: model.loc(PlexBadgeHelper.playbackModeLabelKey(mode)), isSelected: selectedMode == mode)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        if !audioStreams.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(model.loc("plex_audio_tracks_title"))
+                                    .font(DialbirdTheme.font(13, weight: .semibold))
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(audioStreams, id: \.id) { stream in
+                                            Button {
+                                                selectedAudioId = stream.id
+                                                if let partId = target.primaryPart?.id {
+                                                    Task {
+                                                        _ = await model.persistSelectedPartStreams(
+                                                            partId: partId,
+                                                            audioStreamId: stream.id,
+                                                            subtitleStreamId: selectedSubId
+                                                        )
+                                                    }
+                                                }
+                                            } label: {
+                                                DialbirdPill(title: PlexBadgeHelper.streamLabel(stream), isSelected: selectedAudioId == stream.id)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !subtitleStreams.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(model.loc("plex_subtitle_tracks_title"))
+                                    .font(DialbirdTheme.font(13, weight: .semibold))
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        Button {
+                                            selectedSubId = nil
+                                            if let partId = target.primaryPart?.id {
+                                                Task {
+                                                    _ = await model.persistSelectedPartStreams(
+                                                        partId: partId,
+                                                        audioStreamId: selectedAudioId,
+                                                        subtitleStreamId: 0
+                                                    )
+                                                }
+                                            }
+                                        } label: {
+                                            DialbirdPill(title: model.loc("plex_subtitles_off"), isSelected: selectedSubId == nil)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        ForEach(subtitleStreams, id: \.id) { stream in
+                                            Button {
+                                                selectedSubId = stream.id
+                                                if let partId = target.primaryPart?.id {
+                                                    Task {
+                                                        _ = await model.persistSelectedPartStreams(
+                                                            partId: partId,
+                                                            audioStreamId: selectedAudioId,
+                                                            subtitleStreamId: stream.id
+                                                        )
+                                                    }
+                                                }
+                                            } label: {
+                                                DialbirdPill(title: PlexBadgeHelper.streamLabel(stream), isSelected: selectedSubId == stream.id)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Offline Download & Smart Keep Next N
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if let target = playableTarget {
+                                Button(model.loc("plex_download_original")) {
+                                    model.enqueuePlexDownload(item: target, mode: .original)
+                                }
+                                .buttonStyle(.bordered)
+                                Button(model.loc("plex_download_qsv_1080p")) {
+                                    model.enqueuePlexDownload(item: target, mode: PlexDownloadMode.companion.fromString(raw: "TRANSCODED_1080P_8M"))
+                                }
+                                .buttonStyle(.bordered)
+                                Button(model.loc("plex_download_qsv_720p")) {
+                                    model.enqueuePlexDownload(item: target, mode: PlexDownloadMode.companion.fromString(raw: "TRANSCODED_720P_4M"))
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            if !seriesKey.isEmpty, !plex.serverMachineId.isEmpty {
+                                let ruleActive = existingRule?.enabled == true
+                                Button {
+                                    Task {
+                                        if ruleActive {
+                                            await model.deletePlexSmartRule(serverMachineId: plex.serverMachineId, seriesRatingKey: seriesKey)
+                                        } else {
+                                            let rule = PlexDownloadRuleEntity(
+                                                profileId: st.activeProfile.id,
+                                                serverMachineId: plex.serverMachineId,
+                                                seriesRatingKey: seriesKey,
+                                                seriesTitle: seriesTitle,
+                                                keepNextUnwatchedCount: 3,
+                                                autoDeleteWatchedAndSynced: true,
+                                                wifiOnly: true,
+                                                downloadMode: PlexDownloadMode.original.name,
+                                                enabled: true,
+                                                updatedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)
+                                            )
+                                            await model.upsertPlexSmartRule(rule)
+                                        }
+                                    }
+                                } label: {
+                                    let label = ruleActive
+                                        ? model.loc("plex_smart_rule_active", Int64(existingRule?.keepNextUnwatchedCount ?? 3))
+                                        : model.loc("plex_smart_rule_next_n")
+                                    DialbirdPill(title: label, isSelected: ruleActive, icon: "arrow.down.to.line")
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // Season -> Episode Drilldown
+                    if isShowOrSeason && !children.isEmpty {
+                        let seasonsOnly = children.allSatisfy { $0.type.caseInsensitiveCompare("season") == .orderedSame }
+                        Text(model.loc(seasonsOnly ? "plex_seasons_heading" : "plex_episodes_heading"))
+                            .font(DialbirdTheme.font(15, weight: .bold))
+                        ForEach(Array(children.enumerated()), id: \.offset) { idx, child in
+                            HStack(spacing: 8) {
+                                Button {
+                                    if child.type.caseInsensitiveCompare("season") == .orderedSame {
+                                        model.loadPlexChildren(ratingKey: child.ratingKey)
+                                    } else {
+                                        let nextEp = (idx + 1 < children.count) ? children[idx + 1] : nil
+                                        model.dismissPlexDetail()
+                                        model.openPlexPlayback(
+                                            item: child,
+                                            nextEpisode: nextEp,
+                                            episodeQueue: children,
+                                            startOver: false,
+                                            modeOverride: selectedMode,
+                                            selectedAudioStreamId: selectedAudioId,
+                                            selectedSubtitleStreamId: selectedSubId
+                                        )
+                                    }
+                                } label: {
+                                    HStack {
+                                        let epNum = child.index?.intValue
+                                        let prefix = (child.type.caseInsensitiveCompare("episode") == .orderedSame && epNum != nil) ? "\(epNum!). " : ""
+                                        Text("\(prefix)\(child.title)")
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if child.durationMs >= 60_000 {
+                                            Text("\(child.durationMs / 60_000)m")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Image(systemName: child.type.caseInsensitiveCompare("season") == .orderedSame ? "chevron.right" : "play.circle")
+                                    }
+                                    .padding(.vertical, 6)
+                                }
+                                if child.type.caseInsensitiveCompare("episode") == .orderedSame {
+                                    Button {
+                                        model.enqueuePlexDownload(item: child, mode: .original)
+                                    } label: {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(20)
+            }
+            .navigationTitle(item.title)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { model.dismissPlexDetail() }
+                }
+            }
+            .onAppear {
+                selectedMode = plex.preferredPlaybackMode
+                syncStreamSelection(target: playableTarget)
+            }
+            .onChange(of: playableTarget?.ratingKey) { _, _ in
+                syncStreamSelection(target: playableTarget)
+            }
+        }
+    }
+
+    private func syncStreamSelection(target: PlexMediaItem?) {
+        guard let target, target.ratingKey != initializedTargetKey else { return }
+        initializedTargetKey = target.ratingKey
+        let streams = target.primaryPart?.streams ?? []
+        let audio = streams.filter { $0.isAudio }
+        let subs = streams.filter { $0.isSubtitle }
+        selectedAudioId = audio.first(where: { $0.selected })?.id ?? audio.first?.id
+        selectedSubId = subs.first(where: { $0.selected })?.id
+    }
+}

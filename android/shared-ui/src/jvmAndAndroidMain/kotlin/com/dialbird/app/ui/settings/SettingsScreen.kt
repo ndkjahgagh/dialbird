@@ -1,8 +1,12 @@
 package com.dialbird.app.ui.settings
 
+import com.dialbird.app.ChannelDiagnostics30sState
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.MainUiState
+import com.dialbird.app.OnboardingStepKind
 import com.dialbird.app.SmbDvrUiState
+import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CaptionStylePrefs
@@ -19,10 +23,15 @@ import com.dialbird.app.data.config.RemoteKeyBindings
 import com.dialbird.app.data.config.SourceExpiryPolicy
 import com.dialbird.app.data.config.SourceExpiryStatus
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UserSyncBackend
+import com.dialbird.app.data.config.UserSyncConfig
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterMode
@@ -38,17 +47,25 @@ import com.dialbird.app.player.AfrScope
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.LiveBufferProfile
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.player.VodTrackMatcher
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.ui.AdaptiveDialogScaffold
+import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalLaunchDvrFolderPicker
 import com.dialbird.app.ui.PlayQualityPolicies
 import com.dialbird.app.ui.PlatformDialogWindowEffect
+import com.dialbird.app.ui.PlatformSystemInfo
+import com.dialbird.app.ui.ProfileAvatarBadge
+import com.dialbird.app.ui.ProfileEditorDialog
+import com.dialbird.app.ui.ProfilePinPromptDialog
 import com.dialbird.app.ui.QrMatrixCanvas
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
+import com.dialbird.app.ui.requiresPinForKidsUnlock
+import com.dialbird.app.ui.requiresPinForProfileSwitch
 import com.dialbird.app.ui.dialbirdIsCanceled
 import com.dialbird.app.ui.dialbirdRepeatCount
 import com.dialbird.app.ui.isConfirmKey
@@ -68,7 +85,6 @@ import com.dialbird.app.ui.theme.DialbirdCardSurface
 import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import com.dialbird.app.ui.theme.DialbirdGold
-import com.dialbird.app.ui.theme.DialbirdInk
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdObsidian
@@ -98,14 +114,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -121,7 +134,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -129,7 +141,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -143,7 +154,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -163,7 +173,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -184,6 +193,7 @@ import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
+import java.util.Locale
 import java.util.TimeZone
 
 private const val MAX_BACKUP_FILE_BYTES = ConfigBackupCodec.MAX_BACKUP_BYTES
@@ -202,7 +212,10 @@ private val SETTINGS_COMMERCIAL_SKIP_MODES = listOf(
 )
 private val SETTINGS_AFR_DELAY_OPTIONS_MS = listOf(0, 1000, 2000, 3000)
 private val SETTINGS_AUDIO_OFFSET_OPTIONS_MS = listOf(-200, -100, -50, 0, 50, 100, 200)
+private val SETTINGS_AUDIO_GAIN_OPTIONS_PCT = listOf(100, 120, 140, 160, 180, 200)
 private val SETTINGS_MV_DECODER_CAPS = listOf(1, 2, 3, 4)
+private val SETTINGS_REWIND_ON_RESUME_OPTIONS_SEC = listOf(0, 5, 10, 15)
+private val SETTINGS_WATCHED_THRESHOLD_OPTIONS_PCT = listOf(80, 85, 90, 95)
 private val SETTINGS_CAPTION_COLOR_OPTIONS = listOf(
     Res.string.caption_color_white to 0xFFFFFFFF.toInt(),
     Res.string.caption_color_yellow to 0xFFFFE066.toInt(),
@@ -251,6 +264,9 @@ fun SettingsScreen(
     var showSmbDvrModal by remember { mutableStateOf(false) }
     var showJellyfinModal by remember { mutableStateOf(false) }
     var confirmDisconnectJellyfin by remember { mutableStateOf(false) }
+    var showPlexSignInModal by remember { mutableStateOf(false) }
+    var showPlexHomeSwitcherModal by remember { mutableStateOf(false) }
+    var confirmDisconnectPlex by remember { mutableStateOf(false) }
     var showCountryFilterModal by remember { mutableStateOf(false) }
     var showTitleOptimizerWordsModal by remember { mutableStateOf(false) }
     var filterGroupsSource by remember { mutableStateOf<PlaylistSourceEntity?>(null) }
@@ -258,6 +274,11 @@ fun SettingsScreen(
     var showTvCloneShareDialog by remember { mutableStateOf(false) }
     var confirmDisablePin by remember { mutableStateOf(false) }
     var showAllHiddenDialog by remember { mutableStateOf(false) }
+    var showKidsUnlockPinDialog by remember { mutableStateOf(false) }
+    var showCreateProfileDialog by remember { mutableStateOf(false) }
+    var editingProfileTarget by remember { mutableStateOf<UserProfileEntity?>(null) }
+    var pendingDeleteProfile by remember { mutableStateOf<UserProfileEntity?>(null) }
+    var pendingSwitchPinProfile by remember { mutableStateOf<UserProfileEntity?>(null) }
     val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
     }
@@ -271,16 +292,64 @@ fun SettingsScreen(
     val anyModalOpen = pinOpen || restrictionsOpen || editorTarget != null ||
         pendingDeleteSource != null || pendingDeleteExtraEpg != null || showFeedback || showPrivacy || showLicenses ||
         showBackupModal || showRemoteKeyModal || showCaptionStyleModal || showAddExtraEpgModal ||
-        showSmbDvrModal || showJellyfinModal || confirmDisconnectJellyfin || showCountryFilterModal || showTitleOptimizerWordsModal ||
+        showSmbDvrModal || showJellyfinModal || confirmDisconnectJellyfin ||
+        showPlexSignInModal || showPlexHomeSwitcherModal || confirmDisconnectPlex ||
+        showCountryFilterModal || showTitleOptimizerWordsModal ||
         filterGroupsSource != null || showTvCloneImport || showTvCloneShareDialog ||
-        state.lanSetup.isActive || confirmDisablePin || showAllHiddenDialog
+        state.lanSetup.isActive || confirmDisablePin || showAllHiddenDialog ||
+        showKidsUnlockPinDialog || showCreateProfileDialog || editingProfileTarget != null ||
+        pendingDeleteProfile != null || pendingSwitchPinProfile != null
     RestoreFocusOnOverlayDismiss(
         overlayOpen = anyModalOpen,
         restoreTargetProvider = { focusRestore.restoreTarget() },
         enabled = state.isTvDevice,
     )
+    LaunchedEffect(state.isMutationRestricted) {
+        if (state.isMutationRestricted) {
+            restrictionsOpen = false
+            editorTarget = null
+            editorDraftRef[0] = null
+            pendingDeleteSource = null
+            pendingDeleteExtraEpg = null
+            showFeedback = false
+            showPrivacy = false
+            showLicenses = false
+            showBackupModal = false
+            showRemoteKeyModal = false
+            showCaptionStyleModal = false
+            showAddExtraEpgModal = false
+            showSmbDvrModal = false
+            if (showJellyfinModal) viewModel.cancelJellyfinQuickConnect()
+            showJellyfinModal = false
+            confirmDisconnectJellyfin = false
+            if (showPlexSignInModal) viewModel.cancelPlexAuth()
+            showPlexSignInModal = false
+            showPlexHomeSwitcherModal = false
+            confirmDisconnectPlex = false
+            showCountryFilterModal = false
+            showTitleOptimizerWordsModal = false
+            filterGroupsSource = null
+            showTvCloneImport = false
+            showTvCloneShareDialog = false
+            confirmDisablePin = false
+            showAllHiddenDialog = false
+            showCreateProfileDialog = false
+            editingProfileTarget = null
+            pendingDeleteProfile = null
+            pendingSwitchPinProfile = null
+        }
+    }
 
     if (pinOpen) ParentPinDialog(viewModel, create = !state.parent.enabled) { pinOpen = false }
+    if (showKidsUnlockPinDialog) {
+        ProfilePinPromptDialog(
+            title = stringResource(Res.string.profiles_unlock_kids_settings),
+            subtitle = stringResource(Res.string.profiles_kids_locked_body),
+            onSubmitPin = { pin -> viewModel.unlockKidsSettings(pin) },
+            onSuccess = { showKidsUnlockPinDialog = false },
+            onDismiss = { showKidsUnlockPinDialog = false },
+        )
+    }
     if (state.parent.restricted) {
         val unlockKey = "unlock_settings"
         com.dialbird.app.ui.theme.DialbirdInfoCard(
@@ -295,10 +364,43 @@ fun SettingsScreen(
         )
         return
     }
+    if (state.isKidsModeRestricted) {
+        val kidsUnlockKey = "unlock_kids_settings"
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            com.dialbird.app.ui.theme.DialbirdInfoCard(
+                title = stringResource(Res.string.profiles_kids_locked_title),
+                body = stringResource(Res.string.profiles_kids_locked_body),
+                actionLabel = stringResource(Res.string.profiles_unlock_kids_settings),
+                onAction = {
+                    focusRestore.mark(kidsUnlockKey)
+                    if (requiresPinForKidsUnlock(state)) {
+                        showKidsUnlockPinDialog = true
+                    } else {
+                        jumpScope.launch { viewModel.unlockKidsSettings(null) }
+                    }
+                },
+                actionFocusRequester = focusRestore.rememberRequester(kidsUnlockKey),
+            )
+            if (state.profiles.size > 1) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.profiles_switch_btn),
+                    accentTint = DialbirdGold,
+                ) {
+                    viewModel.openProfilePicker()
+                }
+            }
+        }
+        return
+    }
     if (restrictionsOpen) ParentRestrictions(state, viewModel) { restrictionsOpen = false }
     val hiddenChannels = remember(state.channelPrefs, state.allEnabledChannels) {
         val hiddenIds = state.channelPrefs.values.filter { it.hidden }.mapTo(HashSet()) { it.channelId }
         if (hiddenIds.isEmpty()) emptyList() else state.allEnabledChannels.filter { it.channelId in hiddenIds }
+    }
+    LaunchedEffect(hiddenChannels.isEmpty()) {
+        if (hiddenChannels.isEmpty() && showAllHiddenDialog) {
+            showAllHiddenDialog = false
+        }
     }
 
     fun openSourceEditor(target: SourceEditorTarget, focusKey: String) {
@@ -308,20 +410,26 @@ fun SettingsScreen(
     }
 
     // Grid item indices for UI-P3-02 quick category anchor rail:
-    // 0: Sources, 1: Extra EPG, 2: Background Refresh, 3: Appearance, 4: DVR Storage,
-    // 5: Parental Controls, 6: Personalization & Backup, 7: Help & Privacy,
-    // 8: Playback & Video, 9: Audio, 10: Channel Filters & Titles, 11: Guide & Multi-View,
-    // 12: On-Demand VOD & Jellyfin, 13: Hidden Channels (optional)
+    // 0: App Features / Modules, 1: Sources, 2: Extra EPG, 3: Background Refresh, 4: Appearance,
+    // 5: DVR Storage, 6: Parental Controls, 7: Household Profiles & Kids Mode, 8: Personalization & Backup,
+    // 9: Self-Hosted Encrypted Sync, 10: Help & Privacy, 11: Playback & Engine, 12: Audio,
+    // 13: Channel Filters & Titles, 14: Guide & Multi-View, 15: On-Demand VOD, Jellyfin & TMDB,
+    // 16: Plex & High-Quality A/V, 17: Network & Diagnostics, 18: Hidden Channels (optional)
     val categoryAnchors = remember {
         listOf(
-            Res.string.settings_cat_sources to 0,
-            Res.string.settings_cat_appearance to 3,
-            Res.string.settings_cat_dvr_parental to 4,
-            Res.string.settings_cat_backup_privacy to 6,
-            Res.string.settings_cat_playback_audio to 8,
-            Res.string.settings_channel_filter_card_title to 10,
-            Res.string.settings_cat_guide_mv to 11,
-            Res.string.settings_cat_on_demand to 12,
+            Res.string.settings_cat_modules to 0,
+            Res.string.settings_cat_sources to 1,
+            Res.string.settings_cat_appearance to 4,
+            Res.string.settings_cat_dvr_parental to 5,
+            Res.string.settings_cat_profiles to 7,
+            Res.string.settings_cat_backup_privacy to 8,
+            Res.string.settings_cat_sync to 9,
+            Res.string.settings_cat_playback_audio to 11,
+            Res.string.settings_channel_filter_card_title to 13,
+            Res.string.settings_cat_guide_mv to 14,
+            Res.string.settings_cat_on_demand to 15,
+            Res.string.settings_cat_plex_av to 16,
+            Res.string.settings_speed_test_title to 17,
         )
     }
     val anchorCardRequesters = remember(categoryAnchors) {
@@ -394,12 +502,20 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(bottom = 160.dp),
             ) {
-        // 0: IPTV Playlist & EPG Sources
+        // 0: App Features & Enabled Modules
+        item(key = "card_modules") {
+            EnabledModulesSettingsCard(
+                state = state,
+                viewModel = viewModel,
+                cardModifier = Modifier.focusRequester(anchorCardRequesters.getValue(0)).focusGroup(),
+            )
+        }
+        // 1: IPTV Playlist & EPG Sources
         item(key = "card_sources") {
             SettingsCard(
                 title = stringResource(Res.string.settings_sources_title, state.sources.size),
                 subtitle = stringResource(Res.string.settings_sources_subtitle),
-                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(0)).focusGroup(),
+                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(1)).focusGroup(),
             ) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -443,16 +559,22 @@ fun SettingsScreen(
                         viewModel.startLanOnboarding()
                     }
                     DialbirdActionPill(
-                        stringResource(Res.string.settings_lan_editor_btn),
-                        focusRequester = focusRestore.rememberRequester("lan_editor"),
-                    ) {
-                        focusRestore.mark("lan_editor")
-                        viewModel.startLanOnboarding()
-                    }
-                    DialbirdActionPill(
                         stringResource(if (state.isSyncing) Res.string.common_syncing else Res.string.settings_sync_all),
                         enabled = !state.isSyncing && state.sources.any { it.enabled },
                         onClick = { viewModel.syncAllSources() },
+                    )
+                }
+                val failingSources = state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
+                val failingExtraEpg = state.extraEpgSources.filter { it.enabled && !it.lastError.isNullOrBlank() }
+                if (failingSources.isNotEmpty() || failingExtraEpg.isNotEmpty()) {
+                    val summaryLines = buildList {
+                        failingSources.forEach { add("${it.name}: ${it.lastSyncError}") }
+                        failingExtraEpg.forEach { add("${it.name}: ${it.lastError.orEmpty()}") }
+                    }
+                    SourceErrorCalloutBox(
+                        text = summaryLines.joinToString("\n"),
+                        borderAlpha = 0.48f,
+                        maxLines = 8,
                     )
                 }
                 if (state.sources.isNotEmpty()) {
@@ -494,7 +616,7 @@ fun SettingsScreen(
             }
         }
 
-        // 1: Extra XMLTV EPG Sources
+        // 2: Extra XMLTV EPG Sources
         item(key = "card_extra_epg") {
             SettingsCard(
                 title = stringResource(Res.string.settings_extra_epg_title, state.extraEpgSources.size),
@@ -543,50 +665,53 @@ fun SettingsScreen(
             }
         }
 
-        // 2: Background Refresh & Fast Startup Cache
+        // 3: Background Refresh & Fast Startup Cache
         item(key = "card_bg_sync") {
+            val supportsBackgroundSync = PlatformSystemInfo.sdkInt > 0
             SettingsCard(
-                title = stringResource(Res.string.settings_bg_sync_card_title),
-                subtitle = stringResource(Res.string.settings_bg_sync_card_subtitle),
+                title = stringResource(if (supportsBackgroundSync) Res.string.settings_bg_sync_card_title else Res.string.common_refresh),
+                subtitle = stringResource(if (supportsBackgroundSync) Res.string.settings_bg_sync_card_subtitle else Res.string.settings_bg_sync_desktop_subtitle),
             ) {
-                SettingToggleRow(
-                    title = stringResource(Res.string.settings_bg_sync_enable_title),
-                    subtitle = stringResource(Res.string.settings_bg_sync_enable_subtitle),
-                    checked = state.bgSyncEnabled,
-                    onCheckedChange = viewModel::setBgSyncEnabled,
-                )
-                if (state.bgSyncEnabled) {
-                    OptionChipGroup(
-                        title = stringResource(Res.string.settings_bg_sync_scope_title),
-                        subtitle = stringResource(Res.string.settings_bg_sync_scope_subtitle),
-                    ) {
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.settings_bg_sync_scope_full),
-                            selected = state.bgSyncScope == BackgroundSyncScope.FULL_CATALOG_AND_EPG,
-                            accentTint = DialbirdGold,
-                            selectable = true,
-                            onClick = { viewModel.setBgSyncScope(BackgroundSyncScope.FULL_CATALOG_AND_EPG) },
-                        )
-                        DialbirdActionPill(
-                            label = stringResource(Res.string.settings_bg_sync_scope_epg_only),
-                            selected = state.bgSyncScope == BackgroundSyncScope.EPG_ONLY,
-                            accentTint = DialbirdGold,
-                            selectable = true,
-                            onClick = { viewModel.setBgSyncScope(BackgroundSyncScope.EPG_ONLY) },
-                        )
-                    }
-                    OptionChipGroup(
-                        title = stringResource(Res.string.settings_bg_refresh_title),
-                        subtitle = stringResource(Res.string.settings_bg_refresh_subtitle),
-                    ) {
-                        BackgroundSyncPolicy.INTERVAL_OPTIONS_HOURS.forEach { hrs ->
+                if (supportsBackgroundSync) {
+                    SettingToggleRow(
+                        title = stringResource(Res.string.settings_bg_sync_enable_title),
+                        subtitle = stringResource(Res.string.settings_bg_sync_enable_subtitle),
+                        checked = state.bgSyncEnabled,
+                        onCheckedChange = viewModel::setBgSyncEnabled,
+                    )
+                    if (state.bgSyncEnabled) {
+                        OptionChipGroup(
+                            title = stringResource(Res.string.settings_bg_sync_scope_title),
+                            subtitle = stringResource(Res.string.settings_bg_sync_scope_subtitle),
+                        ) {
                             DialbirdActionPill(
-                                label = stringResource(Res.string.common_every_hours, hrs),
-                                selected = state.epgRefreshIntervalHours == hrs,
+                                label = stringResource(Res.string.settings_bg_sync_scope_full),
+                                selected = state.bgSyncScope == BackgroundSyncScope.FULL_CATALOG_AND_EPG,
                                 accentTint = DialbirdGold,
                                 selectable = true,
-                                onClick = { viewModel.setEpgRefreshIntervalHours(hrs) },
+                                onClick = { viewModel.setBgSyncScope(BackgroundSyncScope.FULL_CATALOG_AND_EPG) },
                             )
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.settings_bg_sync_scope_epg_only),
+                                selected = state.bgSyncScope == BackgroundSyncScope.EPG_ONLY,
+                                accentTint = DialbirdGold,
+                                selectable = true,
+                                onClick = { viewModel.setBgSyncScope(BackgroundSyncScope.EPG_ONLY) },
+                            )
+                        }
+                        OptionChipGroup(
+                            title = stringResource(Res.string.settings_bg_refresh_title),
+                            subtitle = stringResource(Res.string.settings_bg_refresh_subtitle),
+                        ) {
+                            BackgroundSyncPolicy.INTERVAL_OPTIONS_HOURS.forEach { hrs ->
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.common_every_hours, hrs),
+                                    selected = state.epgRefreshIntervalHours == hrs,
+                                    accentTint = DialbirdGold,
+                                    selectable = true,
+                                    onClick = { viewModel.setEpgRefreshIntervalHours(hrs) },
+                                )
+                            }
                         }
                     }
                 }
@@ -596,33 +721,35 @@ fun SettingsScreen(
                     checked = state.syncOnLaunch,
                     onCheckedChange = viewModel::setSyncOnLaunch,
                 )
-                SettingToggleRow(
-                    title = stringResource(Res.string.settings_sync_metered_title),
-                    subtitle = stringResource(Res.string.settings_sync_metered_subtitle),
-                    checked = state.syncOnMetered,
-                    onCheckedChange = viewModel::setSyncOnMetered,
-                )
                 val cacheStats = state.startupCacheStats
-                val cacheSubtitle = when {
-                    state.parent.enabled -> stringResource(Res.string.settings_startup_cache_parental_sub)
-                    !state.startupCatalogCacheEnabled -> stringResource(Res.string.settings_startup_cache_disabled_sub)
-                    cacheStats.exists -> {
-                        val sizeKb = ((cacheStats.sizeBytes + 1023L) / 1024L).coerceAtLeast(1L)
-                        stringResource(
-                            Res.string.settings_startup_cache_stats_sub,
-                            cacheStats.channelCount,
-                            cacheStats.epgChannelCount,
-                            sizeKb,
-                        )
+                if (supportsBackgroundSync) {
+                    SettingToggleRow(
+                        title = stringResource(Res.string.settings_sync_metered_title),
+                        subtitle = stringResource(Res.string.settings_sync_metered_subtitle),
+                        checked = state.syncOnMetered,
+                        onCheckedChange = viewModel::setSyncOnMetered,
+                    )
+                    val cacheSubtitle = when {
+                        state.parent.enabled -> stringResource(Res.string.settings_startup_cache_parental_sub)
+                        !state.startupCatalogCacheEnabled -> stringResource(Res.string.settings_startup_cache_disabled_sub)
+                        cacheStats.exists -> {
+                            val sizeKb = ((cacheStats.sizeBytes + 1023L) / 1024L).coerceAtLeast(1L)
+                            stringResource(
+                                Res.string.settings_startup_cache_stats_sub,
+                                cacheStats.channelCount,
+                                cacheStats.epgChannelCount,
+                                sizeKb,
+                            )
+                        }
+                        else -> stringResource(Res.string.settings_startup_cache_empty_sub)
                     }
-                    else -> stringResource(Res.string.settings_startup_cache_empty_sub)
+                    SettingToggleRow(
+                        title = stringResource(Res.string.settings_startup_cache_title),
+                        subtitle = cacheSubtitle,
+                        checked = state.startupCatalogCacheEnabled,
+                        onCheckedChange = viewModel::setStartupCatalogCacheEnabled,
+                    )
                 }
-                SettingToggleRow(
-                    title = stringResource(Res.string.settings_startup_cache_title),
-                    subtitle = cacheSubtitle,
-                    checked = state.startupCatalogCacheEnabled,
-                    onCheckedChange = viewModel::setStartupCatalogCacheEnabled,
-                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -636,7 +763,7 @@ fun SettingsScreen(
                             onClick = { viewModel.syncEpgOnlyNow() },
                         )
                     }
-                    if (cacheStats.exists) {
+                    if (supportsBackgroundSync && cacheStats.exists) {
                         DialbirdActionPill(
                             label = stringResource(Res.string.settings_startup_cache_clear_btn),
                             onClick = { viewModel.clearStartupCatalogCache() },
@@ -650,12 +777,12 @@ fun SettingsScreen(
             }
         }
 
-        // 3: Appearance, Language, OLED Dark Mode & Schedule
+        // 4: Appearance, Language, OLED Dark Mode & Schedule
         item(key = "card_appearance") {
             SettingsCard(
                 title = stringResource(Res.string.settings_appearance_title),
                 subtitle = stringResource(Res.string.settings_appearance_subtitle),
-                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(3)).focusGroup(),
+                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(4)).focusGroup(),
             ) {
                 OptionChipGroup(
                     title = stringResource(Res.string.common_language),
@@ -714,13 +841,13 @@ fun SettingsScreen(
             }
         }
 
-        // 4: DVR Storage & Overtime Padding
+        // 5: DVR Storage & Overtime Padding
         item(key = "card_dvr") {
             val isExternal = !state.dvrSafTreeUri.isNullOrBlank()
             SettingsCard(
                 title = stringResource(Res.string.settings_dvr_title),
                 subtitle = stringResource(Res.string.settings_dvr_subtitle),
-                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(4)).focusGroup(),
+                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(5)).focusGroup(),
             ) {
                 OptionChipGroup(
                     title = if (isExternal) {
@@ -835,7 +962,7 @@ fun SettingsScreen(
             }
         }
 
-        // 5: Parental Controls
+        // 6: Parental Controls
         item(key = "card_parental") {
             SettingsCard(
                 stringResource(Res.string.parental_card_title),
@@ -872,31 +999,67 @@ fun SettingsScreen(
                         pinOpen = true
                     }
                 }
-                BiometricParentalToggleRow(state = state, store = viewModel)
+                if (PlatformSystemInfo.sdkInt > 0) {
+                    BiometricParentalToggleRow(state = state, store = viewModel)
+                }
             }
         }
-        // 6: Quick Setup, Onboarding & Backup
+        // 7: Household Profiles & Kids Mode
+        item(key = "card_profiles") {
+            ProfilesSettingsCard(
+                state = state,
+                cardModifier = Modifier.focusRequester(anchorCardRequesters.getValue(7)).focusGroup(),
+                onSwitchProfile = { profile ->
+                    if (requiresPinForProfileSwitch(state, profile)) {
+                        pendingSwitchPinProfile = profile
+                    } else {
+                        viewModel.switchProfileAsync(profile.id, null)
+                    }
+                },
+                onOpenProfilePicker = {
+                    focusRestore.mark("prof_switch")
+                    viewModel.openProfilePicker()
+                },
+                onAddProfile = {
+                    focusRestore.mark("prof_add")
+                    showCreateProfileDialog = true
+                },
+                onEditProfile = { profile ->
+                    focusRestore.mark("prof_edit_${profile.id}")
+                    editingProfileTarget = profile
+                },
+                onDeleteProfile = { profile ->
+                    focusRestore.mark("prof_del_${profile.id}")
+                    pendingDeleteProfile = profile
+                },
+                onLockKidsSettings = viewModel::lockKidsSettings,
+                focusRestore = focusRestore,
+            )
+        }
+        // 8: Quick Setup, Onboarding & Backup
         item(key = "card_personalization_backup") {
             SettingsCard(
                 title = stringResource(Res.string.settings_personalization_title),
                 subtitle = stringResource(Res.string.settings_personalization_subtitle),
-                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(6)).focusGroup(),
+                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(8)).focusGroup(),
             ) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    DialbirdActionPill(stringResource(Res.string.settings_cities_markets_count, state.selectedMetros.size)) {
-                        viewModel.openOnboardingWizard(startStep = 1)
-                    }
-                    DialbirdActionPill(stringResource(Res.string.settings_leagues_count, state.enabledLeagues.size)) {
-                        viewModel.openOnboardingWizard(startStep = 2)
-                    }
-                    DialbirdActionPill(stringResource(Res.string.settings_favorite_teams_count, state.myTeamEntities.count { it.enabled })) {
-                        viewModel.openOnboardingWizard(startStep = 3)
+                    if (state.enabledModules.effectiveSports) {
+                        DialbirdActionPill(stringResource(Res.string.settings_cities_markets_count, state.selectedMetros.size)) {
+                            viewModel.openOnboardingWizard(OnboardingStepKind.MARKETS)
+                        }
+                        DialbirdActionPill(stringResource(Res.string.settings_leagues_count, state.enabledLeagues.size)) {
+                            viewModel.openOnboardingWizard(OnboardingStepKind.LEAGUES)
+                        }
+                        DialbirdActionPill(stringResource(Res.string.settings_favorite_teams_count, state.myTeamEntities.count { it.enabled })) {
+                            viewModel.openOnboardingWizard(OnboardingStepKind.TEAMS)
+                        }
                     }
                     DialbirdActionPill(stringResource(Res.string.settings_rerun_wizard)) {
-                        viewModel.openOnboardingWizard(startStep = 0)
+                        viewModel.openOnboardingWizard(OnboardingStepKind.WELCOME)
                     }
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -926,7 +1089,27 @@ fun SettingsScreen(
             }
         }
 
-        // 7: Help & Privacy
+        // 9: Your Own Encrypted Sync Target (SMB NAS or WebDAV)
+        item(key = "card_user_sync") {
+            UserSyncSettingsCard(
+                syncConfig = state.userSyncConfig,
+                syncStatus = state.userSyncStatus,
+                smbDvr = state.smbDvr,
+                activeTimeZone = activeTimeZone,
+                use24HourTime = state.use24HourTime,
+                activeLocale = activeLocale,
+                cardModifier = Modifier.focusRequester(anchorCardRequesters.getValue(9)).focusGroup(),
+                onConfigureSmbDvr = { showSmbDvrModal = true },
+                onSaveSyncConfig = { cfg, pass, phrase ->
+                    viewModel.saveUserSyncConfig(cfg, pass, phrase)
+                },
+                onTestConnection = viewModel::testUserSyncConnection,
+                onSyncNow = viewModel::syncNowWithUserRemote,
+                onClearSync = { jumpScope.launch { viewModel.clearUserSyncConfigOnIo() } },
+            )
+        }
+
+        // 10: Help & Privacy
         item(key = "card_help_privacy") {
             SettingsCard(title = stringResource(Res.string.settings_help_title), subtitle = stringResource(Res.string.settings_help_subtitle)) {
                 SettingToggleRow(
@@ -961,13 +1144,30 @@ fun SettingsScreen(
             }
         }
 
-        // 8: Video, AFR & Buffering
+        // 11: Video, AFR, Engine & Buffering
         item(key = "card_playback") {
             SettingsCard(
                 title = stringResource(Res.string.settings_playback_title),
                 subtitle = stringResource(Res.string.settings_playback_subtitle),
-                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(8)).focusGroup(),
+                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(11)).focusGroup(),
             ) {
+                if (PlatformSystemInfo.sdkInt > 0) {
+                    OptionChipGroup(
+                        title = stringResource(Res.string.settings_engine_default_title),
+                        subtitle = stringResource(Res.string.settings_engine_default_subtitle),
+                    ) {
+                        PlaybackEnginePreference.entries.forEach { pref ->
+                            DialbirdActionPill(
+                                label = stringResource(pref.labelRes()),
+                                selected = state.playbackEnginePreference == pref,
+                                accentTint = DialbirdGold,
+                                selectable = true,
+                            ) {
+                                viewModel.setPlaybackEnginePreference(pref)
+                            }
+                        }
+                    }
+                }
                 OptionChipGroup(
                     title = stringResource(Res.string.settings_afr_title),
                     subtitle = stringResource(Res.string.settings_afr_subtitle),
@@ -1067,6 +1267,59 @@ fun SettingsScreen(
                 )
 
                 SettingToggleRow(
+                    title = stringResource(Res.string.player_format_badges_title),
+                    subtitle = stringResource(Res.string.player_format_badges_subtitle),
+                    checked = state.showFormatBadges,
+                    onCheckedChange = viewModel::setShowFormatBadges,
+                )
+
+                SettingToggleRow(
+                    title = stringResource(Res.string.player_sub_use_margins_title),
+                    subtitle = stringResource(Res.string.player_sub_use_margins_subtitle),
+                    checked = state.subUseMargins,
+                    onCheckedChange = viewModel::setSubUseMargins,
+                )
+
+                SettingToggleRow(
+                    title = stringResource(Res.string.settings_simple_tv_title),
+                    subtitle = stringResource(Res.string.settings_simple_tv_subtitle),
+                    checked = state.simpleTvMode,
+                    onCheckedChange = viewModel::setSimpleTvMode,
+                )
+
+                OptionChipGroup(
+                    title = stringResource(Res.string.settings_rewind_on_resume_title),
+                    subtitle = stringResource(Res.string.settings_rewind_on_resume_subtitle),
+                ) {
+                    SETTINGS_REWIND_ON_RESUME_OPTIONS_SEC.forEach { sec ->
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_seconds_short, sec),
+                            selected = state.rewindOnResumeSec == sec,
+                            accentTint = DialbirdGold,
+                            selectable = true,
+                        ) {
+                            viewModel.setRewindOnResumeSec(sec)
+                        }
+                    }
+                }
+
+                OptionChipGroup(
+                    title = stringResource(Res.string.settings_watched_threshold_title),
+                    subtitle = stringResource(Res.string.settings_watched_threshold_subtitle),
+                ) {
+                    SETTINGS_WATCHED_THRESHOLD_OPTIONS_PCT.forEach { pct ->
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_percent_value, pct),
+                            selected = state.watchedThresholdPercent == pct,
+                            accentTint = DialbirdGold,
+                            selectable = true,
+                        ) {
+                            viewModel.setWatchedThresholdPercent(pct)
+                        }
+                    }
+                }
+
+                SettingToggleRow(
                     title = stringResource(Res.string.settings_score_alerts_title),
                     subtitle = stringResource(Res.string.settings_score_alerts_subtitle),
                     checked = state.scoreAlertsEnabled,
@@ -1116,7 +1369,7 @@ fun SettingsScreen(
             }
         }
 
-        // 9: Audio Settings
+        // 12: Audio Settings
         item(key = "card_audio") {
             SettingsCard(
                 title = stringResource(Res.string.settings_audio_title),
@@ -1165,6 +1418,18 @@ fun SettingsScreen(
                         }
                     }
                 }
+                OptionChipGroup(title = stringResource(Res.string.player_volume_boost_label, state.audioGainPercent)) {
+                    SETTINGS_AUDIO_GAIN_OPTIONS_PCT.forEach { pct ->
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_percent_value, pct),
+                            selected = state.audioGainPercent == pct,
+                            accentTint = DialbirdGold,
+                            selectable = true,
+                        ) {
+                            viewModel.setAudioGainPercent(pct)
+                        }
+                    }
+                }
                 OptionChipGroup(
                     title = stringResource(Res.string.settings_preferred_vod_audio_title),
                     subtitle = stringResource(Res.string.settings_preferred_vod_audio_subtitle),
@@ -1204,7 +1469,7 @@ fun SettingsScreen(
             }
         }
 
-        // 10: Country Channel Filter & Channel Title Optimizer
+        // 13: Country Channel Filter & Channel Title Optimizer
         item(key = "card_channel_filters") {
             val activeCountriesSorted = remember(state.allowedCountries) { state.allowedCountries.sorted() }
             val countrySummary = when {
@@ -1240,7 +1505,7 @@ fun SettingsScreen(
             SettingsCard(
                 title = stringResource(Res.string.settings_channel_filter_card_title),
                 subtitle = stringResource(Res.string.settings_channel_filter_card_subtitle),
-                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(10)).focusGroup(),
+                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(13)).focusGroup(),
             ) {
                 Column(
                     modifier = Modifier
@@ -1336,14 +1601,14 @@ fun SettingsScreen(
             }
         }
 
-        // 11: Guide, Remote, Timezone & Multi-View Hardware
+        // 14: Guide, Remote, Timezone & Multi-View Hardware
         item(key = "card_guide_mv") {
             val mvBudget = state.multiViewBudget
             val recCap = viewModel.recommendedMultiViewDecoderCap
             SettingsCard(
                 title = stringResource(Res.string.settings_guide_tz_mv_title),
                 subtitle = stringResource(Res.string.settings_guide_tz_mv_subtitle),
-                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(11)).focusGroup(),
+                modifier = Modifier.focusRequester(anchorCardRequesters.getValue(14)).focusGroup(),
             ) {
                 SettingToggleRow(
                     title = stringResource(Res.string.settings_preview_in_guide_title),
@@ -1452,7 +1717,7 @@ fun SettingsScreen(
                     subtitle = stringResource(Res.string.settings_iptv_vod_subtitle),
                     checked = state.iptvVodEnabled,
                     onCheckedChange = viewModel::setIptvVodEnabled,
-                    focusRequester = anchorCardRequesters.getValue(12),
+                    focusRequester = anchorCardRequesters.getValue(15),
                     modifier = Modifier.focusProperties {
                         down = focusRestore.rememberRequester("jellyfin_cfg")
                     },
@@ -1484,7 +1749,9 @@ fun SettingsScreen(
                         DialbirdActionPill(
                             label = stringResource(Res.string.settings_jellyfin_disconnect_btn),
                             accentTint = DialbirdRose,
+                            focusRequester = focusRestore.rememberRequester("jellyfin_disconnect"),
                         ) {
+                            focusRestore.mark("jellyfin_disconnect")
                             confirmDisconnectJellyfin = true
                         }
                     }
@@ -1506,8 +1773,64 @@ fun SettingsScreen(
                             )
                         }
                     }
+                    if (state.enabledModules.jellyfin) {
+                        OptionChipGroup(
+                            title = stringResource(Res.string.settings_jellyfin_skip_mode_title),
+                        ) {
+                            JellyfinSkipSegmentMode.entries.forEach { mode ->
+                                val modeLabelRes = when (mode) {
+                                    JellyfinSkipSegmentMode.OFF -> Res.string.settings_jellyfin_skip_off
+                                    JellyfinSkipSegmentMode.PROMPT -> Res.string.settings_jellyfin_skip_prompt
+                                    JellyfinSkipSegmentMode.AUTO_SKIP -> Res.string.settings_jellyfin_skip_auto
+                                }
+                                DialbirdActionPill(
+                                    label = stringResource(modeLabelRes),
+                                    selected = state.jellyfinSkipMode == mode,
+                                    accentTint = DialbirdGold,
+                                    selectable = true,
+                                    onClick = { viewModel.setJellyfinSkipSegmentMode(mode) },
+                                )
+                            }
+                        }
+                    }
                 }
+
+                SettingToggleRow(
+                    title = stringResource(Res.string.settings_introdb_title),
+                    subtitle = stringResource(Res.string.settings_introdb_subtitle),
+                    checked = state.introDbEnabled,
+                    onCheckedChange = viewModel::setIntroDbEnabled,
+                )
+
+                TmdbTokenSettingsSection(
+                    tmdbConfigured = state.tmdbConfigured,
+                    onSaveToken = { token -> jumpScope.launch { viewModel.setTmdbReadTokenOnIo(token) } },
+                )
             }
+        }
+
+        // 16: Plex & High-Quality A/V
+        item(key = "card_plex_av") {
+            PlexAvSettingsCard(
+                state = state,
+                viewModel = viewModel,
+                cardModifier = Modifier.focusRequester(anchorCardRequesters.getValue(16)).focusGroup(),
+                onOpenSignInModal = { showPlexSignInModal = true },
+                onOpenHomeUserSwitcher = { showPlexHomeSwitcherModal = true },
+                onConfirmDisconnect = { confirmDisconnectPlex = true },
+                focusRestore = focusRestore,
+            )
+        }
+
+        // 17: Network, DoH & Diagnostics
+        item(key = "card_network_diagnostics") {
+            NetworkDiagnosticsSettingsCard(
+                state = state,
+                viewModel = viewModel,
+                activeTimeZone = activeTimeZone,
+                activeLocale = activeLocale,
+                cardModifier = Modifier.focusRequester(anchorCardRequesters.getValue(17)).focusGroup(),
+            )
         }
 
         if (hiddenChannels.isNotEmpty()) {
@@ -1607,7 +1930,7 @@ fun SettingsScreen(
                 editorDraftRef[0] = null
             },
             onSave = viewModel::saveSourceAndSync,
-            initialDraft = editorDraftRef[0],
+            initialDraft = editorDraftRef[0]?.takeIf { it.existingSourceId == target.existing?.id },
             onDraftChanged = { editorDraftRef[0] = it },
             onDiscoverHdHomeRun = viewModel::discoverHdHomeRunTuners,
             onTestDispatcharr = viewModel::testDispatcharrConnection,
@@ -1749,7 +2072,7 @@ fun SettingsScreen(
                     allowUnencryptedSmb2Fallback = allowLegacySmb2,
                 )
             },
-            onClear = { viewModel.clearSmbDvrConfig() },
+            onClear = { onCleared -> viewModel.clearSmbDvrConfig(onCleared) },
             onDismiss = { showSmbDvrModal = false },
         )
     }
@@ -1778,6 +2101,52 @@ fun SettingsScreen(
                 viewModel.disconnectJellyfin()
             },
             onDismiss = { confirmDisconnectJellyfin = false },
+        )
+    }
+
+    if (showPlexSignInModal) {
+        PlexSignInSettingsDialog(
+            state = state,
+            viewModel = viewModel,
+            onDismiss = {
+                viewModel.cancelPlexAuth()
+                showPlexSignInModal = false
+            },
+        )
+    }
+
+    if (showPlexHomeSwitcherModal) {
+        val switchableHomeUsers = remember(
+            state.plex.homeUsers,
+            state.activeProfile,
+            state.parent,
+            state.kidsSettingsUnlocked,
+        ) {
+            switchablePlexHomeUsersForSettings(state)
+        }
+        if (switchableHomeUsers.isEmpty()) {
+            LaunchedEffect(Unit) { showPlexHomeSwitcherModal = false }
+        } else {
+            PlexHomeUserSwitcherDialog(
+                users = switchableHomeUsers,
+                activeUserUuid = state.plex.activeHomeUserUuid,
+                onSwitchUser = viewModel::switchPlexHomeUser,
+                onDismiss = { showPlexHomeSwitcherModal = false },
+            )
+        }
+    }
+
+    if (confirmDisconnectPlex) {
+        DialbirdConfirmDialog(
+            title = stringResource(Res.string.settings_plex_disconnect_title),
+            body = stringResource(Res.string.settings_plex_disconnect_body),
+            confirmLabel = stringResource(Res.string.settings_plex_disconnect_btn),
+            destructive = true,
+            onConfirm = {
+                confirmDisconnectPlex = false
+                viewModel.disconnectPlex()
+            },
+            onDismiss = { confirmDisconnectPlex = false },
         )
     }
 
@@ -1834,6 +2203,81 @@ fun SettingsScreen(
             onDismiss = { pendingDeleteSource = null },
         )
     }
+
+    if (showCreateProfileDialog) {
+        ProfileEditorDialog(
+            existing = null,
+            availableGroups = state.buckets + state.availableCustomGroups,
+            onSave = { name, color, isKids, groupsJson, countryJson, pin, _, _, _ ->
+                viewModel.createProfile(
+                    name = name,
+                    avatarColor = color,
+                    isKidsProfile = isKids,
+                    allowedGroupsJson = groupsJson,
+                    countryFilterJson = countryJson,
+                    pin = pin,
+                )
+                showCreateProfileDialog = false
+            },
+            onDismiss = { showCreateProfileDialog = false },
+        )
+    }
+
+    editingProfileTarget?.let { target ->
+        ProfileEditorDialog(
+            existing = target,
+            availableGroups = state.buckets + state.availableCustomGroups,
+            onSave = { name, color, isKids, groupsJson, countryJson, pin, clearPinFlag, clearGroupsFlag, clearCountryFlag ->
+                viewModel.updateProfile(
+                    profileId = target.id,
+                    name = name,
+                    avatarColor = color,
+                    isKidsProfile = isKids,
+                    allowedGroupsJson = groupsJson,
+                    countryFilterJson = countryJson,
+                    pin = pin,
+                    clearPin = clearPinFlag,
+                    clearAllowedGroups = clearGroupsFlag,
+                    clearCountryFilter = clearCountryFlag,
+                )
+                editingProfileTarget = null
+            },
+            onDismiss = { editingProfileTarget = null },
+        )
+    }
+
+    pendingDeleteProfile?.let { target ->
+        DialbirdConfirmDialog(
+            title = stringResource(Res.string.profiles_delete_confirm_title),
+            body = stringResource(Res.string.profiles_delete_confirm_body, target.name),
+            confirmLabel = stringResource(Res.string.common_delete),
+            cancelLabel = stringResource(Res.string.common_cancel),
+            destructive = true,
+            onConfirm = {
+                val id = target.id
+                pendingDeleteProfile = null
+                jumpScope.launch { viewModel.deleteProfile(id) }
+            },
+            onDismiss = { pendingDeleteProfile = null },
+        )
+    }
+
+    pendingSwitchPinProfile?.let { target ->
+        val exitingKids = state.activeProfile.isKidsProfile && !target.isKidsProfile
+        ProfilePinPromptDialog(
+            title = stringResource(
+                if (exitingKids) Res.string.profiles_kids_exit_pin_title else Res.string.profiles_pin_prompt_title,
+            ),
+            subtitle = if (exitingKids) {
+                stringResource(Res.string.profiles_kids_exit_pin_body)
+            } else {
+                stringResource(Res.string.profiles_pin_prompt_body, target.name)
+            },
+            onSubmitPin = { pin -> viewModel.switchProfile(target.id, pin) },
+            onSuccess = { pendingSwitchPinProfile = null },
+            onDismiss = { pendingSwitchPinProfile = null },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1885,18 +2329,21 @@ private fun DefaultUserAgentSection(
 private fun vodTrackLanguageLabel(code: String): String = when (code) {
     VodTrackMatcher.PREF_LANG_AUTO -> stringResource(Res.string.settings_vod_lang_auto)
     VodTrackMatcher.PREF_LANG_OFF -> stringResource(Res.string.common_off)
-    else -> remember(code) {
-        val loc = java.util.Locale.forLanguageTag(code)
-        val name = loc.getDisplayLanguage(java.util.Locale.getDefault())
-            .ifBlank { code.uppercase(java.util.Locale.US) }
-        name.replaceFirstChar { ch ->
-            if (ch.isLowerCase()) ch.titlecase(java.util.Locale.getDefault()) else ch.toString()
+    else -> {
+        val activeLocale = rememberActiveDialbirdLocale()
+        remember(code, activeLocale) {
+            val loc = java.util.Locale.forLanguageTag(code)
+            val name = loc.getDisplayLanguage(activeLocale)
+                .ifBlank { code.uppercase(java.util.Locale.US) }
+            name.replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(activeLocale) else ch.toString()
+            }
         }
     }
 }
 
 @Composable
-private fun SettingsCard(
+internal fun SettingsCard(
     title: String,
     subtitle: String,
     modifier: Modifier = Modifier,
@@ -1928,7 +2375,7 @@ private fun SettingsCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OptionChipGroup(
+internal fun OptionChipGroup(
     title: String,
     subtitle: String? = null,
     isRadioGroup: Boolean = true,
@@ -2004,6 +2451,7 @@ private fun SourceEntryCard(
     }
     val cardBorderColor = when {
         !source.enabled -> DialbirdCardDivider
+        source.lastSyncError.isNotBlank() -> DialbirdRose.copy(alpha = 0.55f)
         expiryStatus == SourceExpiryStatus.EXPIRED -> DialbirdRose.copy(alpha = 0.55f)
         expiryStatus == SourceExpiryStatus.EXPIRING_SOON -> palette.warning.copy(alpha = 0.45f)
         else -> DialbirdBorderSubtle
@@ -2130,7 +2578,10 @@ private fun SourceEntryCard(
                     )
                 }
                 if (source.lastSyncError.isNotBlank()) {
-                    Text(stringResource(Res.string.common_error_prefix, source.lastSyncError), color = DialbirdRose, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    SourceErrorCalloutBox(
+                        text = stringResource(Res.string.common_error_prefix, source.lastSyncError),
+                        maxLines = 6,
+                    )
                 }
             }
             var switchFocused by remember { mutableStateOf(false) }
@@ -2262,6 +2713,9 @@ private fun BackupRestoreDialog(
     var confirmCopyWithCreds by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<Pair<String, String>?>(null) }
     var restoring by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
+    var previewing by remember { mutableStateOf(false) }
+    val busy = restoring || exporting || previewing
     var confirmSaveWithCreds by remember { mutableStateOf(false) }
     val initialStatus = stringResource(Res.string.settings_backup_initial_status)
     val clipLabel = stringResource(Res.string.settings_backup_clip_label)
@@ -2298,9 +2752,9 @@ private fun BackupRestoreDialog(
 
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.settings_backup_title),
-        onDismissRequest = { if (!restoring) onDismiss() },
+        onDismissRequest = { if (!busy) onDismiss() },
         maxWidth = 620.dp,
-        dismissEnabled = !restoring,
+        dismissEnabled = !busy,
         initialFocusRequester = firstFocus,
         footer = {
             FlowRow(
@@ -2312,7 +2766,7 @@ private fun BackupRestoreDialog(
                     label = stringResource(if (confirmSaveWithCreds) Res.string.settings_backup_confirm_save_creds else Res.string.settings_backup_save_file),
                     accentTint = if (confirmSaveWithCreds) DialbirdRose else null,
                     selected = confirmSaveWithCreds,
-                    enabled = !restoring && jsonText.isNotBlank(),
+                    enabled = !busy && jsonText.isNotBlank(),
                 ) {
                     if (jsonText.isNotBlank()) {
                         if (jsonHasPlaintextSecrets(jsonText)) {
@@ -2335,7 +2789,7 @@ private fun BackupRestoreDialog(
                     label = stringResource(if (confirmCopyWithCreds) Res.string.settings_backup_confirm_copy_creds else Res.string.settings_backup_copy),
                     accentTint = if (confirmCopyWithCreds) DialbirdRose else null,
                     selected = confirmCopyWithCreds,
-                    enabled = !restoring && jsonText.isNotBlank(),
+                    enabled = !busy && jsonText.isNotBlank(),
                 ) {
                     if (jsonText.isNotBlank()) {
                         if (jsonHasPlaintextSecrets(jsonText)) {
@@ -2349,33 +2803,40 @@ private fun BackupRestoreDialog(
                             updateStatus(Res.string.settings_backup_warn_copy_creds)
                         } else {
                             confirmCopyWithCreds = false
-                            platformUi.copyToClipboard(clipLabel, jsonText, sensitive = isSensitive)
+                            val copied = platformUi.copyToClipboard(clipLabel, jsonText, sensitive = isSensitive)
                             updateStatus(
-                                if (isSensitive) Res.string.settings_backup_copied_sensitive
-                                else Res.string.settings_backup_copied_sanitized
+                                when {
+                                    !copied -> Res.string.settings_backup_action_failed
+                                    isSensitive -> Res.string.settings_backup_copied_sensitive
+                                    else -> Res.string.settings_backup_copied_sanitized
+                                }
                             )
                         }
                     }
                 }
-                DialbirdActionPill(
-                    label = stringResource(if (confirmShareWithCreds) Res.string.settings_backup_confirm_share_creds else Res.string.settings_backup_share),
-                    accentTint = if (confirmShareWithCreds) DialbirdRose else null,
-                    selected = confirmShareWithCreds,
-                    enabled = !restoring && jsonText.isNotBlank(),
-                ) {
-                    if (jsonText.isNotBlank()) {
-                        if (jsonHasPlaintextSecrets(jsonText)) {
-                            confirmShareWithCreds = false
-                            updateStatus(Res.string.settings_backup_refuse_plaintext_share)
-                            return@DialbirdActionPill
-                        }
-                        val isSensitive = jsonHasSensitiveSecrets(jsonText)
-                        if (isSensitive && !confirmShareWithCreds) {
-                            confirmShareWithCreds = true
-                            updateStatus(Res.string.settings_backup_warn_share_creds)
-                        } else {
-                            confirmShareWithCreds = false
-                            platformUi.sharePlainText(shareChooserTitle, jsonText)
+                if (PlatformSystemInfo.sdkInt > 0) {
+                    DialbirdActionPill(
+                        label = stringResource(if (confirmShareWithCreds) Res.string.settings_backup_confirm_share_creds else Res.string.settings_backup_share),
+                        accentTint = if (confirmShareWithCreds) DialbirdRose else null,
+                        selected = confirmShareWithCreds,
+                        enabled = !busy && jsonText.isNotBlank(),
+                    ) {
+                        if (jsonText.isNotBlank()) {
+                            if (jsonHasPlaintextSecrets(jsonText)) {
+                                confirmShareWithCreds = false
+                                updateStatus(Res.string.settings_backup_refuse_plaintext_share)
+                                return@DialbirdActionPill
+                            }
+                            val isSensitive = jsonHasSensitiveSecrets(jsonText)
+                            if (isSensitive && !confirmShareWithCreds) {
+                                confirmShareWithCreds = true
+                                updateStatus(Res.string.settings_backup_warn_share_creds)
+                            } else {
+                                confirmShareWithCreds = false
+                                if (!platformUi.sharePlainText(shareChooserTitle, jsonText)) {
+                                    updateStatus(Res.string.settings_backup_action_failed)
+                                }
+                            }
                         }
                     }
                 }
@@ -2383,57 +2844,62 @@ private fun BackupRestoreDialog(
                     stringResource(if (restoring) Res.string.settings_backup_restoring else Res.string.settings_backup_preview_restore),
                     selected = true,
                     accentTint = DialbirdGold,
-                    enabled = !restoring && jsonText.isNotBlank(),
+                    enabled = !busy && jsonText.isNotBlank(),
                 ) {
-                    if (restoring) return@DialbirdActionPill
+                    if (busy) return@DialbirdActionPill
                     val payload = jsonText.trim()
                     if (payload.isEmpty()) {
                         updateStatus(Res.string.settings_backup_paste_first)
                     } else {
                         val pass = backupPassphrase.trim().takeIf { it.isNotEmpty() }
+                        previewing = true
                         scope.launch {
-                            runCatching {
-                                withContext(Dispatchers.Default) {
-                                    ConfigBackupCodec.decodeJson(payload, pass, allowPlaintextCredentials = false)
-                                }
-                            }
-                                .onSuccess { decoded ->
-                                    val credentials = decoded.sources.count { it.secrets != null }
-                                    suspend fun count(label: PluralStringResource, n: Int) = getPluralString(label, n, n)
-                                    val baseSummary = getString(
-                                        Res.string.settings_backup_preview_summary,
-                                        count(Res.plurals.sources, decoded.sources.size),
-                                        count(Res.plurals.favorites, decoded.favoriteChannelIds.size),
-                                        count(Res.plurals.team_records, decoded.myTeams.size),
-                                        count(Res.plurals.sources, credentials),
-                                    )
-                                    val smbHost = decoded.settings.smbHost.trim()
-                                    val smbShare = decoded.settings.smbShare.trim()
-                                    val smbTarget = "$smbHost/${smbShare.ifEmpty { "*" }}"
-                                    val smbHasCreds = decoded.settings.smbUsername.isNotBlank() || decoded.settings.smbPassword.isNotBlank()
-                                    val smbNote = when {
-                                        smbHasCreds && smbHost.isNotEmpty() -> "\n" + getString(Res.string.settings_backup_smb_note_target_creds, smbTarget)
-                                        smbHasCreds -> "\n" + getString(Res.string.settings_backup_smb_note_creds_only)
-                                        decoded.settings.smbEnabled && smbHost.isNotEmpty() -> "\n" + getString(Res.string.settings_backup_smb_note_target_only, smbTarget)
-                                        else -> ""
+                            try {
+                                runSuspendCatching {
+                                    withContext(Dispatchers.Default) {
+                                        ConfigBackupCodec.decodeJson(payload, pass, allowPlaintextCredentials = false)
                                     }
-                                    preview = payload to (baseSummary + smbNote)
                                 }
-                                .onFailure { err ->
-                                    statusText = when (err) {
-                                        is com.dialbird.app.data.config.EncryptedBackupPassphraseRequiredException ->
-                                            getString(Res.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
-                                        is com.dialbird.app.data.config.InvalidBackupPassphraseException ->
-                                            getString(Res.string.settings_backup_passphrase_invalid)
-                                        is com.dialbird.app.data.config.BackupValidationException -> when (err.code) {
-                                            com.dialbird.app.data.config.BackupValidationError.TOO_LARGE -> getString(Res.string.err_backup_too_large)
-                                            com.dialbird.app.data.config.BackupValidationError.PLAINTEXT_CREDENTIALS_REJECTED -> getString(Res.string.err_backup_plaintext_creds_blocked)
-                                            com.dialbird.app.data.config.BackupValidationError.COLLIDING_SOURCE_AND_EPG_ID -> getString(Res.string.err_backup_id_collision)
+                                    .onSuccess { decoded ->
+                                        val credentials = decoded.sources.count { it.secrets != null }
+                                        suspend fun count(label: PluralStringResource, n: Int) = getPluralString(label, n, n)
+                                        val baseSummary = getString(
+                                            Res.string.settings_backup_preview_summary,
+                                            count(Res.plurals.sources, decoded.sources.size),
+                                            count(Res.plurals.favorites, decoded.favoriteChannelIds.size),
+                                            count(Res.plurals.team_records, decoded.myTeams.size),
+                                            count(Res.plurals.sources, credentials),
+                                        )
+                                        val smbHost = decoded.settings.smbHost.trim()
+                                        val smbShare = decoded.settings.smbShare.trim()
+                                        val smbTarget = "$smbHost/${smbShare.ifEmpty { "*" }}"
+                                        val smbHasCreds = decoded.settings.smbUsername.isNotBlank() || decoded.settings.smbPassword.isNotBlank()
+                                        val smbNote = when {
+                                            smbHasCreds && smbHost.isNotEmpty() -> "\n" + getString(Res.string.settings_backup_smb_note_target_creds, smbTarget)
+                                            smbHasCreds -> "\n" + getString(Res.string.settings_backup_smb_note_creds_only)
+                                            decoded.settings.smbEnabled && smbHost.isNotEmpty() -> "\n" + getString(Res.string.settings_backup_smb_note_target_only, smbTarget)
+                                            else -> ""
+                                        }
+                                        preview = payload to (baseSummary + smbNote)
+                                    }
+                                    .onFailure { err ->
+                                        statusText = when (err) {
+                                            is com.dialbird.app.data.config.EncryptedBackupPassphraseRequiredException ->
+                                                getString(Res.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
+                                            is com.dialbird.app.data.config.InvalidBackupPassphraseException ->
+                                                getString(Res.string.settings_backup_passphrase_invalid)
+                                            is com.dialbird.app.data.config.BackupValidationException -> when (err.code) {
+                                                com.dialbird.app.data.config.BackupValidationError.TOO_LARGE -> getString(Res.string.err_backup_too_large)
+                                                com.dialbird.app.data.config.BackupValidationError.PLAINTEXT_CREDENTIALS_REJECTED -> getString(Res.string.err_backup_plaintext_creds_blocked)
+                                                com.dialbird.app.data.config.BackupValidationError.COLLIDING_SOURCE_AND_EPG_ID -> getString(Res.string.err_backup_id_collision)
+                                                else -> getString(Res.string.settings_backup_unsupported)
+                                            }
                                             else -> getString(Res.string.settings_backup_unsupported)
                                         }
-                                        else -> getString(Res.string.settings_backup_unsupported)
                                     }
-                                }
+                            } finally {
+                                previewing = false
+                            }
                         }
                     }
                 }
@@ -2474,51 +2940,74 @@ private fun BackupRestoreDialog(
                     stringResource(Res.string.settings_backup_export_settings),
                     selected = !includesCreds,
                     accentTint = DialbirdGold,
+                    enabled = !busy,
                     focusRequester = firstFocus,
                 ) {
+                    if (busy) return@DialbirdActionPill
+                    exporting = true
                     scope.launch {
-                        includesCreds = false
-                        confirmShareWithCreds = false
-                        confirmCopyWithCreds = false
-                        confirmSaveWithCreds = false
-                        runCatching { viewModel.exportBackupJson(includeCredentials = false) }
-                            .onSuccess { jsonText = it; statusText = getString(Res.string.settings_backup_exported_sanitized) }
-                            .onFailure { err ->
-                                statusText = if (err is com.dialbird.app.data.config.BackupValidationException &&
-                                    err.code == com.dialbird.app.data.config.BackupValidationError.TOO_LARGE
-                                ) {
-                                    getString(Res.string.err_backup_too_large)
-                                } else {
-                                    getString(Res.string.settings_backup_export_failed)
+                        try {
+                            runSuspendCatching { viewModel.exportBackupJson(includeCredentials = false) }
+                                .onSuccess {
+                                    includesCreds = false
+                                    confirmShareWithCreds = false
+                                    confirmCopyWithCreds = false
+                                    confirmSaveWithCreds = false
+                                    jsonText = it
+                                    statusText = getString(Res.string.settings_backup_exported_sanitized)
                                 }
-                            }
+                                .onFailure { err ->
+                                    statusText = if (err is com.dialbird.app.data.config.BackupValidationException &&
+                                        err.code == com.dialbird.app.data.config.BackupValidationError.TOO_LARGE
+                                    ) {
+                                        getString(Res.string.err_backup_too_large)
+                                    } else {
+                                        getString(Res.string.settings_backup_export_failed)
+                                    }
+                                }
+                        } finally {
+                            exporting = false
+                        }
                     }
                 }
-                DialbirdActionPill(stringResource(Res.string.settings_backup_export_creds), selected = includesCreds && jsonText.isNotBlank()) {
+                DialbirdActionPill(
+                    stringResource(Res.string.settings_backup_export_creds),
+                    selected = includesCreds && jsonText.isNotBlank(),
+                    enabled = !busy,
+                ) {
+                    if (busy) return@DialbirdActionPill
                     val pass = backupPassphrase.trim()
                     if (pass.length < ConfigBackupCodec.MIN_PASSPHRASE_LENGTH) {
                         updateStatus(Res.string.settings_backup_passphrase_required, ConfigBackupCodec.MIN_PASSPHRASE_LENGTH)
                         return@DialbirdActionPill
                     }
+                    exporting = true
                     scope.launch {
-                        includesCreds = true
-                        confirmShareWithCreds = false
-                        confirmCopyWithCreds = false
-                        confirmSaveWithCreds = false
-                        runCatching { viewModel.exportBackupJson(includeCredentials = true, passphrase = pass) }
-                            .onSuccess { jsonText = it; statusText = getString(Res.string.settings_backup_exported_full) }
-                            .onFailure { err ->
-                                statusText = if (err is com.dialbird.app.data.config.BackupValidationException &&
-                                    err.code == com.dialbird.app.data.config.BackupValidationError.TOO_LARGE
-                                ) {
-                                    getString(Res.string.err_backup_too_large)
-                                } else {
-                                    getString(Res.string.settings_backup_export_failed)
+                        try {
+                            runSuspendCatching { viewModel.exportBackupJson(includeCredentials = true, passphrase = pass) }
+                                .onSuccess {
+                                    includesCreds = true
+                                    confirmShareWithCreds = false
+                                    confirmCopyWithCreds = false
+                                    confirmSaveWithCreds = false
+                                    jsonText = it
+                                    statusText = getString(Res.string.settings_backup_exported_full)
                                 }
-                            }
+                                .onFailure { err ->
+                                    statusText = if (err is com.dialbird.app.data.config.BackupValidationException &&
+                                        err.code == com.dialbird.app.data.config.BackupValidationError.TOO_LARGE
+                                    ) {
+                                        getString(Res.string.err_backup_too_large)
+                                    } else {
+                                        getString(Res.string.settings_backup_export_failed)
+                                    }
+                                }
+                        } finally {
+                            exporting = false
+                        }
                     }
                 }
-                DialbirdActionPill(stringResource(Res.string.settings_backup_open_file), enabled = !restoring) {
+                DialbirdActionPill(stringResource(Res.string.settings_backup_open_file), enabled = !busy) {
                     runCatching { openFileLauncher(arrayOf("application/json", "text/plain", "*/*")) }
                         .onFailure { updateStatus(Res.string.settings_backup_no_file_picker) }
                 }
@@ -2526,6 +3015,7 @@ private fun BackupRestoreDialog(
             ClubhouseTextField(
                 value = backupPassphrase,
                 onValueChange = { backupPassphrase = it },
+                enabled = !busy,
                 label = { Text(stringResource(Res.string.settings_backup_passphrase_label)) },
                 singleLine = true,
                 forceLtr = true,
@@ -2535,7 +3025,7 @@ private fun BackupRestoreDialog(
             ClubhouseTextField(
                 value = jsonText,
                 onValueChange = { next ->
-                    if (next.length > MAX_BACKUP_FILE_BYTES || next.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_FILE_BYTES) {
+                    if (next.length > MAX_BACKUP_FILE_BYTES || (next.length * 3L > MAX_BACKUP_FILE_BYTES.toLong() && next.toByteArray(Charsets.UTF_8).size > MAX_BACKUP_FILE_BYTES)) {
                         updateStatus(Res.string.err_backup_too_large)
                     } else {
                         jsonText = next
@@ -2544,6 +3034,7 @@ private fun BackupRestoreDialog(
                         confirmSaveWithCreds = false
                     }
                 },
+                enabled = !busy,
                 label = { Text(stringResource(Res.string.settings_backup_json_label)) },
                 singleLine = false,
                 forceLtr = true,
@@ -2693,12 +3184,17 @@ private fun ExtraEpgSourceCard(
     val enableEpgDesc = stringResource(Res.string.a11y_enable_source, source.name)
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val safeOrigin = displayOrigin.ifBlank { stringResource(Res.string.settings_extra_epg_host_hidden) }
+    val extraBorderColor = when {
+        !source.enabled -> DialbirdCardDivider
+        !source.lastError.isNullOrBlank() -> DialbirdRose.copy(alpha = 0.55f)
+        else -> DialbirdBorderSubtle
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(SettingsInsetShape)
             .background(DialbirdObsidian)
-            .border(1.dp, if (source.enabled) DialbirdBorderSubtle else DialbirdCardDivider, SettingsInsetShape)
+            .border(1.dp, extraBorderColor, SettingsInsetShape)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -2717,7 +3213,10 @@ private fun ExtraEpgSourceCard(
                     fontSize = 12.sp,
                 )
                 source.lastError?.takeIf { it.isNotBlank() }?.let { err ->
-                    Text(stringResource(Res.string.common_error_prefix, err), color = DialbirdRose, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    SourceErrorCalloutBox(
+                        text = stringResource(Res.string.common_error_prefix, err),
+                        maxLines = 6,
+                    )
                 }
             }
             var switchFocused by remember { mutableStateOf(false) }
@@ -2739,6 +3238,31 @@ private fun ExtraEpgSourceCard(
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             DialbirdActionPill(stringResource(Res.string.common_delete), accentTint = DialbirdRose, focusRequester = deleteFocusRequester, onClick = onDelete)
         }
+    }
+}
+
+@Composable
+private fun SourceErrorCalloutBox(
+    text: String,
+    borderAlpha: Float = 0.38f,
+    maxLines: Int = 6,
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(DialbirdRose.copy(alpha = 0.10f))
+            .border(1.dp, DialbirdRose.copy(alpha = borderAlpha), shape)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Text(
+            text = text,
+            color = DialbirdRose,
+            fontSize = 12.sp,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -2808,7 +3332,7 @@ private fun AddExtraEpgDialog(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun JellyfinConfigDialog(
+internal fun JellyfinConfigDialog(
     jellyfinState: com.dialbird.app.JellyfinUiState,
     onStartQuickConnect: (String) -> Unit,
     onCancelQuickConnect: () -> Unit,
@@ -2996,7 +3520,7 @@ private fun SmbDvrConfigDialog(
     smbState: SmbDvrUiState,
     onTest: (host: String, share: String, subdir: String, username: String, password: String, keepExistingPassword: Boolean, allowLegacySmb2: Boolean) -> Unit,
     onSave: (enabled: Boolean, host: String, share: String, subdir: String, username: String, password: String, keepExistingPassword: Boolean, allowLegacySmb2: Boolean) -> Unit,
-    onClear: () -> Unit,
+    onClear: ((Boolean) -> Unit) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -3010,6 +3534,7 @@ private fun SmbDvrConfigDialog(
     var showPassword by remember { mutableStateOf(false) }
     var allowLegacySmb2 by remember { mutableStateOf(smbState.allowUnencryptedSmb2Fallback) }
     var saving by remember { mutableStateOf(false) }
+    var clearing by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
     var confirmClearSmb by remember { mutableStateOf(false) }
     val firstFocus = remember { FocusRequester() }
@@ -3036,12 +3561,13 @@ private fun SmbDvrConfigDialog(
     val errNonLan = stringResource(Res.string.settings_dvr_smb_err_non_lan)
     val errInvalidShare = stringResource(Res.string.settings_dvr_smb_err_invalid_share)
     val errInvalidSubdir = stringResource(Res.string.settings_dvr_smb_err_invalid_subdir)
+    val errClearFailed = stringResource(Res.string.err_source_change_failed)
 
     AdaptiveDialogScaffold(
         title = stringResource(Res.string.settings_dvr_smb_dialog_title),
-        onDismissRequest = { if (!saving) onDismiss() },
+        onDismissRequest = { if (!saving && !clearing) onDismiss() },
         maxWidth = 580.dp,
-        dismissEnabled = !saving,
+        dismissEnabled = !saving && !clearing,
         initialFocusRequester = firstFocus,
         footer = {
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3085,7 +3611,7 @@ private fun SmbDvrConfigDialog(
                     DialbirdActionPill(
                         label = stringResource(Res.string.common_clear),
                         accentTint = DialbirdRose,
-                        enabled = !saving && !smbState.testing,
+                        enabled = !saving && !clearing && !smbState.testing,
                         focusRequester = clearFocus,
                     ) {
                         confirmClearSmb = true
@@ -3130,25 +3656,28 @@ private fun SmbDvrConfigDialog(
                         saving = true
                         localError = null
                         scope.launch {
-                            val hostAllowed = if (cleanHost.isEmpty()) true else {
-                                withContext(Dispatchers.IO) { SmbRecordingStorage.isAllowedLanSmbHost(cleanHost) }
+                            try {
+                                val hostAllowed = if (cleanHost.isEmpty()) true else {
+                                    withContext(Dispatchers.IO) { SmbRecordingStorage.isAllowedLanSmbHost(cleanHost) }
+                                }
+                                if (!hostAllowed) {
+                                    localError = errNonLan
+                                    return@launch
+                                }
+                                onSave(
+                                    enabled,
+                                    cleanHost,
+                                    cleanShare,
+                                    cleanSubdir,
+                                    username,
+                                    password,
+                                    !passwordModified && smbState.hasPassword,
+                                    allowLegacySmb2,
+                                )
+                                onDismiss()
+                            } finally {
+                                saving = false
                             }
-                            saving = false
-                            if (!hostAllowed) {
-                                localError = errNonLan
-                                return@launch
-                            }
-                            onSave(
-                                enabled,
-                                cleanHost,
-                                cleanShare,
-                                cleanSubdir,
-                                username,
-                                password,
-                                !passwordModified && smbState.hasPassword,
-                                allowLegacySmb2,
-                            )
-                            onDismiss()
                         }
                     }
                 }
@@ -3264,18 +3793,27 @@ private fun SmbDvrConfigDialog(
             cancelLabel = stringResource(Res.string.common_cancel),
             destructive = true,
             onConfirm = {
-                confirmClearSmb = false
-                enabled = false
-                host = ""
-                share = ""
-                subdir = "Dialbird"
-                username = ""
-                password = ""
-                passwordModified = false
-                showPassword = false
-                allowLegacySmb2 = false
+                if (clearing) return@DialbirdConfirmDialog
+                clearing = true
                 localError = null
-                onClear()
+                onClear { success ->
+                    clearing = false
+                    confirmClearSmb = false
+                    if (success) {
+                        enabled = false
+                        host = ""
+                        share = ""
+                        subdir = "Dialbird"
+                        username = ""
+                        password = ""
+                        passwordModified = false
+                        showPassword = false
+                        allowLegacySmb2 = false
+                        localError = null
+                    } else {
+                        localError = errClearFailed
+                    }
+                }
             },
             onDismiss = { confirmClearSmb = false },
         )
@@ -3622,6 +4160,7 @@ private fun CountryFilterDialog(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            val chipAccentTint = if (mode == CountryFilterMode.EXCLUDE_SELECTED) DialbirdRose else DialbirdGold
             if (filteredDetected.isNotEmpty()) {
                 Text(
                     text = stringResource(Res.string.settings_country_filter_detected_header),
@@ -3644,7 +4183,7 @@ private fun CountryFilterDialog(
                             selected = isSelected,
                             selectable = true,
                             role = Role.Checkbox,
-                            accentTint = DialbirdGold,
+                            accentTint = chipAccentTint,
                             onClick = { onToggleCountry(code) },
                         )
                     }
@@ -3668,7 +4207,7 @@ private fun CountryFilterDialog(
                             selected = isSelected,
                             selectable = true,
                             role = Role.Checkbox,
-                            accentTint = DialbirdGold,
+                            accentTint = chipAccentTint,
                             onClick = { onToggleCountry(preset.code) },
                         )
                     }
@@ -3746,6 +4285,682 @@ private fun TitleOptimizerWordsDialog(
                     onClick = onResetDefaults,
                 )
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ProfilesSettingsCard(
+    state: MainUiState,
+    cardModifier: Modifier = Modifier,
+    onSwitchProfile: (UserProfileEntity) -> Unit,
+    onOpenProfilePicker: () -> Unit,
+    onAddProfile: () -> Unit,
+    onEditProfile: (UserProfileEntity) -> Unit,
+    onDeleteProfile: (UserProfileEntity) -> Unit,
+    onLockKidsSettings: () -> Unit,
+    focusRestore: com.dialbird.app.ui.TvFocusRestoreScope? = null,
+) {
+    SettingsCard(
+        title = stringResource(Res.string.profiles_card_title),
+        subtitle = stringResource(Res.string.profiles_card_subtitle),
+        modifier = cardModifier,
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.profiles_add_profile),
+                selected = true,
+                accentTint = DialbirdGold,
+                focusRequester = focusRestore?.rememberRequester("prof_add"),
+                onClick = {
+                    focusRestore?.mark("prof_add")
+                    onAddProfile()
+                },
+            )
+            if (state.profiles.size > 1) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.profiles_switch_btn),
+                    accentTint = DialbirdAccentText,
+                    focusRequester = focusRestore?.rememberRequester("prof_switch"),
+                    onClick = {
+                        focusRestore?.mark("prof_switch")
+                        onOpenProfilePicker()
+                    },
+                )
+            }
+            if (state.activeProfile.isKidsProfile && state.kidsSettingsUnlocked) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.profiles_lock_kids_settings),
+                    accentTint = DialbirdLiveGreen,
+                    onClick = onLockKidsSettings,
+                )
+            }
+        }
+        state.profiles.forEach { profile ->
+            val isActive = profile.id == state.activeProfile.id
+            val canDelete = profile.id != UserProfileEntity.DEFAULT_ID && !isActive
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(SettingsInsetShape)
+                    .background(DialbirdDrawerBlack)
+                    .border(0.75.dp, if (isActive) DialbirdGold.copy(alpha = 0.65f) else DialbirdBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ProfileAvatarBadge(name = profile.name, avatarColorHex = profile.avatarColor, size = 34.dp)
+                    Text(
+                        text = profile.name,
+                        color = DialbirdWhite,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (profile.isKidsProfile) {
+                        DialbirdMetadataTag(stringResource(Res.string.profiles_kids_badge), DialbirdLiveGreen)
+                    }
+                    if (isActive) {
+                        DialbirdMetadataTag(stringResource(Res.string.profiles_active_badge), DialbirdGold)
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!isActive) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.profiles_switch_btn),
+                            accentTint = DialbirdLiveGreen,
+                            focusRequester = focusRestore?.rememberRequester("prof_switch_${profile.id}"),
+                            onClick = {
+                                focusRestore?.mark("prof_switch_${profile.id}")
+                                onSwitchProfile(profile)
+                            },
+                        )
+                    }
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_edit),
+                        accentTint = DialbirdGold,
+                        focusRequester = focusRestore?.rememberRequester("prof_edit_${profile.id}"),
+                        onClick = {
+                            focusRestore?.mark("prof_edit_${profile.id}")
+                            onEditProfile(profile)
+                        },
+                    )
+                    if (canDelete) {
+                        DialbirdActionPill(
+                            label = stringResource(Res.string.common_delete),
+                            accentTint = DialbirdRose,
+                            focusRequester = focusRestore?.rememberRequester("prof_del_${profile.id}"),
+                            onClick = {
+                                focusRestore?.mark("prof_del_${profile.id}")
+                                onDeleteProfile(profile)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun TmdbTokenSettingsSection(
+    tmdbConfigured: Boolean,
+    onSaveToken: (String) -> Unit,
+) {
+    var tokenDraft by remember { mutableStateOf("") }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(SettingsInsetShape)
+            .background(DialbirdDrawerBlack)
+            .border(0.75.dp, DialbirdBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(Res.string.settings_tmdb_title),
+                color = DialbirdWhite,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+            )
+            DialbirdMetadataTag(
+                text = stringResource(if (tmdbConfigured) Res.string.settings_tmdb_status_saved else Res.string.settings_tmdb_status_empty),
+                tint = if (tmdbConfigured) DialbirdLiveGreen else DialbirdTextMuted,
+            )
+        }
+        Text(
+            text = stringResource(Res.string.settings_tmdb_subtitle),
+            color = DialbirdTextMuted,
+            fontSize = 12.sp,
+        )
+        ClubhouseTextField(
+            value = tokenDraft,
+            onValueChange = { tokenDraft = it },
+            label = { Text(stringResource(Res.string.settings_tmdb_token_label)) },
+            singleLine = true,
+            forceLtr = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_tmdb_save_btn),
+                selected = true,
+                accentTint = DialbirdGold,
+                enabled = tokenDraft.trim().isNotEmpty(),
+                onClick = {
+                    onSaveToken(tokenDraft.trim())
+                    tokenDraft = ""
+                },
+            )
+            if (tmdbConfigured) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_tmdb_clear_btn),
+                    accentTint = DialbirdRose,
+                    onClick = {
+                        tokenDraft = ""
+                        onSaveToken("")
+                    },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun UserSyncSettingsCard(
+    syncConfig: UserSyncConfig,
+    syncStatus: UserSyncStatus,
+    smbDvr: SmbDvrUiState,
+    activeTimeZone: java.util.TimeZone,
+    use24HourTime: Boolean,
+    activeLocale: java.util.Locale,
+    cardModifier: Modifier = Modifier,
+    onConfigureSmbDvr: () -> Unit,
+    onSaveSyncConfig: suspend (config: UserSyncConfig, passwordOrToken: String?, passphrase: String?) -> Boolean,
+    onTestConnection: () -> Unit,
+    onSyncNow: () -> Unit,
+    onClearSync: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var isSaving by remember { mutableStateOf(false) }
+    var confirmClearSync by remember { mutableStateOf(false) }
+    var selectedBackend by remember(syncConfig.backend, syncConfig.enabled) {
+        mutableStateOf(if (syncConfig.enabled) syncConfig.backend else UserSyncBackend.NONE)
+    }
+    var webDavUrl by remember(syncConfig.webDavBaseUrl) { mutableStateOf(syncConfig.webDavBaseUrl) }
+    var webDavUser by remember(syncConfig.webDavUsername) { mutableStateOf(syncConfig.webDavUsername) }
+    var webDavPass by remember { mutableStateOf("") }
+    var allowLanHttp by remember(syncConfig.webDavAllowPrivateLanHttp) { mutableStateOf(syncConfig.webDavAllowPrivateLanHttp) }
+    var smbPath by remember(syncConfig.smbRelativePath) { mutableStateOf(syncConfig.smbRelativePath.ifBlank { "DialbirdSync/dialbird-sync.json" }) }
+    var passphraseDraft by remember { mutableStateOf("") }
+
+    SettingsCard(
+        title = stringResource(Res.string.settings_user_sync_title),
+        subtitle = stringResource(Res.string.settings_user_sync_subtitle),
+        modifier = cardModifier,
+    ) {
+        Text(
+            text = stringResource(Res.string.settings_e2e_sync_expanded_hint),
+            color = DialbirdTextMuted,
+            fontSize = 12.sp,
+        )
+        OptionChipGroup(title = stringResource(Res.string.settings_user_sync_backend_label)) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_user_sync_backend_disabled),
+                selected = selectedBackend == UserSyncBackend.NONE,
+                accentTint = DialbirdGold,
+                selectable = true,
+            ) { selectedBackend = UserSyncBackend.NONE }
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_user_sync_backend_smb),
+                selected = selectedBackend == UserSyncBackend.SMB_NAS,
+                accentTint = DialbirdGold,
+                selectable = true,
+            ) { selectedBackend = UserSyncBackend.SMB_NAS }
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_user_sync_backend_webdav),
+                selected = selectedBackend == UserSyncBackend.WEBDAV,
+                accentTint = DialbirdGold,
+                selectable = true,
+            ) { selectedBackend = UserSyncBackend.WEBDAV }
+        }
+
+        if (selectedBackend == UserSyncBackend.SMB_NAS) {
+            val smbReady = smbDvr.enabled && smbDvr.host.isNotBlank() && smbDvr.share.isNotBlank()
+            Text(
+                text = if (smbReady) {
+                    stringResource(Res.string.settings_user_sync_smb_status_ready, "\\\\${smbDvr.host}\\${smbDvr.share}")
+                } else {
+                    stringResource(Res.string.settings_user_sync_smb_status_missing)
+                },
+                color = if (smbReady) DialbirdLiveGreen else DialbirdGold,
+                fontSize = 12.sp,
+            )
+            if (!smbReady) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_dvr_smb_configure),
+                    accentTint = DialbirdGold,
+                    onClick = onConfigureSmbDvr,
+                )
+            }
+            ClubhouseTextField(
+                value = smbPath,
+                onValueChange = { smbPath = it },
+                label = { Text(stringResource(Res.string.settings_user_sync_smb_path_label)) },
+                singleLine = true,
+                forceLtr = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else if (selectedBackend == UserSyncBackend.WEBDAV) {
+            ClubhouseTextField(
+                value = webDavUrl,
+                onValueChange = { webDavUrl = it },
+                label = { Text(stringResource(Res.string.settings_user_sync_webdav_url_label)) },
+                singleLine = true,
+                forceLtr = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ClubhouseTextField(
+                value = webDavUser,
+                onValueChange = { webDavUser = it },
+                label = { Text(stringResource(Res.string.settings_user_sync_webdav_user_label)) },
+                singleLine = true,
+                forceLtr = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ClubhouseTextField(
+                value = webDavPass,
+                onValueChange = { webDavPass = it },
+                label = { Text(stringResource(Res.string.settings_user_sync_webdav_pass_label)) },
+                supportingText = if (syncStatus.hasPassword) {
+                    { Text(stringResource(Res.string.settings_user_sync_webdav_pass_saved_hint)) }
+                } else {
+                    null
+                },
+                singleLine = true,
+                forceLtr = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            SettingToggleRow(
+                title = stringResource(Res.string.settings_user_sync_webdav_lan_http_title),
+                subtitle = stringResource(Res.string.settings_user_sync_webdav_lan_http_subtitle),
+                checked = allowLanHttp,
+                onCheckedChange = { allowLanHttp = it },
+            )
+        }
+
+        if (selectedBackend != UserSyncBackend.NONE) {
+            ClubhouseTextField(
+                value = passphraseDraft,
+                onValueChange = { passphraseDraft = it },
+                label = { Text(stringResource(Res.string.settings_user_sync_passphrase_label)) },
+                supportingText = if (syncStatus.hasPassphrase) {
+                    { Text(stringResource(Res.string.settings_user_sync_passphrase_saved_hint)) }
+                } else {
+                    null
+                },
+                singleLine = true,
+                forceLtr = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DialbirdActionPill(
+                label = stringResource(Res.string.settings_user_sync_save_btn),
+                selected = true,
+                accentTint = DialbirdGold,
+                enabled = !isSaving && !syncStatus.isSyncing && !syncStatus.isTesting,
+                onClick = {
+                    val candidate = syncConfig.copy(
+                        enabled = selectedBackend != UserSyncBackend.NONE,
+                        backend = selectedBackend,
+                        webDavBaseUrl = webDavUrl.trim(),
+                        webDavUsername = webDavUser.trim(),
+                        webDavAllowPrivateLanHttp = allowLanHttp,
+                        smbRelativePath = smbPath.trim().ifBlank { "DialbirdSync/dialbird-sync.json" },
+                    )
+                    scope.launch {
+                        isSaving = true
+                        try {
+                            val saved = onSaveSyncConfig(
+                                candidate,
+                                webDavPass.takeIf { it.isNotEmpty() },
+                                passphraseDraft.takeIf { it.isNotEmpty() },
+                            )
+                            if (saved) {
+                                webDavPass = ""
+                                passphraseDraft = ""
+                            }
+                        } finally {
+                            isSaving = false
+                        }
+                    }
+                },
+            )
+            DialbirdActionPill(
+                label = stringResource(if (syncStatus.isTesting) Res.string.settings_user_sync_testing else Res.string.settings_user_sync_test_btn),
+                enabled = syncStatus.isConfigured && !syncStatus.isTesting && !syncStatus.isSyncing,
+                accentTint = DialbirdAccentText,
+                onClick = onTestConnection,
+            )
+            DialbirdActionPill(
+                label = stringResource(if (syncStatus.isSyncing) Res.string.settings_user_sync_syncing else Res.string.settings_user_sync_now_btn),
+                enabled = syncStatus.isConfigured && !syncStatus.isSyncing && !syncStatus.isTesting,
+                accentTint = DialbirdLiveGreen,
+                onClick = onSyncNow,
+            )
+            if (syncStatus.isConfigured || syncConfig.backend != UserSyncBackend.NONE) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_user_sync_clear_btn),
+                    accentTint = DialbirdRose,
+                    enabled = !syncStatus.isSyncing && !syncStatus.isTesting,
+                    onClick = { confirmClearSync = true },
+                )
+            }
+        }
+
+        if (confirmClearSync) {
+            DialbirdConfirmDialog(
+                title = stringResource(Res.string.settings_user_sync_clear_btn),
+                body = stringResource(Res.string.settings_user_sync_subtitle),
+                confirmLabel = stringResource(Res.string.settings_user_sync_clear_btn),
+                destructive = true,
+                onConfirm = {
+                    confirmClearSync = false
+                    selectedBackend = UserSyncBackend.NONE
+                    webDavPass = ""
+                    passphraseDraft = ""
+                    onClearSync()
+                },
+                onDismiss = { confirmClearSync = false },
+            )
+        }
+
+        val lastSyncLabel = if (syncStatus.lastSyncEpochMs > 0L) {
+            stringResource(
+                Res.string.settings_user_sync_last_sync,
+                LocaleFormatters.formatDateTimeWithZone(syncStatus.lastSyncEpochMs, activeTimeZone.toZoneId(), use24HourTime, activeLocale),
+            )
+        } else {
+            stringResource(Res.string.settings_user_sync_never)
+        }
+        Text(text = lastSyncLabel, color = DialbirdTextMuted, fontSize = 12.sp)
+        if (syncStatus.lastSyncSummary.isNotBlank()) {
+            Text(text = syncStatus.lastSyncSummary, color = DialbirdLiveGreen, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+        syncStatus.testMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+            val msgColor = when (syncStatus.testOk) {
+                true -> DialbirdLiveGreen
+                false -> DialbirdRose
+                null -> DialbirdAccentText
+            }
+            Text(text = msg, color = msgColor, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        }
+        syncStatus.lastSyncError?.takeIf { it.isNotBlank() }?.let { err ->
+            Text(text = err, color = DialbirdRose, fontSize = 12.sp)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NetworkDiagnosticsSettingsCard(
+    state: MainUiState,
+    viewModel: DialbirdStore,
+    activeTimeZone: TimeZone,
+    activeLocale: Locale,
+    cardModifier: Modifier = Modifier,
+) {
+    SettingsCard(
+        title = stringResource(Res.string.settings_speed_test_title),
+        subtitle = stringResource(Res.string.settings_doh_subtitle),
+        modifier = cardModifier,
+    ) {
+        SettingToggleRow(
+            title = stringResource(Res.string.settings_doh_title),
+            subtitle = stringResource(Res.string.settings_doh_subtitle),
+            checked = state.dohEnabled,
+            onCheckedChange = { enabled -> viewModel.setDohSettings(enabled, state.dohProvider) },
+        )
+
+        if (state.dohEnabled) {
+            OptionChipGroup(title = stringResource(Res.string.settings_doh_provider_label)) {
+                DohProvider.entries.forEach { provider ->
+                    DialbirdActionPill(
+                        label = provider.displayName,
+                        selected = state.dohProvider == provider,
+                        accentTint = DialbirdGold,
+                        selectable = true,
+                        onClick = { viewModel.setDohSettings(true, provider) },
+                    )
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(SettingsInsetShape)
+                .background(DialbirdDrawerBlack)
+                .border(0.75.dp, DialbirdBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                DialbirdActionPill(
+                    label = stringResource(if (state.speedTest.isRunning) Res.string.common_syncing else Res.string.settings_speed_test_run),
+                    selected = true,
+                    accentTint = DialbirdGold,
+                    enabled = !state.speedTest.isRunning,
+                    onClick = { viewModel.runNetworkSpeedTest() },
+                )
+                if (state.speedTest.isRunning) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_cancel),
+                        accentTint = DialbirdRose,
+                        onClick = { viewModel.cancelNetworkSpeedTest() },
+                    )
+                }
+                if (state.speedTest.history.isNotEmpty() && !state.speedTest.isRunning) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_clear),
+                        onClick = { viewModel.clearSpeedTestHistory() },
+                    )
+                }
+            }
+            state.speedTest.error?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(text = err, color = DialbirdRose, fontSize = 12.sp)
+            }
+            state.speedTest.lastResult?.let { res ->
+                val mbpsText = String.format(Locale.ROOT, "%.2f Mbps", res.downloadMbps)
+                val summary = listOfNotNull(
+                    res.targetLabel.takeIf { it.isNotBlank() },
+                    mbpsText,
+                    stringResource(Res.string.common_ms_short, res.latencyMs),
+                    res.protocol.takeIf { it.isNotBlank() },
+                ).joinToString(" · ")
+                Text(
+                    text = summary,
+                    color = DialbirdLiveGreen,
+                    style = TabularTextStyle,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            if (state.speedTest.history.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    state.speedTest.history.take(5).forEach { entry ->
+                        val whenLabel = LocaleFormatters.formatDateTimeWithZone(
+                            epochMillis = entry.testedAtEpochMs,
+                            zoneId = activeTimeZone.toZoneId(),
+                            use24Hour = state.use24HourTime,
+                            locale = activeLocale,
+                        )
+                        val mbpsText = String.format(Locale.ROOT, "%.2f Mbps", entry.downloadMbps)
+                        Text(
+                            text = "$whenLabel · $mbpsText · ${stringResource(Res.string.common_ms_short, entry.latencyMs)}",
+                            color = DialbirdTextMuted,
+                            style = TabularTextStyle,
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+            }
+        }
+
+        ChannelDiagnostics30sCard(
+            diagnosticsFlow = viewModel.channelDiagnostics30sFlow,
+            activePlayerChannelId = state.singlePlayer.activeChannelId,
+            lastChannelId = state.lastChannelId,
+            visibleChannels = state.visibleChannels,
+            allEnabledChannels = state.allEnabledChannels,
+            onRunDiagnostics = viewModel::runChannelDiagnostics30s,
+            onCancelDiagnostics = viewModel::cancelChannelDiagnostics30s,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChannelDiagnostics30sCard(
+    diagnosticsFlow: kotlinx.coroutines.flow.StateFlow<ChannelDiagnostics30sState>,
+    activePlayerChannelId: String,
+    lastChannelId: String?,
+    visibleChannels: List<com.dialbird.app.data.db.ChannelEntity>,
+    allEnabledChannels: List<com.dialbird.app.data.db.ChannelEntity>,
+    onRunDiagnostics: (String) -> Unit,
+    onCancelDiagnostics: () -> Unit,
+) {
+    val diag by diagnosticsFlow.collectAsStateMultiplatform()
+    val diagChannelId = remember(
+        diag.channelId,
+        activePlayerChannelId,
+        lastChannelId,
+        visibleChannels,
+    ) {
+        diag.channelId.ifBlank {
+            activePlayerChannelId.ifBlank {
+                lastChannelId ?: visibleChannels.firstOrNull()?.channelId.orEmpty()
+            }
+        }
+    }
+    val diagChannelTitle = remember(diag.channelTitle, diagChannelId, visibleChannels, allEnabledChannels) {
+        diag.channelTitle.ifBlank {
+            visibleChannels.firstOrNull { it.channelId == diagChannelId }?.title
+                ?: allEnabledChannels.firstOrNull { it.channelId == diagChannelId }?.title
+                ?: diagChannelId
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(SettingsInsetShape)
+            .background(DialbirdDrawerBlack)
+            .border(0.75.dp, DialbirdBorderSubtle.copy(alpha = 0.45f), SettingsInsetShape)
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (diagChannelTitle.isNotBlank()) {
+            Text(
+                text = diagChannelTitle,
+                color = DialbirdWhite,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (diag.isRunning) {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_channel_diag_30s_stop),
+                    selected = true,
+                    accentTint = DialbirdRose,
+                    onClick = onCancelDiagnostics,
+                )
+            } else {
+                DialbirdActionPill(
+                    label = stringResource(Res.string.settings_channel_diag_30s_run),
+                    selected = true,
+                    accentTint = DialbirdAccentText,
+                    enabled = diagChannelId.isNotBlank(),
+                    onClick = { onRunDiagnostics(diagChannelId) },
+                )
+            }
+        }
+        if (diag.isRunning) {
+            val latest = diag.samples.lastOrNull()
+            val liveLine = if (latest != null) {
+                val fpsText = String.format(Locale.ROOT, "%.1f", latest.fps)
+                "${diag.elapsedSec}/${stringResource(Res.string.common_seconds_short, diag.totalDurationSec)} · ${latest.bitrateKbps} kbps · ${fpsText} fps"
+            } else {
+                "${diag.elapsedSec}/${stringResource(Res.string.common_seconds_short, diag.totalDurationSec)}"
+            }
+            Text(
+                text = liveLine,
+                color = DialbirdAccentText,
+                style = TabularTextStyle,
+                fontSize = 12.sp,
+            )
+        }
+        diag.error?.takeIf { it.isNotBlank() }?.let { err ->
+            Text(text = err, color = DialbirdRose, fontSize = 12.sp)
+        }
+        diag.report?.let { report ->
+            val avgFpsText = String.format(Locale.ROOT, "%.1f", report.avgFps)
+            Text(
+                text = "${report.channelTitle} · ${report.avgBitrateKbps} kbps (${report.minBitrateKbps}–${report.maxBitrateKbps}) · ${avgFpsText} fps · ${report.bufferStabilityScore}/100",
+                color = DialbirdLiveGreen,
+                style = TabularTextStyle,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = stringResource(Res.string.player_stats_rebuffers_line, report.totalRebuffers, report.totalAudioUnderruns),
+                color = DialbirdTextMuted,
+                style = TabularTextStyle,
+                fontSize = 11.sp,
+            )
         }
     }
 }

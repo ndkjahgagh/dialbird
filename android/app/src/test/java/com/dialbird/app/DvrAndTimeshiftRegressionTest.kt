@@ -235,7 +235,7 @@ class DvrAndTimeshiftRegressionTest {
             pkt[body + 10] = 0x00 // upid_type
             pkt[body + 11] = 0x00 // upid_length
             pkt[body + 12] = segTypeId.toByte()
-            return pkt
+            return pkt.finishSpliceSection(s, d + 16)
         }
 
         val basePts = 90_000L * 100L // stream starts at PTS = 100s
@@ -310,7 +310,10 @@ class DvrAndTimeshiftRegressionTest {
                 pkt[c + 14] = ((dur90k ushr 8) and 0xFFL).toByte()
                 pkt[c + 15] = (dur90k and 0xFFL).toByte()
             }
-            return pkt
+            val descriptorOffset = c + cmdLen
+            pkt[descriptorOffset] = 0
+            pkt[descriptorOffset + 1] = 0
+            return pkt.finishSpliceSection(s, descriptorOffset + 2)
         }
 
         // Stream A starts at PTS = 100s, runs to 130s, then experiences a +3 hour PTS jump (failover) at t=31s

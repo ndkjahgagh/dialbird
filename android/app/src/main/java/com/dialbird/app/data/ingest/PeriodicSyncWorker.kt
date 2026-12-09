@@ -1,6 +1,7 @@
 ﻿package com.dialbird.app.data.ingest
 
 import android.content.Context
+import android.os.Build
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -8,23 +9,41 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.dialbird.app.CustomSeedApplier
 import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CredentialStore
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.mapping.CountryFilterMode
+import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexEndpointRacer
+import com.dialbird.app.plex.PlexOfflineOutboxSyncer
+import com.dialbird.app.plex.PlexSmartDownloadManager
 import com.dialbird.app.recording.AutoDvrRuleEvaluator
 import com.dialbird.app.recording.evaluateAndSchedule
 import com.dialbird.app.sports.GuideSummaryCache
 import com.dialbird.app.sports.SportsConfigLoader
 import com.dialbird.app.sports.UserMarketPrefs
+import com.dialbird.app.vm.core.isWifiOrUnmeteredNetwork
+import com.dialbird.app.vm.core.readMaxOfflineStorageBytes
+import com.dialbird.app.vm.core.resolveAppDownloadsDir
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okio.Path.Companion.toPath
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -33,10 +52,34 @@ class PeriodicSyncWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
+    internal data class WorkerModuleFlags(
+        val iptvLive: Boolean,
+        val sportsEnabled: Boolean,
+        val dvrEnabled: Boolean,
+        val plexEnabled: Boolean,
+        val jellyfinEnabled: Boolean,
+    ) {
+        val hasAnySyncableModule: Boolean get() = iptvLive || plexEnabled
+    }
+
     override suspend fun doWork(): Result {
+        val seedRecovery = runSuspendCatching {
+            withContext(Dispatchers.IO) {
+                CustomSeedApplier.recoverPendingIfNeeded(applicationContext)
+            }
+        }
+        if (seedRecovery.isFailure) {
+            return if (runAttemptCount < 3) Result.retry() else Result.failure()
+        }
         StreamUrlResolver.hydrateStrictHttpsPref(applicationContext)
         val prefs = applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
         if (!prefs.getBoolean(PREF_BG_SYNC_ENABLED, true)) {
+            runCatching { cancel(applicationContext) }
+            return Result.success()
+        }
+        val flags = readModuleFlags(prefs)
+        if (!flags.hasAnySyncableModule) {
+            runCatching { cancel(applicationContext) }
             return Result.success()
         }
         // Defer background EPG/playlist sync while local video or Cast playback is active (or just stopped).
@@ -45,8 +88,106 @@ class PeriodicSyncWorker(
         }
         val db = DialbirdDatabase.getInstance(applicationContext)
         val creds = CredentialStore.getInstance(applicationContext)
+        val plexCfg = runCatching { creds.getPlexConfig() }.getOrDefault(PlexConfig())
+
+        var summary: SyncSummary? = null
+        if (flags.iptvLive) {
+            summary = runIptvSyncPass(prefs, db, creds, plexCfg)
+            if (isStopped) return Result.retry()
+        } else {
+            val plexSecretsInit = runCatching {
+                updateSecretRedactionRegistry(
+                    allSecrets = creds.allSecrets().values,
+                    extraEpgUrls = creds.allExtraEpgUrls().values,
+                    smbDvrConfig = creds.getSmbDvrConfig(),
+                    jellyfinConfig = creds.getJellyfinConfig(),
+                    plexConfig = plexCfg,
+                )
+            }
+            plexSecretsInit.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+        }
+
+        if (flags.plexEnabled && plexCfg.isConfigured) {
+            val plexPass = runSuspendCatching { runPlexSyncAndSmartDownloads(prefs, db, plexCfg) }
+            plexPass.exceptionOrNull()?.let { if (it is CancellationException) throw it }
+            if (isStopped) return Result.retry()
+        }
+
+        // Compact WAL and refresh SQLite query planner stats once sync completes.
+        DialbirdDatabase.runWalMaintenance(
+            db = db,
+            truncate = !com.dialbird.app.data.sync.PlaybackActivityGate.isPlaybackActiveNow(),
+        )
+
+        return when {
+            summary == null -> Result.success()
+            summary.syncedSources > 0 || summary.failedSources == 0 -> Result.success()
+            runAttemptCount < 3 -> Result.retry()
+            else -> Result.failure()
+        }
+    }
+
+    private suspend fun runPlexSyncAndSmartDownloads(
+        prefs: android.content.SharedPreferences,
+        db: DialbirdDatabase,
+        cfg: PlexConfig,
+    ) {
+        val raceToken = resolvePlexSyncToken(cfg)
+        if (raceToken.isBlank()) return
+        val plexClient = PlexClient()
+        val racer = PlexEndpointRacer(plexClient = plexClient)
+        val winner = racer.raceBestEndpoint(config = cfg, token = raceToken) ?: return
+        val model = Build.MODEL.orEmpty().trim()
+        val deviceName = if (model.isNotEmpty()) "Dialbird ($model)" else "Dialbird"
+
+        val pending = runSuspendCatching { db.plexOfflineProgressOutboxDao().getPending(limit = 1) }.getOrDefault(emptyList())
+        if (pending.isNotEmpty()) {
+            PlexOfflineOutboxSyncer.flushPending(
+                db = db,
+                plexClient = plexClient,
+                config = cfg,
+                baseUrl = winner.baseUrl,
+                deviceName = deviceName,
+                nowEpochMs = { System.currentTimeMillis() },
+                shouldContinue = { !isStopped },
+            )
+        }
+        if (isStopped) return
+
+        val downloadsDir = resolveAppDownloadsDir(applicationContext).absolutePath.toPath()
+        val smartManager = PlexSmartDownloadManager(
+            db = db,
+            plexClient = plexClient,
+            downloadsDir = downloadsDir,
+            isWifiConnected = { isWifiOrUnmeteredNetwork(applicationContext) },
+            maxStorageBytes = readMaxOfflineStorageBytes(applicationContext),
+        )
+        val parentalControls = ParentalControls(applicationContext)
+        smartManager.evaluateAndSync(
+            config = cfg,
+            baseUrl = winner.baseUrl,
+            routeTier = winner.tier,
+            shouldContinue = { !isStopped },
+            isItemAllowed = { rule, episodeItem ->
+                val profile = runSuspendCatching { db.userProfileDao().getById(rule.profileId) }.getOrNull()
+                    ?: return@evaluateAndSync false
+                val rules = parentalControls.rules()
+                val effRules = ParentalGate.effectiveRules(rules, profile)
+                !(effRules.restricted && effRules.lockReplays) &&
+                    ParentalGate.allowsVodCategory(episodeItem.librarySectionTitle, effRules, episodeItem.contentRating) &&
+                    ProfileController.allowsVodCategory(episodeItem.librarySectionTitle, profile)
+            },
+        )
+    }
+
+    private suspend fun runIptvSyncPass(
+        prefs: android.content.SharedPreferences,
+        db: DialbirdDatabase,
+        creds: CredentialStore,
+        plexCfg: PlexConfig,
+    ): SyncSummary {
         // Auto-migrate any legacy plaintext extra EPG URLs into CredentialStore before syncing (column-only clear, D09).
-        val legacyMigration = runCatching {
+        val legacyMigration = runSuspendCatching {
             val legacyExtra = db.extraEpgSourceDao().getAll().filter { it.epgUrl.isNotBlank() }
             if (legacyExtra.isNotEmpty()) {
                 creds.setExtraEpgUrlsBatch(legacyExtra.associate { it.id to it.epgUrl.trim() })
@@ -54,15 +195,16 @@ class PeriodicSyncWorker(
                     db.extraEpgSourceDao().clearLegacyUrl(item.id)
                 }
             }
-            StreamUrlResolver.updateActiveConfiguredSecrets(
+            updateSecretRedactionRegistry(
                 allSecrets = creds.allSecrets().values,
                 extraEpgUrls = creds.allExtraEpgUrls().values,
                 smbDvrConfig = creds.getSmbDvrConfig(),
                 jellyfinConfig = creds.getJellyfinConfig(),
+                plexConfig = plexCfg,
             )
         }
         legacyMigration.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-        if (isStopped) return Result.retry()
+        if (isStopped) return SyncSummary(0, 0, 0, 0, emptyList())
         val defaultUa = prefs.getString("default_user_agent", StreamUrlResolver.DEFAULT_USER_AGENT)
             ?: StreamUrlResolver.DEFAULT_USER_AGENT
         val scope = BackgroundSyncScope.fromString(prefs.getString(PREF_BG_SYNC_SCOPE, null))
@@ -72,23 +214,28 @@ class PeriodicSyncWorker(
             contentResolver = applicationContext.contentResolver,
             context = applicationContext,
         )
+        val flags = readModuleFlags(prefs)
         val summary = when (scope) {
             BackgroundSyncScope.EPG_ONLY -> repo.syncEpgOnlyEnabledSources(defaultUa)
             BackgroundSyncScope.FULL_CATALOG_AND_EPG -> {
-                val bundle = SportsConfigLoader(applicationContext).loadBundledConfig()
-                val selectedMetros = prefs.getStringSet("selected_metros", emptySet()) ?: emptySet()
-                val selectedRegions = prefs.getStringSet("selected_regions", emptySet()) ?: emptySet()
-                val marketPrefs = UserMarketPrefs(
-                    primaryMetroKeys = selectedMetros,
-                    enabledRegions = selectedRegions,
-                    allMetros = bundle.regions,
-                )
+                val marketPrefs = if (flags.sportsEnabled) {
+                    val bundle = SportsConfigLoader(applicationContext).loadBundledConfig()
+                    val selectedMetros = prefs.getStringSet("selected_metros", emptySet()) ?: emptySet()
+                    val selectedRegions = prefs.getStringSet("selected_regions", emptySet()) ?: emptySet()
+                    UserMarketPrefs(
+                        primaryMetroKeys = selectedMetros,
+                        enabledRegions = selectedRegions,
+                        allMetros = bundle.regions,
+                    )
+                } else {
+                    UserMarketPrefs()
+                }
                 repo.syncAllEnabledSources(defaultUa, marketPrefs)
             }
         }
-        if (isStopped) return Result.retry()
+        if (isStopped) return summary
         // Also refresh extra standalone XMLTV feeds during periodic background sync (D-L7).
-        val extraEpgRefresh = runCatching {
+        val extraEpgRefresh = runSuspendCatching {
             val extraSources = db.extraEpgSourceDao().getEnabled()
             if (extraSources.isNotEmpty()) {
                 val extraById = extraSources.associateBy { it.id }
@@ -113,95 +260,114 @@ class PeriodicSyncWorker(
             }
         }
         extraEpgRefresh.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-        if (isStopped) return Result.retry()
+        if (isStopped) return summary
 
         // Load catalog metadata once and share across Auto-DVR evaluation and StartupCatalogCache rebuild.
-        val sharedParentRules = ParentalControls(applicationContext).rules()
+        val rawParentRules = ParentalControls(applicationContext).rules()
+        val savedProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: UserProfileEntity.DEFAULT_ID
+        val activeProfile = db.userProfileDao().getById(savedProfileId)
+            ?: db.userProfileDao().getById(UserProfileEntity.DEFAULT_ID)
+        val sharedParentRules = activeProfile?.let { ParentalGate.effectiveRules(rawParentRules, it) } ?: rawParentRules
         var cachedAllSources: List<PlaylistSourceEntity>? = null
         var cachedChannels: List<ChannelEntity>? = null
         var cachedChannelPrefs: Map<String, com.dialbird.app.data.db.ChannelPrefEntity>? = null
 
-        // Evaluate enabled Auto-DVR rules against newly refreshed EPG programs in background.
-        val autoDvrPass = runCatching {
-            val autoDvrRules = db.autoDvrRuleDao().getEnabled()
-            if (autoDvrRules.isNotEmpty()) {
-                val nowSec = System.currentTimeMillis() / 1000L
-                val allSources = db.playlistSourceDao().getAll().also { cachedAllSources = it }
-                val allSourcesById = allSources.associateBy { it.id }
-                val enabledSources = allSources.filter { it.enabled }
-                val sourcesById = enabledSources.associateBy { it.id }
-                val channels = db.channelDao().getAllEnabledChannels().also { cachedChannels = it }
-                val existingRecordings = db.recordingDao().getAll()
-                val channelPrefs = db.channelPrefDao().getAll().associateBy { it.channelId }.also { cachedChannelPrefs = it }
-                val maxSrcOff = sourcesById.values.maxOfOrNull {
-                    kotlin.math.abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
-                } ?: 0L
-                val maxChOff = channelPrefs.values.maxOfOrNull {
-                    kotlin.math.abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
-                } ?: 0L
-                val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
-                val windowEndSec = nowSec + 7L * 86_400L
-                val teamAliases = HashMap<String, List<String>>()
-                for (team in db.myTeamDao().getAll()) {
-                    val aliases = runCatching { workerJson.decodeFromString<List<String>>(team.aliasesJson) }
-                        .getOrDefault(emptyList())
-                    val allNames = (listOf(team.displayName, team.shortName) + aliases)
-                        .map { it.trim() }
-                        .filter { it.length >= 2 }
-                        .distinct()
-                    if (allNames.isNotEmpty()) {
-                        val dispKey = team.displayName.trim().lowercase(Locale.US)
-                        if (dispKey.isNotEmpty()) teamAliases[dispKey] = allNames
-                        val shortKey = team.shortName.trim().lowercase(Locale.US)
-                        if (shortKey.isNotEmpty()) teamAliases[shortKey] = allNames
-                        val key = team.teamKey.trim().lowercase(Locale.US)
-                        if (key.isNotEmpty()) teamAliases[key] = allNames
+        // Evaluate enabled Auto-DVR rules against newly refreshed EPG programs in background only when DVR is enabled.
+        if (flags.dvrEnabled && activeProfile != null) {
+            val autoDvrPass = runSuspendCatching {
+                val autoDvrRules = db.autoDvrRuleDao().getEnabled()
+                if (autoDvrRules.isNotEmpty()) {
+                    val nowSec = System.currentTimeMillis() / 1000L
+                    val allSources = db.playlistSourceDao().getAll().also { cachedAllSources = it }
+                    val allSourcesById = allSources.associateBy { it.id }
+                    val enabledSources = allSources.filter { it.enabled }
+                    val sourcesById = enabledSources.associateBy { it.id }
+                    val channels = loadEnabledChannelsPaged(db, enabledSources).also { cachedChannels = it }
+                    val existingRecordings = db.recordingDao().getAll()
+                    val channelPrefs = db.channelPrefDao().getAll().associateBy { it.channelId }.also { cachedChannelPrefs = it }
+                    val maxSrcOff = sourcesById.values.maxOfOrNull {
+                        kotlin.math.abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
+                    } ?: 0L
+                    val maxChOff = channelPrefs.values.maxOfOrNull {
+                        kotlin.math.abs(it.epgOffsetMinutes.toLong()).coerceAtMost(24L * 60L)
+                    } ?: 0L
+                    val padSec = (maxSrcOff + maxChOff).coerceAtMost(24L * 60L) * 60L
+                    val windowEndSec = nowSec + 7L * 86_400L
+                    val teamAliases = HashMap<String, List<String>>()
+                    for (team in db.myTeamDao().getAll()) {
+                        val aliases = runCatching { workerJson.decodeFromString<List<String>>(team.aliasesJson) }
+                            .getOrDefault(emptyList())
+                        val allNames = (listOf(team.displayName, team.shortName) + aliases)
+                            .map { it.trim() }
+                            .filter { it.length >= 2 }
+                            .distinct()
+                        if (allNames.isNotEmpty()) {
+                            val dispKey = team.displayName.trim().lowercase(Locale.US)
+                            if (dispKey.isNotEmpty()) teamAliases[dispKey] = allNames
+                            val shortKey = team.shortName.trim().lowercase(Locale.US)
+                            if (shortKey.isNotEmpty()) teamAliases[shortKey] = allNames
+                            val key = team.teamKey.trim().lowercase(Locale.US)
+                            if (key.isNotEmpty()) teamAliases[key] = allNames
+                        }
                     }
+                    val (shiftedPrograms, winningSourceByCh) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
+                        db = db,
+                        rules = autoDvrRules,
+                        channels = channels,
+                        channelPrefs = channelPrefs,
+                        allSourcesById = allSourcesById,
+                        enabledSourcesById = sourcesById,
+                        teamAliasesByQuery = teamAliases,
+                        windowStartSec = nowSec - padSec,
+                        windowEndSec = windowEndSec + padSec,
+                    )
+                    AutoDvrRuleEvaluator.evaluateAndSchedule(
+                        context = applicationContext,
+                        rules = autoDvrRules,
+                        upcomingPrograms = shiftedPrograms,
+                        channels = channels,
+                        existingRecordings = existingRecordings,
+                        nowSec = nowSec,
+                        maxPerRule = 5,
+                        channelPrefs = channelPrefs,
+                        parentAllows = { ch ->
+                            val customGrp = channelPrefs[ch.channelId]?.customGroup
+                            ParentalGate.allowsChannel(ch, sharedParentRules, customGrp) &&
+                                ProfileController.allowsChannel(ch, activeProfile, customGrp, allSourcesById[ch.sourceId]?.sourceType)
+                        },
+                        teamAliasesByQuery = teamAliases,
+                        winningSourceByChannelId = winningSourceByCh,
+                        // Worker context: never start a foreground service directly (Android 12+ FGS limits).
+                        startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
+                    )
                 }
-                val (shiftedPrograms, winningSourceByCh) = AutoDvrRuleEvaluator.loadBoundedProgramsAndWinners(
-                    db = db,
-                    rules = autoDvrRules,
-                    channels = channels,
-                    channelPrefs = channelPrefs,
-                    allSourcesById = allSourcesById,
-                    enabledSourcesById = sourcesById,
-                    teamAliasesByQuery = teamAliases,
-                    windowStartSec = nowSec - padSec,
-                    windowEndSec = windowEndSec + padSec,
-                )
-                AutoDvrRuleEvaluator.evaluateAndSchedule(
-                    context = applicationContext,
-                    rules = autoDvrRules,
-                    upcomingPrograms = shiftedPrograms,
-                    channels = channels,
-                    existingRecordings = existingRecordings,
-                    nowSec = nowSec,
-                    maxPerRule = 5,
-                    channelPrefs = channelPrefs,
-                    parentAllows = { ch ->
-                        ParentalGate.allowsChannel(ch, sharedParentRules, channelPrefs[ch.channelId]?.customGroup)
-                    },
-                    teamAliasesByQuery = teamAliases,
-                    winningSourceByChannelId = winningSourceByCh,
-                    // Worker context: never start a foreground service directly (Android 12+ FGS limits).
-                    startMode = com.dialbird.app.recording.RecordingStartMode.BACKGROUND,
-                )
             }
+            autoDvrPass.exceptionOrNull()?.let { if (it is CancellationException) throw it }
         }
-        autoDvrPass.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-        if (isStopped) return Result.retry()
+        if (isStopped) return summary
 
         // Keep the fast-startup playlist/channel + EPG summary cache warm after background syncs.
-        val startupCacheRefresh = runCatching {
-            if (!sharedParentRules.enabled && StartupCatalogCache.isEnabled(applicationContext)) {
+        val startupCacheRefresh = runSuspendCatching {
+            val profileCacheDisallowed = activeProfile == null || (
+                activeProfile.isKidsProfile ||
+                    !activeProfile.allowedGroupsJson.isNullOrBlank() ||
+                    !activeProfile.countryFilterJson.isNullOrBlank()
+                )
+            if (sharedParentRules.enabled || profileCacheDisallowed || !StartupCatalogCache.isEnabled(applicationContext)) {
+                StartupCatalogCache.clear(applicationContext)
+            } else {
+                val activeProfileId = activeProfile.id
                 val sources = cachedAllSources ?: db.playlistSourceDao().getAll()
                 val enabledSources = sources.filter { it.enabled }
                 val groupPrefs = db.groupPrefDao().getAll().associateBy { it.groupKey }
                 val hiddenGroups = groupPrefs.values.filter { it.hidden }.map { it.groupKey }.toSet()
                 val channelPrefs = cachedChannelPrefs ?: db.channelPrefDao().getAll().associateBy { it.channelId }
-                val rawChannels = cachedChannels ?: db.channelDao().getAllEnabledChannels()
-                val favoriteIds = db.favoriteDao().getAll().map { it.channelId }
-                val recentIds = db.recentChannelDao().getRecents(40).map { it.channelId }
+                val rawChannels = cachedChannels ?: loadEnabledChannelsPaged(db, enabledSources)
+                val favoriteIds = db.favoriteDao().getAll(activeProfileId).map { it.channelId }
+                val recentIds = db.recentChannelDao().getRecents(40, activeProfileId).map { it.channelId }
                 val allowedCountries = com.dialbird.app.data.mapping.CountryChannelFilter.normalizeAllowedSet(
                     prefs.getStringSet("allowed_countries", emptySet()).orEmpty()
                 )
@@ -283,32 +449,108 @@ class PeriodicSyncWorker(
                     recentChannelIds = recentIds,
                     epgByChannelId = epgMap,
                     nowEpochSec = nowSec,
+                    profileId = activeProfileId,
                 )
                 StartupCatalogCache.save(applicationContext, snapshot)
             }
         }
         startupCacheRefresh.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-        // Never run the blocking WAL checkpoint after WorkManager has stopped this worker.
-        if (isStopped) return Result.retry()
+        return summary
+    }
 
-        // Compact WAL and refresh SQLite query planner stats once sync completes.
-        DialbirdDatabase.runWalMaintenance(
-            db = db,
-            truncate = !com.dialbird.app.data.sync.PlaybackActivityGate.isPlaybackActiveNow(),
+    private suspend fun loadEnabledChannelsPaged(
+        db: DialbirdDatabase,
+        enabledSources: List<PlaylistSourceEntity>,
+    ): List<ChannelEntity> {
+        if (enabledSources.isEmpty()) return emptyList()
+        val channelDao = db.channelDao()
+        val orderedSources = enabledSources.sortedWith(
+            compareBy<PlaylistSourceEntity> { it.priority }.thenBy { it.name },
         )
-
-        return when {
-            summary.syncedSources > 0 || summary.failedSources == 0 -> Result.success()
-            runAttemptCount < 3 -> Result.retry()
-            else -> Result.failure()
+        val out = ArrayList<ChannelEntity>()
+        for (src in orderedSources) {
+            val ids = channelDao.getChannelIdsForSource(src.id)
+            if (ids.isEmpty()) continue
+            val srcChannels = ArrayList<ChannelEntity>(ids.size)
+            for (chunk in ids.chunked(CHANNEL_PAGE_SIZE)) {
+                srcChannels.addAll(channelDao.getByIdsChunk(chunk))
+            }
+            srcChannels.sortBy { it.sortOrder }
+            out.addAll(srcChannels)
         }
+        return out
     }
 
     companion object {
         private const val WORK_NAME = "dialbird_periodic_sync"
+        private const val CHANNEL_PAGE_SIZE = 250
         private val workerJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
         const val PREF_BG_SYNC_ENABLED = "bg_sync_enabled"
         const val PREF_BG_SYNC_SCOPE = "bg_sync_scope"
+        const val PREF_MODULE_IPTV_LIVE = ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE
+        const val PREF_MODULE_SPORTS = ModulePreferenceKeys.PREF_MODULE_SPORTS
+        const val PREF_MODULE_DVR = ModulePreferenceKeys.PREF_MODULE_DVR
+        const val PREF_MODULE_PLEX = ModulePreferenceKeys.PREF_MODULE_PLEX
+        const val PREF_MODULE_JELLYFIN = ModulePreferenceKeys.PREF_MODULE_JELLYFIN
+
+        internal fun updateSecretRedactionRegistry(
+            allSecrets: Collection<com.dialbird.app.data.config.SourceSecrets>,
+            extraEpgUrls: Collection<String>,
+            smbDvrConfig: com.dialbird.app.data.config.SmbDvrConfig?,
+            jellyfinConfig: com.dialbird.app.data.config.JellyfinConfig?,
+            plexConfig: PlexConfig?,
+        ) {
+            StreamUrlResolver.updateActiveConfiguredSecrets(
+                allSecrets = allSecrets,
+                extraEpgUrls = extraEpgUrls,
+                smbDvrConfig = smbDvrConfig,
+                jellyfinConfig = jellyfinConfig,
+                plexConfig = plexConfig,
+            )
+        }
+
+        internal fun resolvePlexSyncToken(cfg: PlexConfig): String {
+            if (cfg.homeSessionLocked) return ""
+            return cfg.effectiveTokenForUser(strict = cfg.hasTrackedHomeUsers)
+        }
+
+        internal fun readModuleFlags(prefs: android.content.SharedPreferences): WorkerModuleFlags {
+            val decoded = prefs.getString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, null)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { raw -> runCatching { workerJson.decodeFromString<EnabledAppModules>(raw) }.getOrNull() }
+            val iptvLive = if (prefs.contains(PREF_MODULE_IPTV_LIVE)) {
+                prefs.getBoolean(PREF_MODULE_IPTV_LIVE, true)
+            } else {
+                decoded?.iptvLive ?: true
+            }
+            val sportsEnabled = iptvLive && if (prefs.contains(PREF_MODULE_SPORTS)) {
+                prefs.getBoolean(PREF_MODULE_SPORTS, true)
+            } else {
+                decoded?.effectiveSports ?: true
+            }
+            val dvrEnabled = iptvLive && if (prefs.contains(PREF_MODULE_DVR)) {
+                prefs.getBoolean(PREF_MODULE_DVR, true)
+            } else {
+                decoded?.effectiveDvr ?: true
+            }
+            val plexEnabled = if (prefs.contains(PREF_MODULE_PLEX)) {
+                prefs.getBoolean(PREF_MODULE_PLEX, false)
+            } else {
+                decoded?.plex ?: false
+            }
+            val jellyfinEnabled = if (prefs.contains(PREF_MODULE_JELLYFIN)) {
+                prefs.getBoolean(PREF_MODULE_JELLYFIN, false)
+            } else {
+                decoded?.jellyfin ?: false
+            }
+            return WorkerModuleFlags(
+                iptvLive = iptvLive,
+                sportsEnabled = sportsEnabled,
+                dvrEnabled = dvrEnabled,
+                plexEnabled = plexEnabled,
+                jellyfinEnabled = jellyfinEnabled,
+            )
+        }
 
         fun cancel(context: Context) {
             WorkManager.getInstance(context.applicationContext).cancelUniqueWork(WORK_NAME)
@@ -322,13 +564,13 @@ class PeriodicSyncWorker(
             forceUpdate: Boolean = true,
         ) {
             val appCtx = context.applicationContext
-            if (!enabled) {
+            val prefs = appCtx.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+            if (!enabled || !readModuleFlags(prefs).hasAnySyncableModule) {
                 cancel(appCtx)
                 return
             }
             val hours = BackgroundSyncPolicy.clampIntervalHours(intervalHours).toLong()
-            val metered = allowMetered ?: appCtx.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
-                .getBoolean("sync_on_metered", false)
+            val metered = allowMetered ?: prefs.getBoolean("sync_on_metered", false)
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(if (metered) NetworkType.CONNECTED else NetworkType.UNMETERED)
                 .build()

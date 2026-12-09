@@ -17,6 +17,7 @@ data class XmltvParseStats(
     val programsSkipped: Int,
     val programsParsedRaw: Int = programsKept + programsSkipped,
     val programsUnmatchedChannel: Int = 0,
+    val catchupIdsByProgramKey: Map<String, String> = emptyMap(),
 )
 
 /** Channel metadata for normalized XMLTV `<channel id>` / `<display-name>` fallback matching. */
@@ -40,7 +41,48 @@ object XmltvStreamParser : XmltvStreamParserBase() {
     private const val MAX_DECOMPRESSED_BYTES = 512L * 1024L * 1024L
     private const val XZ_DICT_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024
     private val DATE_RE = Regex("""^(\d{12,14})(?:\s*([+-]\d{2}:?\d{2}|Z))?$""", RegexOption.IGNORE_CASE)
-    private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category")
+    private val ONSCREEN_SE_RE = Regex("""\bS\s*(\d{1,3})\s*E\s*(\d{1,4})\b""", RegexOption.IGNORE_CASE)
+    private val ONSCREEN_X_RE = Regex("""\b(\d{1,3})\s*[xX]\s*(\d{1,4})\b""")
+    private val PROGRAMME_TEXT_TAGS = setOf("title", "sub-title", "desc", "category", "episode-num")
+
+    fun programCatchupKey(sourceId: String, tvgIdLower: String, startEpochSec: Long): String =
+        "$sourceId|${tvgIdLower.trim().lowercase()}|$startEpochSec"
+
+    fun parseEpisodeNum(system: String?, rawValue: String): String? {
+        val clean = SmartChannelMapper.sanitizeMetadataField(rawValue)
+        if (clean.isEmpty()) return null
+        val sys = system?.trim()?.lowercase().orEmpty()
+        if (sys == "xmltv_ns") {
+            val parts = clean.split('.')
+            val seasonIdx = parts.getOrNull(0)?.trim()?.substringBefore('/')?.trim()?.toIntOrNull()?.takeIf { it >= 0 }
+            val epIdx = parts.getOrNull(1)?.trim()?.substringBefore('/')?.trim()?.toIntOrNull()?.takeIf { it >= 0 }
+            return when {
+                seasonIdx != null && epIdx != null -> {
+                    val s = (seasonIdx + 1).toString().padStart(2, '0')
+                    val e = (epIdx + 1).toString().padStart(2, '0')
+                    "S${s}E$e"
+                }
+                epIdx != null -> "E${(epIdx + 1).toString().padStart(2, '0')}"
+                seasonIdx != null -> "S${(seasonIdx + 1).toString().padStart(2, '0')}"
+                else -> null
+            }
+        }
+        ONSCREEN_SE_RE.find(clean)?.let { m ->
+            val s = m.groupValues[1].toIntOrNull()
+            val e = m.groupValues[2].toIntOrNull()
+            if (s != null && e != null) {
+                return "S${s.toString().padStart(2, '0')}E${e.toString().padStart(2, '0')}"
+            }
+        }
+        ONSCREEN_X_RE.find(clean)?.let { m ->
+            val s = m.groupValues[1].toIntOrNull()
+            val e = m.groupValues[2].toIntOrNull()
+            if (s != null && e != null) {
+                return "S${s.toString().padStart(2, '0')}E${e.toString().padStart(2, '0')}"
+            }
+        }
+        return if (sys == "onscreen" || sys.isEmpty()) clean.take(32) else null
+    }
 
     fun parseAndStreamBatches(
         source: BufferedSource,
@@ -147,6 +189,13 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         private var curIconUrl = ""
         private var curIsLive = false
         private var curIsNew = false
+        private var curCatchupId = ""
+        private var curEpisodeTag = ""
+        private var curEpisodeTagPriority = -1
+        private var curEpisodeSystem = ""
+        private val curEpisodeRaw = StringBuilder()
+        private val catchupIdsByProgramKey = LinkedHashMap<String, String>()
+        private val pendingCatchupIds = HashMap<String, String>()
         private var activeField: StringBuilder? = null
         private var activeTag = ""
 
@@ -168,9 +217,29 @@ object XmltvStreamParser : XmltvStreamParserBase() {
             return effective to StreamingXmlCharReader(effective, encoding)
         }
 
-        private fun queueProgramme(template: EpgProgramEntity, targets: List<String>) {
+        private val canonicalSourceId = sourceId.removeSuffix("__staging_feed").removeSuffix("__staging")
+
+        private fun pendingCatchupKey(channelIdLower: String, template: EpgProgramEntity): String =
+            "$channelIdLower|${template.startEpochSec}|${template.title}"
+
+        private fun queueProgramme(
+            template: EpgProgramEntity,
+            targets: List<String>,
+            catchupId: String = "",
+        ) {
             for (targetTvg in targets) {
                 batch.add(template.copy(tvgIdLower = targetTvg))
+                if (catchupId.isNotEmpty()) {
+                    if (catchupIdsByProgramKey.size < 50_000) {
+                        catchupIdsByProgramKey[programCatchupKey(canonicalSourceId, targetTvg, template.startEpochSec)] = catchupId
+                    }
+                    StreamUrlResolver.registerProgrammeCatchupId(
+                        sourceId = canonicalSourceId,
+                        tvgIdLower = targetTvg,
+                        startEpochSec = template.startEpochSec,
+                        catchupId = catchupId,
+                    )
+                }
                 kept++
                 if (batch.size >= batchSize) {
                     pendingBatches.addLast(ArrayList(batch))
@@ -187,8 +256,12 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                 attrStart: String?,
                 attrStop: String?,
                 attrSrc: String?,
+                attrCatchupId: String?,
+                attrSystem: String?,
             ) {
                 if (tagLower == "channel") {
+                    inWantedProgram = false
+                    activeField = null
                     val chId = attrId?.trim()?.lowercase().orEmpty()
                     if (chId.isNotEmpty()) aliasIndex.declareChannel(chId)
                     curChanIdLower = chId
@@ -203,6 +276,8 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     return
                 }
                 if (tagLower == "programme") {
+                    inChannelTag = false
+                    readingDisplayName = false
                     parsedRaw++
                     aliasIndex.finalizeAliases()
                     val chAttr = attrChannel?.trim()?.lowercase().orEmpty()
@@ -252,6 +327,11 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     curIconUrl = ""
                     curIsLive = false
                     curIsNew = false
+                    curCatchupId = StreamUrlResolver.sanitizeHeaderValue(attrCatchupId.orEmpty()).take(256)
+                    curEpisodeTag = ""
+                    curEpisodeTagPriority = -1
+                    curEpisodeSystem = ""
+                    curEpisodeRaw.setLength(0)
                     activeField = null
                     activeTag = ""
                     return
@@ -265,6 +345,11 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     "category" -> {
                         if (curCategory.isNotEmpty()) curCategory.append(", ")
                         activeField = curCategory
+                    }
+                    "episode-num" -> {
+                        curEpisodeSystem = attrSystem?.trim()?.lowercase().orEmpty()
+                        curEpisodeRaw.setLength(0)
+                        activeField = curEpisodeRaw
                     }
                     "icon" -> {
                         if (curIconUrl.isEmpty()) {
@@ -309,9 +394,13 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                         if (held != null) {
                             val targets = aliasIndex.aliasTargets(curChanIdLower)
                             if (targets.isNullOrEmpty()) {
+                                for (template in held) pendingCatchupIds.remove(pendingCatchupKey(curChanIdLower, template))
                                 skipped += held.size
                             } else {
-                                for (template in held) queueProgramme(template, targets)
+                                for (template in held) {
+                                    val cid = pendingCatchupIds.remove(pendingCatchupKey(curChanIdLower, template)).orEmpty()
+                                    queueProgramme(template, targets, cid)
+                                }
                             }
                         }
                     }
@@ -321,7 +410,13 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     if (inWantedProgram) {
                         val title = SmartChannelMapper.sanitizeMetadataField(curTitle.toString())
                         if (title.isNotEmpty()) {
-                            val sub = SmartChannelMapper.sanitizeMetadataField(curSubTitle.toString())
+                            val rawSub = SmartChannelMapper.sanitizeMetadataField(curSubTitle.toString())
+                            val sub = when {
+                                curEpisodeTag.isEmpty() -> rawSub
+                                rawSub.isEmpty() -> curEpisodeTag
+                                rawSub.contains(curEpisodeTag, ignoreCase = true) -> rawSub
+                                else -> "$curEpisodeTag · $rawSub"
+                            }
                             val desc = SmartChannelMapper.sanitizeMetadataField(curDesc.toString()).take(1200)
                             val cat = SmartChannelMapper.sanitizeMetadataField(curCategory.toString()).take(128)
                             val normBlob = SmartChannelMapper.normalizeSearchBlob("$title $sub $desc")
@@ -342,18 +437,25 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                                 isSpecificMatchup = isMatchup,
                             )
                             if (curTargetTvgIds.isNotEmpty()) {
-                                queueProgramme(template, curTargetTvgIds)
+                                queueProgramme(template, curTargetTvgIds, curCatchupId)
                             } else if (curPendingChannelId.isEmpty() ||
                                 !pendingProgrammes.add(curPendingChannelId, template)
                             ) {
                                 skipped++
+                            } else if (curCatchupId.isNotEmpty()) {
+                                pendingCatchupIds[pendingCatchupKey(curPendingChannelId, template)] = curCatchupId
                             }
-                        } else if (curTargetTvgIds.isEmpty()) {
+                        } else {
                             skipped++
                         }
                     }
                     inWantedProgram = false
                     curPendingChannelId = ""
+                    curCatchupId = ""
+                    curEpisodeTag = ""
+                    curEpisodeTagPriority = -1
+                    curEpisodeSystem = ""
+                    curEpisodeRaw.setLength(0)
                     activeField = null
                     activeTag = ""
                     return
@@ -363,6 +465,19 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                         "title" -> if (curTitle.isNotEmpty()) hasLockedTitle = true
                         "sub-title" -> if (curSubTitle.isNotEmpty()) hasLockedSubTitle = true
                         "desc" -> if (curDesc.isNotEmpty()) hasLockedDesc = true
+                        "episode-num" -> {
+                            val parsedEp = parseEpisodeNum(curEpisodeSystem, curEpisodeRaw.toString())
+                            val prio = when (curEpisodeSystem) {
+                                "xmltv_ns" -> 2
+                                "onscreen" -> 1
+                                else -> 0
+                            }
+                            if (!parsedEp.isNullOrEmpty() && prio >= curEpisodeTagPriority) {
+                                curEpisodeTag = parsedEp
+                                curEpisodeTagPriority = prio
+                            }
+                            curEpisodeRaw.setLength(0)
+                        }
                     }
                     if (activeTag == tagLower) {
                         activeField = null
@@ -373,6 +488,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
         }
 
         private fun finishAndStats(): XmltvParseStats {
+            pendingCatchupIds.clear()
             val orphanedUnmatched = pendingProgrammes.clearAndCount()
             skipped += orphanedUnmatched
             unmatchedChannel += orphanedUnmatched
@@ -385,6 +501,7 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                 programsSkipped = skipped,
                 programsParsedRaw = parsedRaw,
                 programsUnmatchedChannel = unmatchedChannel,
+                catchupIdsByProgramKey = catchupIdsByProgramKey,
             )
         }
 
@@ -399,7 +516,18 @@ object XmltvStreamParser : XmltvStreamParserBase() {
                     attrStart: String?,
                     attrStop: String?,
                     attrSrc: String?,
-                ) = innerCallbacks.onStartElement(tagLower, attrId, attrChannel, attrStart, attrStop, attrSrc)
+                    attrCatchupId: String?,
+                    attrSystem: String?,
+                ) = innerCallbacks.onStartElement(
+                    tagLower,
+                    attrId,
+                    attrChannel,
+                    attrStart,
+                    attrStop,
+                    attrSrc,
+                    attrCatchupId,
+                    attrSystem,
+                )
 
                 override fun onCharacters(text: String) = innerCallbacks.onCharacters(text)
 
@@ -529,6 +657,11 @@ class XmltvChannelAliasIndex(
     private val xmltvCountryByClaimantKey = HashMap<Pair<String, String>, String?>()
     private val xmltvDeclaredCountryById = HashMap<String, String?>()
     private val tier2GrantByTarget = HashMap<String, String>()
+    private val negativeProgrammeCache = HashSet<String>()
+
+    private companion object {
+        const val MAX_NEGATIVE_CACHE_ENTRIES = 32_768
+    }
 
     val hasAliasesOrFallbacks: Boolean
         get() = displayNameToTvgIdLower.isNotEmpty() || targetsByFallbackKey.isNotEmpty()
@@ -606,6 +739,9 @@ class XmltvChannelAliasIndex(
     fun declareChannel(idLower: String) {
         if (idLower.isEmpty()) return
         val newlyDeclared = declaredChannelIds.add(idLower)
+        if (newlyDeclared) {
+            negativeProgrammeCache.clear()
+        }
         if (isFinalized && newlyDeclared) {
             revokeTarget(idLower)
         }
@@ -629,6 +765,7 @@ class XmltvChannelAliasIndex(
             val normDisp = SmartChannelMapper.normalizeSearchBlob(displayName)
             val mappedId = displayNameToTvgIdLower[normDisp]
             if (mappedId != null && mappedId != channelIdLower && channelIdLower !in activeTvgIdsLower) {
+                negativeProgrammeCache.clear()
                 candidateAliasesByXmltvId.getOrPut(channelIdLower) { LinkedHashSet() }.add(mappedId)
                 val claimants = claimantsByTarget.getOrPut(mappedId) { HashSet() }
                 claimants.add(channelIdLower)
@@ -652,6 +789,7 @@ class XmltvChannelAliasIndex(
             if (dispNorm != null) {
                 val affected = LinkedHashSet<String>()
                 recordXmltvFallbackIdentity(channelIdLower, dispNorm, affected)
+                if (affected.isNotEmpty()) negativeProgrammeCache.clear()
                 if (isFinalized && affected.isNotEmpty()) {
                     for (t in affected) reconcileFallbackTarget(t)
                 }
@@ -686,6 +824,7 @@ class XmltvChannelAliasIndex(
     fun finalizeAliases() {
         if (isFinalized) return
         isFinalized = true
+        negativeProgrammeCache.clear()
         for ((xmltvId, targets) in candidateAliasesByXmltvId) {
             for (target in targets) {
                 if (target !in declaredChannelIds && claimantsByTarget[target]?.size == 1) {
@@ -746,9 +885,16 @@ class XmltvChannelAliasIndex(
     /** Alias targets granted for a declared XMLTV id (or the id itself when it is a playlist tvg-id). */
     fun aliasTargets(xmltvIdLower: String): List<String>? = aliasMap[xmltvIdLower]?.takeIf { it.isNotEmpty() }
 
+    private fun recordNegativeProgramme(chAttrLower: String): List<String>? {
+        if (negativeProgrammeCache.size < MAX_NEGATIVE_CACHE_ENTRIES) {
+            negativeProgrammeCache.add(chAttrLower)
+        }
+        return null
+    }
+
     fun targetsForProgramme(chAttrLower: String): List<String>? {
         aliasTargets(chAttrLower)?.let { return it }
-        if (chAttrLower.isEmpty() || chAttrLower in declaredChannelIds) return null
+        if (chAttrLower.isEmpty() || chAttrLower in declaredChannelIds || chAttrLower in negativeProgrammeCache) return null
         val candTarget = displayNameToTvgIdLower[chAttrLower]
             ?: displayNameToTvgIdLower[SmartChannelMapper.normalizeSearchBlob(chAttrLower)]
         if (candTarget != null) {
@@ -759,10 +905,10 @@ class XmltvChannelAliasIndex(
                 fallbackOwnerByTarget[candTarget] = chAttrLower
                 return listOf(candTarget)
             }
-            return null
+            return recordNegativeProgramme(chAttrLower)
         }
-        if (targetsByFallbackKey.isEmpty()) return null
-        val chNorm = SmartChannelMapper.normalizeEpgIdentity(chAttrLower) ?: return null
+        if (targetsByFallbackKey.isEmpty()) return recordNegativeProgramme(chAttrLower)
+        val chNorm = SmartChannelMapper.normalizeEpgIdentity(chAttrLower) ?: return recordNegativeProgramme(chAttrLower)
         val matched = ArrayList<String>(2)
         val seen = HashSet<String>(4)
         for (key in listOfNotNull(chNorm.qualifiedKey, chNorm.baseKey)) {
@@ -783,7 +929,7 @@ class XmltvChannelAliasIndex(
             }
             if (matched.isNotEmpty()) break
         }
-        return matched.takeIf { it.isNotEmpty() }
+        return matched.takeIf { it.isNotEmpty() } ?: recordNegativeProgramme(chAttrLower)
     }
 
     /** True when an unresolved programme channel id could still gain an alias from a later `<channel>`. */
@@ -804,6 +950,7 @@ class XmltvChannelAliasIndex(
     }
 
     private fun revokeTarget(target: String) {
+        negativeProgrammeCache.clear()
         tier1GrantedTargets.remove(target)
         val claimants = claimantsByTarget[target]
         if (claimants != null) {

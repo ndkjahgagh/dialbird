@@ -1,8 +1,8 @@
-# Dialbird Architecture (`v3.1.0`)
+# Dialbird Architecture (`v3.4.0`)
 
-**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR application for Android TV, Google TV, tablets, and phones.
-- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 310`, Room schema v8.
-- Everything runs natively on the device, with no companion server:
+**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR application for Android TV, Google TV, Android tablets, phones, and Windows Desktop (`:app-desktop`, `:dvr-agent`), built with Kotlin Multiplatform (`:core-model`, `:core-player-api`, `:core-data`, `:core-vm`, `:shared-ui`) and Apple `DialbirdCore.xcframework` compatibility.
+- Build targets: `minSdk = 29`, `targetSdk = 36`, `versionCode = 340`, `versionName = "3.4.0"`, Windows MSIX `3.4.0.0`, Room schema `v10`.
+- Everything runs natively on the device, with no central proxy or developer account:
   - playlist ingestion and channel classification;
   - XMLTV EPG parsing and ESPN scoreboard matching;
   - encrypted credential storage;
@@ -12,170 +12,65 @@
 
 ---
 
-## Package Structure (`android/app/src/main/java/com/dialbird/app/`)
+## Logical module & package map
+
+Dialbird `v3.4.0` is organized across eight Gradle modules under `android/` plus `apple/` and `windows/`:
 
 ```text
-com/dialbird/app/
-├── DialbirdApplication.kt           # Application entry point
-├── MainActivity.kt                  # AppCompatActivity host, PiP (handheld), AFR, deep-links, Voice Search & SAF launchers
-├── MainViewModel.kt                 # Single MainUiState owner: player core (open/close/failover/timeshift), cast
-│                                    #   execute/commit core, catalogue projection and thin facades over vm/ controllers
-├── NavSection.kt                    # Top-level navigation destinations
-├── vm/                              # Domain controllers composed by MainViewModel (see "Controller Architecture")
-│   ├── SourceSyncController.kt      # Source CRUD, sync jobs, group picker, HDHomeRun/Dispatcharr probes & Dispatcharr watcher
-│   ├── DvrController.kt             # Recordings, Auto-DVR rules, SAF/SMB storage config & NAS library
-│   ├── ReminderController.kt        # Broadcast reminders & foreground reminder handler
-│   ├── SportsController.kt          # Leagues/teams/markets, scoreboards, replay matching & score alerts
-│   ├── MultiViewController.kt       # Multi-View tiles, presets, decoder cap & audio focus
-│   ├── CastSessionController.kt     # Cast session lifecycle, resume rehydration & sleep-timer handoff
-│   ├── JellyfinController.kt        # Jellyfin login, libraries, shelves, artwork auth & playback requests
-│   ├── IptvVodController.kt         # IPTV provider VOD (Xtream/Stalker/M3U) browsing, paging & detail sheet
-│   ├── LanOnboardingController.kt   # LAN QR phone setup and TV-to-TV clone sessions
-│   ├── ToastController.kt           # Transient toast queue & timing
-│   └── core/                        # DomainController base, UiStateAccess, PlaybackHost, Strings and
-│                                    #   per-domain platform ports (DvrPlatform, SourceSyncPlatform, CastPorts, ...)
-├── cast/
-│   ├── CastStreamPlanner.kt         # Validates/adapts playback URLs for the Google Default Media Receiver
-│   ├── CastUiComponents.kt          # Route picker, mini-controller & Cast remote overlay
-│   ├── DialbirdCastController.kt    # Handheld-only Cast SDK wrapper (never initialized on TV)
-│   └── DialbirdCastOptionsProvider.kt
-├── i18n/
-│   ├── DialbirdI18n.kt              # 7 supported locales, UiText, AppLocaleContext, Western-digit LocaleFormatters
-│   └── DialbirdStringMappers.kt     # Maps canonical DB tokens (buckets, recording status/detail codes) to @StringRes
-├── data/
-│   ├── config/
-│   │   ├── ConfigBackupCodec.kt     # Backup schema v8 (v7 when no Dispatcharr source) + v6 encrypted envelope
-│   │   ├── CredentialStore.kt       # Android Keystore AES-256 secret store (dialbird_secrets), SourceSecrets & SmbDvrConfig
-│   │   ├── FeatureConfigs.kt        # Remote key bindings, caption style, Multi-View presets, timeshift policies
-│   │   ├── LanOnboardingServer.kt   # 7-language local HTTPS pairing (cert fingerprint, LanPinAttemptLimiter, Origin check)
-│   │   ├── LanPlaylistEditorHandler.kt # LAN web playlist/EPG editor (/editor) & SMB NAS tab
-│   │   ├── LanTvCloneClient.kt      # TV-to-TV clone client (typed Security Code before certificate pinning)
-│   │   ├── PairingTls.kt            # Ephemeral EC P-256 TLS certificate & SHA-256 fingerprint generator
-│   │   ├── ParentalControls.kt      # Salted PIN verifier, fail-closed biometric key & restriction rules
-│   │   ├── ParentalGate.kt          # Single parental evaluator for catalog, TV Home, DVR, search, VOD & imports
-│   │   ├── StartupCatalogCache.kt   # Secret-free fast-startup channel cache
-│   │   ├── StreamFieldCipher.kt     # Local AES encryption for private stream & catch-up URLs in Room
-│   │   └── StreamUrlResolver.kt     # Live/catch-up/VOD URL builder, SSRF guard, source-scoped private-LAN policy
-│   ├── db/
-│   │   ├── Daos.kt                  # Room DAOs, FTS4 + Unicode LIKE search queries & atomic catalog swaps
-│   │   ├── DialbirdDatabase.kt      # Room v8 database (dialbird.db), MIGRATION_1_2..7_8 & exported schemas 1..8.json
-│   │   └── Entities.kt              # SourceType (incl. DISPATCHARR), Sources, Channels, Programs, ExtraEpg, Reminders, ...
-│   ├── ingest/
-│   │   ├── DispatcharrClient.kt     # Dispatcharr version/discover/M3U fetch, connection probe & LAN discovery
-│   │   ├── DispatcharrIngest.kt     # Unmodified M3U ingest, origin pinning, XC EPG id remap & change fingerprint
-│   │   ├── DispatcharrModels.kt     # DispatcharrConfig, probe result & error types
-│   │   ├── DispatcharrPolicies.kt   # Connection budget (TunerCount), refresh decision & failover-hop policy
-│   │   ├── DispatcharrUrls.kt       # Base-URL normalization and /output/m3u, /output/epg, get.php, xmltv.php, /hdhr URLs
-│   │   ├── HdHomeRunClient.kt       # UDP discovery, discover.json & lineup.json (host[:port][/path] bases)
-│   │   ├── IptvHttpClient.kt        # Shared OkHttp pool, 90s IPv4 DNS cache, HTTP 304, origin-zone/LAN tagging
-│   │   ├── M3uChannelStorage.kt     # Local SAF M3U document import & staging helper
-│   │   ├── M3uStreamParser.kt       # Streaming M3U/M3U8 parser with per-stream pipe header priority
-│   │   ├── SourceGroupFilter.kt     # Selective channel-group allowlist (includedGroupsJson)
-│   │   ├── StalkerPortal.kt         # Stalker/Ministra portal handshake, catalog, EPG & on-demand link resolver
-│   │   ├── SyncRepository.kt        # Playlist/EPG/replay sync coordinator, Dispatcharr change check & PeriodicSyncWorker
-│   │   ├── SyncRequests.kt          # Cancellable in-flight request registry
-│   │   ├── XmltvStreamParser.kt     # SAX streaming XMLTV parser (interleaved <channel>/<programme> safe)
-│   │   └── XtreamClient.kt          # Streaming Xtream player_api client, timezone & archive days handling
-│   ├── mapping/
-│   │   ├── CatalogSortPolicy.kt     # Shared catalog filtering & sorting (Dispatcharr rows skip title optimisation)
-│   │   ├── CountryChannelFilter.kt  # Country detection & filter (never applied to Dispatcharr)
-│   │   ├── SmartChannelMapper.kt    # Local/regional/sports/news/kids categorization; mapDispatcharrCandidate keeps server metadata
-│   │   ├── SportsReplayFilter.kt    # Allowlist filtering of sports game replays
-│   │   └── TitleOptimizer.kt        # Display-time channel title cleaner
-│   └── sync/
-│       └── PlaybackActivityGate.kt  # Defers heavy background writes while playback/Cast is active
-├── jellyfin/                        # JellyfinClient & models (user's own Jellyfin server, On-Demand tab)
-├── vod/                             # IptvVodRepository (lazy, in-memory IPTV provider VOD) & models
-├── player/
-│   ├── DeviceMediaCapabilities.kt   # Prewarmed decoder snapshot + live HDMI/HDR/passthrough queries
-│   ├── DeviceProfile.kt             # Device memory tiering & resource budgets
-│   ├── DynamicAdaptiveLoadControl.kt # In-place live/VOD/Multi-View buffering policies
-│   ├── ExternalPlayerLauncher.kt    # Optional external player handoff behind a credential-disclosure gate
-│   ├── FailoverCircuitBreaker.kt    # Alternate feed promotion, BehindLiveWindow cap & cooldown backoff
-│   ├── IptvPlayerPool.kt            # Media3 ExoPlayer pool (HDR detection, AFR, speed, timeshift, captions, SMB, MediaSession)
-│   ├── MediaPlaybackService.kt      # Opt-in handheld background live audio: Media3 MediaSessionService (mediaPlayback FGS) adopting the pool session
-│   ├── MultiViewBudgetPolicy.kt     # Source connection slots (shared per Dispatcharr server), <=1080p preference & decoder cap
-│   ├── VerifiedStreamStatsStore.kt  # Bounded verified resolution/FPS/HDR badges per channel
-│   ├── VodReplayCache.kt            # Storage-budgeted disk cache for progressive Sports Replay VOD
-│   └── ViewerTransport.kt           # Playback transport state & capacity coordination
-├── recording/
-│   ├── AutoDvrRuleEvaluator.kt      # Recurring TEAM / KEYWORD / CHANNEL_SHOW matcher & overlap deduplicator
-│   ├── CommercialSkipDetector.kt    # SCTE-35 splice cue scanner
-│   ├── LiveCapture.kt               # Resilient MPEG-TS & HLS/fMP4 capture with throttled HLS playlist writes
-│   ├── Recording.kt                 # Room Recording entity, DetailCodes, storage labels & Chase-Play URI resolver
-│   ├── RecordingScheduler.kt        # Exact/inexact alarms, background-start policy, overtime padding & cleanup
-│   ├── RecordingService.kt          # specialUse foreground service with SMB -> SAF -> Internal storage cascade
-│   ├── SmbRecordingStorage.kt       # Pure-Java SMB2/SMB3 LAN NAS writer, probe & SmbMedia3DataSource
-│   ├── SmbSharedDvrIndex.kt         # Whole-home shared NAS DVR index
-│   └── StreamCapacity.kt            # Shared provider connection budget (ProviderQuota.DEVICE_LIMIT = 5)
-├── reminder/
-│   ├── ReminderAlarmReceiver.kt     # Localized reminder notifications & tune-in intents
-│   └── ReminderScheduler.kt         # AlarmManager scheduling & boot/time-change restoration
-├── sports/
-│   ├── EspnClient.kt                # ESPN scoreboard polling & cache eviction
-│   ├── FeedHealthStore.kt           # Per-channel stream health & failover scoring
-│   ├── GuideSummaryCache.kt         # Fast guide summary & current/next show cache
-│   ├── ProviderEvents.kt            # Provider live-event channel parsing & matching
-│   ├── ScoreAlertMonitor.kt         # Opt-in score alert pill (cooldown with pending-change coalescing)
-│   ├── SportsChannelMatcher.kt      # Local/regional buckets, live feed & date-aware VOD matching
-│   ├── SportsConfigLoader.kt        # Loads 49 US DMAs / 13 leagues / 166 teams (defaultEnabled = false)
-│   └── SportsModels.kt              # Typed game status, primary actions & locale-aware formatting
-├── tvhome/
-│   ├── TvHomeChannelPublisher.kt    # Android TV Home "Watch Next" / Preview Channel publisher
-│   ├── TvHomeInitializeReceiver.kt  # INITIALIZE_PROGRAMS handler
-│   ├── TvHomeLiveExpiryReceiver.kt  # Live-card expiry alarm (re-armed on boot / package replace)
-│   └── TvPosterContentProvider.kt   # Poster provider with HMAC-SHA256 file names
-└── ui/
-    ├── AdaptiveDialog.kt            # Responsive TV / Tablet / Phone dialog container with safe insets
-    ├── BadgeVectors.kt              # Vector badges & channel/league indicators
-    ├── DialbirdRootApp.kt           # Root navigation UI, remote key routing, PiP, Sleep Timer & Voice Search
-    ├── PlayQualityPolicies.kt       # TV overscan, handheld-only PiP & other Play quality policies
-    ├── browse/BrowseScreens.kt      # Live Channels, Sports Replays, Continue Watching & Unicode search
-    ├── guide/TvGuideScreen.kt       # Virtualized EPG grid, Preview-in-Guide, Guide Search, Date Jump & reminders
-    ├── multiview/MultiViewScreen.kt # Multi-stream grid, saved presets & per-tile audio isolation
-    ├── onboarding/OnboardingScreen.kt # 5-step onboarding with endonym language picker & BYOP disclaimer
-    ├── player/PlayerScreen.kt       # Fullscreen OSD, Stats for Nerds, speed, Start Over & AV controls
-    ├── recording/RecordingsScreen.kt # Recordings, Auto-DVR rules, Chase-Play & saved player
-    ├── settings/
-    │   ├── DispatcharrEditorValidation.kt # Pure validation for the Dispatcharr source editor
-    │   ├── FeedbackDialog.kt        # Redacted support feedback & opt-in enum-only diagnostics
-    │   ├── LicensesScreen.kt        # Open-source licences list and full licence texts (assets/licenses/)
-    │   ├── ParentalSettings.kt      # Local PIN, biometric unlock & restriction selectors
-    │   ├── SettingsScreen.kt        # Language, themes, DVR/SMB NAS, Extra EPG, key bindings & Privacy Policy
-    │   └── SourceSetupDialogs.kt    # Xtream, M3U, Stalker, HDHomeRun, Dispatcharr & LAN QR setup dialogs
-    ├── sports/SportsScreen.kt       # Live Sports Center with scoreboards, replays & feed pickers
-    ├── vod/OnDemandScreen.kt        # On-Demand tab: IPTV provider VOD & Jellyfin
-    └── theme/
-        ├── ClubhouseTextField.kt    # Predictive-Back & TV D-pad-safe text fields (forceLtr for URLs/hosts)
-        ├── DialbirdTheme.kt         # 5 adaptive palettes (OLED Dark, Charcoal, Light, System, Scheduled)
-        └── DialbirdComponents.kt    # Script-aware typography, RTL shimmer, focus rings & channel context menu
+android/
+├── core-model/src/commonMain/kotlin/com/dialbird/app/
+│   ├── NavSection.kt, vod/VodModels.kt, player/{FailoverCircuitBreaker,StreamBitrateEstimator}.kt
+│   ├── data/config/{CoroutineSafety,FeatureConfigs,PureAes256Gcm,PureSha256Pbkdf2,QrMatrix,SourceExpiryPolicy,SourceSecretModels,StreamFieldCipher}.kt
+│   ├── data/ingest/{CalmWorkGate,DispatcharrModels,DispatcharrPolicies/Refresh,SourceGroupFilter}.kt
+│   ├── recording/{CommercialSkipDetector,PlaylistPolicies,RecordingRemoveResult,StreamCapacity}.kt
+│   └── ui/{PlayQualityPolicies,guide/GuideAutoPreviewPolicy,theme/{AppThemeMode,DialbirdPaletteTokens}}.kt
+├── core-player-api/src/commonMain/kotlin/com/dialbird/app/player/
+│   ├── api/PlaybackEngine.kt        # Multiplatform PlaybackEngine, PlayerSlotHandle, SlotPlaybackConfig
+│   └── {BackgroundAudioPolicy,MultiViewModels,PlaybackRecoveryPolicy,PlayerModels,PremiumFormatFormatter,VerifiedStreamStats,VodTrackModels}.kt
+├── core-data/src/
+│   ├── commonMain/kotlin/com/dialbird/app/
+│   │   ├── data/config/{ConfigBackupCodec,LanOnboardingModels,LanPlaylistEditorHandler,LanTvCloneClient,ParentalControls,ParentalGate,PreferencesStore,SecretStores,StartupCatalogCache,StreamUrlResolver,UserSyncModels,UserSyncRepository,WebDavSyncTransport}.kt
+│   │   ├── data/db/{Daos,DialbirdDatabase,Entities,PlatformExpects}.kt  # Room v10 KMP (1..10.json)
+│   │   ├── data/ingest/{Dispatcharr*,GuideHealthStore,HdHomeRun*,IptvHttpClient,LanArtworkOriginPolicy,M3u*,Pure*,StalkerPortal,SyncRepository,SyncRequests,XmltvStreamParser,XtreamClient}.kt
+│   │   ├── data/mapping/{CatalogSortPolicy,CountryChannelFilter,SmartChannelMapper,SportsReplayFilter,TitleOptimizer}.kt
+│   │   ├── data/net/{DialbirdIpUtils,LanHostAddressPolicy,ParsedHttpUrl}.kt
+│   │   ├── jellyfin/, plex/ ({PlexClient,PlexEndpointRacer,PlexModels,PlexOfflineOutboxSyncer,PlexPlaybackPlanner,PlexSmartDownloadManager,PlexTranscodeDownloader}.kt)
+│   │   ├── recording/{AutoDvrRuleEvaluator,HlsManifestParser,MultipartTimeline,Recording,SmbRecordingStorage,SmbSharedDvrIndex,StreamCapacity}.kt
+│   │   ├── sports/, vod/{IntroDbClient,IptvVodRepository,OfflineDownloadMetadata,VodDownloadManager,VodMetadataEnricher}.kt
+│   │   └── jvmAndAndroidMain/ & jvmMain/windows|desktop/ (LanOnboardingServer, PairingTls, WindowsDpapi/Tls/Preferences/PlatformPaths, DesktopCredentialStore/PlatformPaths)
+├── core-vm/src/
+│   ├── commonMain/kotlin/com/dialbird/app/
+│   │   ├── DialbirdStore.kt         # State owner, catalog projection, profile/parental/playback orchestration
+│   │   ├── MainUiState.kt           # Immutable UI state slices & offline/Plex/profile sub-states
+│   │   └── vm/ ({SourceSync,Dvr,Reminder,Sports,MultiView,CastSession,Jellyfin,IptvVod,Plex,Profile,UserSync,VodDownload,UxPersonalizationAndDiagnostics,LanOnboarding,Toast}Controller.kt, ExternalProfilePolicy.kt, OfflineDownloadPolicy.kt, core/ host/port interfaces)
+│   └── appleMain/kotlin/com/dialbird/app/apple/ ({ApplePlaybackEngineSupport,DialbirdAppleContainer}.kt)
+├── shared-ui/src/
+│   ├── commonMain/composeResources/values*/strings.xml + font/  # Unified 7-locale Compose resources & IBM Plex Sans
+│   └── jvmAndAndroidMain/kotlin/com/dialbird/app/
+│       ├── i18n/{DialbirdI18n,DialbirdStringMappers}.kt
+│       └── ui/ ({DialbirdRootApp,WatchNowHomeScreen,ProfilePickerDialog,AdaptiveDialog,browse/,guide/,multiview/,onboarding/,player/,recording/,settings/,sports/,theme/,vod/}.kt)
+├── app/src/main/java/com/dialbird/app/
+│   ├── {DialbirdApplication,MainActivity,MainViewModel}.kt
+│   ├── cast/, data/, i18n/AndroidLocaleSupport.kt, recording/, reminder/, sports/, tvhome/, vod/VodDownloadService.kt
+│   ├── player/{AndroidDualPlaybackEngine,AndroidMedia3PlaybackEngine,AndroidMpvPlaybackEngine,IptvPlayerPool,LiveTimeshiftCache,MediaPlaybackService,MpvSerialExecutor,MpvStreamSecurity,AssOverlayController,DeviceMediaCapabilities,VodReplayCache,...}.kt
+│   └── ui/{AndroidDialbirdRootApp,AndroidPlatformUiBridge,AndroidVideoSurfaces,onboarding/AndroidOnboardingScreen}.kt
+├── app-desktop/src/main/kotlin/com/dialbird/app/windows/desktop/
+│   ├── {DesktopMain,DesktopPowerInhibitor,DesktopPreferenceWriter,DesktopSingleInstanceAndTray,WindowsDisplayAfrManager,WindowsMediaAndTaskbarBridge,WindowsPlatformHosts,WindowsPlatformUiBridge,WindowsRecordingScheduler}.kt
+│   └── player/{DesktopCaBundleExporter,DesktopGlContext,LibMpvNative,LibMpvPlaybackEngine,LinuxEglGlContext,MacOsCglGlContext,OriginBoundPlaybackProxy,Win32GlContext,WindowsDisplayHdrController,WindowsSavedRecordingPlayer,WindowsVideoSurfaces}.kt
+└── dvr-agent/src/main/kotlin/com/dialbird/app/windows/agent/
+    └── {DesktopDvrScheduler,DvrAgentMain,LanDvrCompanionServer,LinuxSystemdScheduler,MacOsLaunchdScheduler,MdnsCompanionAdvertiser,WindowsDvrExecutor,WindowsRecordingStorage,WindowsTaskScheduler,WindowsToastNotifier}.kt
 ```
 
 ---
 
 ## Controller Architecture (`com.dialbird.app.vm`)
 
-`MainViewModel` used to hold every domain. In 3.1.0 it was split into plain-Kotlin **domain controllers**, while the UI contract stayed the same.
+In 3.1.0 `MainViewModel` was split into plain-Kotlin **domain controllers**; in 3.4.0 those controllers and `DialbirdStore` moved into shared KMP `:core-vm` while `MainViewModel` became a thin Android adapter and `DesktopMain` hosts the Compose Desktop entrypoint alongside `:dvr-agent`.
 
-- **One state flow.** `MainViewModel` still owns the single `MainUiState` `StateFlow`, and the UI keeps reading `viewModel.uiState`.
-  - Controllers read and update only their own sub-fields, through `vm.core.UiStateAccess`.
-  - The UI stays unaware of the split.
-- **What stays in `MainViewModel`:**
-  - the player core: open/close, failover, timeshift and the `IptvPlayerPool` slots;
-  - the cast execute/commit/handoff core;
-  - catalogue projection;
-  - thin public facades, so existing call sites are unchanged.
-- **`DomainController` base.**
-  - Each controller's `scope` is a child of `viewModelScope`. It uses a `SupervisorJob` and inherits `Dispatchers.Main.immediate`, so launch ordering matches the pre-split code.
-  - Controllers are cancelled together with the ViewModel.
-  - `onCleared` only releases non-coroutine resources.
-- **Ports, not references.** Each controller depends on narrow interfaces instead of the ViewModel:
-  - a `*Host` interface, implemented by `MainViewModel`, for example `SourceSyncHost`, `DvrHost` or `CastHost`;
-  - `vm.core.PlaybackHost`, a shared view of the player core;
-  - `vm.core.Strings`, for localized strings;
-  - platform ports over Android statics: `DvrPlatform`, `SourceSyncPlatform`, `ReminderAlarms`, `JellyfinPlatform`, `MultiViewPorts`, `SportsPorts` and `CastPorts`.
-
-  Hosts are never called during construction. Production implementations make exactly the calls the ViewModel used to make. JVM tests (`src/test/.../vm/*ControllerTest.kt`) substitute fakes.
+- **State ownership.** `DialbirdStore` owns the shared `MainUiState` flow. Android's `MainViewModel.uiState` forwards `store.uiState`. Controllers update their slices through `UiStateAccess`.
+- **Platform integration.** The Android ViewModel supplies framework services, player and Cast adapters to the shared store. Desktop supplies its own platform adapters. The store coordinates playback, catalog projection and the domain controllers.
+- **Controller lifetime.** `DomainController` inherits the supplied scope's dispatcher and parents its own `SupervisorJob` to that scope. Its `onCleared()` cancels the controller scope. Subclasses also release their own resources.
+- **Ports.** Controllers receive narrow interfaces for playback, localized strings, platform operations and communication with the store. JVM tests supply local implementations of these ports.
 - **State slicing.**
   - Screens take UI-state sub-objects rather than the whole `MainUiState`.
   - `android/app/compose_stability.conf` declares read-only Kotlin collections, Media3 `Cue`, the LAN QR `Bitmap` and `EpgProgramEntity` stable, so unchanged sections skip recomposition.
@@ -185,11 +80,8 @@ com/dialbird/app/
 
 ## Core Design Flows
 
-1. **7-Language Localization & RTL Architecture (`i18n/`)**
-   - Locale switching across `en`, `es`, `zh-rCN`, `hi`, `ar` (RTL), `pt-rBR`, and `fr` is driven by three pieces:
-     - `AppCompatActivity`;
-     - `AppCompatDelegate.setApplicationLocales`;
-     - `res/xml/locales_config.xml`.
+1. **7-Language Localization & RTL Architecture (`shared-ui/.../composeResources/` + `app/src/main/res/` + `i18n/`)**
+   - Shared Compose Multiplatform UI strings (`shared-ui/src/commonMain/composeResources/values*/strings.xml`, 7 locales) and `DialbirdLocales` drive both `:shared-ui` and Desktop/Android via `LocalDialbirdLocale`, paired with Android's `AppCompatActivity`, `AppCompatDelegate.setApplicationLocales`, and `app/src/main/res/xml/locales_config.xml` + `values*/strings.xml`.
    - `androidResources.localeFilters` strips third-party AAR locales, and `bundle.language.enableSplit = false` guarantees instant offline switching.
    - `LocaleFormatters` enforces Western numerals (`-u-nu-latn`) for scores, resolutions and broadcast clocks in Arabic and Hindi.
 2. **Market Personalization & Content Pipeline (`SyncRepository`)**
@@ -235,7 +127,8 @@ com/dialbird/app/
      - Catch-Up Start Over and opt-in live timeshift;
      - custom captions;
      - HDMI passthrough or Stereo Downmix, and an audio sync offset;
-     - HW/SW codec selection (with Jellyfin FFmpeg).
+     - HW/SW codec selection (Media3 ExoPlayer `1.11.1` + Apache-2.0 FFmpeg `9.0.1` audio decoder JNI `libffmpegJNI.so` + LGPL-2.1+ `libmpv` `0.41.0`; zero GPL/nonfree media components);
+    - Windows Desktop playback (`LibMpvPlaybackEngine` offscreen WGL FBO + async PBO, Decision A4 pure in-process `Win32MediaKeyHook` + JNA COM `ITaskbarList3` with zero `powershell.exe`/`csc.exe`, and `jlink` runtime bundling `jdk.charsets` + `jdk.localedata`).
    - **Recovery:** retries are fenced by `prepGen`, and a 14 s stall watchdog catches frozen streams.
    - The primary single-player slot exposes a Media3 `MediaSession`. The opt-in handheld `MediaPlaybackService` (a `MediaSessionService`) adopts that session through `BackgroundSessionRegistry` for system media controls.
    - **Multi-View** activates when two conditions hold:
@@ -252,6 +145,7 @@ com/dialbird/app/
      3. **Internal `noBackupFilesDir`**.
    - `LiveCapture` throttles HLS media-playlist rewrites without ever stalling Chase-Play.
 6. **Security, Privacy & Play Policy Boundaries**
+   - Desktop parental PIN state is stored in `parental-prefs.json`. The desktop UI and DVR companion migrate existing parental keys from `prefs.json` before reading the policy.
    - Secrets (`dialbird_secrets`) and stream URLs (`StreamFieldCipher`) are encrypted locally with Android Keystore AES-256. `allowBackup="false"` and `data_extraction_rules.xml` keep them out of cloud backup and device-to-device transfer.
    - **Network boundaries:**
      - `StreamUrlResolver` and `IptvHttpClient` enforce SSRF and cross-zone redirect guards.
@@ -274,8 +168,10 @@ com/dialbird/app/
 - **Comma paths on Windows.** KSP breaks when the project path contains commas.
   - `android/build-local.ps1` maps a free `subst` drive and runs the wrapper from it.
   - For manual runs, map a drive yourself, for example `subst W: "<repo root>"`, then run `cd /w/android && ./gradlew --no-daemon <tasks>` (Git Bash) or `W:\android\gradlew.bat` (cmd / PowerShell).
-- **CI.** `.github/workflows/android.yml` runs on every push, pull request and manual dispatch. It uses Ubuntu, JDK 17 and SDK 36, and validates the wrapper JAR.
-  - Tasks: `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:compileDebugAndroidTestKotlin`.
+- **CI.** `.github/workflows/android.yml` runs on every push, pull request and manual dispatch:
+  - `build` job (`ubuntu-latest`, JDK 17, SDK 36, SHA-pinned actions): fail-closed credential leak guard, LGPL compliance & 7-locale parity guard (`LGPL-2.1`/`LGPL-3.0`/`LGPL-3.0-GPL-reference.txt`, zero `GPL-3.0.txt`, 8-marker zero-GPL/nonfree binary scan across AAR/JNI `.so`s, zero `jniLibs/x86`), `:core-model:jvmTest :core-player-api:jvmTest :core-data:jvmTest :core-vm:jvmTest :shared-ui:jvmTest :dvr-agent:test :app-desktop:test :app:testReleaseUnitTest`, `:core-data:lintDebug :core-vm:lintDebug :shared-ui:lintDebug :app:lintRelease`, `:app:assembleDebug`, `:app:compileDebugAndroidTestKotlin`, and `:app:minifyReleaseWithR8`.
+  - `windows-desktop-test` job (`windows-latest`, JDK 17): `:core-data:jvmTest :core-vm:jvmTest :dvr-agent:test :app-desktop:test`.
+  - `.gitlab-ci.yml` mirrors credential, LGPL/7-locale parity, Gradle verification, and Apple static verification (18 catalog locales, 6-file license closure, XML entity & untranslated-prose guards, plus optional self-hosted macOS simulator runs).
   - No signing secrets are needed. The release keystore gate covers only the tasks that package or sign a shippable APK/AAB (`assembleRelease`, `bundleRelease`, `packageRelease*`, `sign*Release*`).
 - **R8.** `proguard-rules.pro` keeps only audited reflective and JNI entry points: the Media3 FFmpeg decoder package and SMBJ enum/handler reflection. It no longer uses blanket package keeps.
 - **Gated live test.** `DispatcharrLiveSmokeTest` runs against a real server only when `DIALBIRD_DISPATCHARR_URL` is set. Otherwise it is skipped.

@@ -62,10 +62,13 @@ import kotlinx.coroutines.withContext
 /** A licence whose full text ships in `assets/licenses/`. Names are proper names and stay untranslated. */
 enum class OssLicense(val displayName: String, val assetPath: String) {
     APACHE_2("Apache License 2.0", "licenses/Apache-2.0.txt"),
-    GPL_3("GNU General Public License v3.0", "licenses/GPL-3.0.txt"),
     LGPL_2_1("GNU Lesser General Public License v2.1 or later", "licenses/LGPL-2.1.txt"),
+    LGPL_3("GNU Lesser General Public License v3.0 or later", "licenses/LGPL-3.0.txt"),
+    GPL_2_CPE("GPL-2.0-with-classpath-exception", "licenses/THIRD-PARTY-NOTICES.txt"),
     OFL_1_1("SIL Open Font License 1.1", "licenses/OFL-IBM-Plex-Sans.txt"),
+    ISC("ISC License", "licenses/THIRD-PARTY-NOTICES.txt"),
     MIT("MIT License", "licenses/THIRD-PARTY-NOTICES.txt"),
+    UNICODE_ICU("Unicode / ICU License", "licenses/THIRD-PARTY-NOTICES.txt"),
     BOUNCY_CASTLE("Bouncy Castle Licence (MIT-style)", "licenses/THIRD-PARTY-NOTICES.txt"),
     BSD_3("BSD 3-Clause License", "licenses/THIRD-PARTY-NOTICES.txt"),
     ZERO_BSD("Zero-Clause BSD (0BSD)", "licenses/THIRD-PARTY-NOTICES.txt"),
@@ -74,47 +77,75 @@ enum class OssLicense(val displayName: String, val assetPath: String) {
 data class OssComponent(val name: String, val license: OssLicense)
 
 /**
- * The open-source components bundled in the APK and their licences (checked against each
+ * The open-source components bundled in Dialbird and their licences (checked against each
  * artifact's published POM). Keep in sync with app/build.gradle.kts and
- * assets/licenses/THIRD-PARTY-NOTICES.txt.
+ * THIRD-PARTY-NOTICES.txt.
  */
 object OpenSourceLicenses {
     const val NOTICES_ASSET = "licenses/THIRD-PARTY-NOTICES.txt"
+    const val LGPL_3_GPL_REF_ASSET = "licenses/LGPL-3.0-GPL-reference.txt"
 
-    val components: List<OssComponent> = listOf(
+    /** Cross-platform KMP dependencies shared across Android and Desktop builds. */
+    val sharedComponents: List<OssComponent> = listOf(
         OssComponent("IBM Plex Sans", OssLicense.OFL_1_1),
-        OssComponent("AndroidX (Core, AppCompat, Activity, Lifecycle, WorkManager, Biometric, MediaRouter, TV Provider, Window, Security Crypto)", OssLicense.APACHE_2),
-        OssComponent("Jetpack Compose (UI, Foundation, Material 3)", OssLicense.APACHE_2),
         OssComponent("AndroidX Room", OssLicense.APACHE_2),
-        OssComponent("AndroidX Media3 (ExoPlayer, HLS, DASH, Extractor, OkHttp, UI, Session)", OssLicense.APACHE_2),
         OssComponent("OkHttp / Okio", OssLicense.APACHE_2),
+        OssComponent("Ktor (Client / Network)", OssLicense.APACHE_2),
         OssComponent("Kotlin standard library", OssLicense.APACHE_2),
         OssComponent("kotlinx.coroutines", OssLicense.APACHE_2),
         OssComponent("kotlinx.serialization", OssLicense.APACHE_2),
+        OssComponent("kotlinx.datetime", OssLicense.APACHE_2),
+        OssComponent("kotlinx.atomicfu", OssLicense.APACHE_2),
         OssComponent("Coil", OssLicense.APACHE_2),
         OssComponent("ZXing core", OssLicense.APACHE_2),
         OssComponent("Gson", OssLicense.APACHE_2),
         OssComponent("SMBJ / ASN-One", OssLicense.APACHE_2),
-        OssComponent("Tink", OssLicense.APACHE_2),
-        OssComponent("Jellyfin Media3 FFmpeg decoder", OssLicense.GPL_3),
-        OssComponent("FFmpeg (bundled in the Jellyfin decoder)", OssLicense.LGPL_2_1),
         OssComponent("SLF4J (slf4j-nop)", OssLicense.MIT),
         OssComponent("MBassador", OssLicense.MIT),
         OssComponent("Bouncy Castle (bcprov)", OssLicense.BOUNCY_CASTLE),
-        OssComponent("Protocol Buffers (lite)", OssLicense.BSD_3),
         OssComponent("XZ for Java", OssLicense.ZERO_BSD),
     )
 
+    /** Dependencies bundled by the Android player. Both platforms include the complete license text set. */
+    val androidComponents: List<OssComponent> = listOf(
+        OssComponent("AndroidX (Core, AppCompat, Activity, Lifecycle, WorkManager, Biometric, MediaRouter, TV Provider, Window, Security Crypto, ProfileInstaller)", OssLicense.APACHE_2),
+        OssComponent("Jetpack Compose (UI, Foundation, Material 3)", OssLicense.APACHE_2),
+        OssComponent("AndroidX Media3 (ExoPlayer, HLS, DASH, Extractor, OkHttp, UI, Session, FFmpeg decoder JNI)", OssLicense.APACHE_2),
+        OssComponent("Tink", OssLicense.APACHE_2),
+        OssComponent("libmpv & libplacebo (LGPL build)", OssLicense.LGPL_2_1),
+        OssComponent("FFmpeg 9.0.1 (LGPL-only shared libraries; LGPL-3.0 + GPL reference)", OssLicense.LGPL_3),
+        OssComponent("ExoplayerHdrUtils & libdovi", OssLicense.MIT),
+        OssComponent("libass-android (ass-media / ass-kt)", OssLicense.MIT),
+        OssComponent("libass (ISC, bundled with libmpv / libass-android)", OssLicense.ISC),
+        OssComponent("Protocol Buffers (lite)", OssLicense.BSD_3),
+    )
+
+    /** Default Android component inventory (shared + Android-specific). */
+    val components: List<OssComponent> = sharedComponents + androidComponents
+
+    /** Resolves the active platform's component list without mixing Android-only entries into Desktop notices. */
+    fun activeComponents(extraComponents: List<OssComponent>): List<OssComponent> =
+        if (extraComponents.isNotEmpty()) sharedComponents + extraComponents else components
+
     /** Components grouped by licence, in [OssLicense] declaration order. */
-    fun byLicense(): List<Pair<OssLicense, List<OssComponent>>> =
+    fun byLicense(items: List<OssComponent> = components): List<Pair<OssLicense, List<OssComponent>>> =
         OssLicense.entries.mapNotNull { lic ->
-            components.filter { it.license == lic }.takeIf { it.isNotEmpty() }?.let { lic to it }
+            items.filter { it.license == lic }.takeIf { it.isNotEmpty() }?.let { lic to it }
         }
 
-    /** Distinct licence text assets in display order (notices file last). */
+    /** Distinct licence text assets derived strictly from [items] (notices file last). */
+    fun textAssetsFor(items: List<OssComponent>, includeLgpl3GplReference: Boolean = false): List<String> {
+        val assets = items.map { it.license.assetPath }.toMutableList()
+        if (includeLgpl3GplReference && items.any { it.license == OssLicense.LGPL_3 }) {
+            assets += LGPL_3_GPL_REF_ASSET
+        }
+        assets += NOTICES_ASSET
+        return assets.distinct().sortedBy { if (it == NOTICES_ASSET) 1 else 0 }
+    }
+
+    /** Distinct Android licence text assets in display order (notices file last). */
     fun textAssets(): List<String> =
-        (OssLicense.entries.map { it.assetPath } + NOTICES_ASSET).distinct()
-            .sortedBy { if (it == NOTICES_ASSET) 1 else 0 }
+        textAssetsFor(components, includeLgpl3GplReference = true)
 }
 
 private val LicensesInsetShape = RoundedCornerShape(10.dp)
@@ -183,16 +214,13 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
     }
     val tv = LocalIsTvDevice.current
     val extraComponents = LocalPlatformExtraOssComponents.current
-    val groupedByLicense = remember(extraComponents) {
-        val merged = OpenSourceLicenses.components + extraComponents
-        OssLicense.entries.mapNotNull { lic ->
-            merged.filter { it.license == lic }.takeIf { it.isNotEmpty() }?.let { lic to it }
-        }
-    }
-    val assetPaths = remember(extraComponents) {
-        val licAssets = (OpenSourceLicenses.components + extraComponents).map { it.license.assetPath }
-        (OpenSourceLicenses.textAssets() + licAssets).distinct()
-            .sortedBy { if (it == OpenSourceLicenses.NOTICES_ASSET) 1 else 0 }
+    val activeComponents = remember(extraComponents) { OpenSourceLicenses.activeComponents(extraComponents) }
+    val groupedByLicense = remember(activeComponents) { OpenSourceLicenses.byLicense(activeComponents) }
+    val assetPaths = remember(activeComponents) {
+        OpenSourceLicenses.textAssetsFor(
+            items = activeComponents,
+            includeLgpl3GplReference = true,
+        )
     }
     val scrollState = rememberScrollState()
     val scrollScope = rememberCoroutineScope()
@@ -209,6 +237,7 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .weight(1f, fill = false)
                 .heightIn(max = maxBodyHeight)
                 .tvScrollableBody(tv, scrollState, scrollScope, bodyFocused, focusRing) { bodyFocused = it },
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -229,33 +258,24 @@ fun OpenSourceLicensesDialog(onDismiss: () -> Unit) {
         Text(stringResource(Res.string.settings_licenses_view_text), color = DialbirdTextMuted, fontSize = 12.sp)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             for (path in assetPaths) {
-                val label = if (path == OpenSourceLicenses.NOTICES_ASSET) {
-                    stringResource(Res.string.settings_licenses_notices)
-                } else {
-                    OssLicense.entries.first { it.assetPath == path }.displayName
-                }
-                DialbirdActionPill(label) { openAsset = path }
+                DialbirdActionPill(licenseAssetTitle(path)) { openAsset = path }
             }
         }
     }
 }
 
 @Composable
+private fun licenseAssetTitle(assetPath: String): String = when (assetPath) {
+    OpenSourceLicenses.NOTICES_ASSET -> stringResource(Res.string.settings_licenses_notices)
+    OpenSourceLicenses.LGPL_3_GPL_REF_ASSET -> stringResource(Res.string.settings_licenses_gpl_ref)
+    else -> OssLicense.entries.firstOrNull { it.assetPath == assetPath }?.displayName
+        ?: stringResource(Res.string.settings_licenses_title)
+}
+
+@Composable
 private fun LicenseTextDialog(assetPath: String, onBack: () -> Unit) {
     val platformUi = LocalDialbirdPlatformUi.current
     val tv = LocalIsTvDevice.current
-    val extraComponents = LocalPlatformExtraOssComponents.current
-    val groupedByLicense = remember(extraComponents) {
-        val merged = OpenSourceLicenses.components + extraComponents
-        OssLicense.entries.mapNotNull { lic ->
-            merged.filter { it.license == lic }.takeIf { it.isNotEmpty() }?.let { lic to it }
-        }
-    }
-    val assetPaths = remember(extraComponents) {
-        val licAssets = (OpenSourceLicenses.components + extraComponents).map { it.license.assetPath }
-        (OpenSourceLicenses.textAssets() + licAssets).distinct()
-            .sortedBy { if (it == OpenSourceLicenses.NOTICES_ASSET) 1 else 0 }
-    }
     val scrollState = rememberScrollState()
     val scrollScope = rememberCoroutineScope()
     var bodyFocused by remember { mutableStateOf(false) }
@@ -267,12 +287,7 @@ private fun LicenseTextDialog(assetPath: String, onBack: () -> Unit) {
             runCatching { platformUi.readAssetText(assetPath) }.getOrDefault("")
         }
     }
-    val title = if (assetPath == OpenSourceLicenses.NOTICES_ASSET) {
-        stringResource(Res.string.settings_licenses_notices)
-    } else {
-        OssLicense.entries.firstOrNull { it.assetPath == assetPath }?.displayName
-            ?: stringResource(Res.string.settings_licenses_title)
-    }
+    val title = licenseAssetTitle(assetPath)
     AdaptiveDialogScaffold(
         title = title,
         onDismissRequest = onBack,
@@ -283,6 +298,7 @@ private fun LicenseTextDialog(assetPath: String, onBack: () -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .weight(1f, fill = false)
                 .heightIn(max = maxBodyHeight)
                 .focusRequester(bodyFocus)
                 .tvScrollableBody(tv, scrollState, scrollScope, bodyFocused, focusRing) { bodyFocused = it },

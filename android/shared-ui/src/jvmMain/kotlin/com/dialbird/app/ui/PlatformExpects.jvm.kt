@@ -7,8 +7,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -19,9 +22,14 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import coil3.request.ImageRequest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+
+val LocalDesktopPrimaryWindow = androidx.compose.runtime.staticCompositionLocalOf<java.awt.Window?> { null }
 
 actual object PlatformSystemInfo {
     actual val osLabel: String get() = "Desktop JVM ${System.getProperty("java.version").orEmpty()}"
@@ -50,6 +58,8 @@ private class JvmBackRegistry {
     fun unregister(entry: JvmBackEntry) {
         stack.remove(entry)
     }
+
+    fun hasEnabled(): Boolean = stack.any { it.enabled }
 
     fun dispatchBack(): Boolean {
         val target = stack.lastOrNull { it.enabled } ?: return false
@@ -86,11 +96,29 @@ actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = composed {
     if (registry == null) {
         this
     } else {
+        var backArmed by remember { mutableStateOf(false) }
         onPreviewKeyEvent { ev ->
-            if (ev.isBackOrEscapeKey() && ev.type == KeyEventType.KeyUp) {
-                registry.dispatchBack()
-            } else {
-                false
+            if (!ev.isBackOrEscapeKey()) return@onPreviewKeyEvent false
+            when (ev.type) {
+                KeyEventType.KeyDown -> {
+                    if (registry.hasEnabled()) {
+                        if (ev.dialbirdRepeatCount == 0) backArmed = true
+                        true
+                    } else {
+                        backArmed = false
+                        false
+                    }
+                }
+                KeyEventType.KeyUp -> {
+                    val shouldDispatch = backArmed
+                    backArmed = false
+                    if (shouldDispatch && !ev.dialbirdIsCanceled) {
+                        registry.dispatchBack()
+                    } else {
+                        false
+                    }
+                }
+                else -> false
             }
         }
     }
@@ -136,8 +164,32 @@ actual fun PlatformLifecycleObserver(
     onStop: () -> Unit,
 ) {
     val latestOnResume by rememberUpdatedState(onResume)
+    val latestOnStop by rememberUpdatedState(onStop)
     LaunchedEffect(Unit) {
         latestOnResume()
+    }
+    val window = LocalDesktopPrimaryWindow.current
+    DisposableEffect(window) {
+        val focusResetListener = object : java.awt.event.WindowAdapter() {
+            override fun windowLostFocus(event: java.awt.event.WindowEvent) {
+                resetJvmKeyRepeatState()
+            }
+
+            override fun windowDeactivated(event: java.awt.event.WindowEvent) {
+                resetJvmKeyRepeatState()
+            }
+        }
+        val listener = object : java.awt.event.WindowAdapter() {
+            override fun windowIconified(event: java.awt.event.WindowEvent) = latestOnStop()
+            override fun windowClosing(event: java.awt.event.WindowEvent) = latestOnStop()
+            override fun windowDeiconified(event: java.awt.event.WindowEvent) = latestOnResume()
+        }
+        window?.addWindowFocusListener(focusResetListener)
+        window?.addWindowListener(listener)
+        onDispose {
+            window?.removeWindowFocusListener(focusResetListener)
+            window?.removeWindowListener(listener)
+        }
     }
 }
 
@@ -160,28 +212,43 @@ actual fun <T> StateFlow<T>.collectAsStateMultiplatform(): State<T> = collectAsS
 @Composable
 actual fun <T> Flow<T>.collectAsStateMultiplatform(initial: T): State<T> = collectAsState(initial = initial)
 
+private suspend fun chooseDocument(window: java.awt.Window?, suggestedName: String?): File? = withContext(Dispatchers.Main) {
+    if (java.awt.GraphicsEnvironment.isHeadless()) return@withContext null
+    val save = suggestedName != null
+    val dialog = java.awt.FileDialog(window as? java.awt.Frame, if (save) "Save" else "Open",
+        if (save) java.awt.FileDialog.SAVE else java.awt.FileDialog.LOAD)
+    try {
+        dialog.file = suggestedName
+        dialog.isVisible = true
+        dialog.file?.let { File(dialog.directory, it) }
+    } finally {
+        dialog.dispose()
+    }
+}
+
 @Composable
 actual fun rememberPlatformSaveTextDocumentLauncher(
     onResult: (Boolean) -> Unit,
 ): (suggestedFileName: String, content: String) -> Unit {
+    val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
-    return remember {
+    val window = LocalDesktopPrimaryWindow.current
+    return remember(window, scope) {
         { suggestedFileName: String, content: String ->
-            val ok = runCatching {
-                val dialog = java.awt.FileDialog(null as java.awt.Frame?, "Save", java.awt.FileDialog.SAVE).apply {
-                    file = suggestedFileName
-                    isVisible = true
-                }
-                val dir = dialog.directory
-                val file = dialog.file
-                if (!dir.isNullOrBlank() && !file.isNullOrBlank()) {
-                    File(dir, file).writeText(content, Charsets.UTF_8)
-                    true
+            scope.launch {
+                val target = chooseDocument(window, suggestedFileName)
+                if (target == null) {
+                    latestOnResult(false)
                 } else {
-                    false
+                    val ok = withContext(Dispatchers.IO) {
+                        runCatching {
+                            target.writeText(content, Charsets.UTF_8)
+                            true
+                        }.getOrDefault(false)
+                    }
+                    latestOnResult(ok)
                 }
-            }.getOrDefault(false)
-            latestOnResult(ok)
+            }
         }
     }
 }
@@ -191,27 +258,28 @@ actual fun rememberPlatformOpenTextDocumentLauncher(
     maxBytes: Int,
     onResult: (String?) -> Unit,
 ): (mimeTypes: Array<String>) -> Unit {
+    val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
-    return remember(maxBytes) {
+    val window = LocalDesktopPrimaryWindow.current
+    return remember(window, scope, maxBytes) {
         { _: Array<String> ->
-            val text = runCatching {
-                val dialog = java.awt.FileDialog(null as java.awt.Frame?, "Open", java.awt.FileDialog.LOAD).apply {
-                    isVisible = true
-                }
-                val dir = dialog.directory
-                val file = dialog.file
-                if (!dir.isNullOrBlank() && !file.isNullOrBlank()) {
-                    val target = File(dir, file)
-                    if (target.isFile && target.length() <= maxBytes.toLong()) {
-                        target.readText(Charsets.UTF_8)
-                    } else {
-                        null
-                    }
+            scope.launch {
+                val target = chooseDocument(window, null)
+                if (target == null) {
+                    latestOnResult(null)
                 } else {
-                    null
+                    val text = withContext(Dispatchers.IO) {
+                        runCatching {
+                            if (target.isFile && target.length() <= maxBytes.toLong()) {
+                                target.inputStream().use { it.readBoundedDocumentText(maxBytes) }
+                            } else {
+                                null
+                            }
+                        }.getOrNull()
+                    }
+                    latestOnResult(text)
                 }
-            }.getOrNull()
-            latestOnResult(text)
+            }
         }
     }
 }
@@ -220,18 +288,22 @@ actual fun rememberPlatformOpenTextDocumentLauncher(
 actual fun rememberPlatformOpenDocumentUriLauncher(
     onResult: (String?) -> Unit,
 ): (mimeTypes: Array<String>) -> Unit {
+    val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
-    return remember {
+    val window = LocalDesktopPrimaryWindow.current
+    return remember(window, scope) {
         { _: Array<String> ->
-            val uri = runCatching {
-                val dialog = java.awt.FileDialog(null as java.awt.Frame?, "Open", java.awt.FileDialog.LOAD).apply {
-                    isVisible = true
+            scope.launch {
+                val target = chooseDocument(window, null)
+                if (target == null) {
+                    latestOnResult(null)
+                } else {
+                    val uri = withContext(Dispatchers.IO) {
+                        runCatching { target.toURI().toString() }.getOrNull()
+                    }
+                    latestOnResult(uri)
                 }
-                val dir = dialog.directory
-                val file = dialog.file
-                if (!dir.isNullOrBlank() && !file.isNullOrBlank()) File(dir, file).toURI().toString() else null
-            }.getOrNull()
-            latestOnResult(uri)
+            }
         }
     }
 }
@@ -243,6 +315,9 @@ actual fun rememberPlatformNotificationPermissionRequester(): () -> Unit = remem
 actual fun rememberPlatformExactAlarmSettingsLauncher(
     onReturned: () -> Unit,
     onUnavailable: () -> Unit,
-): () -> Unit = remember { { onUnavailable() } }
+): () -> Unit {
+    val latestOnUnavailable by rememberUpdatedState(onUnavailable)
+    return remember { { latestOnUnavailable() } }
+}
 
 actual fun ImageRequest.Builder.configureSoftwareArgb8888(): ImageRequest.Builder = this

@@ -64,7 +64,9 @@ class AndroidDvrPlatform(
     }
 
     override fun stopRecordingService(recordingId: String) {
-        app.startService(RecordingScheduler.service(app, RecordingScheduler.STOP, recordingId))
+        runCatching {
+            app.startService(RecordingScheduler.service(app, RecordingScheduler.STOP, recordingId))
+        }
     }
 
     override suspend fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult =

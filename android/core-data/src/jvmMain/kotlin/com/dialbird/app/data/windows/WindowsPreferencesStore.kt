@@ -5,7 +5,14 @@ import com.dialbird.app.data.config.PreferencesStore
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Atomic JSON-backed [PreferencesStore] persisted under `LocalState\Dialbird\prefs.json`
@@ -39,13 +46,37 @@ class WindowsPreferencesStore(
         prettyPrint = true
     }
 
+    private val prefsPath: Path = prefsFile.toPath().toAbsolutePath().normalize()
     private val inProcessLock = Any()
     private val listeners = CopyOnWriteArrayList<(Set<String>) -> Unit>()
     private var entries = HashMap<String, StoredEntry>()
     private var lastLoadedStamp: Pair<Long, Long> = -1L to -1L
+    private var lastStatMonoNs: Long = 0L
+    private var lastSeenInProcessGen: Long = -1L
 
     init {
         reloadFromDisk(notifyOnChange = false)
+    }
+
+    fun openParentalStore(paths: WindowsPlatformPaths): WindowsPreferencesStore {
+        require(prefsFile.absoluteFile == paths.prefsFile.absoluteFile)
+        val target = paths.parentalPrefsFile
+        WindowsDpapi.withLockedFile(prefsFile) {
+            if (!prefsFile.isFile) return@withLockedFile
+            val raw = prefsFile.readText(Charsets.UTF_8)
+            if (raw.isBlank()) return@withLockedFile
+            val shared = json.decodeFromString(StoredPrefsFile.serializer(), raw)
+            if ("verifier" !in shared.entries) return@withLockedFile
+            val parental = shared.entries.filterKeys { it in parentalKeys }
+            WindowsDpapi.withLockedFile(target) {
+                if (!target.exists()) {
+                    WindowsDpapi.writeUtf8Atomic(target, json.encodeToString(StoredPrefsFile.serializer(), shared.copy(entries = parental)))
+                }
+                WindowsDpapi.writeUtf8Atomic(prefsFile, json.encodeToString(StoredPrefsFile.serializer(), shared.copy(entries = shared.entries - parental.keys)))
+                inProcessGenerationFor(prefsPath).incrementAndGet()
+            }
+        }
+        return WindowsPreferencesStore(target)
     }
 
     fun addListener(listener: (Set<String>) -> Unit) {
@@ -58,26 +89,41 @@ class WindowsPreferencesStore(
 
     fun reloadIfChanged(): Set<String> = reloadFromDisk(notifyOnChange = true)
 
-    private fun currentFileStamp(): Pair<Long, Long> =
-        if (prefsFile.exists()) prefsFile.lastModified() to prefsFile.length() else -1L to -1L
+    private fun currentFileStamp(): Pair<Long, Long> = try {
+        val attrs = Files.readAttributes(prefsPath, BasicFileAttributes::class.java)
+        attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS) to attrs.size()
+    } catch (_: NoSuchFileException) {
+        -1L to -1L
+    } catch (_: Throwable) {
+        if (prefsFile.exists()) TimeUnit.MILLISECONDS.toNanos(prefsFile.lastModified()) to prefsFile.length()
+        else -1L to -1L
+    }
+
+    private fun loadCurrentEntriesLocked() {
+        WindowsDpapi.withLockedFile(prefsFile) {
+            val loaded = if (prefsFile.exists()) {
+                val raw = prefsFile.readText(Charsets.UTF_8)
+                if (raw.isBlank()) StoredPrefsFile() else json.decodeFromString(StoredPrefsFile.serializer(), raw)
+            } else {
+                StoredPrefsFile()
+            }
+            entries = HashMap(loaded.entries)
+            lastLoadedStamp = currentFileStamp()
+            lastSeenInProcessGen = inProcessGenerationFor(prefsPath).get()
+            lastStatMonoNs = System.nanoTime()
+        }
+    }
 
     private fun reloadFromDisk(notifyOnChange: Boolean): Set<String> {
         val changedKeys = synchronized(inProcessLock) {
+            val gen = inProcessGenerationFor(prefsPath).get()
             val stamp = currentFileStamp()
-            if (stamp == lastLoadedStamp && entries.isNotEmpty()) {
+            lastStatMonoNs = System.nanoTime()
+            if (stamp == lastLoadedStamp && gen == lastSeenInProcessGen && (entries.isNotEmpty() || stamp.first < 0L)) {
                 return emptySet()
             }
-            val loaded = WindowsDpapi.withLockedFile(prefsFile) {
-                if (!prefsFile.exists()) {
-                    StoredPrefsFile()
-                } else {
-                    val raw = prefsFile.readText(Charsets.UTF_8)
-                    if (raw.isBlank()) StoredPrefsFile() else json.decodeFromString(StoredPrefsFile.serializer(), raw)
-                }
-            }
-            val previous = HashMap(entries)
-            entries = HashMap(loaded.entries)
-            lastLoadedStamp = currentFileStamp()
+            val previous = entries
+            loadCurrentEntriesLocked()
             (previous.keys + entries.keys).filter { k -> previous[k] != entries[k] }.toSet()
         }
         if (notifyOnChange && changedKeys.isNotEmpty()) {
@@ -87,18 +133,15 @@ class WindowsPreferencesStore(
     }
 
     private fun refreshBeforeReadLocked() {
+        val gen = inProcessGenerationFor(prefsPath).get()
+        val nowMono = System.nanoTime()
+        if (gen == lastSeenInProcessGen && (nowMono - lastStatMonoNs) < STAT_COALESCE_NS) {
+            return
+        }
         val stamp = currentFileStamp()
-        if (stamp != lastLoadedStamp) {
-            val loaded = WindowsDpapi.withLockedFile(prefsFile) {
-                if (!prefsFile.exists()) {
-                    StoredPrefsFile()
-                } else {
-                    val raw = prefsFile.readText(Charsets.UTF_8)
-                    if (raw.isBlank()) StoredPrefsFile() else json.decodeFromString(StoredPrefsFile.serializer(), raw)
-                }
-            }
-            entries = HashMap(loaded.entries)
-            lastLoadedStamp = currentFileStamp()
+        lastStatMonoNs = nowMono
+        if (stamp != lastLoadedStamp || gen != lastSeenInProcessGen) {
+            loadCurrentEntriesLocked()
         }
     }
 
@@ -184,6 +227,8 @@ class WindowsPreferencesStore(
                 }
                 entries = staged
                 lastLoadedStamp = currentFileStamp()
+                lastStatMonoNs = System.nanoTime()
+                lastSeenInProcessGen = inProcessGenerationFor(prefsPath).incrementAndGet()
                 diff
             }
         }
@@ -191,5 +236,15 @@ class WindowsPreferencesStore(
             listeners.forEach { listener -> runCatching { listener(changedKeys) } }
         }
         return true
+    }
+
+    companion object {
+        private val parentalKeys = setOf("salt", "verifier", "channels", "groups", "replays", "blockAdult", "maxRating",
+            "attempts", "lockoutLevel", "lockoutDurationMs", "retry", "retryElapsed", "retryBoot")
+        private const val STAT_COALESCE_NS = 50_000_000L // 50 ms
+        private val inProcessGenerations = ConcurrentHashMap<Path, AtomicLong>()
+
+        private fun inProcessGenerationFor(path: Path): AtomicLong =
+            inProcessGenerations.computeIfAbsent(path) { AtomicLong(0L) }
     }
 }

@@ -6,6 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.4.0] - 2026-12-05 (`versionCode 340`)
+
+Cross-platform Kotlin Multiplatform & LGPL playback release: unified `:core-model`, `:core-player-api`, `:core-data`, `:core-vm`, and `:shared-ui` modules powering Android, Windows Desktop (`:app-desktop`, MSIX `3.4.0.0`, `:dvr-agent`), and Apple (`iOS`, `iPadOS`, `tvOS`), Room schema `v10`, native Plex integration, and zero-GPL LGPL playback across all targets.
+
+### Added
+- **Kotlin Multiplatform Core & Desktop / Apple Targets:** Extracted shared domain models, parsers, Room KMP `v10` database (`DialbirdDatabase`), `DialbirdStore` / controllers, and Compose Multiplatform UI (`:shared-ui`), adding the Windows Desktop player (`LibMpvPlaybackEngine`), standalone `:dvr-agent` scheduler/companion server, and `DialbirdCore.xcframework` for Apple platforms.
+- **Plex Media Server, Household Profiles, Offline VOD & Encrypted Sync:** Added native Plex library integration (`PlexController`, `PlexLibraryViews`), Household Profiles & Kids Mode, Offline VOD Downloads, TMDB enrichment, and encrypted SMB/WebDAV settings/progress sync.
+
+### Changed & Licensing Compliance
+- **Zero-GPL LGPL Playback Stack (`libmpv` + Media3/FFmpeg 9.0.1):** Removed `org.jellyfin.media3` GPL FFmpeg decoder and `libvlc-all`. Android now ships LGPL-2.1+ `libmpv` (`0.41.0`, `libmpv-lgpl-0.41.0-3.aar`) + `libplacebo`, custom Apache-2.0 Media3 `1.11.1` FFmpeg audio decoder JNI (`libffmpegJNI.so`) dynamically linked against LGPL-3.0 FFmpeg `9.0.1` (`--enable-version3`, no `--enable-gpl`), `ExoplayerHdrUtils` (`0.3.0`) + `libdovi` (MIT), and `libass-android` (`0.5.1`, MIT / `libass` ISC).
+- **Open-Source Licences & Notices (`LicensesScreen.kt`, `WindowsPlatformUiBridge.kt`, `THIRD-PARTY-NOTICES.txt`):**
+  - Replaced `GPL-3.0.txt` with `LGPL-3.0-GPL-reference.txt` (LGPLv3 Section 4(b) base license reference alongside `LGPL-3.0.txt` on Android) and ensured zero `GPL-3.0.txt` files anywhere in the repository.
+  - Split `OpenSourceLicenses` into shared, Android and desktop component lists. Android and desktop both bundle the six required license files.
+  - Added `OssLicense.ISC` and `OssLicense.GPL_2_CPE` (`GPL-2.0-with-classpath-exception`), and accurately attributed `libass` (ISC), OpenJDK 17 Runtime (`GPL-2.0-with-classpath-exception`), Skia (`BSD-3-Clause`), ICU, Skiko, Ktor, `kotlinx-datetime`, and `kotlinx-atomicfu`.
+- **Unified 7-Locale Android Packaging:** `androidResources.localeFilters` and `locales_config.xml` ship the unified 7 locales (`en`, `es`, `fr`, `pt-BR`, `zh-CN`, `hi`, `ar`).
+
+### Build, Security & CI
+- **Fail-Closed CI Guards (`android/scripts/ci_guards.py`, `.github/workflows/android.yml`, `.gitlab-ci.yml`):**
+  - Centralized shared CI verification in `android/scripts/ci_guards.py`: `git ls-files -z` credential-leak checks (covering both `username=...&password=...` and `password=...&username=...` parameter orders without blanket substring exemptions, failing closed if `git` errors), repo-wide `GPL-3.0.txt` checks, required non-empty LGPL-2.1/LGPL-3.0/`LGPL-3.0-GPL-reference.txt` license assets, zero `jniLibs/x86/`, case-insensitive 8-marker zero-GPL/nonfree binary scans across AAR/JNI/APK `.so`s, unified 7-locale XML/`.xcstrings` key and `printf` format-specifier parity (`en`, `es`, `fr`, `pt-BR`, `zh-CN`/`zh-Hans`, `hi`, `ar`), instrumentation result verification requiring non-zero executed (non-skipped) tests, pinned GitHub Action commit SHAs and GitLab `cmdtools.zip` SHA-256 / `release-cli:v0.21.0`, a `windows-latest` CI test job (`:core-data:jvmTest`, `:core-vm:jvmTest`, `:dvr-agent:test`, `:app-desktop:test`), and strict opt-in TestFlight gating on `.github/workflows/apple-ci.yml`.
+  - Retained `requireBundledMpv` checks and non-empty artifact verification on provisioned Linux packaging runners and simulator test execution on optional self-hosted macOS runners.
+- **Reproducible LGPL FFmpeg, Local Build & MSIX Tooling (`build-media3-ffmpeg-lgpl.ps1`, `build-local.ps1`, `build-msix.ps1`):**
+  - Pinned upstream `FFmpeg n9.0.1` and `Media3 1.11.1` `ffmpeg_jni.cc` SHA-256 defaults in `android/scripts/build-media3-ffmpeg-lgpl.ps1`, dropped unused `x86` target (`arm64-v8a`, `armeabi-v7a`, `x86_64` retained), and added 8-marker zero-GPL/nonfree scanning on extracted AAR `libav*.so` / `libmpv.so` binaries.
+  - Expanded `android/build-local.ps1` to run all 8 module unit tests + 4 module lints, `aapt2` 7-locale filter verification, AAB `proguard.map` and `SYMBOL_TABLE` native debug symbol verification, license asset checks, and 8-marker zero-GPL/nonfree native `.so` scans.
+  - Relocated Windows staging tools to `windows/.tools/` (removing `spikes/`), documented Decision A4 pure in-process Desktop media keys (zero `powershell.exe`/`csc.exe`) and `jlink` `jdk.charsets` + `jdk.localedata`, centralized `androidx.window` (`1.5.1`) in `android/gradle/libs.versions.toml`, and aligned `androidTest` suites (`OnDemandTvFocusTest`, `AdaptiveUiTest`, `Phase0aAndMultiViewTvTest`, `SavedRecordingPlayerUiTest`, `SourceEditorWindowTest`) with `v3.4.0` modules and UI layout.
+
+---
+
 ## [3.1.0] - 2026-12-01 (`versionCode 310`)
 
 Feature, security, and architecture release: native **Dispatcharr** source support, a security-hardening pass across LAN setup, TV clone, parental controls and private-LAN networking, background-work reliability fixes, and the `MainViewModel` split into testable domain controllers. Room stays at schema v8 (no new migration) and no new Android permissions are added. Verified at integration: 665 JVM unit tests pass (1 gated live test skipped unless `DIALBIRD_DISPATCHARR_URL` is set; it passes against a live Dispatcharr server), `lintDebug`, `assembleDebug`, and `compileDebugAndroidTestKotlin` all pass.

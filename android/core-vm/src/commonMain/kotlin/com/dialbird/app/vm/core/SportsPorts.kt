@@ -4,6 +4,8 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.sports.EspnClient
 import com.dialbird.app.sports.EspnFetchSnapshot
+import com.dialbird.app.sports.GameBoxScore
+import com.dialbird.app.sports.LeagueStandings
 import com.dialbird.app.sports.MyTeamConfig
 import com.dialbird.app.sports.ScoreboardConfig
 import com.dialbird.app.sports.SportsConfigBundle
@@ -46,6 +48,23 @@ fun interface EspnFetcher {
         forceRefresh: Boolean,
         enabledLeagues: Set<String>,
     ): EspnFetchSnapshot
+
+    suspend fun fetchLeagueStandings(
+        leagueKey: String,
+        leagueLabel: String,
+        sportPath: String,
+        forceRefresh: Boolean,
+    ): LeagueStandings? = null
+
+    suspend fun fetchGameBoxScore(
+        gameId: String,
+        espnEventId: String,
+        leagueKey: String,
+        sportPath: String,
+        isLive: Boolean,
+        isCompleted: Boolean,
+        forceRefresh: Boolean,
+    ): GameBoxScore? = null
 }
 
 class LazyEspnFetcher(factory: () -> EspnClient) : EspnFetcher {
@@ -63,5 +82,35 @@ class LazyEspnFetcher(factory: () -> EspnClient) : EspnFetcher {
         allScoreboards = allScoreboards,
         forceRefresh = forceRefresh,
         enabledLeagues = enabledLeagues,
+    )
+
+    override suspend fun fetchLeagueStandings(
+        leagueKey: String,
+        leagueLabel: String,
+        sportPath: String,
+        forceRefresh: Boolean,
+    ): LeagueStandings? = espnClient.fetchLeagueStandings(
+        leagueKey = leagueKey,
+        leagueLabel = leagueLabel,
+        sportPath = sportPath,
+        forceRefresh = forceRefresh,
+    )
+
+    override suspend fun fetchGameBoxScore(
+        gameId: String,
+        espnEventId: String,
+        leagueKey: String,
+        sportPath: String,
+        isLive: Boolean,
+        isCompleted: Boolean,
+        forceRefresh: Boolean,
+    ): GameBoxScore? = espnClient.fetchGameBoxScore(
+        gameId = gameId,
+        espnEventId = espnEventId,
+        leagueKey = leagueKey,
+        sportPath = sportPath,
+        isLive = isLive,
+        isCompleted = isCompleted,
+        forceRefresh = forceRefresh,
     )
 }

@@ -1,0 +1,1263 @@
+package com.dialbird.app.plex
+
+import com.dialbird.app.data.config.PlatformCrypto
+import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexDownloadMode
+import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadDao
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.ingest.HttpBufferedResponse
+import com.dialbird.app.data.ingest.HttpRequestSpec
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.LanArtworkOriginPolicy
+import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.data.platformFileSystem
+import com.dialbird.app.data.platformIoDispatcher
+import com.dialbird.app.vod.ConcurrentDownloadCoordinator
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.vod.VodDownloadManager
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.datetime.Clock
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okio.Buffer
+import okio.FileSystem
+import okio.IOException
+import okio.Path
+import okio.Path.Companion.toPath
+import okio.buffer
+
+/**
+ * Resumable segment-checkpointed Space-Saver downloader for Plex Intel Alder Lake-N QSV
+ * transcoded downloads (`TRANSCODED_1080P_8M`, `TRANSCODED_720P_4M`, `TRANSCODED_480P_2M`).
+ *
+ * Pulls HLS playlists (`subtitles=none`, `autoAdjustQuality=0`, `location=lan|wan`, explicit
+ * bitrate & resolution cap), downloads optional `EXT-X-MAP` init segment and media segments
+ * sequentially into a `.part` file with `.ckpt` segment-count checkpointing strictly inside
+ * [downloadsDir], downloads external subtitle sidecars & poster artwork locally, and ALWAYS
+ * invokes `PlexClient.stopTranscodeSession` in `finally` so Unraid QSV sessions never leak.
+ */
+class PlexTranscodeDownloader(
+    private val dao: VodDownloadDao,
+    private val downloadsDir: Path,
+    private val plexClient: PlexClient,
+    private val fileSystem: FileSystem = platformFileSystem(),
+    private val ioDispatcher: CoroutineDispatcher = platformIoDispatcher,
+    private val nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    private val isWifiConnected: () -> Boolean = { true },
+    private val defaultMaxStorageBytes: Long = 0L,
+    internal val textFetcher: (suspend (url: String, headers: Map<String, String>, allowPrivateLan: Boolean) -> String)? = null,
+    internal val streamOpener: (suspend (url: String, userAgent: String, headers: Map<String, String>, allowPrivateLan: Boolean) -> HttpBufferedResponse)? = null,
+    private val initialPollDelayMs: Long = DEFAULT_PLAYLIST_POLL_INITIAL_MS,
+    private val maxPollDelayMs: Long = DEFAULT_PLAYLIST_POLL_MAX_MS,
+    private val maxStallPolls: Int = DEFAULT_MAX_STALL_POLLS,
+    private val maxPlaylistWaitMs: Long = DEFAULT_MAX_PLAYLIST_WAIT_MS,
+    private val maxTransientPlaylistErrors: Int = DEFAULT_MAX_TRANSIENT_POLL_ERRORS,
+    private val sleeper: suspend (Long) -> Unit = { ms -> delay(ms) },
+) {
+    private val lock = SynchronizedObject()
+    private val activeJobs = HashMap<String, Job>()
+    private val activeResponses = HashMap<String, HttpBufferedResponse>()
+    private val pauseRequestedIds = HashSet<String>()
+    private val cancelRequestedIds = HashSet<String>()
+
+    data class ParsedMediaPlaylist(
+        val initSegmentUri: String?,
+        val segmentUris: List<String>,
+        val hasEndList: Boolean,
+        val keyUris: List<String> = emptyList(),
+    )
+
+    data class TranscodeCheckpoint(
+        val completedSegmentCount: Int,
+        val partByteOffset: Long,
+        val sessionIdentity: String = "",
+    )
+
+    suspend fun enqueue(
+        downloadId: String,
+        profileId: String = UserProfileEntity.DEFAULT_ID,
+        item: PlexMediaItem,
+        mode: PlexDownloadMode,
+        baseUrl: String,
+        token: String,
+        subtitleSidecarsJson: String = "[]",
+        markersJson: String = "[]",
+        plexServerMachineId: String = "",
+        plexUserUuid: String = "",
+    ): VodDownloadEntity {
+        require(mode != PlexDownloadMode.ORIGINAL) {
+            "PlexTranscodeDownloader requires a transcoded PlexDownloadMode"
+        }
+        val cleanId = VodDownloadManager.sanitizeIdComponent(downloadId)
+        val isEpisode = item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()
+        val itemKind = if (isEpisode) "plex_episode" else "plex_movie"
+        val title = if (item.grandparentTitle.isNotBlank() && item.parentIndex != null && item.index != null) {
+            "${item.grandparentTitle} · S${item.parentIndex}E${item.index} · ${item.title}"
+        } else {
+            item.title
+        }
+        val normalizedDir = downloadsDir.normalized()
+        val targetPath = resolveSafeTargetPath(cleanId, title, "mp4")
+        val partPath = "${targetPath}.part".toPath()
+        val partSize = if (fileSystem.exists(partPath)) (fileSystem.metadata(partPath).size ?: 0L) else 0L
+        val existing = dao.getById(cleanId)
+
+        val resolvedMarkersJson = OfflineDownloadMetadataCodec.encode(
+            markersJsonOrEmpty = markersJson,
+            markers = item.markers,
+            contentRating = item.contentRating,
+            ratingKnown = true,
+            serverIdentity = plexServerMachineId,
+            userIdentity = plexUserUuid,
+        )
+        val part = item.primaryPart
+        val resolvedSidecarsJson = if (subtitleSidecarsJson.trim().let { it.isEmpty() || it == "[]" } &&
+            part != null &&
+            baseUrl.isNotBlank()
+        ) {
+            val sidecars = part.streams
+                .filter { it.isSubtitle && it.key.isNotBlank() }
+                .map { st ->
+                    PlexExternalSubtitle(
+                        streamId = st.id,
+                        language = st.language,
+                        languageCode = st.languageCode,
+                        displayTitle = st.displayTitle.ifBlank { st.extendedDisplayTitle }
+                            .ifBlank { st.language.ifBlank { st.codec.uppercase() } },
+                        codec = st.codec,
+                        url = PlexClient.buildSubtitleStreamUrl(baseUrl, st.key, token = "", codec = st.codec),
+                        isDefault = st.default,
+                        isForced = st.forced,
+                    )
+                }
+            runCatching { plexJson.encodeToString(sidecars) }.getOrDefault("[]")
+        } else {
+            VodDownloadManager.sanitizeSubtitleSidecarsJson(subtitleSidecarsJson.ifBlank { "[]" })
+        }
+        val safePoster = existing?.posterUrl?.takeIf { VodDownloadManager.isPathInsideDir(it, normalizedDir) }.orEmpty()
+
+        val entity = VodDownloadEntity(
+            downloadId = cleanId,
+            profileId = profileId.ifBlank { UserProfileEntity.DEFAULT_ID },
+            sourceId = "plex",
+            itemKind = itemKind,
+            itemId = item.ratingKey,
+            seriesId = item.grandparentRatingKey.takeIf { it.isNotBlank() },
+            seasonNumber = item.parentIndex ?: 0,
+            episodeNumber = item.index ?: 0,
+            title = title,
+            subtitle = item.librarySectionTitle,
+            posterUrl = safePoster,
+            streamRef = existing?.streamRef.orEmpty(),
+            localPath = targetPath.toString(),
+            bytesDownloaded = existing?.bytesDownloaded ?: partSize,
+            totalBytes = existing?.totalBytes ?: -1L,
+            status = VodDownloadEntity.STATUS_QUEUED,
+            errorDetail = "",
+            updatedAtEpochMs = nowMs(),
+            downloadMode = mode.name,
+            subtitleSidecarsJson = resolvedSidecarsJson,
+            markersJson = resolvedMarkersJson,
+            plexServerMachineId = plexServerMachineId,
+            plexUserUuid = plexUserUuid,
+        )
+        dao.upsert(entity)
+        return entity
+    }
+
+    suspend fun downloadTranscoded(
+        downloadId: String,
+        item: PlexMediaItem,
+        mode: PlexDownloadMode,
+        config: PlexConfig,
+        baseUrl: String,
+        routeTier: PlexRouteTier = PlexRouteTier.WAN,
+        userUuid: String? = null,
+        wifiOnly: Boolean = false,
+        maxStorageBytes: Long = defaultMaxStorageBytes,
+        selectedAudioStreamId: Long? = null,
+        sessionIdentifier: String = "",
+        platform: String = PlexClient.PLEX_PLATFORM,
+        platformVersion: String = "",
+        device: String = "",
+        deviceName: String = "",
+        tokenOverride: String? = null,
+    ): VodDownloadEntity = withContext(ioDispatcher) {
+        require(mode != PlexDownloadMode.ORIGINAL) {
+            "PlexTranscodeDownloader requires a transcoded PlexDownloadMode"
+        }
+        val cleanId = VodDownloadManager.sanitizeIdComponent(downloadId)
+        val effectiveSessionIdentifier = sessionIdentifier.trim().ifEmpty { "dialbird-dl-$cleanId" }
+        val normalizedDir = downloadsDir.normalized()
+        return@withContext ConcurrentDownloadCoordinator.withClaim("${normalizedDir}|${cleanId}") {
+            downloadTranscodedClaimed(
+                cleanId = cleanId,
+                effectiveSessionIdentifier = effectiveSessionIdentifier,
+                normalizedDir = normalizedDir,
+                item = item,
+                mode = mode,
+                config = config,
+                baseUrl = baseUrl,
+                routeTier = routeTier,
+                userUuid = userUuid,
+                wifiOnly = wifiOnly,
+                maxStorageBytes = maxStorageBytes,
+                selectedAudioStreamId = selectedAudioStreamId,
+                platform = platform,
+                platformVersion = platformVersion,
+                device = device,
+                deviceName = deviceName,
+                tokenOverride = tokenOverride,
+            )
+        }
+    }
+
+    private suspend fun downloadTranscodedClaimed(
+        cleanId: String,
+        effectiveSessionIdentifier: String,
+        normalizedDir: Path,
+        item: PlexMediaItem,
+        mode: PlexDownloadMode,
+        config: PlexConfig,
+        baseUrl: String,
+        routeTier: PlexRouteTier,
+        userUuid: String?,
+        wifiOnly: Boolean,
+        maxStorageBytes: Long,
+        selectedAudioStreamId: Long?,
+        platform: String,
+        platformVersion: String,
+        device: String,
+        deviceName: String,
+        tokenOverride: String?,
+    ): VodDownloadEntity {
+        val entry = dao.getById(cleanId)
+            ?: throw IllegalArgumentException("Unknown VOD download id: $cleanId")
+        val targetPath = entry.localPath.toPath().normalized()
+        require(targetPath.parent == normalizedDir) { "Download target outside downloads directory" }
+        if (entry.status == VodDownloadEntity.STATUS_COMPLETED && fileSystem.exists(targetPath)) {
+            return entry
+        }
+        fileSystem.createDirectories(normalizedDir)
+
+        val partPath = "${targetPath}.part".toPath()
+        val ckptPath = "${targetPath}.ckpt".toPath()
+        require(partPath.parent == normalizedDir && ckptPath.parent == normalizedDir) {
+            "Download temp/checkpoint path escaped downloads directory"
+        }
+
+        val job = currentCoroutineContext()[Job]
+        while (true) {
+            val existing = synchronized(lock) {
+                val cur = activeJobs[cleanId]
+                when {
+                    cur == null || cur === job || cur.isCompleted -> {
+                        pauseRequestedIds.remove(cleanId)
+                        cancelRequestedIds.remove(cleanId)
+                        if (job != null) activeJobs[cleanId] = job
+                        null
+                    }
+                    cur.isActive -> cur to true
+                    else -> cur to false
+                }
+            } ?: break
+            existing.first.join()
+            return if (existing.second) {
+                dao.getById(cleanId) ?: entry
+            } else {
+                continue
+            }
+        }
+
+        val cleanBase = PlexClient.normalizeServerBaseUrl(baseUrl)
+        val token = tokenOverride?.trim()?.takeIf { it.isNotEmpty() }
+            ?: config.effectiveTokenForUser(
+                userUuid = userUuid,
+                strict = config.hasTrackedHomeUsers || !userUuid.isNullOrBlank(),
+            )
+        val clientId = config.clientIdentifier.ifBlank { "dialbird" }
+        val allowPrivateLan = resolveAllowPrivateLan(cleanBase, routeTier)
+
+        var transcodeStarted = false
+        var currentDownloaded = 0L
+        var completedCount = 0
+
+        try {
+            val existingCkpt = readCheckpoint(ckptPath)
+            val existingPartSize = if (fileSystem.exists(partPath)) {
+                (fileSystem.metadata(partPath).size ?: 0L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            currentDownloaded = existingPartSize
+
+            if (token.isBlank()) {
+                val failed = entry.copy(
+                    bytesDownloaded = existingPartSize,
+                    status = VodDownloadEntity.STATUS_FAILED,
+                    errorDetail = "Missing Plex Home user token",
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) {
+                    dao.upsert(failed)
+                }
+                return failed
+            }
+
+            if (wifiOnly && !isWifiConnected()) {
+                val paused = entry.copy(
+                    bytesDownloaded = existingPartSize,
+                    status = VodDownloadEntity.STATUS_PAUSED,
+                    errorDetail = VodDownloadManager.ERR_WIFI_REQUIRED,
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) {
+                    dao.upsert(paused)
+                }
+                return paused
+            }
+
+            val otherUsedBytes = if (maxStorageBytes > 0L) {
+                VodDownloadManager.usedStorageBytes(fileSystem, normalizedDir, excludePaths = setOf(targetPath, partPath, ckptPath))
+            } else {
+                0L
+            }
+            if (maxStorageBytes > 0L && otherUsedBytes + existingPartSize >= maxStorageBytes) {
+                val failed = entry.copy(
+                    bytesDownloaded = existingPartSize,
+                    status = VodDownloadEntity.STATUS_FAILED,
+                    errorDetail = VodDownloadManager.ERR_QUOTA_EXCEEDED,
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) {
+                    dao.upsert(failed)
+                }
+                return failed
+            }
+
+            val part = item.primaryPart
+            val (mediaIdx, partIdx) = resolveMediaAndPartIndices(item, part)
+            val expectedSessionIdentity = buildSessionIdentity(
+                ratingKey = item.ratingKey,
+                mode = mode,
+                mediaIndex = mediaIdx,
+                partIndex = partIdx,
+                audioStreamId = selectedAudioStreamId,
+                sessionIdentifier = effectiveSessionIdentifier,
+            )
+
+            if (existingCkpt != null &&
+                existingPartSize > 0L &&
+                existingCkpt.sessionIdentity.isNotEmpty() &&
+                existingCkpt.sessionIdentity == expectedSessionIdentity
+            ) {
+                if (existingPartSize > existingCkpt.partByteOffset && existingCkpt.partByteOffset >= 0L) {
+                    val resizeOk = runCatching {
+                        fileSystem.openReadWrite(partPath).use { handle ->
+                            handle.resize(existingCkpt.partByteOffset)
+                        }
+                        (fileSystem.metadataOrNull(partPath)?.size ?: -1L) == existingCkpt.partByteOffset
+                    }.getOrDefault(false)
+                    if (resizeOk) {
+                        currentDownloaded = existingCkpt.partByteOffset
+                        completedCount = existingCkpt.completedSegmentCount.coerceAtLeast(0)
+                    } else {
+                        runCatching { fileSystem.delete(partPath, mustExist = false) }
+                        runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                        currentDownloaded = 0L
+                        completedCount = 0
+                    }
+                } else if (existingPartSize == existingCkpt.partByteOffset) {
+                    currentDownloaded = existingCkpt.partByteOffset
+                    completedCount = existingCkpt.completedSegmentCount.coerceAtLeast(0)
+                } else {
+                    // Truncated or corrupted .part relative to checkpoint -> restart cleanly
+                    runCatching { fileSystem.delete(partPath, mustExist = false) }
+                    runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                    currentDownloaded = 0L
+                    completedCount = 0
+                }
+            } else {
+                if (existingPartSize > 0L) {
+                    runCatching { fileSystem.delete(partPath, mustExist = false) }
+                }
+                if (existingCkpt != null || fileSystem.exists(ckptPath)) {
+                    runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                }
+                currentDownloaded = 0L
+                completedCount = 0
+            }
+
+            dao.updateProgress(
+                downloadId = cleanId,
+                bytesDownloaded = currentDownloaded,
+                totalBytes = entry.totalBytes,
+                status = VodDownloadEntity.STATUS_DOWNLOADING,
+                errorDetail = "",
+                updatedAtEpochMs = nowMs(),
+            )
+
+            val headers = PlexClient.buildPlexHeaders(
+                token = token,
+                clientIdentifier = clientId,
+                platform = platform,
+                extraHeaders = mapOf("X-Plex-Session-Identifier" to effectiveSessionIdentifier),
+                platformVersion = platformVersion,
+                device = device,
+                deviceName = deviceName,
+            )
+            val location = PlexClient.transcodeLocationForTier(routeTier)
+            val startUrl = PlexClient.buildTranscodeStartUrl(
+                baseUrl = cleanBase,
+                token = "",
+                clientIdentifier = clientId,
+                sessionIdentifier = effectiveSessionIdentifier,
+                ratingKey = item.ratingKey,
+                directPlay = false,
+                directStream = true,
+                maxVideoBitrateKbps = mode.bitrateKbps,
+                videoResolution = mode.maxResolution,
+                controlledTranscode = true,
+                audioStreamId = selectedAudioStreamId,
+                mediaIndex = mediaIdx,
+                partIndex = partIdx,
+                location = location,
+                platform = platform,
+                platformVersion = platformVersion,
+                device = device,
+                deviceName = deviceName,
+            )
+
+            transcodeStarted = true
+            val masterText = fetchPlaylistText(startUrl, cleanBase, headers, allowPrivateLan)
+            val variantUrl = extractVariantPlaylistUrl(startUrl, masterText, mode.bitrateKbps)
+            val (mediaPlaylistUrl, initialMediaText) = if (variantUrl != null) {
+                validatePlaylistOrSegmentUrl(variantUrl, cleanBase, allowPrivateLan)
+                variantUrl to fetchPlaylistText(variantUrl, cleanBase, headers, allowPrivateLan)
+            } else {
+                startUrl to masterText
+            }
+            var parsedPlaylist = parseMediaPlaylist(mediaPlaylistUrl, initialMediaText)
+            for (keyUri in parsedPlaylist.keyUris) {
+                validatePlaylistOrSegmentUrl(keyUri, cleanBase, allowPrivateLan)
+            }
+
+            var initWritten = completedCount > 0
+            var totalSegments = parsedPlaylist.segmentUris.size
+            if (parsedPlaylist.hasEndList && completedCount > totalSegments) {
+                completedCount = totalSegments
+            }
+
+            val pollStartMs = nowMs()
+            var pollDelayMs = initialPollDelayMs.coerceAtLeast(0L)
+            val effectiveMaxPollDelayMs = maxPollDelayMs.coerceAtLeast(pollDelayMs)
+            var stallPolls = 0
+            var transientErrors = 0
+            var pausedForWifi = false
+
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                if (isPauseOrCancelRequested(cleanId)) break
+                if (wifiOnly && !isWifiConnected()) {
+                    pausedForWifi = true
+                    break
+                }
+
+                // Write EXT-X-MAP init segment once at the start of .part
+                if (!initWritten && completedCount == 0 && parsedPlaylist.initSegmentUri != null) {
+                    currentCoroutineContext().ensureActive()
+                    validatePlaylistOrSegmentUrl(parsedPlaylist.initSegmentUri!!, cleanBase, allowPrivateLan)
+                    currentDownloaded = appendSegmentToPart(
+                        downloadId = cleanId,
+                        segmentUrl = parsedPlaylist.initSegmentUri!!,
+                        serverBaseUrl = cleanBase,
+                        partPath = partPath,
+                        append = false,
+                        headers = headers,
+                        allowPrivateLan = allowPrivateLan,
+                        otherUsedBytes = otherUsedBytes,
+                        currentDownloaded = 0L,
+                        maxStorageBytes = maxStorageBytes,
+                    )
+                    initWritten = true
+                    writeCheckpoint(
+                        ckptPath,
+                        TranscodeCheckpoint(
+                            completedSegmentCount = 0,
+                            partByteOffset = currentDownloaded,
+                            sessionIdentity = expectedSessionIdentity,
+                        ),
+                    )
+                }
+
+                totalSegments = parsedPlaylist.segmentUris.size
+                if (parsedPlaylist.hasEndList && completedCount > totalSegments) {
+                    completedCount = totalSegments
+                }
+
+                var downloadedInPass = 0
+                while (completedCount < totalSegments) {
+                    currentCoroutineContext().ensureActive()
+                    if (isPauseOrCancelRequested(cleanId)) break
+                    if (wifiOnly && !isWifiConnected()) {
+                        pausedForWifi = true
+                        break
+                    }
+
+                    val segIdx = completedCount
+                    val segUrl = parsedPlaylist.segmentUris[segIdx]
+                    validatePlaylistOrSegmentUrl(segUrl, cleanBase, allowPrivateLan)
+
+                    currentDownloaded = appendSegmentToPart(
+                        downloadId = cleanId,
+                        segmentUrl = segUrl,
+                        serverBaseUrl = cleanBase,
+                        partPath = partPath,
+                        append = segIdx > 0 || parsedPlaylist.initSegmentUri != null || currentDownloaded > 0L,
+                        headers = headers,
+                        allowPrivateLan = allowPrivateLan,
+                        otherUsedBytes = otherUsedBytes,
+                        currentDownloaded = currentDownloaded,
+                        maxStorageBytes = maxStorageBytes,
+                    )
+                    completedCount = segIdx + 1
+                    downloadedInPass++
+                    writeCheckpoint(
+                        ckptPath,
+                        TranscodeCheckpoint(
+                            completedSegmentCount = completedCount,
+                            partByteOffset = currentDownloaded,
+                            sessionIdentity = expectedSessionIdentity,
+                        ),
+                    )
+
+                    val reportedTotal = if (parsedPlaylist.hasEndList) {
+                        if (completedCount in 1 until totalSegments) {
+                            (currentDownloaded * totalSegments.toLong()) / completedCount.toLong()
+                        } else {
+                            currentDownloaded
+                        }
+                    } else {
+                        -1L
+                    }
+                    dao.updateProgress(
+                        downloadId = cleanId,
+                        bytesDownloaded = currentDownloaded,
+                        totalBytes = reportedTotal,
+                        status = VodDownloadEntity.STATUS_DOWNLOADING,
+                        errorDetail = "",
+                        updatedAtEpochMs = nowMs(),
+                    )
+                }
+
+                if (pausedForWifi || isPauseOrCancelRequested(cleanId)) break
+                if (parsedPlaylist.hasEndList) break
+
+                if (downloadedInPass > 0) {
+                    stallPolls = 0
+                    pollDelayMs = initialPollDelayMs.coerceAtLeast(0L)
+                } else {
+                    stallPolls++
+                    if (stallPolls > maxStallPolls.coerceAtLeast(0)) {
+                        if (parsedPlaylist.segmentUris.isEmpty()) {
+                            throw IOException("Plex transcode HLS playlist contained no media segments")
+                        }
+                        throw IOException("Plex transcode HLS playlist stalled without #EXT-X-ENDLIST")
+                    }
+                }
+                if (maxPlaylistWaitMs > 0L && (nowMs() - pollStartMs) >= maxPlaylistWaitMs) {
+                    throw IOException("Timed out waiting for Plex transcode HLS #EXT-X-ENDLIST")
+                }
+
+                if (pollDelayMs > 0L) {
+                    sleeper(pollDelayMs)
+                }
+                currentCoroutineContext().ensureActive()
+                if (isPauseOrCancelRequested(cleanId)) break
+                if (wifiOnly && !isWifiConnected()) {
+                    pausedForWifi = true
+                    break
+                }
+
+                val nextMediaText = try {
+                    val fetched = fetchPlaylistText(mediaPlaylistUrl, cleanBase, headers, allowPrivateLan)
+                    transientErrors = 0
+                    fetched
+                } catch (err: Throwable) {
+                    if (err is CancellationException || isSecurityBlockError(err)) throw err
+                    transientErrors++
+                    if (transientErrors > maxTransientPlaylistErrors.coerceAtLeast(0)) throw err
+                    pollDelayMs = nextBackoffDelayMs(pollDelayMs, effectiveMaxPollDelayMs)
+                    continue
+                }
+
+                val nextParsed = parseMediaPlaylist(mediaPlaylistUrl, nextMediaText)
+                for (keyUri in nextParsed.keyUris) {
+                    validatePlaylistOrSegmentUrl(keyUri, cleanBase, allowPrivateLan)
+                }
+                val grew = nextParsed.segmentUris.size > parsedPlaylist.segmentUris.size ||
+                    (nextParsed.hasEndList && !parsedPlaylist.hasEndList)
+                parsedPlaylist = nextParsed
+                if (!grew && downloadedInPass == 0) {
+                    pollDelayMs = nextBackoffDelayMs(pollDelayMs, effectiveMaxPollDelayMs)
+                } else if (grew) {
+                    stallPolls = 0
+                    pollDelayMs = initialPollDelayMs.coerceAtLeast(0L)
+                }
+            }
+
+            if (parsedPlaylist.segmentUris.isEmpty() && !pausedForWifi && !isPauseOrCancelRequested(cleanId)) {
+                throw IOException("Plex transcode HLS playlist contained no media segments")
+            }
+
+            if (isCancelRequested(cleanId)) {
+                runCatching { fileSystem.delete(partPath, mustExist = false) }
+                runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                val cancelled = entry.copy(
+                    bytesDownloaded = 0L,
+                    totalBytes = entry.totalBytes,
+                    status = VodDownloadEntity.STATUS_CANCELLED,
+                    errorDetail = "",
+                    updatedAtEpochMs = nowMs(),
+                )
+                dao.upsert(cancelled)
+                return cancelled
+            }
+
+            if (pausedForWifi || isPauseRequested(cleanId) || !parsedPlaylist.hasEndList || completedCount < parsedPlaylist.segmentUris.size) {
+                val paused = entry.copy(
+                    bytesDownloaded = currentDownloaded,
+                    totalBytes = entry.totalBytes,
+                    status = VodDownloadEntity.STATUS_PAUSED,
+                    errorDetail = if (pausedForWifi) VodDownloadManager.ERR_WIFI_REQUIRED else "",
+                    updatedAtEpochMs = nowMs(),
+                )
+                dao.upsert(paused)
+                return paused
+            }
+
+            if (fileSystem.exists(targetPath)) {
+                fileSystem.delete(targetPath, mustExist = false)
+            }
+            fileSystem.atomicMove(partPath, targetPath)
+            runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+            val finalSize = fileSystem.metadata(targetPath).size ?: currentDownloaded
+
+            val posterSourceUrl = item.thumb.takeIf { it.isNotBlank() }?.let { thumbPath ->
+                PlexClient.buildImageUrl(cleanBase, thumbPath, token = "")
+            }
+            val (updatedSidecarsJson, updatedPosterUrl) = VodDownloadManager.downloadPlexSidecarsAndPoster(
+                downloadId = cleanId,
+                entry = entry,
+                downloadsDir = normalizedDir,
+                fileSystem = fileSystem,
+                openStreamFn = { url, ua, hdrs, allowLan ->
+                    openStream(
+                        url = url,
+                        userAgent = ua,
+                        headers = hdrs,
+                        allowPrivateLan = allowLan,
+                        serverBaseUrl = cleanBase,
+                        enforceSameOrigin = false,
+                    )
+                },
+                userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                authHeaders = headers,
+                allowPrivateLan = allowPrivateLan,
+                posterSourceUrl = posterSourceUrl,
+                trustedOriginUrl = cleanBase,
+            )
+
+            val done = entry.copy(
+                posterUrl = updatedPosterUrl,
+                subtitleSidecarsJson = updatedSidecarsJson,
+                bytesDownloaded = finalSize,
+                totalBytes = finalSize,
+                status = VodDownloadEntity.STATUS_COMPLETED,
+                errorDetail = "",
+                updatedAtEpochMs = nowMs(),
+            )
+            dao.upsert(done)
+            return done
+        } catch (c: CancellationException) {
+            if (isCancelRequested(cleanId)) {
+                runCatching { fileSystem.delete(partPath, mustExist = false) }
+                runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                withContext(NonCancellable) {
+                    dao.updateProgress(cleanId, 0L, entry.totalBytes, VodDownloadEntity.STATUS_CANCELLED, "", nowMs())
+                }
+            } else {
+                withContext(NonCancellable) {
+                    dao.updateProgress(cleanId, currentDownloaded, entry.totalBytes, VodDownloadEntity.STATUS_PAUSED, "", nowMs())
+                }
+            }
+            throw c
+        } catch (t: Throwable) {
+            if (isCancelRequested(cleanId)) {
+                runCatching { fileSystem.delete(partPath, mustExist = false) }
+                runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                val cancelled = entry.copy(
+                    bytesDownloaded = 0L,
+                    totalBytes = entry.totalBytes,
+                    status = VodDownloadEntity.STATUS_CANCELLED,
+                    errorDetail = "",
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) {
+                    dao.upsert(cancelled)
+                }
+                return cancelled
+            }
+            if (isPauseRequested(cleanId)) {
+                val paused = entry.copy(
+                    bytesDownloaded = currentDownloaded,
+                    totalBytes = entry.totalBytes,
+                    status = VodDownloadEntity.STATUS_PAUSED,
+                    errorDetail = "",
+                    updatedAtEpochMs = nowMs(),
+                )
+                withContext(NonCancellable) {
+                    dao.upsert(paused)
+                }
+                return paused
+            }
+            val safeErr = VodDownloadManager.redactDownloadError(
+                t.message ?: t::class.simpleName ?: "Transcode download error",
+                SourceSecrets(),
+                extraTokens = listOf(token),
+            )
+            // Keep .part/.ckpt on QuotaExceededException (matching VodDownloadManager) so freeing space resumes cleanly.
+            val failed = entry.copy(
+                bytesDownloaded = currentDownloaded,
+                totalBytes = entry.totalBytes,
+                status = VodDownloadEntity.STATUS_FAILED,
+                errorDetail = safeErr,
+                updatedAtEpochMs = nowMs(),
+            )
+            withContext(NonCancellable) {
+                dao.upsert(failed)
+            }
+            return failed
+        } finally {
+            try {
+                if (transcodeStarted) {
+                    withContext(NonCancellable) {
+                        runSuspendCatching {
+                            plexClient.stopTranscodeSession(
+                                baseUrl = cleanBase,
+                                token = token,
+                                clientIdentifier = clientId,
+                                sessionIdentifier = effectiveSessionIdentifier,
+                                platform = platform,
+                                platformVersion = platformVersion,
+                                device = device,
+                                deviceName = deviceName,
+                            )
+                        }
+                    }
+                }
+            } finally {
+                synchronized(lock) {
+                    if (activeJobs[cleanId] === job) {
+                        activeJobs.remove(cleanId)
+                        activeResponses.remove(cleanId)
+                        pauseRequestedIds.remove(cleanId)
+                        cancelRequestedIds.remove(cleanId)
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun pause(downloadId: String) {
+        val cleanId = VodDownloadManager.sanitizeIdComponent(downloadId)
+        val (jobToCancel, responseToClose) = synchronized(lock) {
+            pauseRequestedIds.add(cleanId)
+            activeJobs[cleanId] to activeResponses.remove(cleanId)
+        }
+        runCatching { responseToClose?.close() }
+        if (jobToCancel != null && jobToCancel !== currentCoroutineContext()[Job]) {
+            jobToCancel.cancelAndJoin()
+        } else {
+            jobToCancel?.cancel()
+        }
+        val entry = dao.getById(cleanId)
+        if (entry != null && entry.status != VodDownloadEntity.STATUS_COMPLETED) {
+            dao.updateProgress(
+                downloadId = cleanId,
+                bytesDownloaded = entry.bytesDownloaded,
+                totalBytes = entry.totalBytes,
+                status = VodDownloadEntity.STATUS_PAUSED,
+                errorDetail = "",
+                updatedAtEpochMs = nowMs(),
+            )
+        }
+    }
+
+    suspend fun cancel(downloadId: String, deleteRecord: Boolean = false) {
+        val cleanId = VodDownloadManager.sanitizeIdComponent(downloadId)
+        val (jobToCancel, responseToClose) = synchronized(lock) {
+            cancelRequestedIds.add(cleanId)
+            activeJobs[cleanId] to activeResponses.remove(cleanId)
+        }
+        runCatching { responseToClose?.close() }
+        if (jobToCancel != null && jobToCancel !== currentCoroutineContext()[Job]) {
+            jobToCancel.cancelAndJoin()
+        } else {
+            jobToCancel?.cancel()
+        }
+        try {
+            val entry = dao.getById(cleanId)
+            if (entry != null) {
+                val normalizedDir = downloadsDir.normalized()
+                val targetPath = runCatching { entry.localPath.toPath().normalized() }.getOrNull()
+                if (targetPath == null || targetPath.parent != normalizedDir) {
+                    return
+                }
+                val partPath = "${targetPath}.part".toPath()
+                val ckptPath = "${targetPath}.ckpt".toPath()
+                if (partPath.parent != normalizedDir || ckptPath.parent != normalizedDir) {
+                    return
+                }
+                runCatching { fileSystem.delete(partPath, mustExist = false) }
+                runCatching { fileSystem.delete(ckptPath, mustExist = false) }
+                runCatching { fileSystem.delete("${ckptPath}.tmp".toPath(), mustExist = false) }
+                runCatching { fileSystem.delete(targetPath, mustExist = false) }
+                VodDownloadManager.deleteLocalPlexSidecarsAndPoster(entry, normalizedDir, fileSystem)
+                if (deleteRecord) {
+                    dao.deleteById(cleanId)
+                } else {
+                    dao.updateProgress(
+                        downloadId = cleanId,
+                        bytesDownloaded = 0L,
+                        totalBytes = entry.totalBytes,
+                        status = VodDownloadEntity.STATUS_CANCELLED,
+                        errorDetail = "",
+                        updatedAtEpochMs = nowMs(),
+                    )
+                }
+            }
+        } finally {
+            synchronized(lock) {
+                if (activeJobs[cleanId] == null) {
+                    cancelRequestedIds.remove(cleanId)
+                }
+            }
+        }
+    }
+
+    private fun resolveSafeTargetPath(downloadId: String, title: String, containerExt: String): Path {
+        val safeBase = VodDownloadManager.sanitizeDownloadFileName(downloadId, title, containerExt)
+        val normalizedDir = downloadsDir.normalized()
+        val candidate = (normalizedDir / safeBase).normalized()
+        require(candidate.parent == normalizedDir) { "Resolved transcode target escaped downloads directory" }
+        return candidate
+    }
+
+    private suspend fun fetchPlaylistText(
+        url: String,
+        serverBaseUrl: String,
+        headers: Map<String, String>,
+        allowPrivateLan: Boolean,
+    ): String {
+        validatePlaylistOrSegmentUrl(url, serverBaseUrl, allowPrivateLan)
+        val scopedHeaders = headersForPlexOrigin(url, serverBaseUrl, headers)
+        val custom = textFetcher
+        if (custom != null) return custom(url, scopedHeaders, allowPrivateLan)
+        val parsedBase = serverBaseUrl.toParsedHttpUrlOrNull()
+            ?: throw IOException("Invalid Plex server URL")
+        val resp = plexClient.httpClient.executeRawAsync(
+            HttpRequestSpec(
+                url = url,
+                method = "GET",
+                headers = scopedHeaders,
+                userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+                zonePolicy = IptvHttpClient.OriginZonePolicy(
+                    allowPrivateLan = allowPrivateLan,
+                    lanOnly = false,
+                    rootOriginHost = parsedBase.host,
+                ),
+                maxResponseBytes = MAX_PLAYLIST_BYTES,
+                registerWithSyncRequests = false,
+            ),
+        )
+        if (resp.code !in 200..299) {
+            throw IOException("Plex transcode playlist HTTP ${resp.code}")
+        }
+        if (resp.finalUrl.isNotBlank() &&
+            (!isZoneSafeUrl(resp.finalUrl, allowPrivateLan) || !isStrictSameOrigin(resp.finalUrl, serverBaseUrl))
+        ) {
+            throw IOException("Blocked cross-origin Plex playlist redirect")
+        }
+        return resp.bodyText
+    }
+
+    private suspend fun openStream(
+        url: String,
+        userAgent: String,
+        headers: Map<String, String>,
+        allowPrivateLan: Boolean,
+        serverBaseUrl: String,
+        enforceSameOrigin: Boolean = true,
+    ): HttpBufferedResponse {
+        if (enforceSameOrigin) {
+            validatePlaylistOrSegmentUrl(url, serverBaseUrl, allowPrivateLan)
+        } else if (!isZoneSafeUrl(url, allowPrivateLan)) {
+            throw IOException("Blocked unsafe Plex resource URL")
+        }
+        val scopedHeaders = headersForPlexOrigin(url, serverBaseUrl, headers)
+        val safeUrl = if (isStrictSameOrigin(url, serverBaseUrl)) {
+            url
+        } else {
+            VodDownloadManager.stripAuthFromUrl(url)
+        }
+        val custom = streamOpener
+        val resp = if (custom != null) {
+            custom(safeUrl, userAgent, scopedHeaders, allowPrivateLan)
+        } else {
+            plexClient.httpClient.openStreamBufferedAsync(
+                url = safeUrl,
+                userAgent = userAgent,
+                headers = scopedHeaders,
+                longCatalogImport = true,
+                allowPrivateLan = allowPrivateLan,
+            )
+        }
+        if (resp.finalUrl.isNotBlank()) {
+            val zoneOk = isZoneSafeUrl(resp.finalUrl, allowPrivateLan)
+            val originOk = !enforceSameOrigin || isStrictSameOrigin(resp.finalUrl, serverBaseUrl)
+            if (!zoneOk || !originOk) {
+                runCatching { resp.close() }
+                throw IOException("Blocked cross-origin or unsafe Plex redirect")
+            }
+        }
+        return resp
+    }
+
+    private suspend fun appendSegmentToPart(
+        downloadId: String,
+        segmentUrl: String,
+        serverBaseUrl: String,
+        partPath: Path,
+        append: Boolean,
+        headers: Map<String, String>,
+        allowPrivateLan: Boolean,
+        otherUsedBytes: Long,
+        currentDownloaded: Long,
+        maxStorageBytes: Long,
+    ): Long {
+        var totalWritten = currentDownloaded
+        openStream(
+            url = segmentUrl,
+            userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+            headers = headers,
+            allowPrivateLan = allowPrivateLan,
+            serverBaseUrl = serverBaseUrl,
+            enforceSameOrigin = true,
+        ).use { resp ->
+            val alreadyStopped = synchronized(lock) {
+                if (downloadId in pauseRequestedIds || downloadId in cancelRequestedIds) {
+                    true
+                } else {
+                    activeResponses[downloadId] = resp
+                    false
+                }
+            }
+            if (alreadyStopped) {
+                runCatching { resp.close() }
+                throw CancellationException("Transcode download paused or cancelled")
+            }
+            try {
+                if (resp.code !in 200..299) {
+                    throw IOException("Plex transcode segment HTTP ${resp.code}")
+                }
+                if (maxStorageBytes > 0L && resp.contentLength > 0L && otherUsedBytes + totalWritten + resp.contentLength > maxStorageBytes) {
+                    throw QuotaExceededException()
+                }
+                val scratch = Buffer()
+                val sink = (if (append && fileSystem.exists(partPath)) fileSystem.appendingSink(partPath) else fileSystem.sink(partPath)).buffer()
+                try {
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        if (isPauseOrCancelRequested(downloadId)) {
+                            throw CancellationException("Transcode download paused or cancelled")
+                        }
+                        val read = resp.source.read(scratch, CHUNK_BYTES)
+                        if (isPauseOrCancelRequested(downloadId)) {
+                            throw CancellationException("Transcode download paused or cancelled")
+                        }
+                        if (read < 0L) break
+                        if (read > 0L) {
+                            if (maxStorageBytes > 0L && otherUsedBytes + totalWritten + read > maxStorageBytes) {
+                                scratch.clear()
+                                throw QuotaExceededException()
+                            }
+                            sink.write(scratch, read)
+                            totalWritten += read
+                        }
+                    }
+                    sink.flush()
+                } finally {
+                    runCatching { sink.close() }
+                }
+            } finally {
+                synchronized(lock) {
+                    if (activeResponses[downloadId] === resp) {
+                        activeResponses.remove(downloadId)
+                    }
+                }
+            }
+        }
+        return totalWritten
+    }
+
+    private fun readCheckpoint(ckptPath: Path): TranscodeCheckpoint? {
+        if (!fileSystem.exists(ckptPath)) return null
+        val text = runCatching { fileSystem.read(ckptPath) { readUtf8() } }.getOrNull()?.trim() ?: return null
+        val parts = text.split(':', limit = 3)
+        if (parts.size < 2) return null
+        val count = parts[0].toIntOrNull() ?: return null
+        val offset = parts[1].toLongOrNull() ?: return null
+        if (count < 0 || offset < 0L) return null
+        val identity = if (parts.size == 3) parts[2].trim() else ""
+        return TranscodeCheckpoint(completedSegmentCount = count, partByteOffset = offset, sessionIdentity = identity)
+    }
+
+    private fun writeCheckpoint(ckptPath: Path, checkpoint: TranscodeCheckpoint) {
+        val tmpPath = "${ckptPath}.tmp".toPath()
+        fileSystem.write(tmpPath) {
+            val payload = if (checkpoint.sessionIdentity.isNotEmpty()) {
+                "${checkpoint.completedSegmentCount}:${checkpoint.partByteOffset}:${checkpoint.sessionIdentity}"
+            } else {
+                "${checkpoint.completedSegmentCount}:${checkpoint.partByteOffset}"
+            }
+            writeUtf8(payload)
+        }
+        if (fileSystem.exists(ckptPath)) {
+            fileSystem.delete(ckptPath, mustExist = false)
+        }
+        fileSystem.atomicMove(tmpPath, ckptPath)
+    }
+
+    private fun resolveAllowPrivateLan(baseUrl: String, routeTier: PlexRouteTier): Boolean {
+        if (routeTier != PlexRouteTier.WAN) return true
+        val parsed = baseUrl.toParsedHttpUrlOrNull() ?: return false
+        return StreamUrlResolver.isPrivateLanHostString(parsed.host) ||
+            LanArtworkOriginPolicy.pinnedLanOriginFor(
+                parsed.host,
+                parsed.port,
+                LanArtworkOriginPolicy.configuredLanOrigins(),
+            ) != null
+    }
+
+    private fun validatePlaylistOrSegmentUrl(url: String, serverBaseUrl: String, allowPrivateLan: Boolean) {
+        if (!isZoneSafeUrl(url, allowPrivateLan)) {
+            throw IOException("Blocked unsafe Plex HLS URL")
+        }
+        if (!isStrictSameOrigin(url, serverBaseUrl)) {
+            throw IOException("Blocked cross-origin Plex HLS URL")
+        }
+    }
+
+    private fun resolveMediaAndPartIndices(item: PlexMediaItem, mediaPart: PlexMediaPart?): Pair<Int, Int> {
+        if (mediaPart == null) return 0 to 0
+        if (mediaPart.id > 0L) {
+            item.media.forEachIndexed { mIdx, version ->
+                val pIdx = version.parts.indexOfFirst { it.id == mediaPart.id }
+                if (pIdx >= 0) return mIdx to pIdx
+            }
+        }
+        if (mediaPart.key.isNotBlank()) {
+            item.media.forEachIndexed { mIdx, version ->
+                val pIdx = version.parts.indexOfFirst { it.key == mediaPart.key }
+                if (pIdx >= 0) return mIdx to pIdx
+            }
+        }
+        return 0 to 0
+    }
+
+    private fun isPauseRequested(id: String): Boolean = synchronized(lock) { id in pauseRequestedIds }
+    private fun isCancelRequested(id: String): Boolean = synchronized(lock) { id in cancelRequestedIds }
+    private fun isPauseOrCancelRequested(id: String): Boolean =
+        synchronized(lock) { id in pauseRequestedIds || id in cancelRequestedIds }
+
+    private fun isSecurityBlockError(err: Throwable): Boolean =
+        err.message?.startsWith("Blocked ", ignoreCase = true) == true
+
+    private fun nextBackoffDelayMs(currentMs: Long, maxMs: Long): Long {
+        val cap = maxMs.coerceAtLeast(1L)
+        val base = if (currentMs <= 0L) initialPollDelayMs.coerceAtLeast(1L) else currentMs * 2L
+        return base.coerceAtMost(cap)
+    }
+
+    private class QuotaExceededException : IOException(VodDownloadManager.ERR_QUOTA_EXCEEDED)
+
+    companion object {
+        private const val CHUNK_BYTES = 64L * 1024L
+        private const val MAX_PLAYLIST_BYTES = 16L * 1024L * 1024L
+        const val DEFAULT_PLAYLIST_POLL_INITIAL_MS = 500L
+        const val DEFAULT_PLAYLIST_POLL_MAX_MS = 4_000L
+        const val DEFAULT_MAX_STALL_POLLS = 30
+        const val DEFAULT_MAX_PLAYLIST_WAIT_MS = 4L * 60L * 60L * 1000L
+        const val DEFAULT_MAX_TRANSIENT_POLL_ERRORS = 5
+        private val plexJson = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
+        private val bandwidthRe = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+        private val quotedUriRe = Regex("""URI\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+        private val unquotedUriRe = Regex("""URI\s*=\s*([^,\s]+)""", RegexOption.IGNORE_CASE)
+        private val keyMethodRe = Regex("""METHOD\s*=\s*"?([^",\s]+)"?""", RegexOption.IGNORE_CASE)
+        private val byterangeAttrRe = Regex("""\bBYTERANGE\s*=""", RegexOption.IGNORE_CASE)
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        internal fun buildSessionIdentity(
+            ratingKey: String,
+            mode: PlexDownloadMode,
+            mediaIndex: Int,
+            partIndex: Int,
+            audioStreamId: Long?,
+            sessionIdentifier: String,
+        ): String {
+            val raw = "${ratingKey.trim()}|${mode.name}|$mediaIndex|$partIndex|${audioStreamId ?: -1L}|${sessionIdentifier.trim()}"
+            val digest = PlatformCrypto.sha256(raw.encodeToByteArray())
+            return buildString(digest.size * 2) {
+                for (b in digest) {
+                    val v = b.toInt() and 0xFF
+                    append(HEX_CHARS[v ushr 4])
+                    append(HEX_CHARS[v and 0x0F])
+                }
+            }
+        }
+
+        internal fun isZoneSafeUrl(url: String, allowPrivateLan: Boolean): Boolean =
+            if (allowPrivateLan) {
+                StreamUrlResolver.isSafeHttpUrl(url)
+            } else {
+                StreamUrlResolver.isPublicNonLanHttpUrl(url)
+            }
+
+        internal fun isStrictSameOrigin(candidateUrl: String, serverBaseUrl: String): Boolean =
+            VodDownloadManager.isStrictSameOrigin(candidateUrl, serverBaseUrl)
+
+        internal fun headersForPlexOrigin(
+            targetUrl: String,
+            serverBaseUrl: String,
+            headers: Map<String, String>,
+        ): Map<String, String> =
+            VodDownloadManager.filterAuthHeadersForOrigin(targetUrl, serverBaseUrl, headers)
+
+        fun extractVariantPlaylistUrl(
+            masterUrl: String,
+            masterBody: String,
+            targetBitrateKbps: Int = 0,
+        ): String? {
+            val lines = masterBody.lineSequence().map { it.trim() }.toList()
+            val variants = ArrayList<Pair<Int, String>>()
+            var pendingBandwidth = -1
+            for (line in lines) {
+                if (line.isEmpty()) continue
+                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+                    pendingBandwidth = bandwidthRe.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                } else if (pendingBandwidth >= 0 && !line.startsWith("#")) {
+                    val resolved = resolveHlsUri(masterUrl, line)
+                    if (resolved.isNotBlank()) {
+                        variants.add(pendingBandwidth to resolved)
+                    }
+                    pendingBandwidth = -1
+                } else if (line.startsWith("#")) {
+                    // Other directive
+                }
+            }
+            if (variants.isEmpty()) return null
+            val targetBps = if (targetBitrateKbps > 0) targetBitrateKbps * 1000 else Int.MAX_VALUE
+            return variants
+                .filter { it.first <= targetBps }
+                .maxByOrNull { it.first }
+                ?.second
+                ?: variants.minByOrNull { it.first }?.second
+        }
+
+        fun parseMediaPlaylist(playlistUrl: String, playlistBody: String): ParsedMediaPlaylist {
+            var initUri: String? = null
+            val keyUris = ArrayList<String>()
+            val segments = ArrayList<String>()
+            var hasEndList = false
+            for (rawLine in playlistBody.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (line.startsWith("#EXT-X-BYTERANGE", ignoreCase = true)) {
+                    throw IOException("Unsupported HLS #EXT-X-BYTERANGE playlist for offline download")
+                }
+                if (line.startsWith("#EXT-X-MAP:", ignoreCase = true)) {
+                    if (byterangeAttrRe.containsMatchIn(line)) {
+                        throw IOException("Unsupported HLS #EXT-X-MAP BYTERANGE playlist for offline download")
+                    }
+                    val rawRef = quotedUriRe.find(line)?.groupValues?.getOrNull(1)
+                        ?: unquotedUriRe.find(line)?.groupValues?.getOrNull(1)
+                    if (!rawRef.isNullOrBlank()) {
+                        val resolved = resolveHlsUri(playlistUrl, rawRef)
+                        if (resolved.isNotBlank()) initUri = resolved
+                    }
+                    continue
+                }
+                if (line.startsWith("#EXT-X-KEY:", ignoreCase = true)) {
+                    val method = keyMethodRe.find(line)?.groupValues?.getOrNull(1)?.trim()?.uppercase().orEmpty()
+                    if (method != "NONE") {
+                        throw IOException(
+                            "Encrypted HLS playlists (#EXT-X-KEY METHOD=${method.ifEmpty { "UNKNOWN" }}) are not supported for offline download",
+                        )
+                    }
+                    val rawRef = quotedUriRe.find(line)?.groupValues?.getOrNull(1)
+                        ?: unquotedUriRe.find(line)?.groupValues?.getOrNull(1)
+                    if (!rawRef.isNullOrBlank()) {
+                        val resolved = resolveHlsUri(playlistUrl, rawRef)
+                        if (resolved.isNotBlank()) keyUris.add(resolved)
+                    }
+                    continue
+                }
+                if (line.startsWith("#EXT-X-ENDLIST", ignoreCase = true)) {
+                    hasEndList = true
+                    continue
+                }
+                if (line.startsWith("#")) continue
+                val resolved = resolveHlsUri(playlistUrl, line)
+                if (resolved.isNotBlank()) {
+                    segments.add(resolved)
+                }
+            }
+            return ParsedMediaPlaylist(
+                initSegmentUri = initUri,
+                segmentUris = segments,
+                hasEndList = hasEndList,
+                keyUris = keyUris,
+            )
+        }
+
+        fun resolveHlsUri(baseUrl: String, ref: String): String {
+            val cleanRef = ref.trim()
+            if (cleanRef.isEmpty()) return ""
+            if (cleanRef.startsWith("http://", ignoreCase = true) || cleanRef.startsWith("https://", ignoreCase = true)) {
+                return cleanRef
+            }
+            if ("://" in cleanRef) return ""
+            val parsed = baseUrl.toParsedHttpUrlOrNull() ?: return ""
+            return parsed.resolve(cleanRef)?.toString().orEmpty()
+        }
+    }
+}

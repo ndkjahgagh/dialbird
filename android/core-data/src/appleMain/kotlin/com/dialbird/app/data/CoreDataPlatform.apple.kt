@@ -21,6 +21,7 @@ import platform.Foundation.localizedStringForCountryCode
 import platform.Foundation.name
 import platform.Foundation.precomposedStringWithCanonicalMapping
 import platform.Foundation.timeZoneWithName
+import kotlin.native.concurrent.ThreadLocal
 
 internal actual val platformIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 
@@ -47,6 +48,18 @@ internal actual fun platformDefaultLocaleTag(): String =
 internal actual fun unicodeIgnoreCaseRegex(pattern: String): Regex =
     Regex(pattern, RegexOption.IGNORE_CASE)
 
+private data class SportsFormatterKey(
+    val skeleton: String,
+    val fallbackPattern: String,
+    val timeZoneId: String,
+    val localeId: String,
+)
+
+private const val MAX_CACHED_SPORTS_FORMATTERS = 32
+
+@ThreadLocal
+private val sportsDateFormatters = LinkedHashMap<SportsFormatterKey, NSDateFormatter>()
+
 internal actual fun platformFormatSportsDateTime(
     epochMs: Long,
     skeleton: String,
@@ -54,15 +67,30 @@ internal actual fun platformFormatSportsDateTime(
     timeZoneId: String,
     localeTag: String,
 ): String {
-    val nsLocale = if (localeTag.isNotBlank()) {
-        NSLocale.localeWithLocaleIdentifier(localeTag.replace('-', '_') + "@numbers=latn")
+    val effectiveLocaleId = if (localeTag.isNotBlank()) {
+        localeTag.replace('-', '_') + "@numbers=latn"
     } else {
-        NSLocale.localeWithLocaleIdentifier(NSLocale.currentLocale.localeIdentifier + "@numbers=latn")
+        NSLocale.currentLocale.localeIdentifier + "@numbers=latn"
     }
-    val formatter = NSDateFormatter().apply {
-        locale = nsLocale
-        timeZone = NSTimeZone.timeZoneWithName(timeZoneId) ?: NSTimeZone.localTimeZone
-        dateFormat = NSDateFormatter.dateFormatFromTemplate(skeleton, 0UL, nsLocale) ?: fallbackPattern
+    val key = SportsFormatterKey(
+        skeleton = skeleton,
+        fallbackPattern = fallbackPattern,
+        timeZoneId = timeZoneId,
+        localeId = effectiveLocaleId,
+    )
+    val formatter = sportsDateFormatters[key] ?: run {
+        val nsLocale = NSLocale.localeWithLocaleIdentifier(effectiveLocaleId)
+        val created = NSDateFormatter().apply {
+            locale = nsLocale
+            timeZone = NSTimeZone.timeZoneWithName(timeZoneId) ?: NSTimeZone.localTimeZone
+            dateFormat = NSDateFormatter.dateFormatFromTemplate(skeleton, 0UL, nsLocale) ?: fallbackPattern
+        }
+        if (sportsDateFormatters.size >= MAX_CACHED_SPORTS_FORMATTERS) {
+            val eldest = sportsDateFormatters.keys.firstOrNull()
+            if (eldest != null) sportsDateFormatters.remove(eldest)
+        }
+        sportsDateFormatters[key] = created
+        created
     }
     val date = NSDate.dateWithTimeIntervalSince1970(epochMs.toDouble() / 1000.0)
     return formatter.stringFromDate(date)

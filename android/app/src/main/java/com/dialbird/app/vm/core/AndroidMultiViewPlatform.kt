@@ -28,6 +28,7 @@ class AndroidMedia3TilePlayback(private val pool: IptvPlayerPool) : TilePlayback
         override val currentStreamUrl: String get() = managed.currentStreamUrl
         override val currentFormat: StreamFormat get() = managed.currentFormat
         override val preferExtensionAudio: Boolean get() = managed.preferExtensionAudio
+        override val formatFlipAttempted: Boolean get() = managed.formatFlipAttempted
         override val status: SlotPlaybackStatus
             get() {
                 val player = managed.player

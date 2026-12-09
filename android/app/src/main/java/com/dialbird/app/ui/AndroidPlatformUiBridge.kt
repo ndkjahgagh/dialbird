@@ -23,10 +23,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import com.dialbird.app.BuildConfig
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.MainActivity
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.R
 import com.dialbird.app.cast.CastCredentialWarningDialog
@@ -45,6 +50,7 @@ import com.dialbird.app.recording.MultipartTimeline
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.prefillFromUris
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -80,8 +86,12 @@ class AndroidPlatformUiBridge(
                 }
             }
         }
-        cm.setPrimaryClip(clip)
-        return true
+        return try {
+            cm.setPrimaryClip(clip)
+            true
+        } catch (_: RuntimeException) {
+            false
+        }
     }
 
     override fun readClipboardText(): String {
@@ -111,7 +121,7 @@ class AndroidPlatformUiBridge(
 
     override fun sharePlainText(title: String, text: String): Boolean {
         val send = Intent(Intent.ACTION_SEND).apply {
-            type = "application/json"
+            type = "text/plain"
             putExtra(Intent.EXTRA_TEXT, text)
         }
         val chooser = Intent.createChooser(send, title).apply {
@@ -124,7 +134,12 @@ class AndroidPlatformUiBridge(
     }
 
     override fun openExternalUrl(url: String): Boolean {
-        val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val validated = validateExternalHttpUrl(url) ?: return false
+        val parsed = runCatching { Uri.parse(validated) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+        if ((scheme != "http" && scheme != "https") || parsed.host.isNullOrBlank()) {
+            return false
+        }
         val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
             if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -134,16 +149,43 @@ class AndroidPlatformUiBridge(
         }.getOrDefault(false)
     }
 
+    companion object {
+        internal fun validateExternalHttpUrl(url: String): String? {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return null
+            if (!trimmed.startsWith("http://", ignoreCase = true) &&
+                !trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                return null
+            }
+            val javaUri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return null
+            if (javaUri.isOpaque || javaUri.host.isNullOrBlank()) return null
+            val httpUrl = trimmed.toHttpUrlOrNull() ?: return null
+            val scheme = httpUrl.scheme.lowercase(Locale.ROOT)
+            if (scheme != "http" && scheme != "https") return null
+            if (httpUrl.host.isBlank()) return null
+            return httpUrl.toString()
+        }
+    }
+
     override fun copyPlaybackDetails(store: DialbirdStore) {
         viewModel.copyPlaybackDetails(appContext)
     }
 
     override fun openCurrentStreamInExternalPlayer(store: DialbirdStore) {
-        viewModel.openCurrentStreamInExternalPlayer(hostActivity ?: appContext)
+        val activity = hostActivity as? MainActivity
+        activity?.captureExternalPlayerLaunchTarget(store, channel = null)
+        viewModel.openCurrentStreamInExternalPlayer(hostActivity ?: appContext) {
+            activity?.clearPendingExternalPlayerTarget()
+        }
     }
 
     override fun openChannelInExternalPlayer(store: DialbirdStore, channel: ChannelEntity) {
-        viewModel.openChannelInExternalPlayer(hostActivity ?: appContext, channel)
+        val activity = hostActivity as? MainActivity
+        activity?.captureExternalPlayerLaunchTarget(store, channel = channel)
+        viewModel.openChannelInExternalPlayer(hostActivity ?: appContext, channel) {
+            activity?.clearPendingExternalPlayerTarget()
+        }
     }
 
     override fun hasExactAlarmPermission(): Boolean = RecordingScheduler.hasExactAccess(appContext)
@@ -170,56 +212,75 @@ class AndroidPlatformUiBridge(
         val localized = AppLocaleContext.wrap(appContext)
         val unavailableMsg = localized.getString(R.string.parental_biometric_unavailable)
         val openFailedMsg = localized.getString(R.string.parental_biometric_failed_open)
-        val act = (hostActivity as? FragmentActivity)?.takeIf { !it.isDestroyed } ?: run {
+        val act = (hostActivity as? FragmentActivity)?.takeIf { !it.isDestroyed && !it.isFinishing } ?: run {
             onFailure(unavailableMsg)
             return
         }
-        when (val decision = ParentalBiometricKey.decidePromptCipher(AndroidKeyStoreBiometricBackend)) {
-            ParentalBiometricKey.PromptCipherDecision.DisableBiometric -> {
-                AndroidKeyStoreBiometricBackend.deleteKey()
-                onKeyInvalidated()
-                onFailure(unavailableMsg)
-                return
+        act.lifecycleScope.launch {
+            val decision = withContext(Dispatchers.IO) {
+                val d = ParentalBiometricKey.decidePromptCipher(AndroidKeyStoreBiometricBackend)
+                if (d is ParentalBiometricKey.PromptCipherDecision.DisableBiometric) {
+                    AndroidKeyStoreBiometricBackend.deleteKey()
+                }
+                d
             }
-            ParentalBiometricKey.PromptCipherDecision.TransientFailure -> {
+            if (act.isDestroyed || act.isFinishing) {
                 onFailure(unavailableMsg)
-                return
+                return@launch
             }
-            is ParentalBiometricKey.PromptCipherDecision.Ready -> {
-                val promptInfo = BiometricPrompt.PromptInfo.Builder()
-                    .setTitle(title)
-                    .setSubtitle(subtitle)
-                    .setNegativeButtonText(localized.getString(R.string.parental_biometric_negative))
-                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                    .build()
-                val prompt = BiometricPrompt(
-                    act,
-                    ContextCompat.getMainExecutor(act),
-                    object : BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                            if (ParentalBiometricKey.verifyAuthenticatedCipher(result.cryptoObject?.cipher)) {
-                                onSuccess()
-                            } else {
-                                AndroidKeyStoreBiometricBackend.deleteKey()
-                                onKeyInvalidated()
-                                onFailure(unavailableMsg)
+            when (decision) {
+                ParentalBiometricKey.PromptCipherDecision.DisableBiometric -> {
+                    onKeyInvalidated()
+                    onFailure(unavailableMsg)
+                }
+                ParentalBiometricKey.PromptCipherDecision.TransientFailure -> {
+                    onFailure(unavailableMsg)
+                }
+                is ParentalBiometricKey.PromptCipherDecision.Ready -> {
+                    val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                        .setTitle(title)
+                        .setSubtitle(subtitle)
+                        .setNegativeButtonText(localized.getString(R.string.parental_biometric_negative))
+                        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                        .build()
+                    val prompt = BiometricPrompt(
+                        act,
+                        ContextCompat.getMainExecutor(act),
+                        object : BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                val cipher = result.cryptoObject?.cipher
+                                act.lifecycleScope.launch {
+                                    val verified = withContext(Dispatchers.IO) {
+                                        val ok = ParentalBiometricKey.verifyAuthenticatedCipher(cipher)
+                                        if (!ok) {
+                                            AndroidKeyStoreBiometricBackend.deleteKey()
+                                        }
+                                        ok
+                                    }
+                                    if (verified) {
+                                        onSuccess()
+                                    } else {
+                                        onKeyInvalidated()
+                                        onFailure(unavailableMsg)
+                                    }
+                                }
                             }
-                        }
 
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                            val cancelled = errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
-                                errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
-                                errorCode == BiometricPrompt.ERROR_CANCELED
-                            if (!cancelled) {
-                                onFailure(errString.toString().takeIf { it.isNotBlank() } ?: openFailedMsg)
+                            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                val cancelled = errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                                    errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                                    errorCode == BiometricPrompt.ERROR_CANCELED
+                                if (!cancelled) {
+                                    onFailure(errString.toString().takeIf { it.isNotBlank() } ?: openFailedMsg)
+                                }
                             }
-                        }
-                    },
-                )
-                runCatching {
-                    prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(decision.cipher))
-                }.onFailure {
-                    onFailure(openFailedMsg)
+                        },
+                    )
+                    runCatching {
+                        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(decision.cipher))
+                    }.onFailure {
+                        onFailure(openFailedMsg)
+                    }
                 }
             }
         }

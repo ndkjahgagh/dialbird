@@ -1,4 +1,9 @@
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Properties
+import java.util.zip.ZipFile
 
 plugins {
     alias(libs.plugins.android.application)
@@ -25,19 +30,25 @@ if (keystorePropsFile.exists()) {
 }
 
 val enableAbiSplits = providers.gradleProperty("dialbirdAbiSplits").orNull?.equals("true", ignoreCase = true) == true
+val debugAppIdSuffix = providers.gradleProperty("dialbirdDebugAppIdSuffix").orNull?.trim().orEmpty()
+val customSeedFilePath = providers.gradleProperty("dialbirdCustomSeedFile").orNull?.trim().orEmpty()
+val allowCustomSeedApk = providers.gradleProperty("dialbirdAllowCustomSeedApk").orNull?.equals("true", ignoreCase = true) == true
+val customSeedAssetsDir = layout.buildDirectory.dir("generated/customSeedAssets")
 
 android {
     namespace = "com.dialbird.app"
     compileSdk = 36
     buildToolsVersion = "35.0.0"
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "com.dialbird.app"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 29
         targetSdk = 36
-        versionCode = 320
-        versionName = "3.2.0"
+        versionCode = 340
+        versionName = "3.4.0"
+        buildConfigField("boolean", "HAS_CUSTOM_SEED", customSeedFilePath.isNotEmpty().toString())
 
         if (!enableAbiSplits) {
             ndk {
@@ -92,6 +103,9 @@ android {
         }
         debug {
             isPseudoLocalesEnabled = true
+            if (debugAppIdSuffix.isNotEmpty()) {
+                applicationIdSuffix = debugAppIdSuffix
+            }
             if (!enableAbiSplits) {
                 ndk {
                     abiFilters.clear()
@@ -143,6 +157,11 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            pickFirsts += "lib/*/libc++_shared.so"
+            // Project JNI inputs carry the ARMv7 builds linked for 16 KiB pages.
+            for (soname in listOf("libass.so", "libasskt.so", "libdovi_android.so", "libplayer.so")) {
+                pickFirsts += "lib/armeabi-v7a/$soname"
+            }
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -159,6 +178,21 @@ android {
 
     sourceSets {
         getByName("androidTest").assets.srcDirs("../core-data/schemas")
+        if (customSeedFilePath.isNotEmpty()) {
+            getByName("main").assets.srcDir(customSeedAssetsDir)
+        }
+    }
+
+    if (customSeedFilePath.isNotEmpty() && allowCustomSeedApk) {
+        applicationVariants.configureEach {
+            outputs.configureEach {
+                val apkOut = this as? com.android.build.gradle.api.ApkVariantOutput ?: return@configureEach
+                val current = apkOut.outputFileName.orEmpty()
+                if (current.startsWith("app-")) {
+                    apkOut.outputFileName = "app-custom-seed-" + current.removePrefix("app-")
+                }
+            }
+        }
     }
 }
 
@@ -181,12 +215,13 @@ dependencies {
         }
     }
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.profileinstaller)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.tvprovider)
     implementation(libs.androidx.biometric)
     implementation(libs.play.services.cast.framework)
     implementation(libs.androidx.mediarouter)
-    implementation("androidx.window:window:1.3.0")
+    implementation(libs.androidx.window)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
@@ -204,7 +239,12 @@ dependencies {
     implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.common)
     implementation(libs.androidx.media3.session)
-    implementation(libs.jellyfin.media3.ffmpeg)
+    implementation(files("libs/libmpv-lgpl-0.41.0-3.aar"))
+    implementation(libs.exoplayer.hdr.utils) {
+        exclude(group = "androidx.media3")
+    }
+    implementation(libs.libass.media)
+    implementation(libs.libass.kt)
     implementation(libs.okhttp)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
@@ -213,7 +253,6 @@ dependencies {
     implementation(libs.coil3.compose)
     implementation(libs.coil3.network.okhttp)
     implementation(libs.zxing.core)
-    implementation(libs.gson)
     implementation(libs.smbj)
     implementation(libs.slf4j.nop)
     implementation(libs.tukaani.xz)
@@ -228,6 +267,151 @@ dependencies {
     testImplementation(libs.androidx.room.testing)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.androidx.arch.core.testing)
+}
+
+val ensureLgplLibmpvAar = tasks.register("ensureLgplLibmpvAar") {
+    val targetFile = layout.projectDirectory.file("libs/libmpv-lgpl-0.41.0-3.aar").asFile
+    val expectedSha256 = "f5e44d6e4f6fb3db3785d088f4c2728e59d26b5642b8271a4717c19ebaa8a7ab"
+    val downloadUrl = "https://github.com/kunai974/libmpv-android-lgpl/releases/download/aar-0.41.0-3/libmpv-lgpl-0.41.0-3.aar"
+
+    outputs.file(targetFile)
+
+    doLast {
+        fun sha256Hex(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            file.inputStream().buffered().use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    md.update(buf, 0, read)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        targetFile.parentFile?.mkdirs()
+        var downloadedNow = false
+        if (!targetFile.isFile || targetFile.length() == 0L) {
+            val tmpFile = File(targetFile.parentFile, "${targetFile.name}.download.tmp")
+            logger.lifecycle("Downloading LGPL libmpv AAR from $downloadUrl ...")
+            try {
+                URI(downloadUrl).toURL().openConnection().apply {
+                    connectTimeout = 20_000
+                    readTimeout = 120_000
+                }.getInputStream().use { input ->
+                    tmpFile.outputStream().buffered().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                downloadedNow = true
+            } catch (e: Exception) {
+                tmpFile.delete()
+                throw GradleException("Failed to download LGPL libmpv AAR from $downloadUrl: ${e.message}", e)
+            }
+        }
+
+        val actualSha256 = sha256Hex(targetFile)
+        if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
+            if (downloadedNow) {
+                targetFile.delete()
+            }
+            throw GradleException(
+                "LGPL libmpv AAR SHA-256 mismatch at ${targetFile.path}! expected=$expectedSha256 actual=$actualSha256",
+            )
+        }
+    }
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(ensureLgplLibmpvAar)
+}
+
+if (customSeedFilePath.isNotEmpty()) {
+    val seedSourceFile = file(customSeedFilePath)
+    if (!seedSourceFile.isFile) {
+        throw GradleException("dialbirdCustomSeedFile does not exist: ${seedSourceFile.path}")
+    }
+    val prepareCustomSeedAssets = tasks.register<Copy>("prepareCustomSeedAssets") {
+        from(seedSourceFile)
+        into(customSeedAssetsDir)
+        rename { "dialbird_custom_seed.json" }
+    }
+    tasks.matching {
+        it.name == "preBuild" ||
+            (it.name.startsWith("merge") && it.name.endsWith("Assets")) ||
+            it.name.startsWith("lintAnalyze")
+    }.configureEach {
+        dependsOn(prepareCustomSeedAssets)
+    }
+} else {
+    val purgeStaleCustomSeedOutputs = tasks.register("purgeStaleCustomSeedOutputs") {
+        val seedAssetsDirFile = customSeedAssetsDir.get().asFile
+        val apkOutputsDir = layout.buildDirectory.dir("outputs/apk").get().asFile
+        val bundleOutputsDir = layout.buildDirectory.dir("outputs/bundle").get().asFile
+        doLast {
+            if (seedAssetsDirFile.exists()) {
+                seedAssetsDirFile.deleteRecursively()
+            }
+            for (rootDir in listOf(apkOutputsDir, bundleOutputsDir)) {
+                if (!rootDir.isDirectory) continue
+                rootDir.walkTopDown()
+                    .filter { it.isFile && (it.extension.equals("apk", ignoreCase = true) || it.extension.equals("aab", ignoreCase = true)) }
+                    .forEach { archiveFile ->
+                        val hasSeed = runCatching {
+                            ZipFile(archiveFile).use { zf ->
+                                zf.entries().asSequence().any { entry ->
+                                    entry.name.substringAfterLast('/').equals("dialbird_custom_seed.json", ignoreCase = true)
+                                }
+                            }
+                        }.getOrDefault(false)
+                        if (hasSeed) {
+                            val parent = archiveFile.parentFile
+                            archiveFile.delete()
+                            if (parent != null && parent.isDirectory) {
+                                val remainingApks = parent.listFiles { f -> f.isFile && f.extension.equals("apk", ignoreCase = true) }
+                                if (remainingApks != null && remainingApks.isEmpty()) {
+                                    File(parent, "output-metadata.json").delete()
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    }
+    tasks.matching {
+        it.name == "preBuild" ||
+            (it.name.startsWith("merge") && it.name.endsWith("Assets"))
+    }.configureEach {
+        dependsOn(purgeStaleCustomSeedOutputs)
+    }
+}
+
+val verifyNoUnintendedCustomSeed = tasks.register("verifyNoUnintendedCustomSeed") {
+    val hasSeed = customSeedFilePath.isNotEmpty()
+    val allowSeedApk = allowCustomSeedApk
+    doLast {
+        if (hasSeed && !allowSeedApk) {
+            throw GradleException(
+                "Refusing to package release artifact with -PdialbirdCustomSeedFile set without explicit -PdialbirdAllowCustomSeedApk=true.",
+            )
+        }
+    }
+}
+
+val verifyNoBundleCustomSeed = tasks.register("verifyNoBundleCustomSeed") {
+    val hasSeed = customSeedFilePath.isNotEmpty()
+    doLast {
+        if (hasSeed) {
+            throw GradleException("Play Store App Bundles (AAB) must NEVER be built with -PdialbirdCustomSeedFile!")
+        }
+    }
 }
 
 val verifyReleaseBuildConfig = tasks.register("verifyReleaseBuildConfig") {
@@ -265,7 +449,12 @@ fun isReleaseShippingTask(taskName: String): Boolean =
         (taskName.startsWith("sign") && taskName.contains("Release"))
 
 tasks.configureEach {
+    if (customSeedFilePath.isNotEmpty() &&
+        (name.contains("Bundle", ignoreCase = true) || name.startsWith("bundle", ignoreCase = true))
+    ) {
+        dependsOn(verifyNoBundleCustomSeed)
+    }
     if (isReleaseShippingTask(name)) {
-        dependsOn(verifyReleaseBuildConfig)
+        dependsOn(verifyReleaseBuildConfig, verifyNoUnintendedCustomSeed)
     }
 }

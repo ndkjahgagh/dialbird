@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.ParsedHttpUrl
@@ -11,19 +12,9 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.headers
 import io.ktor.client.request.prepareRequest
-import io.ktor.client.request.setBody
 import io.ktor.client.request.url
-import io.ktor.client.statement.HttpResponse
-import io.ktor.client.statement.HttpStatement
-import io.ktor.client.statement.bodyAsChannel
-import io.ktor.http.ContentType
+import io.ktor.client.statement.readRawBytes
 import io.ktor.http.HttpMethod
-import io.ktor.http.content.ByteArrayContent
-import io.ktor.http.content.TextContent
-import io.ktor.http.contentLength
-import io.ktor.utils.io.ByteReadChannel
-import io.ktor.utils.io.cancel
-import io.ktor.utils.io.readAvailable
 import kotlinx.atomicfu.atomic
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
@@ -39,11 +30,13 @@ import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.Clock
 import okio.Buffer
 import okio.BufferedSource
@@ -52,6 +45,32 @@ import okio.IOException
 import okio.Source
 import okio.Timeout
 import okio.buffer
+import platform.Foundation.NSData
+import platform.Foundation.NSError
+import platform.Foundation.NSHTTPURLResponse
+import platform.Foundation.NSMutableURLRequest
+import platform.Foundation.NSOperationQueue
+import platform.Foundation.NSURL
+import platform.Foundation.NSURLRequest
+import platform.Foundation.NSURLRequestReloadIgnoringLocalCacheData
+import platform.Foundation.NSURLResponse
+import platform.Foundation.NSURLSession
+import platform.Foundation.NSURLSessionConfiguration
+import platform.Foundation.NSURLSessionDataDelegateProtocol
+import platform.Foundation.NSURLSessionDataTask
+import platform.Foundation.NSURLSessionResponseAllow
+import platform.Foundation.NSURLSessionResponseCancel
+import platform.Foundation.NSURLSessionResponseDisposition
+import platform.Foundation.NSURLSessionTask
+import platform.Foundation.data
+import platform.Foundation.dataWithBytes
+import platform.Foundation.setHTTPBody
+import platform.Foundation.setHTTPMethod
+import platform.Foundation.setHTTPShouldHandleCookies
+import platform.Foundation.setTimeoutInterval
+import platform.Foundation.setValue
+import platform.darwin.NSObject
+import platform.darwin.NSUInteger
 import platform.posix.AF_INET
 import platform.posix.AF_INET6
 import platform.posix.AF_UNSPEC
@@ -105,7 +124,7 @@ private class AppleDnsCache(
         }
 
         val resolvedRaw = try {
-            resolvePosix(cleanHost)
+            resolveViaDohIfApplicable(cleanHost) ?: resolvePosix(cleanHost)
         } catch (e: IOException) {
             if (negativeTtlMs > 0L) {
                 synchronized(lock) {
@@ -189,58 +208,417 @@ private class AppleDnsCache(
         }
     }
 
+    private fun resolveViaDohIfApplicable(cleanHost: String): List<ByteArray>? {
+        if (!PublicDohResolver.isEnabled() || PublicDohPolicy.shouldBypassDoh(cleanHost)) return null
+        val provider = PublicDohResolver.currentProvider()
+        val accept = PublicDohPolicy.acceptHeaderFor(provider)
+        val out = ArrayList<ByteArray>(4)
+        runCatching {
+            runBlocking(Dispatchers.IO) {
+                for (recordType in listOf("A", "AAAA")) {
+                    val dohUrl = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
+                    val stmt = dohClient.prepareRequest {
+                        this.method = HttpMethod.Get
+                        url(dohUrl)
+                        headers {
+                            append("Accept", accept)
+                            append("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+                        }
+                        timeout {
+                            connectTimeoutMillis = 2_000L
+                            socketTimeoutMillis = 2_500L
+                            requestTimeoutMillis = 3_000L
+                        }
+                    }
+                    val resp = stmt.fetchStreamingResponse()
+                    try {
+                        if (resp.status.value in 200..299) {
+                            val bytes = resp.readRawBytes()
+                            if (bytes.size <= 65_536) {
+                                out.addAll(PublicDohPolicy.parseDohResponse(provider, bytes))
+                            }
+                        }
+                    } finally {
+                        runCatching { stmt.cleanup(resp) }
+                    }
+                }
+            }
+        }
+        return out.takeIf { it.isNotEmpty() }
+    }
+
     fun clearNegativeCache() {
         synchronized(lock) { negative.clear() }
     }
 }
 
-private class ByteReadChannelOkioSource(
-    private val stmt: HttpStatement,
-    private val response: HttpResponse,
-    private val channel: ByteReadChannel,
-    private val syncReqs: SyncRequests?,
-    private val cancelHook: SyncCancelHandle,
+private data class GuardedResponseMeta(
+    val statusCode: Int,
+    val headers: Map<String, List<String>>,
+    val contentLength: Long,
+)
+
+private sealed interface HeaderOutcome {
+    data class Ok(val meta: GuardedResponseMeta) : HeaderOutcome
+    data class Err(val error: IOException) : HeaderOutcome
+}
+
+/**
+ * A hop-specific Network.framework route, configured with direct fallback disabled.
+ * Kotlin must install it before passing the origin request to URLSession.
+ */
+interface ApplePinnedHttpRoute {
+    fun configure(configuration: NSURLSessionConfiguration): Boolean
+    fun close()
+}
+
+interface ApplePinnedHttpRouteProvider {
+    fun createRoute(host: String, port: Int, approvedAddressLiterals: List<String>): ApplePinnedHttpRoute?
+}
+
+object ApplePinnedHttpBridge {
+    private val provider = atomic<ApplePinnedHttpRouteProvider?>(null)
+
+    fun register(provider: ApplePinnedHttpRouteProvider) {
+        this.provider.value = provider
+    }
+
+    internal fun createRoute(host: String, port: Int, addresses: List<String>): ApplePinnedHttpRoute? =
+        provider.value?.createRoute(host, port, addresses)
+}
+
+private class GuardedTaskContext(private val route: ApplePinnedHttpRoute) {
+    val headersDeferred = CompletableDeferred<HeaderOutcome>()
+    val completionDeferred = CompletableDeferred<IOException?>()
+    val dataQueue = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+
+    private val lock = SynchronizedObject()
+    private var taskRef: NSURLSessionDataTask? = null
+    private var bufferedBytes: Long = 0L
+    private var suspendedForBackpressure: Boolean = false
+    private var closedByCaller: Boolean = false
+
+    fun attachTask(task: NSURLSessionDataTask) {
+        synchronized(lock) { taskRef = task }
+    }
+
+    fun deliverHeaders(meta: GuardedResponseMeta): Boolean = synchronized(lock) {
+        if (closedByCaller) return@synchronized false
+        headersDeferred.complete(HeaderOutcome.Ok(meta))
+        true
+    }
+
+    fun failHeaders(error: IOException) {
+        headersDeferred.complete(HeaderOutcome.Err(error))
+    }
+
+    fun enqueueChunk(bytes: ByteArray): Boolean = synchronized(lock) {
+        if (closedByCaller) return@synchronized false
+        bufferedBytes += bytes.size.toLong()
+        if (!suspendedForBackpressure && bufferedBytes >= HIGH_WATER_BYTES) {
+            taskRef?.suspend()
+            suspendedForBackpressure = true
+        }
+        dataQueue.trySend(bytes).isSuccess
+    }
+
+    fun onBytesConsumed(count: Long) {
+        if (count <= 0L) return
+        synchronized(lock) {
+            bufferedBytes = maxOf(0L, bufferedBytes - count)
+            if (suspendedForBackpressure && bufferedBytes <= LOW_WATER_BYTES && !closedByCaller) {
+                taskRef?.resume()
+                suspendedForBackpressure = false
+            }
+        }
+    }
+
+    fun complete(transportError: IOException?) {
+        synchronized(lock) { taskRef = null }
+        if (!headersDeferred.isCompleted) {
+            failHeaders(transportError ?: IOException("Connection closed before HTTP headers"))
+        }
+        dataQueue.close(transportError)
+        completionDeferred.complete(transportError)
+        route.close()
+    }
+
+    fun cancelFromCaller() {
+        val taskToCancel = synchronized(lock) {
+            if (closedByCaller) return
+            closedByCaller = true
+            taskRef
+        }
+        dataQueue.close()
+        failHeaders(IOException("Cancelled"))
+        taskToCancel?.cancel()
+        route.close()
+    }
+
+    companion object {
+        private const val HIGH_WATER_BYTES = 2L * 1024L * 1024L
+        private const val LOW_WATER_BYTES = 1L * 1024L * 1024L
+    }
+}
+
+private object GuardedAppleHttpTransport {
+    @OptIn(ExperimentalForeignApi::class)
+    private fun delegate(ctx: GuardedTaskContext) = object : NSObject(), NSURLSessionDataDelegateProtocol {
+        override fun URLSession(
+            session: NSURLSession,
+            task: NSURLSessionTask,
+            willPerformHTTPRedirection: NSHTTPURLResponse,
+            newRequest: NSURLRequest,
+            completionHandler: (NSURLRequest?) -> Unit,
+        ) {
+            // Suppress URLSession automatic redirects so executeWithGuardedRedirects validates every hop.
+            completionHandler(null)
+        }
+
+        override fun URLSession(
+            session: NSURLSession,
+            dataTask: NSURLSessionDataTask,
+            didReceiveResponse: NSURLResponse,
+            completionHandler: (NSURLSessionResponseDisposition) -> Unit,
+        ) {
+            val httpResp = didReceiveResponse as? NSHTTPURLResponse
+            if (httpResp == null) {
+                ctx.failHeaders(IOException("Non-HTTP response"))
+                completionHandler(NSURLSessionResponseCancel)
+                return
+            }
+            val headerMap = LinkedHashMap<String, MutableList<String>>()
+            for ((rawKey, rawVal) in httpResp.allHeaderFields) {
+                val key = (rawKey as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                val value = (rawVal as? String) ?: rawVal?.toString() ?: continue
+                headerMap.getOrPut(key) { ArrayList(1) }.add(value)
+            }
+            val contentLength = httpResp.expectedContentLength.let { len ->
+                if (len >= 0L) len else {
+                    findHeaderIgnoreCase(headerMap, "Content-Length")?.toLongOrNull() ?: -1L
+                }
+            }
+            val meta = GuardedResponseMeta(
+                statusCode = httpResp.statusCode.toInt(),
+                headers = headerMap,
+                contentLength = contentLength,
+            )
+            val allow = ctx.deliverHeaders(meta)
+            completionHandler(if (allow) NSURLSessionResponseAllow else NSURLSessionResponseCancel)
+        }
+
+        override fun URLSession(
+            session: NSURLSession,
+            dataTask: NSURLSessionDataTask,
+            didReceiveData: NSData,
+        ) {
+            val byteLen = didReceiveData.length.toInt()
+            if (byteLen <= 0) return
+            val srcPtr = didReceiveData.bytes ?: return
+            val bytes = ByteArray(byteLen)
+            bytes.usePinned { pinned ->
+                platform.posix.memcpy(pinned.addressOf(0), srcPtr, didReceiveData.length.convert<size_t>())
+            }
+            if (!ctx.enqueueChunk(bytes)) {
+                dataTask.cancel()
+            }
+        }
+
+        override fun URLSession(
+            session: NSURLSession,
+            task: NSURLSessionTask,
+            didCompleteWithError: NSError?,
+        ) {
+            val ioErr = didCompleteWithError?.let { IOException(it.localizedDescription) }
+            ctx.complete(ioErr)
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    private val delegateQueue: NSOperationQueue = NSOperationQueue().apply {
+        maxConcurrentOperationCount = 1
+        name = "com.dialbird.apple.http.transport"
+    }
+
+    @OptIn(ExperimentalForeignApi::class)
+    suspend fun openHop(
+        originUrl: ParsedHttpUrl,
+        approvedAddresses: List<ByteArray>,
+        method: String,
+        headers: Map<String, String>,
+        bodyBytes: ByteArray?,
+        contentType: String?,
+        readTimeoutMs: Long,
+        callTimeoutMs: Long,
+        syncReqs: SyncRequests?,
+    ): Pair<GuardedTaskContext, GuardedResponseMeta> {
+        val nsUrl = NSURL.URLWithString(originUrl.toString())
+            ?: throw IOException("Invalid guarded HTTP URL")
+        val req = NSMutableURLRequest.requestWithURL(nsUrl).apply {
+            setHTTPMethod(method)
+            setTimeoutInterval(maxOf(1.0, readTimeoutMs.toDouble() / 1000.0))
+            setHTTPShouldHandleCookies(false)
+            var hasContentType = false
+            for ((k, v) in headers) {
+                if (k.equals("host", ignoreCase = true)) continue
+                if (k.equals("content-type", ignoreCase = true)) hasContentType = true
+                setValue(v, forHTTPHeaderField = k)
+            }
+            if (bodyBytes != null) {
+                if (!hasContentType && !contentType.isNullOrBlank()) {
+                    setValue(contentType, forHTTPHeaderField = "Content-Type")
+                }
+                val nsData = if (bodyBytes.isEmpty()) {
+                    NSData.data()
+                } else {
+                    bodyBytes.usePinned { pinned ->
+                        NSData.dataWithBytes(pinned.addressOf(0), bodyBytes.size.convert<NSUInteger>())
+                    }
+                }
+                setHTTPBody(nsData)
+            }
+        }
+
+        val route = ApplePinnedHttpBridge.createRoute(
+            originUrl.host,
+            originUrl.port,
+            approvedAddresses.take(3).map(::formatIpLiteralForConnectUrl),
+        ) ?: throw IOException("Unable to establish guarded HTTP route")
+        val cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration().apply {
+            URLCache = null
+            HTTPCookieStorage = null
+            HTTPShouldSetCookies = false
+            requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData
+            waitsForConnectivity = false
+            timeoutIntervalForRequest = 45.0
+            timeoutIntervalForResource = 7.0 * 24.0 * 3600.0
+        }
+        if (!route.configure(cfg)) {
+            route.close()
+            throw IOException("Unable to configure guarded HTTP route")
+        }
+        // Keep the origin URL for platform TLS verification, SNI and Host. Each
+        // connection in this session is made by the route to a vetted address.
+        val ctx = GuardedTaskContext(route)
+        val session = NSURLSession.sessionWithConfiguration(cfg, delegate = delegate(ctx), delegateQueue = delegateQueue)
+        val task = session.dataTaskWithRequest(req)
+        ctx.attachTask(task)
+        val cancelHook = SyncCancelHandle { ctx.cancelFromCaller() }
+        syncReqs?.registerCancel(cancelHook)
+        task.resume()
+        val outcome = try {
+            withTimeoutOrNull(callTimeoutMs) {
+                ctx.headersDeferred.await()
+            } ?: run {
+                ctx.cancelFromCaller()
+                throw IOException("HTTP request timed out waiting for headers (${callTimeoutMs}ms)")
+            }
+        } catch (t: CancellationException) {
+            syncReqs?.unregisterCancel(cancelHook)
+            ctx.cancelFromCaller()
+            throw t
+        } catch (e: IOException) {
+            syncReqs?.unregisterCancel(cancelHook)
+            ctx.cancelFromCaller()
+            throw e
+        }
+        syncReqs?.unregisterCancel(cancelHook)
+        return when (outcome) {
+            is HeaderOutcome.Ok -> ctx to outcome.meta
+            is HeaderOutcome.Err -> {
+                ctx.cancelFromCaller()
+                throw outcome.error
+            }
+        }
+    }
+}
+
+private fun findHeaderIgnoreCase(headers: Map<String, List<String>>, name: String): String? {
+    for ((k, values) in headers) {
+        if (k.equals(name, ignoreCase = true)) {
+            return values.firstOrNull()
+        }
+    }
+    return null
+}
+
+private fun formatIpLiteralForConnectUrl(bytes: ByteArray): String {
+    if (bytes.size == 4) {
+        return "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}.${bytes[3].toInt() and 0xFF}"
+    }
+    return DialbirdIpUtils.canonicalizeIpv6Bytes(bytes)
+}
+
+private class GuardedChannelOkioSource(
+    private val opened: OpenedStream,
 ) : Source {
     private val closed = atomic(false)
-    private val scratch = ByteArray(32_768)
+    private val stagingBuffer = Buffer()
 
     override fun read(sink: Buffer, byteCount: Long): Long {
         if (byteCount == 0L) return 0L
         if (byteCount < 0L) throw IllegalArgumentException("byteCount < 0: $byteCount")
         if (closed.value) throw IOException("Stream closed")
+        val syncReqs = opened.syncReqs
         if (syncReqs != null) syncReqs.checkActive() else SyncRequests.checkActive()
-        val toRead = minOf(byteCount, scratch.size.toLong()).toInt()
-        val n = try {
-            runBlocking { channel.readAvailable(scratch, 0, toRead) }
-        } catch (t: CancellationException) {
-            throw IOException("Cancelled", t)
-        } catch (e: IOException) {
-            throw e
-        } catch (t: Throwable) {
-            throw IOException(t.message ?: "HTTP stream read error", t)
+
+        val targetBytes = minOf(byteCount, MAX_DRAIN_BYTES)
+        while (stagingBuffer.size < targetBytes) {
+            val nonBlocking = opened.ctx.dataQueue.tryReceive()
+            if (nonBlocking.isSuccess) {
+                val chunk = nonBlocking.getOrThrow()
+                stagingBuffer.write(chunk)
+                opened.ctx.onBytesConsumed(chunk.size.toLong())
+                continue
+            }
+            if (nonBlocking.isClosed) {
+
+                if (stagingBuffer.size > 0L) break
+                val err = nonBlocking.exceptionOrNull()
+                    ?: runCatching { runBlocking { opened.ctx.completionDeferred.await() } }.getOrNull()
+
+                if (err != null) {
+                    throw (err as? IOException ?: IOException(err.message ?: "HTTP stream read error", err))
+                }
+                return -1L
+            }
+            if (stagingBuffer.size > 0L) break
+            val awaited = try {
+                runBlocking { opened.ctx.dataQueue.receiveCatching() }
+            } catch (t: CancellationException) {
+                throw IOException("Cancelled", t)
+            }
+            if (awaited.isSuccess) {
+                val chunk = awaited.getOrThrow()
+                stagingBuffer.write(chunk)
+                opened.ctx.onBytesConsumed(chunk.size.toLong())
+            } else {
+
+                val err = awaited.exceptionOrNull()
+                    ?: runCatching { runBlocking { opened.ctx.completionDeferred.await() } }.getOrNull()
+
+                if (err != null) {
+                    throw (err as? IOException ?: IOException(err.message ?: "HTTP stream read error", err))
+                }
+                return -1L
+            }
         }
-        if (n < 0) return -1L
-        if (n > 0) sink.write(scratch, 0, n)
-        return n.toLong()
+
+        val toWrite = minOf(byteCount, stagingBuffer.size)
+        if (toWrite <= 0L) return -1L
+        sink.write(stagingBuffer, toWrite)
+        return toWrite
     }
 
     override fun timeout(): Timeout = Timeout.NONE
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        try {
-            channel.cancel()
-        } catch (_: Throwable) {
-        }
-        try {
-            response.coroutineContext[Job]?.cancel()
-        } catch (_: Throwable) {
-        }
-        try {
-            runBlocking { runCatching { stmt.cleanup(response) } }
-        } catch (_: Throwable) {
-        }
-        if (syncReqs != null) syncReqs.unregisterCancel(cancelHook)
+        opened.close()
+    }
+
+    companion object {
+        private const val MAX_DRAIN_BYTES = 524_288L
     }
 }
 
@@ -268,13 +646,12 @@ actual class IptvHttpClient actual constructor() {
             callTimeoutMs = callTimeout,
             syncReqs = syncReqs,
         )
-        val resp = opened.response
-        val status = resp.status.value
+        val status = opened.meta.statusCode
         if (status !in 200..299) {
             opened.close()
             throw IOException("HTTP $status")
         }
-        wrapOpenedStream(opened, syncReqs)
+        wrapOpenedStream(opened)
     }
 
     actual suspend fun openStreamConditionalBufferedAsync(
@@ -307,8 +684,7 @@ actual class IptvHttpClient actual constructor() {
             callTimeoutMs = callTimeout,
             syncReqs = syncReqs,
         )
-        val resp = opened.response
-        val status = resp.status.value
+        val status = opened.meta.statusCode
         if (status == 304) {
             opened.close()
             if (reqHeaders["If-None-Match"].isNullOrBlank() && reqHeaders["If-Modified-Since"].isNullOrBlank()) {
@@ -320,9 +696,9 @@ actual class IptvHttpClient actual constructor() {
             opened.close()
             throw IOException("HTTP $status")
         }
-        val newEtag = resp.headers["ETag"].orEmpty().trim()
-        val newLastMod = resp.headers["Last-Modified"].orEmpty().trim()
-        val buffered = wrapOpenedStream(opened, syncReqs)
+        val newEtag = findHeaderIgnoreCase(opened.meta.headers, "ETag").orEmpty().trim()
+        val newLastMod = findHeaderIgnoreCase(opened.meta.headers, "Last-Modified").orEmpty().trim()
+        val buffered = wrapOpenedStream(opened)
         ConditionalBufferedResult.Modified(
             response = buffered,
             etag = newEtag,
@@ -352,12 +728,11 @@ actual class IptvHttpClient actual constructor() {
             syncReqs = syncReqs,
         )
         try {
-            val status = opened.response.status.value
+            val status = opened.meta.statusCode
             if (status !in 200..299) {
                 throw IOException("HTTP $status")
             }
-            val channel = opened.response.bodyAsChannel()
-            val bytes = readChannelBounded(channel, maxBytes.toLong(), syncReqs)
+            val bytes = readChannelBounded(opened, maxBytes.toLong(), syncReqs)
             bytes.decodeToString()
         } finally {
             opened.close()
@@ -392,20 +767,14 @@ actual class IptvHttpClient actual constructor() {
             syncReqs = syncReqs,
         )
         try {
-            val resp = opened.response
-            val channel = resp.bodyAsChannel()
-            val bytes = readChannelBounded(channel, spec.maxResponseBytes, syncReqs)
-            val hdrMap = LinkedHashMap<String, List<String>>()
-            for ((k, v) in resp.headers.entries()) {
-                hdrMap[k] = v
-            }
+            val bytes = readChannelBounded(opened, spec.maxResponseBytes, syncReqs)
             HttpRawResponse(
-                code = resp.status.value,
+                code = opened.meta.statusCode,
                 finalUrl = opened.finalUrl.toString(),
                 bodyBytes = bytes,
                 bodyText = bytes.decodeToString(),
-                headers = hdrMap,
-                contentType = resp.headers["Content-Type"],
+                headers = opened.meta.headers,
+                contentType = findHeaderIgnoreCase(opened.meta.headers, "Content-Type"),
             )
         } finally {
             opened.close()
@@ -413,46 +782,47 @@ actual class IptvHttpClient actual constructor() {
     }
 
     private suspend fun readChannelBounded(
-        channel: ByteReadChannel,
+        opened: OpenedStream,
         maxBytes: Long,
         syncReqs: SyncRequests?,
     ): ByteArray {
         val buffer = Buffer()
-        val scratch = ByteArray(16_384)
         var total = 0L
         while (true) {
             syncReqs?.checkActive()
-            val n = channel.readAvailable(scratch, 0, scratch.size)
-            if (n < 0) break
-            if (n == 0) continue
-            total += n
-            if (total > maxBytes) {
-                throw IOException("Response exceeded $maxBytes byte limit")
+            val received = opened.ctx.dataQueue.receiveCatching()
+            if (received.isSuccess) {
+                val chunk = received.getOrThrow()
+                total += chunk.size.toLong()
+                if (total > maxBytes) {
+                    opened.close()
+                    throw IOException("Response exceeded $maxBytes byte limit")
+                }
+                buffer.write(chunk)
+                opened.ctx.onBytesConsumed(chunk.size.toLong())
+            } else {
+
+                val channelErr = received.exceptionOrNull()
+                if (channelErr != null) {
+                    throw (channelErr as? IOException ?: IOException(channelErr.message ?: "HTTP read failed", channelErr))
+                }
+                break
             }
-            buffer.write(scratch, 0, n)
         }
+        val completionErr = opened.ctx.completionDeferred.await()
+
+        if (completionErr != null) throw completionErr
         return buffer.readByteArray()
     }
 
-    private suspend fun wrapOpenedStream(
-        opened: OpenedStream,
-        syncReqs: SyncRequests?,
-    ): HttpBufferedResponse {
-        val resp = opened.response
-        val channel = resp.bodyAsChannel()
-        val src = ByteReadChannelOkioSource(
-            stmt = opened.stmt,
-            response = resp,
-            channel = channel,
-            syncReqs = syncReqs,
-            cancelHook = opened.cancelHook,
-        )
-        val contentType = resp.headers["Content-Type"]
+    private fun wrapOpenedStream(opened: OpenedStream): HttpBufferedResponse {
+        val src = GuardedChannelOkioSource(opened)
+        val contentType = findHeaderIgnoreCase(opened.meta.headers, "Content-Type")
         val charsetName = extractCharsetNameFromContentType(contentType)
-        val contentLen = resp.contentLength() ?: resp.headers["Content-Length"]?.toLongOrNull() ?: -1L
+        val contentLen = opened.meta.contentLength
         return HttpBufferedResponse(
             source = src.buffer(),
-            code = resp.status.value,
+            code = opened.meta.statusCode,
             finalUrl = opened.finalUrl.toString(),
             contentType = contentType,
             charsetName = charsetName,
@@ -462,16 +832,15 @@ actual class IptvHttpClient actual constructor() {
     }
 
     private class OpenedStream(
-        val stmt: HttpStatement,
-        val response: HttpResponse,
+        val ctx: GuardedTaskContext,
+        val meta: GuardedResponseMeta,
         val finalUrl: ParsedHttpUrl,
         val syncReqs: SyncRequests?,
         val cancelHook: SyncCancelHandle,
     ) {
-        suspend fun close() {
-            runCatching { response.coroutineContext[Job]?.cancel() }
-            runCatching { stmt.cleanup(response) }
+        fun close() {
             syncReqs?.unregisterCancel(cancelHook)
+            ctx.cancelFromCaller()
         }
     }
 
@@ -554,63 +923,76 @@ actual class IptvHttpClient actual constructor() {
             initialResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }
         val initialStartedPublic = !allowPrivateLan ||
             (!isConfiguredDualStackLanRoot && initialResolved.any { !DialbirdIpUtils.isPrivateLanAddressBytes(it) })
+        val initialLanHost = currentUrl.host
+        val initialLanPort = currentUrl.port
+        var leftLanZone = false
 
+        var currentHopResolved = initialResolved
         var hops = 0
         while (true) {
             syncReqs?.checkActive()
-            val stmt = darwinClient.prepareRequest {
-                this.method = HttpMethod.parse(currentMethod)
-                url(currentUrl.toString())
-                headers {
-                    for ((k, v) in currentHeaders) {
-                        append(k, v)
-                    }
-                }
-                when {
-                    currentFormBody != null -> {
-                        val encoded = currentFormBody.joinToString("&") { (k, v) ->
-                            "${urlEncodeFormUtf8(k)}=${urlEncodeFormUtf8(v)}"
-                        }
-                        setBody(TextContent(encoded, ContentType.Application.FormUrlEncoded))
-                    }
-                    currentRawBody != null -> {
-                        val ct = currentContentType?.let { runCatching { ContentType.parse(it) }.getOrNull() }
-                            ?: ContentType.Application.OctetStream
-                        setBody(ByteArrayContent(currentRawBody, ct))
-                    }
-                }
-                timeout {
-                    this.connectTimeoutMillis = connectTimeoutMs
-                    this.socketTimeoutMillis = readTimeoutMs
-                    this.requestTimeoutMillis = callTimeoutMs
-                }
+            val effectiveAllowPrivateLan = allowPrivateLan && !initialStartedPublic && !leftLanZone
+            val permittedIps = currentHopResolved.filter { ip ->
+                !DialbirdIpUtils.isBlockedSpecialAddressBytes(ip) &&
+                    (!lanOnly || DialbirdIpUtils.isAllowedLanAddressBytes(ip)) &&
+                    (effectiveAllowPrivateLan || !DialbirdIpUtils.isPrivateLanAddressBytes(ip))
             }
-            val resp = stmt.fetchStreamingResponse()
-            val liveHook = SyncCancelHandle { runCatching { resp.coroutineContext[Job]?.cancel() } }
+            if (permittedIps.isEmpty()) {
+                if (lanOnly) {
+                    throw IOException("Blocked LAN-only request resolving outside private LAN")
+                }
+                if (!effectiveAllowPrivateLan && currentHopResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }) {
+                    throw PrivateLanResolutionBlocked.exception()
+                }
+                throw IOException("Blocked request to unsafe or unresolved host: ${currentUrl.host}")
+            }
+
+            val (bodyBytes, resolvedBodyCt) = when {
+                currentFormBody != null -> {
+                    val encoded = currentFormBody.joinToString("&") { (k, v) ->
+                        "${urlEncodeFormUtf8(k)}=${urlEncodeFormUtf8(v)}"
+                    }
+                    encoded.encodeToByteArray() to "application/x-www-form-urlencoded; charset=utf-8"
+                }
+                currentRawBody != null -> currentRawBody to (currentContentType ?: "application/octet-stream")
+                else -> null to null
+            }
+
+            val openPair = GuardedAppleHttpTransport.openHop(
+                originUrl = currentUrl,
+                approvedAddresses = permittedIps,
+                method = currentMethod,
+                headers = currentHeaders,
+                bodyBytes = bodyBytes,
+                contentType = resolvedBodyCt,
+                readTimeoutMs = readTimeoutMs,
+                callTimeoutMs = callTimeoutMs,
+                syncReqs = syncReqs,
+            )
+
+            val ctx = openPair.first
+            val meta = openPair.second
+            val liveHook = SyncCancelHandle { ctx.cancelFromCaller() }
             syncReqs?.registerCancel(liveHook)
 
-            val code = resp.status.value
+            val code = meta.statusCode
             if (code in IptvHttpSecurity.REDIRECT_CODES) {
+                ctx.cancelFromCaller()
+                runCatching { withTimeoutOrNull(250L) { ctx.completionDeferred.await() } }
+                syncReqs?.unregisterCancel(liveHook)
+
+
                 if (hops >= IptvHttpSecurity.MAX_REDIRECTS) {
-                    runCatching { resp.coroutineContext[Job]?.cancel() }
-                    runCatching { stmt.cleanup(resp) }
-                    syncReqs?.unregisterCancel(liveHook)
                     throw IOException("Too many redirects (${IptvHttpSecurity.MAX_REDIRECTS})")
                 }
-                val location = resp.headers["Location"]?.trim().orEmpty()
+                val location = findHeaderIgnoreCase(meta.headers, "Location")?.trim().orEmpty()
                 if (location.isEmpty()) {
-                    return OpenedStream(stmt, resp, currentUrl, syncReqs, liveHook)
+                    return OpenedStream(ctx, meta, currentUrl, syncReqs, liveHook)
                 }
                 val nextUrl = currentUrl.resolve(location)
                 if (nextUrl == null || !StreamUrlResolver.isSafeHttpUrl(nextUrl.toString())) {
-                    runCatching { resp.coroutineContext[Job]?.cancel() }
-                    runCatching { stmt.cleanup(resp) }
-                    syncReqs?.unregisterCancel(liveHook)
                     throw IOException("Blocked unsafe HTTP redirect target")
                 }
-                runCatching { resp.coroutineContext[Job]?.cancel() }
-                runCatching { stmt.cleanup(resp) }
-                syncReqs?.unregisterCancel(liveHook)
 
                 val targetResolved = runCatching { sharedDns.lookup(nextUrl.host) }.getOrNull()
                 if (targetResolved.isNullOrEmpty()) {
@@ -619,8 +1001,19 @@ actual class IptvHttpClient actual constructor() {
                 if (lanOnly && !targetResolved.all { DialbirdIpUtils.isAllowedLanAddressBytes(it) }) {
                     throw IOException("Blocked LAN-only redirect outside private LAN")
                 }
-                if (initialStartedPublic && targetResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }) {
-                    throw IOException("Blocked cross-zone redirect from public host to LAN IP")
+                val targetHasLan = targetResolved.any { DialbirdIpUtils.isPrivateLanAddressBytes(it) }
+                if (targetHasLan) {
+                    if (initialStartedPublic) {
+                        throw IOException("Blocked cross-zone redirect from public host to LAN IP")
+                    }
+                    if (leftLanZone) {
+                        throw IOException("Blocked redirect bouncing from public host back into private LAN")
+                    }
+                    if (!nextUrl.host.equals(initialLanHost, ignoreCase = true) || nextUrl.port != initialLanPort) {
+                        throw IOException("Blocked cross-host/port private-LAN redirect")
+                    }
+                } else if (!initialStartedPublic) {
+                    leftLanZone = true
                 }
 
                 val sameOrigin = IptvHttpSecurity.sameOrigin(currentUrl, nextUrl)
@@ -659,6 +1052,7 @@ actual class IptvHttpClient actual constructor() {
                     for (k in keysToRemove) currentHeaders.remove(k)
                 }
                 currentUrl = nextUrl
+                currentHopResolved = targetResolved
                 if (nextUrl.isHttps) httpsOrigins.add(nextUrl)
                 if (chainCarriedCredentials != true) {
                     val hopHttpProbe = nextUrl.newBuilder().scheme("http").build().toString()
@@ -679,7 +1073,7 @@ actual class IptvHttpClient actual constructor() {
                 continue
             }
 
-            return OpenedStream(stmt, resp, currentUrl, syncReqs, liveHook)
+            return OpenedStream(ctx, meta, currentUrl, syncReqs, liveHook)
         }
     }
 
@@ -698,14 +1092,14 @@ actual class IptvHttpClient actual constructor() {
         private val sharedDns = AppleDnsCache(negativeTtlMs = 15_000L)
         private val imageNegativeDns = AppleDnsCache(negativeTtlMs = 10L * 60_000L)
 
-        private val darwinClient: HttpClient by lazy {
+        private val dohClient: HttpClient by lazy {
             HttpClient(Darwin) {
                 followRedirects = false
                 expectSuccess = false
                 install(HttpTimeout) {
-                    connectTimeoutMillis = DEFAULT_CONNECT_TIMEOUT_MS
-                    socketTimeoutMillis = DEFAULT_READ_TIMEOUT_MS
-                    requestTimeoutMillis = DEFAULT_CALL_TIMEOUT_MS
+                    connectTimeoutMillis = 2_000L
+                    socketTimeoutMillis = 2_500L
+                    requestTimeoutMillis = 3_000L
                 }
             }
         }
@@ -743,9 +1137,54 @@ actual class IptvHttpClient actual constructor() {
             return binding.authHeader.takeIf { it.isNotBlank() }
         }
 
+        private data class PlexArtworkAuthBinding(
+            val origin: ParsedHttpUrl,
+            val token: String,
+        )
+
+        private val plexArtworkLock = SynchronizedObject()
+        private val plexArtworkAuthRef = atomic<PlexArtworkAuthBinding?>(null)
+
+        actual fun setPlexArtworkAuth(originUrl: String?, token: String?) {
+            val parsed = originUrl?.toParsedHttpUrlOrNull()
+            val cleanToken = token?.let(StreamUrlResolver::sanitizeHeaderValue).orEmpty()
+            synchronized(plexArtworkLock) {
+                if (parsed == null || cleanToken.isEmpty() || !StreamUrlResolver.isSafeHttpUrl(parsed.toString())) {
+                    plexArtworkAuthRef.value = null
+                    return
+                }
+                plexArtworkAuthRef.value = PlexArtworkAuthBinding(origin = parsed, token = cleanToken)
+            }
+        }
+
+        actual fun clearPlexArtworkAuth() {
+            synchronized(plexArtworkLock) {
+                plexArtworkAuthRef.value = null
+            }
+        }
+
+        actual fun resolvePlexArtworkToken(candidateUrl: String): String? {
+            val candidate = candidateUrl.toParsedHttpUrlOrNull() ?: return null
+            val binding = plexArtworkAuthRef.value ?: return null
+            if (!IptvHttpSecurity.sameOrigin(binding.origin, candidate)) return null
+            return binding.token.takeIf { it.isNotBlank() }
+        }
+
         actual fun clearNegativeDnsCache() {
             sharedDns.clearNegativeCache()
             imageNegativeDns.clearNegativeCache()
+        }
+
+        actual fun configureDoh(enabled: Boolean, providerId: String) {
+            PublicDohResolver.configure(enabled = enabled, providerId = providerId)
+        }
+
+        actual fun isDohEnabled(): Boolean = PublicDohResolver.isEnabled()
+
+        actual fun currentDohProvider(): DohProvider = PublicDohResolver.currentProvider()
+
+        actual fun hydrateDohPrefs(prefs: PreferencesStore) {
+            PublicDohResolver.hydrateFromPrefs(prefs)
         }
 
         actual fun sameOrigin(aUrl: String, bUrl: String): Boolean =

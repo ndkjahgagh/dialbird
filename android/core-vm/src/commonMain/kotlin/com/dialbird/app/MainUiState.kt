@@ -1,15 +1,28 @@
 package com.dialbird.app
 
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.cast.CastSessionUiState
 import com.dialbird.app.data.config.BackgroundSyncScope
 import com.dialbird.app.data.config.CaptionStylePrefs
+import com.dialbird.app.data.config.CatchupDiagnosticReport
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.CommercialSkipPolicy
+import com.dialbird.app.data.config.DoviProfile7Mode
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.FollowedProgrammeRule
 import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.PlexAudioPassthroughCodec
+import com.dialbird.app.data.config.PlexPlaybackMode
+import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.data.config.PlexSmbPathMapping
+import com.dialbird.app.data.config.PlexSubtitlePolicy
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.RemoteKeyBindings
+import com.dialbird.app.data.config.SpeedTestHistoryEntry
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UserSyncConfig
+import com.dialbird.app.data.config.VodWatchlistItem
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -20,17 +33,23 @@ import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.PlexDownloadRuleEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.db.SportsReplayEntity
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.db.VodMetadataCacheEntity
 import com.dialbird.app.data.ingest.DispatcharrDvrPrivilege
 import com.dialbird.app.data.ingest.DispatcharrServerRecording
+import com.dialbird.app.data.ingest.DohProvider
 import com.dialbird.app.data.ingest.GuideHealthSummary
 import com.dialbird.app.data.ingest.SourceGuideHealthEntry
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.mapping.TitleOptimizer
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinLibraryView
+import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.AbrPolicy
 import com.dialbird.app.player.AfrMode
@@ -40,23 +59,66 @@ import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.LiveBufferProfile
 import com.dialbird.app.player.MediaTrackOption
 import com.dialbird.app.player.MultiViewBudget
+import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
+import com.dialbird.app.plex.PlexHomeUser
+import com.dialbird.app.plex.PlexHub
+import com.dialbird.app.plex.PlexLibrarySection
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.recording.Recording
+import com.dialbird.app.sports.GameBoxScore
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.sports.LeagueMeta
+import com.dialbird.app.sports.LeagueStandings
 import com.dialbird.app.sports.LiveScoreAlert
 import com.dialbird.app.sports.MetroRegionConfig
 import com.dialbird.app.sports.MyTeamCard
 import com.dialbird.app.ui.theme.AppThemeMode
+import com.dialbird.app.vod.IntroDbSegment
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodDetailInfo
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
+
+/** Ordered onboarding wizard steps resolved dynamically from [EnabledAppModules]. */
+enum class OnboardingStepKind {
+    WELCOME,
+    MODULES,
+    MARKETS,
+    LEAGUES,
+    TEAMS,
+    PLEX_SIGN_IN,
+    JELLYFIN_SIGN_IN,
+    PLAYLIST,
+}
+
+/** Returns the active onboarding step sequence for [modules] in canonical wizard order. */
+fun resolveOnboardingSteps(modules: EnabledAppModules): List<OnboardingStepKind> = buildList {
+    add(OnboardingStepKind.WELCOME)
+    add(OnboardingStepKind.MODULES)
+    if (modules.effectiveSports) {
+        add(OnboardingStepKind.MARKETS)
+        add(OnboardingStepKind.LEAGUES)
+        add(OnboardingStepKind.TEAMS)
+    }
+    if (modules.plex) {
+        add(OnboardingStepKind.PLEX_SIGN_IN)
+    }
+    if (modules.jellyfin) {
+        add(OnboardingStepKind.JELLYFIN_SIGN_IN)
+    }
+    if (modules.iptvLive || modules.iptvVod) {
+        add(OnboardingStepKind.PLAYLIST)
+    }
+}
 
 sealed interface ActivePlaybackTarget {
     data class LiveChannel(
@@ -73,6 +135,9 @@ sealed interface ActivePlaybackTarget {
         val gameId: String?,
         val originTeamKey: String?,
         val nextProgram: EpgProgramEntity? = null,
+        val isManualArchive: Boolean = false,
+        val manualStartEpochSec: Long = 0L,
+        val manualDurationMinutes: Int = 0,
     ) : ActivePlaybackTarget
 
     data class ReplayVod(
@@ -94,6 +159,13 @@ sealed interface ActivePlaybackTarget {
         val usingTranscode: Boolean = false,
         val nextEpisode: JellyfinItem? = null,
         val episodeQueue: List<JellyfinItem> = emptyList(),
+    ) : ActivePlaybackTarget
+
+    data class PlexItemTarget(
+        val item: PlexMediaItem,
+        val plan: PlexPlaybackPlan,
+        val nextEpisode: PlexMediaItem? = null,
+        val episodeQueue: List<PlexMediaItem> = emptyList(),
     ) : ActivePlaybackTarget
 }
 
@@ -119,6 +191,174 @@ data class ToastAction(
 data class ToastState(
     val message: String,
     val action: ToastAction? = null,
+)
+
+data class StreamVariantOption(
+    val variantId: String,
+    val label: String,
+    val streamUrl: String,
+    val channelId: String = "",
+    val isDispatcharr: Boolean = false,
+    val priority: Int = 0,
+)
+
+data class ActiveSeriesEpisodeOption(
+    val episodeId: String,
+    val title: String,
+    val seasonNumber: Int = 0,
+    val episodeNumber: Int = 0,
+    val isCurrent: Boolean = false,
+)
+
+data class JellyfinChapterInfo(
+    val index: Int,
+    val name: String,
+    val startMs: Long,
+    val imageTag: String = "",
+)
+
+data class JellyfinTrickplayInfo(
+    val itemId: String,
+    val mediaSourceId: String,
+    val width: Int,
+    val height: Int,
+    val tileWidth: Int,
+    val tileHeight: Int,
+    val thumbnailCount: Int,
+    val intervalMs: Long,
+) {
+    val tilesPerSheet: Int
+        get() = (tileWidth.coerceAtLeast(1) * tileHeight.coerceAtLeast(1))
+}
+
+data class JellyfinTrickplayTileSpec(
+    val imageUrl: String,
+    val authHeaderValue: String,
+    val allowPrivateLan: Boolean,
+    val tileIndex: Int,
+    val row: Int,
+    val column: Int,
+    val tileWidthPx: Int,
+    val tileHeightPx: Int,
+    val gridColumns: Int,
+    val gridRows: Int,
+    val offsetInTileMs: Long,
+)
+
+enum class JellyfinSkipSegmentMode {
+    OFF,
+    PROMPT,
+    AUTO_SKIP,
+}
+
+enum class MultiViewLayoutPreset(val wireId: String, val maxTiles: Int) {
+    TWO_SIDE_BY_SIDE("TWO_SIDE_BY_SIDE", 2),
+    PIP("PIP", 2),
+    GRID_2X2("2x2", 4),
+    FOCUS_1_PLUS_3("1+3", 4),
+    ;
+
+    companion object {
+        fun fromLayoutId(raw: String?): MultiViewLayoutPreset = when (raw?.trim()?.uppercase()) {
+            "TWO_SIDE_BY_SIDE", "1+1", "2-SPLIT" -> TWO_SIDE_BY_SIDE
+            "PIP", "PICTURE_IN_PICTURE" -> PIP
+            "2X2", "QUAD" -> GRID_2X2
+            "1+3", "FOCUS" -> FOCUS_1_PLUS_3
+            else -> TWO_SIDE_BY_SIDE
+        }
+    }
+}
+
+data class FollowedProgrammeMatch(
+    val ruleId: String,
+    val ruleTitleQuery: String,
+    val channelId: String,
+    val channelTitle: String,
+    val programTitle: String,
+    val startEpochSec: Long,
+    val endEpochSec: Long,
+    val autoRecordScheduled: Boolean = false,
+)
+
+enum class ContinueWatchingSource {
+    IPTV_VOD,
+    PLEX,
+    JELLYFIN,
+    DVR_RECORDING,
+    OFFLINE_VOD,
+    REPLAY,
+    CATCHUP,
+}
+
+data class UnifiedContinueWatchingItem(
+    val key: String,
+    val source: ContinueWatchingSource,
+    val title: String,
+    val subtitle: String = "",
+    val posterUrl: String = "",
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAtEpochMs: Long,
+    val completionPercent: Int,
+    val progressEntity: PlaybackProgressEntity? = null,
+    val plexItem: PlexMediaItem? = null,
+    val jellyfinItem: JellyfinItem? = null,
+    val recording: Recording? = null,
+)
+
+data class SpeedTestUiState(
+    val isRunning: Boolean = false,
+    val lastResult: SpeedTestHistoryEntry? = null,
+    val history: List<SpeedTestHistoryEntry> = emptyList(),
+    val error: String? = null,
+)
+
+data class ChannelDiagnostics30sSample(
+    val elapsedSec: Int,
+    val bitrateKbps: Int,
+    val bufferedMs: Long,
+    val rebufferCount: Int,
+    val fps: Float,
+    val audioUnderrunCount: Int,
+)
+
+data class ChannelDiagnostics30sReport(
+    val channelId: String,
+    val channelTitle: String,
+    val durationSec: Int,
+    val completed: Boolean,
+    val avgBitrateKbps: Int,
+    val minBitrateKbps: Int,
+    val maxBitrateKbps: Int,
+    val avgBufferedMs: Long,
+    val minBufferedMs: Long,
+    val totalRebuffers: Int,
+    val avgFps: Float,
+    val totalAudioUnderruns: Int,
+    val bufferStabilityScore: Int,
+    val samples: List<ChannelDiagnostics30sSample> = emptyList(),
+)
+
+data class ChannelDiagnostics30sState(
+    val isRunning: Boolean = false,
+    val channelId: String = "",
+    val channelTitle: String = "",
+    val elapsedSec: Int = 0,
+    val totalDurationSec: Int = 30,
+    val samples: List<ChannelDiagnostics30sSample> = emptyList(),
+    val report: ChannelDiagnostics30sReport? = null,
+    val error: String? = null,
+)
+
+data class SportsHubUiState(
+    val standingsByLeague: Map<String, LeagueStandings> = emptyMap(),
+    val activeStandings: LeagueStandings? = null,
+    val isLoadingStandings: Boolean = false,
+    val standingsError: String? = null,
+    val boxScoresByEventId: Map<String, GameBoxScore> = emptyMap(),
+    val activeBoxScore: GameBoxScore? = null,
+    val isLoadingBoxScore: Boolean = false,
+    val boxScoreError: String? = null,
 )
 
 data class ActivePlaybackState(
@@ -159,10 +399,59 @@ data class ActivePlaybackState(
     val isJellyfinPlayback: Boolean = false,
     val isJellyfinTranscoding: Boolean = false,
     val isIptvVodPlayback: Boolean = false,
+    val isPlexPlayback: Boolean = false,
+    val activePlexPlayMethod: String = "",
+    val activePlexRouteTier: String = "",
+    val activePlexAudioDecision: String = "",
+    val activePlexVideoDecision: String = "",
     val hasNextEpisode: Boolean = false,
     val nextEpisodeTitle: String = "",
     val upNextCountdownSec: Int = 0,
     val upNextIsCatchup: Boolean = false,
+    val audioGainPercent: Int = PlaybackConstants.MIN_AUDIO_GAIN_PERCENT,
+    val activeEngineBackend: String = "",
+    val activeMediaSegments: List<JellyfinMediaSegment> = emptyList(),
+    val isOfflinePlayback: Boolean = false,
+    val streamVariants: List<StreamVariantOption> = emptyList(),
+    val activeStreamVariantId: String? = null,
+    val adjacentEpisodes: List<ActiveSeriesEpisodeOption> = emptyList(),
+    val activeEpisodeId: String = "",
+    val activeIntroDbSegments: List<IntroDbSegment> = emptyList(),
+    val jellyfinChapters: List<JellyfinChapterInfo> = emptyList(),
+    val jellyfinTrickplay: JellyfinTrickplayInfo? = null,
+) {
+    val supportsSkipSegments: Boolean
+        get() = isJellyfinPlayback || isPlexPlayback || (isIptvVodPlayback && activeIntroDbSegments.isNotEmpty())
+
+    fun activeSkipSegment(positionMs: Long): JellyfinMediaSegment? {
+        if (positionMs < 0L || activeMediaSegments.isEmpty()) return null
+        return activeMediaSegments.firstOrNull { seg ->
+            seg.type.isSkippable &&
+                positionMs >= seg.startMs &&
+                positionMs < seg.endMs
+        }
+    }
+}
+
+data class CatchupDiagnosticsState(
+    val isLoading: Boolean = false,
+    val channelId: String = "",
+    val channelTitle: String = "",
+    val report: CatchupDiagnosticReport? = null,
+    val error: String? = null,
+)
+
+data class UserSyncStatus(
+    val isSyncing: Boolean = false,
+    val isTesting: Boolean = false,
+    val isConfigured: Boolean = false,
+    val hasPassword: Boolean = false,
+    val hasPassphrase: Boolean = false,
+    val lastSyncEpochMs: Long = 0L,
+    val lastSyncSummary: String = "",
+    val lastSyncError: String? = null,
+    val testOk: Boolean? = null,
+    val testMessage: String? = null,
 )
 
 data class MultiViewUiState(
@@ -173,7 +462,14 @@ data class MultiViewUiState(
     val statusNotice: String = "",
     val tileErrors: Map<Int, String> = emptyMap(),
     val tileErrorCodes: Map<Int, PlaybackErrorCode> = emptyMap(),
+    val primaryTileIndex: Int = 0,
+    val zoomedTileIndex: Int? = null,
 ) {
+    val layoutPreset: MultiViewLayoutPreset
+        get() = MultiViewLayoutPreset.fromLayoutId(layout)
+
+    fun effectiveMaxTiles(budget: MultiViewBudget): Int = budget.maxTilesForLayout(layout)
+
     fun availableAudioTile(preferred: Int): Int {
         fun available(index: Int) = index in tileChannels.indices && index !in tileErrors
         return when {
@@ -215,9 +511,9 @@ data class JellyfinUiState(
     val serverUrl: String = "",
     val serverName: String = "",
     val username: String = "",
+    val userId: String = "",
     val maxStreamingBitrateBps: Int = 0,
     val quickConnectCode: String = "",
-    val quickConnectSecret: String = "",
     val quickConnectPolling: Boolean = false,
     val authBusy: Boolean = false,
     val authError: String? = null,
@@ -239,6 +535,55 @@ data class JellyfinUiState(
     val selectedSeasonId: String? = null,
     val detailEpisodes: List<JellyfinItem> = emptyList(),
     val isLoadingDetail: Boolean = false,
+)
+
+data class PlexUiState(
+    val isSigningIn: Boolean = false,
+    val pinId: Long = 0L,
+    val pinCode: String = "",
+    val pinLinkUrl: String = "https://plex.tv/link",
+    val pinExpiresAtEpochSec: Long = 0L,
+    val pinExpiresAtText: String = "",
+    val isConfigured: Boolean = false,
+    val sessionRevision: Int = 0,
+    val username: String = "",
+    val serverName: String = "",
+    val serverMachineId: String = "",
+    val activeRouteTier: PlexRouteTier? = null,
+    val activeBaseUrl: String = "",
+    val activeRouteLatencyMs: Long = 0L,
+    val homeUsers: List<PlexHomeUser> = emptyList(),
+    val homeUsersHydrated: Boolean = false,
+    val activeHomeUserUuid: String = "",
+    val activeHomeUserTitle: String = "",
+    val homeSessionLocked: Boolean = false,
+    val sections: List<PlexLibrarySection> = emptyList(),
+    val selectedSectionKey: String? = null,
+    val hubs: List<PlexHub> = emptyList(),
+    val sectionItems: List<PlexMediaItem> = emptyList(),
+    val sectionHasMore: Boolean = false,
+    val sectionNextOffset: Int = 0,
+    val detailItem: PlexMediaItem? = null,
+    val detailChildren: List<PlexMediaItem> = emptyList(),
+    val searchQuery: String = "",
+    val searchResults: List<PlexMediaItem> = emptyList(),
+    val smartRules: List<PlexDownloadRuleEntity> = emptyList(),
+    val smbMappings: List<PlexSmbPathMapping> = emptyList(),
+    val allowSmbDirectPath: Boolean = true,
+    val smbHostOverride: String = "",
+    val smbUsername: String = "",
+    val hasSmbPassword: Boolean = false,
+    val smbDomain: String = "",
+    val smbAllowUnencryptedSmb2Fallback: Boolean = false,
+    val preferredPlaybackMode: PlexPlaybackMode = PlexPlaybackMode.AUTO,
+    val remoteMaxBitrateKbps: Int = 20_000,
+    val transcodeMaxBitrateKbps: Int = 12_000,
+    val isLoadingHome: Boolean = false,
+    val isLoadingItems: Boolean = false,
+    val isLoadingDetail: Boolean = false,
+    val isRacingEndpoint: Boolean = false,
+    val isBusy: Boolean = false,
+    val errorMessage: String? = null,
 )
 
 data class IptvVodUiState(
@@ -283,6 +628,7 @@ data class MainUiState(
     val tvGuideFavoritesOnly: Boolean = false,
     val guidePreviewChannelId: String? = null,
     val directorySearchQuery: String = "",
+    val guideSearchQuery: String = "",
     val directoryFavoritesOnly: Boolean = false,
     val ftsSearchChannelIds: Set<String>? = null,
     val epgSearchResults: List<EpgSearchResult> = emptyList(),
@@ -326,7 +672,11 @@ data class MainUiState(
     val isSyncing: Boolean = false,
     val onboardingCompleted: Boolean = false,
     val showOnboardingOverlay: Boolean = false,
+    val customSeedImportPending: Boolean = false,
+    val customSeedImportError: String? = null,
+    val customSeedRecoveryRequired: Boolean = false,
     val onboardingInitialStep: Int = 0,
+    val onboardingInitialStepKind: OnboardingStepKind? = null,
     val onboardingCanDismiss: Boolean = false,
     val useDeviceLocalTimezone: Boolean = true,
     val manualTimezoneId: String = "",
@@ -425,7 +775,80 @@ data class MainUiState(
     val tvGuideReplaysOnly: Boolean = false,
     val lastReturnedProgramStartSec: Long? = null,
     val replayWindowProgramsByChannelId: Map<String, List<EpgProgramEntity>> = emptyMap(),
+    val activeProfile: UserProfileEntity = UserProfileEntity(id = UserProfileEntity.DEFAULT_ID, name = "Default"),
+    val profiles: List<UserProfileEntity> = listOf(activeProfile),
+    val showProfilePicker: Boolean = false,
+    val kidsSettingsUnlocked: Boolean = false,
+    val catchupDiagnostics: CatchupDiagnosticsState = CatchupDiagnosticsState(),
+    val audioGainPercent: Int = PlaybackConstants.MIN_AUDIO_GAIN_PERCENT,
+    val playbackEnginePreference: PlaybackEnginePreference = PlaybackEnginePreference.AUTO,
+    val vodDownloads: List<VodDownloadEntity> = emptyList(),
+    val tmdbConfigured: Boolean = false,
+    val tmdbMetadataByKey: Map<String, VodMetadataCacheEntity> = emptyMap(),
+    val personFilterQuery: String = "",
+    val userSyncConfig: UserSyncConfig = UserSyncConfig(),
+    val userSyncStatus: UserSyncStatus = UserSyncStatus(),
+    val enabledModules: EnabledAppModules = EnabledAppModules(),
+    val modulesConfigured: Boolean = false,
+    val plex: PlexUiState = PlexUiState(),
+    val doviProfile7Mode: DoviProfile7Mode = DoviProfile7Mode.CONVERT_TO_8_1,
+    val pgsHdrBrightnessPercent: Int = 70,
+    val useLibassForAss: Boolean = true,
+    val forceTrueHdPassthrough: Boolean = false,
+    val plexAudioPassthroughCodecs: Set<PlexAudioPassthroughCodec> = PlayerEngineConfig.DEFAULT_PLEX_PASSTHROUGH_CODECS,
+    val plexSubtitlePolicy: PlexSubtitlePolicy = PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN,
+    val showFormatBadges: Boolean = true,
+    val subUseMargins: Boolean = false,
+    val simpleTvMode: Boolean = false,
+    val rewindOnResumeSec: Int = 0,
+    val watchedThresholdPercent: Int = 90,
+    val dohEnabled: Boolean = false,
+    val dohProvider: DohProvider = DohProvider.CLOUDFLARE,
+    val vodWatchlist: List<VodWatchlistItem> = emptyList(),
+    val followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
+    val upcomingFollowedMatches: List<FollowedProgrammeMatch> = emptyList(),
+    val unifiedContinueWatching: List<UnifiedContinueWatchingItem> = emptyList(),
+    val introDbEnabled: Boolean = false,
+    val jellyfinSkipMode: JellyfinSkipSegmentMode = JellyfinSkipSegmentMode.PROMPT,
+    val speedTest: SpeedTestUiState = SpeedTestUiState(),
+    val channelDiagnostics30s: ChannelDiagnostics30sState = ChannelDiagnostics30sState(),
+    val sports: SportsHubUiState = SportsHubUiState(),
 ) {
+    val effectiveParentRules: ParentRules get() = ParentalGate.effectiveRules(parent, activeProfile)
+
+    val isKidsModeRestricted: Boolean
+        get() = activeProfile.isKidsProfile && !kidsSettingsUnlocked
+
+    val isMutationRestricted: Boolean
+        get() = parent.restricted || isKidsModeRestricted
+
+    /**
+     * Parent PIN verified this session: parental controls are enabled and unlocked, or a Kids
+     * profile's settings were unlocked with the admin PIN.
+     */
+    val isParentPinVerified: Boolean
+        get() = (parent.enabled && parent.unlocked) || (activeProfile.isKidsProfile && kidsSettingsUnlocked)
+
+    /**
+     * Whether the active profile may switch Plex Home to [targetUuid]. Switching to the profile's own
+     * bound Plex Home user is always allowed. Otherwise mutation-restricted profiles are rejected, and
+     * Kids profiles or profiles bound to a different Plex Home user need the parent PIN verified.
+     */
+    fun allowsPlexHomeSwitchTo(targetUuid: String): Boolean {
+        val target = targetUuid.trim()
+        if (target.isEmpty()) return false
+        val bound = activeProfile.plexHomeUserUuid?.trim().orEmpty()
+        if (bound.isNotEmpty() && target.equals(bound, ignoreCase = true)) return true
+        if (isMutationRestricted) return false
+        val needsParentPin = activeProfile.isKidsProfile || bound.isNotEmpty()
+        return !needsParentPin || isParentPinVerified
+    }
+
+    /** UI flag: true when the Plex Home switcher may offer users other than the profile's bound one. */
+    val canSwitchPlexHomeUser: Boolean
+        get() = !isMutationRestricted &&
+            (!(activeProfile.isKidsProfile || !activeProfile.plexHomeUserUuid.isNullOrBlank()) || isParentPinVerified)
+
     val isPipAvailable: Boolean
         get() = supportsHandheldPip && !cast.isConnectingOrConnected
 
@@ -435,6 +858,18 @@ data class MainUiState(
         }
 
     val showOnDemandTab: Boolean
-        get() = !(parent.restricted && parent.lockReplays) &&
-            (jellyfin.isConfigured || (iptvVodEnabled && vodCapableSources.isNotEmpty()))
+        get() {
+            if (effectiveParentRules.restricted && effectiveParentRules.lockReplays) return false
+            return if (modulesConfigured) {
+                enabledModules.hasAnyVod && (
+                    enabledModules.plex ||
+                        (enabledModules.jellyfin && (jellyfin.isConfigured || !enabledModules.iptvLive)) ||
+                        (enabledModules.iptvVod && iptvVodEnabled && vodCapableSources.isNotEmpty())
+                    )
+            } else {
+                (enabledModules.plex && plex.isConfigured) ||
+                    jellyfin.isConfigured ||
+                    (iptvVodEnabled && vodCapableSources.isNotEmpty())
+            }
+        }
 }

@@ -1,0 +1,638 @@
+package com.dialbird.app.player
+
+import com.dialbird.app.data.ingest.IptvHttpSecurity
+import android.content.Context
+import android.net.Uri
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.ingest.CredentialTransportException
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.net.DialbirdIpUtils
+import com.dialbird.app.data.net.LanHostAddressPolicy
+import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.URI
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * Playback URL scheme allowlist, cross-origin redirect credential guard, and mbedtls/TLS log
+ * diagnostics for [AndroidMpvPlaybackEngine].
+ */
+internal object MpvStreamSecurity {
+    const val MAX_REDIRECTS = 5
+
+    // Mirrors MPVLib.MpvLogLevel.MPV_LOG_LEVEL_WARN without triggering MPVLib native library load.
+    private const val MPV_LOG_LEVEL_WARN = 30
+
+    val ALLOWED_REMOTE_PLAYBACK_SCHEMES: Set<String> = setOf(
+        "http",
+        "https",
+        "smb",
+        "plexsmb",
+        "udp",
+        "rtp",
+        "rtsp",
+        "rtmp",
+        "srt",
+    )
+
+    val LOCAL_PLAYBACK_SCHEMES: Set<String> = setOf(
+        "content",
+        "file",
+    )
+
+    val ALLOWED_PLAYBACK_SCHEMES: Set<String> = ALLOWED_REMOTE_PLAYBACK_SCHEMES
+
+    private val HTTP_SCHEMES: Set<String> = setOf("http", "https")
+    private val REDIRECT_CODES: Set<Int> = setOf(301, 302, 303, 307, 308)
+
+    val SENSITIVE_AUTH_HEADER_NAMES: Set<String> = setOf(
+        "authorization",
+        "proxy-authorization",
+        "x-plex-token",
+        "x-emby-token",
+        "x-emby-authorization",
+        "x-mediabrowser-token",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+    )
+
+    private val TLS_ERROR_MARKERS = listOf(
+        "mbedtls",
+        "tls:",
+        "tls_",
+        "certificate verify failed",
+        "self signed certificate",
+        "self-signed certificate",
+        "unable to get local issuer certificate",
+        "bad certificate",
+        "certificate has expired",
+        "hostname mismatch",
+        "tls handshake",
+        "ssl handshake",
+        "x509",
+    )
+
+    private val plexDirectAwareDns: Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            LanHostAddressPolicy.parsePlexDirectIpBytes(hostname)?.let { bytes ->
+                return listOf(InetAddress.getByAddress(hostname, bytes))
+            }
+            return Dns.SYSTEM.lookup(hostname)
+        }
+    }
+
+    private val guardedRedirectDns = IptvHttpClient.CachedIpv4FirstDns(plexDirectAwareDns)
+
+    val defaultRedirectProbeClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(guardedRedirectDns)
+            .addNetworkInterceptor(IptvHttpClient.SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+
+    sealed interface RedirectResolutionResult {
+        data class Success(
+            val request: ResolvedPlaybackRequest,
+            val strippedCrossOriginHeaders: Boolean = false,
+            val redirectCount: Int = 0,
+        ) : RedirectResolutionResult
+
+        data class Blocked(
+            val reason: String,
+            val cause: Throwable? = null,
+        ) : RedirectResolutionResult
+    }
+
+    @JvmOverloads
+    fun isAllowedPlaybackUrl(
+        rawUrl: String,
+        isVerifiedLocalFile: Boolean = false,
+    ): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.any { it.code < 0x20 || it == '\u007F' }) return false
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return false
+        val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.US)
+        if (scheme in ALLOWED_REMOTE_PLAYBACK_SCHEMES) return true
+        return isVerifiedLocalFile && scheme in LOCAL_PLAYBACK_SCHEMES
+    }
+
+    fun isLocalFileOrContentUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return false
+        return trimmed.substring(0, schemeSep).lowercase(Locale.US) in LOCAL_PLAYBACK_SCHEMES
+    }
+
+    private data class ParsedLocalUriParts(
+        val scheme: String,
+        val authority: String?,
+        val path: String?,
+    )
+
+    private fun decodePercentEncodedUtf8(raw: String): String? {
+        if ('%' !in raw) return raw
+        val bytes = java.io.ByteArrayOutputStream(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '%') {
+                if (i + 2 >= raw.length) return null
+                val hi = Character.digit(raw[i + 1], 16)
+                val lo = Character.digit(raw[i + 2], 16)
+                if (hi < 0 || lo < 0) return null
+                bytes.write((hi shl 4) or lo)
+                i += 3
+            } else {
+                val end = raw.indexOf('%', startIndex = i).let { if (it < 0) raw.length else it }
+                val chunk = raw.substring(i, end).toByteArray(Charsets.UTF_8)
+                bytes.write(chunk, 0, chunk.size)
+                i = end
+            }
+        }
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        return runCatching {
+            decoder.decode(java.nio.ByteBuffer.wrap(bytes.toByteArray())).toString()
+        }.getOrNull()
+    }
+
+    private fun parseLocalUriParts(trimmed: String): ParsedLocalUriParts? {
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { it.code < 0x20 || it == '\u007F' }) return null
+
+        val androidUri = runCatching { Uri.parse(trimmed) }.getOrNull()
+        val androidScheme = androidUri?.scheme?.takeIf { it.isNotBlank() }
+        if (androidUri != null && androidScheme != null) {
+            val decodedPath = androidUri.path
+            if (decodedPath != null && decodedPath.any { it.code < 0x20 || it == '\u007F' }) return null
+            return ParsedLocalUriParts(
+                scheme = androidScheme.lowercase(Locale.US),
+                authority = androidUri.authority,
+                path = decodedPath,
+            )
+        }
+
+        // Pure JVM fallback when android.net.Uri stubs return null (unitTests.isReturnDefaultValues = true).
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return null
+        val scheme = trimmed.substring(0, schemeSep).lowercase(Locale.US)
+        val afterSchemeRaw = trimmed.substring(schemeSep + 3)
+        val stopIdx = afterSchemeRaw.indexOfAny(charArrayOf('?', '#'))
+        val authorityAndPath = if (stopIdx >= 0) afterSchemeRaw.substring(0, stopIdx) else afterSchemeRaw
+        if (authorityAndPath.isEmpty()) return null
+
+        val authority: String?
+        val rawPath: String
+        if (authorityAndPath.startsWith("/")) {
+            authority = ""
+            rawPath = authorityAndPath
+        } else {
+            val slashIdx = authorityAndPath.indexOf('/')
+            if (slashIdx >= 0) {
+                authority = authorityAndPath.substring(0, slashIdx)
+                rawPath = authorityAndPath.substring(slashIdx)
+            } else {
+                authority = authorityAndPath
+                rawPath = ""
+            }
+        }
+        val decodedPath = decodePercentEncodedUtf8(rawPath) ?: return null
+        if (decodedPath.any { it.code < 0x20 || it == '\u007F' }) return null
+        val normalizedPath = if (
+            File.separatorChar == '\\' &&
+            decodedPath.length >= 3 &&
+            decodedPath[0] == '/' &&
+            decodedPath[1].isLetter() &&
+            decodedPath[2] == ':'
+        ) {
+            decodedPath.substring(1)
+        } else {
+            decodedPath
+        }
+        return ParsedLocalUriParts(
+            scheme = scheme,
+            authority = authority,
+            path = normalizedPath,
+        )
+    }
+
+    /**
+     * Returns `true` only when [rawUrl] points to an app-owned recording/download file or an
+     * app-scoped `content://` authority, preventing arbitrary local-file disclosure via sidecars.
+     */
+    fun resolveVerifiedLocalFile(context: Context, rawUrl: String): File? {
+        val trimmed = rawUrl.trim()
+        val parsed = parseLocalUriParts(trimmed) ?: return null
+        if (parsed.scheme != "file") return null
+        if (!parsed.authority.isNullOrBlank()) return null
+        val parsedPath = parsed.path?.takeIf { it.isNotBlank() } ?: return null
+        val targetCanonical = runCatching { File(parsedPath).canonicalFile }.getOrNull() ?: return null
+        val allowedRoots = buildList {
+            context.noBackupFilesDir?.let { add(File(it, "recordings")) }
+            add(File(context.filesDir, "downloads"))
+            runCatching { context.getExternalFilesDir("downloads") }.getOrNull()?.let(::add)
+        }
+        val insideRoot = allowedRoots.any { root ->
+            val rootCanon = runCatching { root.canonicalFile }.getOrNull() ?: return@any false
+            val rootPath = rootCanon.path.trimEnd(File.separatorChar) + File.separatorChar
+            targetCanonical.path == rootCanon.path || targetCanonical.path.startsWith(rootPath)
+        }
+        return if (insideRoot) targetCanonical else null
+    }
+
+    fun isVerifiedLocalFileUrl(context: Context, rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        val parsed = parseLocalUriParts(trimmed) ?: return false
+        return when (parsed.scheme) {
+            "file" -> resolveVerifiedLocalFile(context, trimmed) != null
+            "content" -> {
+                val authority = parsed.authority?.trim().orEmpty()
+                val pkg = context.packageName
+                authority == pkg || authority.startsWith("$pkg.")
+            }
+            else -> false
+        }
+    }
+
+    fun isHttpsUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return false
+        return trimmed.substring(0, schemeSep).equals("https", ignoreCase = true)
+    }
+
+    fun isHttpOrHttpsUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        val schemeSep = trimmed.indexOf("://")
+        if (schemeSep <= 0) return false
+        return trimmed.substring(0, schemeSep).lowercase(Locale.US) in HTTP_SCHEMES
+    }
+
+    fun hasSensitiveAuthHeaders(headers: Map<String, String>): Boolean =
+        headers.entries.any { (key, value) ->
+            value.isNotBlank() && key.trim().lowercase(Locale.US) in SENSITIVE_AUTH_HEADER_NAMES
+        }
+
+    fun stripSensitiveAuthHeaders(headers: Map<String, String>): Map<String, String> {
+        if (headers.isEmpty()) return headers
+        val filtered = LinkedHashMap<String, String>(headers.size)
+        for ((k, v) in headers) {
+            if (k.trim().lowercase(Locale.US) in IptvHttpSecurity.SAFE_CROSS_ORIGIN_REDIRECT_HEADERS) {
+                filtered[k] = v
+            }
+        }
+        return filtered
+    }
+
+    fun isSameOrigin(a: HttpUrl, b: HttpUrl): Boolean =
+        a.scheme.equals(b.scheme, ignoreCase = true) &&
+            a.host.equals(b.host, ignoreCase = true) &&
+            a.port == b.port
+
+    private fun isBlockedHostLiteral(host: String, allowPrivateLan: Boolean): Boolean {
+        val normalized = StreamUrlResolver.normalizeHost(host).substringBefore('%')
+        if (!StreamUrlResolver.isSafeHostString(normalized)) return true
+        DialbirdIpUtils.parseFlexibleIpv4Literal(normalized)?.let { ipv4 ->
+            if (DialbirdIpUtils.isBlockedSpecialAddressBytes(ipv4)) return true
+            if (!allowPrivateLan && DialbirdIpUtils.isPrivateLanAddressBytes(ipv4)) return true
+        }
+        if (':' in normalized) {
+            val ipv6 = DialbirdIpUtils.parseIpv6Literal(normalized) ?: return true
+            if (DialbirdIpUtils.isBlockedSpecialAddressBytes(ipv6)) return true
+            if (!allowPrivateLan && DialbirdIpUtils.isPrivateLanAddressBytes(ipv6)) return true
+        }
+        return false
+    }
+
+    /**
+     * Validates HTTP(S) playback requests and resolves redirects before handing the final URL
+     * and headers to `libmpv`, enforcing DNS + socket-zone SSRF policy on all HTTP(S) URLs and
+     * stripping `Authorization`, `X-Plex-Token`, `X-Emby-Token`, and related credentials whenever
+     * a redirect crosses origins or downgrades from HTTPS to HTTP.
+     *
+     * For live streams without sensitive auth headers, validates URL safety and DNS/IP zone
+     * without opening an extra streaming HTTP connection that could burn a single-slot provider limit.
+     */
+    @JvmOverloads
+    fun resolveAuthenticatedRedirects(
+        request: ResolvedPlaybackRequest,
+        httpClient: OkHttpClient = defaultRedirectProbeClient,
+        isLive: Boolean = false,
+        isVerifiedLocalFile: Boolean = false,
+        allowGetFallbackWithoutAuth: Boolean = false,
+    ): RedirectResolutionResult {
+        if (!isAllowedPlaybackUrl(request.url, isVerifiedLocalFile = isVerifiedLocalFile)) {
+            return RedirectResolutionResult.Blocked("Blocked playback URL with unsupported scheme")
+        }
+        if (!isHttpOrHttpsUrl(request.url)) {
+            if (!isLocalFileOrContentUrl(request.url)) {
+                val parsedScheme = runCatching { URI(request.url.trim()).scheme?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
+                val rawHost = runCatching { URI(request.url.trim()).host?.removeSurrounding("[", "]") }.getOrNull().orEmpty()
+                if (rawHost.isBlank()) {
+                    return RedirectResolutionResult.Blocked("Blocked network playback URL missing host")
+                }
+                val isMulticastScheme = parsedScheme == "udp" || parsedScheme == "rtp"
+                val literalAddr = runCatching {
+                    DialbirdIpUtils.parseIpLiteralBytes(rawHost)?.let { InetAddress.getByAddress(it) }
+                }.getOrNull()
+                if (!(isMulticastScheme && literalAddr?.isMulticastAddress == true)) {
+                    if (isBlockedHostLiteral(rawHost, request.allowPrivateLan) ||
+                        (!request.allowPrivateLan && StreamUrlResolver.isPrivateLanHostString(rawHost))
+                    ) {
+                        return RedirectResolutionResult.Blocked("Blocked playback URL targeting restricted or private LAN host")
+                    }
+                    if (!isMulticastScheme) {
+                        val resolved = try {
+                            httpClient.dns.lookup(rawHost)
+                        } catch (e: IOException) {
+                            return RedirectResolutionResult.Blocked(
+                                reason = "Failed to resolve playback host: ${e.message ?: e::class.simpleName}",
+                                cause = e,
+                            )
+                        }
+                        if (resolved.isEmpty() ||
+                            resolved.any { StreamUrlResolver.isBlockedSpecialAddress(it) || StreamUrlResolver.isEmbeddedIpv4Address(it) } ||
+                            (!request.allowPrivateLan && resolved.any { StreamUrlResolver.isPrivateLanAddress(it) })
+                        ) {
+                            return RedirectResolutionResult.Blocked("Blocked playback URL resolving to restricted IP address")
+                        }
+                    }
+                }
+            }
+            return RedirectResolutionResult.Success(request)
+        }
+        if (!StreamUrlResolver.isSafeHttpUrl(request.url)) {
+            return RedirectResolutionResult.Blocked("Blocked unsafe HTTP playback URL")
+        }
+        var currentUrl = request.url.trim().toHttpUrlOrNull()
+            ?: return RedirectResolutionResult.Blocked("Malformed HTTP playback URL")
+        if (isBlockedHostLiteral(currentUrl.host, request.allowPrivateLan) ||
+            (!request.allowPrivateLan && StreamUrlResolver.isPrivateLanHostString(currentUrl.host))
+        ) {
+            return RedirectResolutionResult.Blocked("Blocked playback URL targeting restricted or private LAN host")
+        }
+
+        val hasAuth = hasSensitiveAuthHeaders(request.headers)
+        if (isLive && !hasAuth && !allowGetFallbackWithoutAuth) {
+            val resolved = try {
+                httpClient.dns.lookup(currentUrl.host)
+            } catch (e: IOException) {
+                return RedirectResolutionResult.Blocked(
+                    reason = "Failed to resolve playback host: ${e.message ?: e::class.simpleName}",
+                    cause = e,
+                )
+            }
+            if (resolved.isEmpty() ||
+                resolved.any { StreamUrlResolver.isBlockedSpecialAddress(it) || StreamUrlResolver.isEmbeddedIpv4Address(it) } ||
+                (!request.allowPrivateLan && resolved.any { StreamUrlResolver.isPrivateLanAddress(it) })
+            ) {
+                return RedirectResolutionResult.Blocked("Blocked playback URL resolving to restricted IP address")
+            }
+            return RedirectResolutionResult.Success(request)
+        }
+
+        val initialHost = currentUrl.host
+        val initialPort = currentUrl.port
+        val initialStartedPublic = if (!request.allowPrivateLan) {
+            true
+        } else if (StreamUrlResolver.isPrivateLanHostString(initialHost) ||
+            LanHostAddressPolicy.parsePlexDirectIpBytes(initialHost) != null
+        ) {
+            false
+        } else {
+            val initialAddrs = runCatching { httpClient.dns.lookup(initialHost) }.getOrNull().orEmpty()
+            if (initialAddrs.isEmpty()) {
+                httpClient === defaultRedirectProbeClient
+            } else {
+                initialAddrs.none { StreamUrlResolver.isPrivateLanAddress(it) }
+            }
+        }
+        var leftLanZone = false
+        var currentHeaders: Map<String, String> = LinkedHashMap(request.headers)
+        var strippedCrossOrigin = false
+        var hops = 0
+
+        while (hops < MAX_REDIRECTS) {
+            val allowPrivateForHop = request.allowPrivateLan && !initialStartedPublic && !leftLanZone
+            val zonePolicy = IptvHttpClient.OriginZonePolicy(
+                allowPrivateLan = allowPrivateForHop,
+                lanOnly = false,
+                rootOriginHost = initialHost,
+            )
+            val (code, location) = try {
+                probeHop(
+                    client = httpClient,
+                    url = currentUrl,
+                    headers = currentHeaders,
+                    userAgent = request.userAgent,
+                    zonePolicy = zonePolicy,
+                    allowGetFallback = hasAuth || allowGetFallbackWithoutAuth,
+                ).use { response ->
+                    response.code to response.header("Location")?.trim().orEmpty()
+                }
+            } catch (e: IOException) {
+                return RedirectResolutionResult.Blocked(
+                    reason = "Failed to verify redirect policy for stream: ${e.message ?: e::class.simpleName}",
+                    cause = e,
+                )
+            }
+
+            if (code !in REDIRECT_CODES || location.isEmpty()) {
+                return RedirectResolutionResult.Success(
+                    request = request.copy(
+                        url = currentUrl.toString(),
+                        headers = currentHeaders,
+                    ),
+                    strippedCrossOriginHeaders = strippedCrossOrigin,
+                    redirectCount = hops,
+                )
+            }
+
+            val nextUrl = currentUrl.resolve(location)
+                ?: return RedirectResolutionResult.Blocked("Blocked malformed redirect target")
+            if (nextUrl.scheme.lowercase(Locale.US) !in HTTP_SCHEMES ||
+                !StreamUrlResolver.isSafeHttpUrl(nextUrl.toString())
+            ) {
+                return RedirectResolutionResult.Blocked("Blocked redirect to disallowed or unsafe target: ${nextUrl.scheme}")
+            }
+            if (isBlockedHostLiteral(nextUrl.host, request.allowPrivateLan) ||
+                (!request.allowPrivateLan && StreamUrlResolver.isPrivateLanHostString(nextUrl.host))
+            ) {
+                return RedirectResolutionResult.Blocked("Blocked redirect to restricted or private LAN host")
+            }
+            val nextIsPrivateLanHost = StreamUrlResolver.isPrivateLanHostString(nextUrl.host)
+            if (nextIsPrivateLanHost) {
+                if (initialStartedPublic) {
+                    return RedirectResolutionResult.Blocked("Blocked cross-zone redirect from public host to private LAN")
+                }
+                if (leftLanZone) {
+                    return RedirectResolutionResult.Blocked("Blocked redirect bouncing from public host back into private LAN")
+                }
+                if (!nextUrl.host.equals(initialHost, ignoreCase = true) || nextUrl.port != initialPort) {
+                    return RedirectResolutionResult.Blocked("Blocked cross-host/port private LAN redirect")
+                }
+            } else if (!initialStartedPublic) {
+                leftLanZone = true
+            }
+
+            val sameOrigin = isSameOrigin(currentUrl, nextUrl)
+            val downgradeToHttp = currentUrl.isHttps && !nextUrl.isHttps
+            if (downgradeToHttp && StreamUrlResolver.isStrictHttpsCredentialsEnabled() && hasSensitiveAuthHeaders(currentHeaders)) {
+                return RedirectResolutionResult.Blocked(
+                    reason = "Blocked HTTPS-to-HTTP credential downgrade on redirect",
+                    cause = CredentialTransportException(downgraded = true),
+                )
+            }
+            if (!sameOrigin || downgradeToHttp) {
+                val stripped = stripSensitiveAuthHeaders(currentHeaders)
+                if (stripped.size != currentHeaders.size) {
+                    strippedCrossOrigin = true
+                }
+                currentHeaders = stripped
+            }
+            currentUrl = nextUrl
+            hops++
+        }
+
+        return RedirectResolutionResult.Blocked("Exceeded maximum HTTP redirects ($MAX_REDIRECTS)")
+    }
+
+    fun validateExternalSubtitleUrl(
+        rawUrl: String,
+        allowPrivateLan: Boolean,
+        isVerifiedLocalSubtitle: Boolean = false,
+        userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
+        headers: Map<String, String> = emptyMap(),
+        httpClient: OkHttpClient = defaultRedirectProbeClient,
+    ): RedirectResolutionResult {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.code < 0x20 || it == '\u007F' }) {
+            return RedirectResolutionResult.Blocked("Blocked external subtitle URL with unsupported scheme")
+        }
+        if (!isHttpOrHttpsUrl(trimmed)) {
+            if (isVerifiedLocalSubtitle && isLocalFileOrContentUrl(trimmed)) {
+                return RedirectResolutionResult.Success(
+                    ResolvedPlaybackRequest(
+                        url = trimmed,
+                        userAgent = userAgent,
+                        headers = headers,
+                        allowPrivateLan = allowPrivateLan,
+                    ),
+                )
+            }
+            return RedirectResolutionResult.Blocked("Blocked external subtitle URL with unsupported scheme")
+        }
+        return resolveAuthenticatedRedirects(
+            request = ResolvedPlaybackRequest(
+                url = trimmed,
+                userAgent = userAgent,
+                headers = headers,
+                allowPrivateLan = allowPrivateLan,
+            ),
+            httpClient = httpClient,
+            isLive = false,
+            isVerifiedLocalFile = false,
+            allowGetFallbackWithoutAuth = true,
+        )
+    }
+
+    private fun probeHop(
+        client: OkHttpClient,
+        url: HttpUrl,
+        headers: Map<String, String>,
+        userAgent: String,
+        zonePolicy: IptvHttpClient.OriginZonePolicy,
+        allowGetFallback: Boolean,
+    ): Response {
+        val headReq = buildProbeRequest(url, headers, userAgent, method = "HEAD", zonePolicy = zonePolicy)
+        val headResp = runCatching { client.newCall(headReq).execute() }
+        if (headResp.isSuccess) {
+            val resp = headResp.getOrThrow()
+            if ((resp.code != 405 && resp.code != 501) || !allowGetFallback) {
+                return resp
+            }
+            resp.close()
+        } else if (!allowGetFallback) {
+            throw headResp.exceptionOrNull() as? IOException
+                ?: IOException("HEAD probe failed", headResp.exceptionOrNull())
+        }
+        val getReq = buildProbeRequest(url, headers, userAgent, method = "GET", zonePolicy = zonePolicy)
+        return client.newCall(getReq).execute()
+    }
+
+    private fun buildProbeRequest(
+        url: HttpUrl,
+        headers: Map<String, String>,
+        userAgent: String,
+        method: String,
+        zonePolicy: IptvHttpClient.OriginZonePolicy,
+    ): Request {
+        val builder = Request.Builder()
+            .url(url)
+            .tag(IptvHttpClient.OriginZonePolicy::class.java, zonePolicy)
+        var hasUa = false
+        for ((k, v) in headers) {
+            val cleanK = k.replace("\r", "").replace("\n", "").replace("\u0000", "").trim()
+            val cleanV = v.replace("\r", "").replace("\n", "").replace("\u0000", "").trim()
+            if (cleanK.isEmpty() || cleanV.isEmpty()) continue
+            if (cleanK.equals("User-Agent", ignoreCase = true)) {
+                hasUa = true
+            }
+            builder.header(cleanK, cleanV)
+        }
+        if (!hasUa) {
+            val resolvedUa = userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+                .replace("\r", "").replace("\n", "").replace("\u0000", "").trim()
+            if (resolvedUa.isNotEmpty()) {
+                builder.header("User-Agent", resolvedUa)
+            }
+        }
+        if (method == "GET") {
+            builder.header("Range", "bytes=0-0")
+            builder.get()
+        } else {
+            builder.head()
+        }
+        return builder.build()
+    }
+
+    fun parseTlsErrorFromMpvLog(prefix: String, level: Int, text: String): String? {
+        val lowerPrefix = prefix.lowercase(Locale.US)
+        val lowerText = text.lowercase(Locale.US)
+        val isRelevantPrefix = lowerPrefix == "tls" ||
+            lowerPrefix == "mbedtls" ||
+            lowerPrefix.startsWith("ffmpeg") ||
+            lowerPrefix == "stream"
+        if (!isRelevantPrefix && level > MPV_LOG_LEVEL_WARN) {
+            return null
+        }
+        val matched = TLS_ERROR_MARKERS.any { marker -> marker in lowerText }
+        if (!matched) return null
+        val sanitized = text.replace("\r", " ")
+            .replace("\n", " ")
+            .replace("\u0000", "")
+            .trim()
+            .take(160)
+        return sanitized.ifEmpty { "TLS/mbedtls handshake error" }
+    }
+}

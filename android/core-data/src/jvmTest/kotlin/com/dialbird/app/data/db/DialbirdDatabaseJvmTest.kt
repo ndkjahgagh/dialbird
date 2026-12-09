@@ -10,7 +10,7 @@ import kotlinx.coroutines.test.runTest
 
 class DialbirdDatabaseJvmTest {
     @Test
-    fun bundledDriverOpensV8InWalModeWithFts4AndWriteTransactions() = runTest {
+    fun bundledDriverOpensV10InWalModeWithFts4AndWriteTransactions() = runTest {
         val tempDir = Files.createTempDirectory("dialbird-jvm-db-").toFile()
         val dbFile = tempDir.resolve("dialbird.db")
         val db = DialbirdDatabase.buildJvmDatabase(dbFile)

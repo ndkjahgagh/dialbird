@@ -36,10 +36,12 @@ import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -74,11 +76,8 @@ import com.dialbird.app.ui.theme.DialbirdShapeDialog
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
-import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdCardDivider
-import com.dialbird.app.ui.theme.DialbirdBorderSubtle
-import com.dialbird.app.ui.theme.DialbirdCardSurface
 import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdRose
@@ -123,26 +122,36 @@ fun AdaptiveDialog(
     }
 
     Dialog(onDismissRequest = onDismissRequest, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        PlatformDialogDecorEffect()
-        val panelWidth = (width - horizontalMargin).coerceIn(1.dp, maxWidth)
-        val panelHeight = (height - verticalMargin).coerceAtLeast(1.dp)
-        if (alignEnd && isTv) {
-            Box(
-                Modifier.fillMaxSize().imePadding().padding(horizontal = horizontalMargin / 2, vertical = verticalMargin / 2),
-                contentAlignment = Alignment.CenterEnd,
-            ) {
+        ProvidePlatformBackHost {
+            PlatformDialogDecorEffect()
+            val panelWidth = (width - horizontalMargin).coerceIn(1.dp, maxWidth)
+            val panelHeight = (height - verticalMargin).coerceAtLeast(1.dp)
+            if (alignEnd && isTv) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .dialbirdPlatformBackDispatch()
+                        .imePadding()
+                        .padding(horizontal = horizontalMargin / 2, vertical = verticalMargin / 2),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    BoxWithConstraints(
+                        Modifier.widthIn(max = panelWidth).heightIn(max = panelHeight).fillMaxHeight(),
+                        contentAlignment = Alignment.TopCenter,
+                        content = content,
+                    )
+                }
+            } else {
                 BoxWithConstraints(
-                    Modifier.widthIn(max = panelWidth).heightIn(max = panelHeight).fillMaxHeight(),
-                    contentAlignment = Alignment.TopCenter,
+                    Modifier
+                        .dialbirdPlatformBackDispatch()
+                        .imePadding()
+                        .widthIn(max = panelWidth)
+                        .heightIn(max = panelHeight),
+                    contentAlignment = Alignment.Center,
                     content = content,
                 )
             }
-        } else {
-            BoxWithConstraints(
-                Modifier.imePadding().widthIn(max = panelWidth).heightIn(max = panelHeight),
-                contentAlignment = Alignment.Center,
-                content = content,
-            )
         }
     }
 }
@@ -168,7 +177,8 @@ fun AdaptiveDialogScaffold(
 ) {
     val isTv = LocalIsTvDevice.current
     val isKeyboardMode = LocalInputModeManager.current.inputMode == InputMode.Keyboard
-    val resolvedCloseFocus = closeFocusRequester ?: remember { FocusRequester() }
+    val fallbackCloseFocus = remember { FocusRequester() }
+    val resolvedCloseFocus = closeFocusRequester ?: fallbackCloseFocus
     val targetInitialFocus = initialFocusRequester ?: if (autoFocusCloseOnTv) resolvedCloseFocus else null
     AdaptiveDialog(onDismissRequest = { if (dismissEnabled) onDismissRequest() }, maxWidth = maxWidth, alignEnd = alignEnd) {
         val windowInfo = LocalWindowInfo.current
@@ -260,7 +270,9 @@ fun AdaptiveDialogScaffold(
 }
 
 /**
- * Restores TV D-pad focus to [restoreTarget] (or [restoreTargetProvider]) whenever a transient overlay/dialog closes.
+ * Restores TV D-pad focus to [restoreTarget] (or [restoreTargetProvider]), falling back to
+ * [fallbackTarget] (or [fallbackTargetProvider]) whenever a transient overlay/dialog closes and
+ * the primary requester is absent or detached.
  */
 @Composable
 fun RestoreFocusOnOverlayDismiss(
@@ -268,6 +280,8 @@ fun RestoreFocusOnOverlayDismiss(
     restoreTarget: FocusRequester? = null,
     enabled: Boolean = true,
     restoreTargetProvider: (() -> FocusRequester?)? = null,
+    fallbackTarget: FocusRequester? = null,
+    fallbackTargetProvider: (() -> FocusRequester?)? = null,
 ) {
     val windowInfo = LocalWindowInfo.current
     val ensureHostFocus = rememberEnsureHostFocus()
@@ -285,9 +299,17 @@ fun RestoreFocusOnOverlayDismiss(
         if (pendingRestore && enabled && windowInfo.isWindowFocused) {
             withFrameNanos { }
             val target = restoreTargetProvider?.invoke() ?: restoreTarget
-            if (target != null) {
+            val fallback = fallbackTargetProvider?.invoke() ?: fallbackTarget
+            if (target != null || fallback != null) {
                 ensureHostFocus()
-                runCatching { target.requestFocus() }
+                val restored = if (target != null) {
+                    runCatching { target.requestFocus() }.getOrDefault(false)
+                } else {
+                    false
+                }
+                if (!restored && fallback != null && fallback !== target) {
+                    runCatching { fallback.requestFocus() }
+                }
             }
             pendingRestore = false
         }
@@ -297,30 +319,128 @@ fun RestoreFocusOnOverlayDismiss(
 /**
  * Tracks the last focused [FocusRequester] on a screen without snapshot-state churn so dismissing
  * any modal dialog cleanly returns TV 5-way D-pad focus to the triggering item (UI-P0-13).
+ *
+ * Uses a bounded access-ordered LRU cache so long TV browsing sessions never leak focus keys
+ * or restore stale/evicted entries.
  */
 @Stable
-class TvFocusRestoreScope {
+class TvFocusRestoreScope(
+    private val savedKeyState: MutableState<String?>? = null,
+    private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+) {
+    init {
+        require(maxEntries >= 1) { "maxEntries must be >= 1" }
+    }
+
     var lastFocused: FocusRequester? = null
         private set
 
-    private val keyedRequesters = HashMap<String, FocusRequester>()
+    private var lastFocusedKey: String? = null
+
+    private val keyedRequesters = LinkedHashMap<String, FocusRequester>(32, 0.75f, true)
+
+    val cachedKeyCount: Int
+        get() = keyedRequesters.size
+
+    fun containsKey(key: String): Boolean = key in keyedRequesters
 
     fun record(requester: FocusRequester) {
         lastFocused = requester
+        lastFocusedKey = keyedRequesters.entries.firstOrNull { it.value === requester }?.key
     }
 
-    fun rememberRequester(key: String): FocusRequester =
-        keyedRequesters.getOrPut(key) { FocusRequester() }
+    fun rememberRequester(key: String): FocusRequester {
+        val requester = keyedRequesters.getOrPut(key) { FocusRequester() }
+        trimToMaxEntries()
+        return requester
+    }
 
     fun mark(key: String) {
+        savedKeyState?.value = key
+        lastFocusedKey = key
         lastFocused = rememberRequester(key)
     }
 
-    fun restoreTarget(): FocusRequester? = lastFocused
+    fun evict(key: String) {
+        val removed = keyedRequesters.remove(key)
+        if (savedKeyState?.value == key) {
+            savedKeyState.value = null
+        }
+        if (lastFocusedKey == key || (removed != null && lastFocused === removed)) {
+            lastFocused = null
+            lastFocusedKey = null
+        }
+    }
+
+    fun retainKeys(activeKeys: Set<String>) {
+        if (keyedRequesters.isEmpty()) return
+        val iter = keyedRequesters.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key !in activeKeys) {
+                iter.remove()
+                onEntryEvicted(entry.key, entry.value)
+            }
+        }
+    }
+
+    fun clear() {
+        keyedRequesters.clear()
+        lastFocused = null
+        lastFocusedKey = null
+        savedKeyState?.value = null
+    }
+
+    fun restoreTarget(): FocusRequester? {
+        val staleKey = lastFocusedKey
+        if (staleKey != null && staleKey !in keyedRequesters) {
+            lastFocused = null
+            lastFocusedKey = null
+        }
+        val savedKey = savedKeyState?.value
+        if (savedKey != null && savedKey !in keyedRequesters) {
+            savedKeyState.value = null
+        }
+        return lastFocused ?: savedKeyState?.value?.let { keyedRequesters[it] }
+    }
+
+    private fun trimToMaxEntries() {
+        if (keyedRequesters.size <= maxEntries) return
+        val iter = keyedRequesters.entries.iterator()
+        while (keyedRequesters.size > maxEntries && iter.hasNext()) {
+            val eldest = iter.next()
+            iter.remove()
+            onEntryEvicted(eldest.key, eldest.value)
+        }
+    }
+
+    private fun onEntryEvicted(key: String, requester: FocusRequester) {
+        if (savedKeyState?.value == key) {
+            savedKeyState.value = null
+        }
+        if (lastFocusedKey == key || lastFocused === requester) {
+            lastFocused = null
+            lastFocusedKey = null
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_ENTRIES = 128
+    }
 }
 
 @Composable
 fun rememberTvFocusRestoreScope(): TvFocusRestoreScope = remember { TvFocusRestoreScope() }
+
+/**
+ * Persists the marked focus key across transient unmounts (e.g. player overlay opening) inside a
+ * [androidx.compose.runtime.saveable.SaveableStateHolder] section.
+ */
+@Composable
+fun rememberSaveableTvFocusRestoreScope(): TvFocusRestoreScope {
+    val savedKey = rememberSaveable { mutableStateOf<String?>(null) }
+    return remember { TvFocusRestoreScope(savedKey) }
+}
 
 /**
  * Styled confirmation dialog replacing raw Material 3 AlertDialogs (UI-P2-05, UI-P1-14).

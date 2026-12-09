@@ -63,6 +63,10 @@ internal object CuelessMkvSeekPolicy {
                 val frac = (clampedTarget - floor.key).toDouble() / (durationUs - floor.key).toDouble()
                 return (floor.value + ((safeEnd - floor.value) * frac).toLong()).coerceIn(floor.value, safeEnd)
             }
+            if (floor == null && ceil != null && ceil.key > 0L && ceil.value >= safeStart) {
+                val frac = clampedTarget.toDouble() / ceil.key.toDouble()
+                return (safeStart + ((ceil.value - safeStart) * frac).toLong()).coerceIn(safeStart, ceil.value)
+            }
             val frac = clampedTarget.toDouble() / durationUs.toDouble()
             return (safeStart + ((safeEnd - safeStart) * frac).toLong()).coerceIn(safeStart, safeEnd)
         }
@@ -94,21 +98,19 @@ internal class CuelessMkvExtractor(
     private val delegate: Extractor,
 ) : Extractor {
 
-    private var downstreamOutput: ExtractorOutput = ExtractorOutput.PLACEHOLDER
     private val seekIndex = CuelessMkvSeekPolicy.BoundedSeekIndex()
     private var totalLength = C.LENGTH_UNSET.toLong()
     private var declaredDurationUs = C.TIME_UNSET
     private var hasNativeSeekMap = false
     private var pendingAlignPosition = -1L
     private var pendingSeekTimeUs = 0L
-    private var scanScratch = ByteArray(SCAN_CHUNK_BYTES)
+    private var scanScratch: ByteArray? = null
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
     override fun getUnderlyingImplementation(): Extractor = delegate
 
     override fun init(output: ExtractorOutput) {
-        downstreamOutput = output
         delegate.init(object : ExtractorOutput {
             override fun track(id: Int, type: Int): TrackOutput = output.track(id, type)
 
@@ -154,6 +156,7 @@ internal class CuelessMkvExtractor(
     }
 
     override fun release() {
+        scanScratch = null
         delegate.release()
     }
 
@@ -162,23 +165,33 @@ internal class CuelessMkvExtractor(
         val startPos = input.position
         val available = if (len > 0L) (len - startPos).coerceIn(0L, MAX_SCAN_BYTES.toLong()).toInt() else SCAN_CHUNK_BYTES
         if (available < 8) return startPos
-        var scanned = 0
-        var carry = 0
-        while (scanned < available) {
-            val toRead = minOf(SCAN_CHUNK_BYTES - carry, available - scanned)
-            if (toRead <= 0) break
-            val ok = input.peekFully(scanScratch, carry, toRead, true)
-            if (!ok) break
-            val windowLen = carry + toRead
-            val found = CuelessMkvSeekPolicy.findClusterMarkerIndex(scanScratch, windowLen)
-            if (found >= 0) {
-                val matchOffset = startPos + (scanned - carry) + found
-                seekIndex.recordCluster(pendingSeekTimeUs, matchOffset)
-                return matchOffset
+        val scratch = scanScratch ?: ByteArray(SCAN_CHUNK_BYTES).also { scanScratch = it }
+        input.resetPeekPosition()
+        try {
+            var scanned = 0
+            var carry = 0
+            while (scanned < available) {
+                val toRead = minOf(SCAN_CHUNK_BYTES - carry, available - scanned)
+                if (toRead <= 0) break
+                val ok = try {
+                    input.peekFully(scratch, carry, toRead, true)
+                } catch (_: java.io.EOFException) {
+                    false
+                }
+                if (!ok) break
+                val windowLen = carry + toRead
+                val found = CuelessMkvSeekPolicy.findClusterMarkerIndex(scratch, windowLen)
+                if (found >= 0) {
+                    val matchOffset = startPos + (scanned - carry) + found
+                    seekIndex.recordCluster(pendingSeekTimeUs, matchOffset)
+                    return matchOffset
+                }
+                carry = 3.coerceAtMost(windowLen)
+                System.arraycopy(scratch, windowLen - carry, scratch, 0, carry)
+                scanned += toRead
             }
-            carry = 3.coerceAtMost(windowLen)
-            System.arraycopy(scanScratch, windowLen - carry, scanScratch, 0, carry)
-            scanned += toRead
+        } finally {
+            runCatching { input.resetPeekPosition() }
         }
         return startPos
     }

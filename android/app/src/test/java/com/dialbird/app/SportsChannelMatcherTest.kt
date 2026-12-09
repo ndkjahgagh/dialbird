@@ -1,6 +1,5 @@
 package com.dialbird.app
 
-import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -19,7 +18,6 @@ import com.dialbird.app.sports.TeamLeagueConfig
 import com.dialbird.app.sports.selectHealthyFeedIndex
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test

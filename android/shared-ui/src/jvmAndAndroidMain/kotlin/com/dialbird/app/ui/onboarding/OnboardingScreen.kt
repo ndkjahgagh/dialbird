@@ -23,7 +23,6 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
-import com.dialbird.app.ui.theme.ClubhouseFocus
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -36,7 +35,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import com.dialbird.app.ui.settings.PrivacyPolicyDialog
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,10 +46,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -73,7 +69,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -84,14 +79,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.key.onKeyEvent
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dialbird.app.MainUiState
+import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.i18n.DialbirdLocales
@@ -101,28 +95,59 @@ import com.dialbird.app.ui.DialbirdCheckGlyph
 import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
+import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
+import com.dialbird.app.ui.settings.JellyfinConfigDialog
 import com.dialbird.app.ui.settings.LanSetupModal
 import com.dialbird.app.ui.settings.SourceEditorDialog
 import com.dialbird.app.ui.settings.SourceEditorTarget
 import com.dialbird.app.ui.settings.TvCloneImportDialog
 import com.dialbird.app.ui.settings.editorFieldColors
+import com.dialbird.app.ui.vod.PlexQuickSignInCard
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdCardSurface
-import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.DialbirdGold
-import com.dialbird.app.ui.theme.DialbirdInk
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdObsidian
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
-import com.dialbird.app.ui.theme.parseHexColor
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+
+enum class OnboardingStepKind {
+    WELCOME,
+    MODULES,
+    MARKETS,
+    LEAGUES,
+    TEAMS,
+    PLEX_SIGN_IN,
+    JELLYFIN_SIGN_IN,
+    PLAYLIST,
+}
+
+fun resolveOnboardingSteps(modules: EnabledAppModules): List<OnboardingStepKind> = buildList {
+    add(OnboardingStepKind.WELCOME)
+    add(OnboardingStepKind.MODULES)
+    if (modules.effectiveSports) {
+        add(OnboardingStepKind.MARKETS)
+        add(OnboardingStepKind.LEAGUES)
+        add(OnboardingStepKind.TEAMS)
+    }
+    if (modules.plex) {
+        add(OnboardingStepKind.PLEX_SIGN_IN)
+    }
+    if (modules.jellyfin) {
+        add(OnboardingStepKind.JELLYFIN_SIGN_IN)
+    }
+    if (modules.iptvLive || modules.iptvVod) {
+        add(OnboardingStepKind.PLAYLIST)
+    }
+}
 
 @Serializable
 private data class OnboardingLeagueSlugRef(
@@ -135,29 +160,51 @@ fun OnboardingScreen(
     state: MainUiState,
     viewModel: DialbirdStore,
 ) {
+    var draftModules by remember(state.modulesConfigured, state.enabledModules) {
+        mutableStateOf(
+            if (state.modulesConfigured) state.enabledModules
+            else EnabledAppModules(
+                iptvLive = true,
+                sportsHub = true,
+                dvrRecordings = true,
+                iptvVod = false,
+                plex = false,
+                jellyfin = false,
+            ),
+        )
+    }
+    var modulesValidationError by remember { mutableStateOf(false) }
+    val steps = remember(draftModules) { resolveOnboardingSteps(draftModules) }
+
     // UI-P1-17: Persist onboarding step across Activity recreation / process death.
     var step by rememberSaveable(state.onboardingInitialStep) {
-        mutableIntStateOf(state.onboardingInitialStep.coerceIn(0, 4))
+        mutableIntStateOf(state.onboardingInitialStep.coerceIn(0, (steps.size - 1).coerceAtLeast(0)))
     }
+    val safeStepIndex = step.coerceIn(0, (steps.size - 1).coerceAtLeast(0))
+    val currentStepKind = steps[safeStepIndex]
+    val isLastStep = safeStepIndex == steps.lastIndex
+
     var editorTarget by remember { mutableStateOf<SourceEditorTarget?>(null) }
     var showTvCloneImport by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
+    var showJellyfinModal by remember { mutableStateOf(false) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val primaryFocus = remember { FocusRequester() }
     val stepContentFocus = remember { FocusRequester() }
     val privacyFocus = remember { FocusRequester() }
     val focusRestoreScope = rememberTvFocusRestoreScope()
 
-    // UI-P0-13: Restore TV focus after dismissing Privacy, Source Editor, TV Clone, or LAN Setup modals.
-    val anyModalOpen = showPrivacy || editorTarget != null || showTvCloneImport || state.lanSetup.isActive
+    // UI-P0-13: Restore TV focus after dismissing Privacy, Source Editor, TV Clone, Jellyfin, or LAN Setup modals.
+    val anyModalOpen = showPrivacy || editorTarget != null || showTvCloneImport || showJellyfinModal || state.lanSetup.isActive
     RestoreFocusOnOverlayDismiss(
         overlayOpen = anyModalOpen,
         restoreTargetProvider = { focusRestoreScope.lastFocused ?: stepContentFocus },
         enabled = state.isTvDevice,
     )
 
-    PlatformBackHandler(enabled = step > 0 || state.onboardingCanDismiss) {
-        if (step > 0) {
-            step -= 1
+    PlatformBackHandler(enabled = safeStepIndex > 0 || state.onboardingCanDismiss) {
+        if (safeStepIndex > 0) {
+            step = safeStepIndex - 1
         } else if (state.onboardingCanDismiss) {
             viewModel.finishOnboarding()
         }
@@ -189,19 +236,22 @@ fun OnboardingScreen(
             ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
-                        text = stringResource(Res.string.onboarding_step_indicator, step + 1, 5),
+                        text = stringResource(Res.string.onboarding_step_indicator, safeStepIndex + 1, steps.size),
                         color = com.dialbird.app.ui.theme.DialbirdAccentText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
                         text = stringResource(
-                            when (step) {
-                                0 -> Res.string.onboarding_title_welcome
-                                1 -> Res.string.onboarding_title_local_stations
-                                2 -> Res.string.onboarding_title_sports_leagues
-                                3 -> Res.string.onboarding_title_favorite_teams
-                                else -> Res.string.onboarding_title_connect_provider
+                            when (currentStepKind) {
+                                OnboardingStepKind.WELCOME -> Res.string.onboarding_title_welcome
+                                OnboardingStepKind.MODULES -> Res.string.onboarding_title_modules
+                                OnboardingStepKind.MARKETS -> Res.string.onboarding_title_local_stations
+                                OnboardingStepKind.LEAGUES -> Res.string.onboarding_title_sports_leagues
+                                OnboardingStepKind.TEAMS -> Res.string.onboarding_title_favorite_teams
+                                OnboardingStepKind.PLEX_SIGN_IN -> Res.string.onboarding_title_plex_signin
+                                OnboardingStepKind.JELLYFIN_SIGN_IN -> Res.string.onboarding_title_jellyfin_signin
+                                OnboardingStepKind.PLAYLIST -> Res.string.onboarding_title_connect_provider
                             }
                         ),
                         fontFamily = displayTitleFont,
@@ -212,8 +262,11 @@ fun OnboardingScreen(
                     )
                 }
 
-                if (state.onboardingCanDismiss || step in 1..3) {
+                if (state.onboardingCanDismiss || safeStepIndex > 0) {
                     DialbirdActionPill(stringResource(Res.string.onboarding_skip_setup), selected = false) {
+                        if (draftModules.iptvLive || draftModules.hasAnyVod) {
+                            viewModel.setEnabledAppModules(draftModules)
+                        }
                         viewModel.finishOnboarding()
                     }
                 }
@@ -225,16 +278,16 @@ fun OnboardingScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                for (i in 0..4) {
+                for (i in steps.indices) {
                     val segColor = when {
-                        i == step -> DialbirdGold
-                        i < step -> DialbirdGold.copy(alpha = 0.55f)
+                        i == safeStepIndex -> DialbirdGold
+                        i < safeStepIndex -> DialbirdGold.copy(alpha = 0.55f)
                         else -> DialbirdBorderSubtle
                     }
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(if (i == step) 5.dp else 3.dp)
+                            .height(if (i == safeStepIndex) 5.dp else 3.dp)
                             .clip(OnboardingProgressShape)
                             .background(segColor),
                     )
@@ -243,8 +296,8 @@ fun OnboardingScreen(
 
             // Step Body
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (step) {
-                    0 -> WelcomeStep(
+                when (currentStepKind) {
+                    OnboardingStepKind.WELCOME -> WelcomeStep(
                         appLanguageTag = state.appLanguageTag,
                         onSelectLanguage = viewModel::setAppLanguage,
                         privacyFocus = privacyFocus,
@@ -253,7 +306,18 @@ fun OnboardingScreen(
                             showPrivacy = true
                         },
                     )
-                    1 -> MarketsStep(
+                    OnboardingStepKind.MODULES -> ModulesStep(
+                        firstFocus = stepContentFocus,
+                        modules = draftModules,
+                        showValidationError = modulesValidationError,
+                        onUpdateModules = { updated ->
+                            draftModules = updated
+                            if (updated.iptvLive || updated.hasAnyVod) {
+                                modulesValidationError = false
+                            }
+                        },
+                    )
+                    OnboardingStepKind.MARKETS -> MarketsStep(
                         firstFocus = stepContentFocus,
                         metros = state.availableMetros,
                         selectedRegions = state.selectedRegions,
@@ -261,7 +325,7 @@ fun OnboardingScreen(
                         onToggleRegion = { viewModel.toggleRegionSelection(it) },
                         onToggleMetro = { viewModel.toggleMetroSelection(it) },
                     )
-                    2 -> LeaguesStep(
+                    OnboardingStepKind.LEAGUES -> LeaguesStep(
                         firstFocus = stepContentFocus,
                         leagues = state.availableLeagues,
                         enabledLeagues = state.enabledLeagues,
@@ -269,12 +333,30 @@ fun OnboardingScreen(
                         onSelectAll = { viewModel.setEnabledLeagues(state.availableLeagues.map { it.key }.toSet()) },
                         onClearAll = { viewModel.setEnabledLeagues(emptySet()) },
                     )
-                    3 -> TeamsStep(
+                    OnboardingStepKind.TEAMS -> TeamsStep(
                         firstFocus = stepContentFocus,
                         state = state,
                         onToggleTeam = { key, enabled -> viewModel.toggleMyTeamEnabled(key, enabled) },
                     )
-                    else -> PlaylistStep(
+                    OnboardingStepKind.PLEX_SIGN_IN -> PlexOnboardingStep(
+                        firstFocus = stepContentFocus,
+                        state = state,
+                        qrMatrixProvider = { url -> viewModel.generateQrMatrix(url, 220) },
+                        onStartPinAuth = viewModel::startPlexPinAuth,
+                        onCancelPinAuth = viewModel::cancelPlexAuth,
+                        onConfigureManualServer = { url, token, name, machineId ->
+                            scope.launch { viewModel.configurePlexServerManually(url, token, name, machineId) }
+                        },
+                    )
+                    OnboardingStepKind.JELLYFIN_SIGN_IN -> JellyfinOnboardingStep(
+                        firstFocus = stepContentFocus,
+                        state = state,
+                        onOpenConnectModal = {
+                            focusRestoreScope.record(stepContentFocus)
+                            showJellyfinModal = true
+                        },
+                    )
+                    OnboardingStepKind.PLAYLIST -> PlaylistStep(
                         firstFocus = stepContentFocus,
                         onRecordTriggerFocus = focusRestoreScope::record,
                         sources = state.sources,
@@ -291,13 +373,14 @@ fun OnboardingScreen(
             }
 
             // Footer Navigation (UI-P1-02: Always keep compact Back / Continue reachable even when IME is open in landscape!)
-            // UI-P0-07: On TV, focus primary step content on Steps 1-4 (only focus footer on Step 0 or Step 4 with sources configured).
-            LaunchedEffect(step, state.isTvDevice, state.sources.isNotEmpty()) {
+            LaunchedEffect(currentStepKind, state.isTvDevice, state.sources.isNotEmpty(), state.plex.isConfigured, state.jellyfin.isConfigured) {
                 if (state.isTvDevice) {
                     androidx.compose.runtime.withFrameNanos { }
                     val target = when {
-                        step == 0 -> primaryFocus
-                        step == 4 && state.sources.isNotEmpty() -> primaryFocus
+                        currentStepKind == OnboardingStepKind.WELCOME -> primaryFocus
+                        currentStepKind == OnboardingStepKind.PLAYLIST && state.sources.isNotEmpty() -> primaryFocus
+                        currentStepKind == OnboardingStepKind.PLEX_SIGN_IN && state.plex.isConfigured -> primaryFocus
+                        currentStepKind == OnboardingStepKind.JELLYFIN_SIGN_IN && state.jellyfin.isConfigured -> primaryFocus
                         else -> stepContentFocus
                     }
                     if (runCatching { target.requestFocus() }.isFailure) {
@@ -310,15 +393,17 @@ fun OnboardingScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (step > 0) {
-                    DialbirdActionPill(stringResource(Res.string.common_back), selected = false, maxLines = 1) { step -= 1 }
+                if (safeStepIndex > 0) {
+                    DialbirdActionPill(stringResource(Res.string.common_back), selected = false, maxLines = 1) {
+                        step = safeStepIndex - 1
+                    }
                 } else {
                     Spacer(Modifier.width(8.dp))
                 }
 
-                val nextLabel = when (step) {
-                    0 -> stringResource(Res.string.onboarding_get_started_with_arrow, "").trim()
-                    4 -> stringResource(Res.string.onboarding_finish_setup)
+                val nextLabel = when {
+                    currentStepKind == OnboardingStepKind.WELCOME -> stringResource(Res.string.onboarding_get_started_with_arrow, "").trim()
+                    isLastStep -> stringResource(Res.string.onboarding_finish_setup)
                     else -> stringResource(Res.string.common_continue)
                 }
                 DialbirdActionPill(
@@ -328,8 +413,15 @@ fun OnboardingScreen(
                     maxLines = 1,
                     focusRequester = primaryFocus,
                 ) {
-                    if (step < 4) {
-                        step += 1
+                    if (currentStepKind == OnboardingStepKind.MODULES) {
+                        if (!draftModules.iptvLive && !draftModules.hasAnyVod) {
+                            modulesValidationError = true
+                            return@DialbirdActionPill
+                        }
+                        viewModel.setEnabledAppModules(draftModules)
+                    }
+                    if (!isLastStep) {
+                        step = safeStepIndex + 1
                     } else {
                         viewModel.finishOnboarding()
                     }
@@ -338,6 +430,18 @@ fun OnboardingScreen(
         }
 
         if (showPrivacy) PrivacyPolicyDialog { showPrivacy = false }
+        if (showJellyfinModal) {
+            JellyfinConfigDialog(
+                jellyfinState = state.jellyfin,
+                onStartQuickConnect = viewModel::startJellyfinQuickConnect,
+                onCancelQuickConnect = viewModel::cancelJellyfinQuickConnect,
+                onSignInPassword = viewModel::signInJellyfinWithPassword,
+                onDismiss = {
+                    viewModel.cancelJellyfinQuickConnect()
+                    showJellyfinModal = false
+                },
+            )
+        }
         editorTarget?.let { target ->
             val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
                 resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
@@ -503,6 +607,184 @@ private fun WelcomeStep(
     }
 }
 
+@Composable
+private fun ModulesStep(
+    firstFocus: FocusRequester,
+    modules: EnabledAppModules,
+    showValidationError: Boolean,
+    onUpdateModules: (EnabledAppModules) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = stringResource(Res.string.onboarding_modules_prompt),
+            color = DialbirdTextMuted,
+            fontSize = 13.sp,
+        )
+        if (showValidationError) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(OnboardingChoiceTileShape)
+                    .background(DialbirdRose.copy(alpha = 0.16f))
+                    .border(1.dp, DialbirdRose, OnboardingChoiceTileShape)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = stringResource(Res.string.modules_at_least_one_required),
+                    color = DialbirdRose,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        SelectableChoiceTile(
+            title = stringResource(Res.string.onboarding_modules_plex_title),
+            subtitle = stringResource(Res.string.onboarding_modules_plex_subtitle),
+            selected = modules.plex,
+            accentColor = DialbirdGold,
+            focusRequester = firstFocus,
+            onClick = { onUpdateModules(modules.copy(plex = !modules.plex)) },
+        )
+        SelectableChoiceTile(
+            title = stringResource(Res.string.onboarding_modules_jellyfin_title),
+            subtitle = stringResource(Res.string.onboarding_modules_jellyfin_subtitle),
+            selected = modules.jellyfin,
+            accentColor = DialbirdGold,
+            onClick = { onUpdateModules(modules.copy(jellyfin = !modules.jellyfin)) },
+        )
+        SelectableChoiceTile(
+            title = stringResource(Res.string.onboarding_modules_iptv_live_title),
+            subtitle = stringResource(Res.string.onboarding_modules_iptv_live_subtitle),
+            selected = modules.iptvLive,
+            accentColor = DialbirdLiveGreen,
+            onClick = { onUpdateModules(modules.copy(iptvLive = !modules.iptvLive)) },
+        )
+        if (modules.iptvLive) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(start = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SelectableChoiceTile(
+                    title = stringResource(Res.string.onboarding_modules_sports_title),
+                    subtitle = stringResource(Res.string.onboarding_modules_sports_subtitle),
+                    selected = modules.sportsHub,
+                    accentColor = DialbirdLiveGreen,
+                    onClick = { onUpdateModules(modules.copy(sportsHub = !modules.sportsHub)) },
+                )
+                SelectableChoiceTile(
+                    title = stringResource(Res.string.onboarding_modules_dvr_title),
+                    subtitle = stringResource(Res.string.onboarding_modules_dvr_subtitle),
+                    selected = modules.dvrRecordings,
+                    accentColor = DialbirdLiveGreen,
+                    onClick = { onUpdateModules(modules.copy(dvrRecordings = !modules.dvrRecordings)) },
+                )
+            }
+        }
+        SelectableChoiceTile(
+            title = stringResource(Res.string.onboarding_modules_iptv_vod_title),
+            subtitle = stringResource(Res.string.onboarding_modules_iptv_vod_subtitle),
+            selected = modules.iptvVod,
+            accentColor = DialbirdGold,
+            onClick = { onUpdateModules(modules.copy(iptvVod = !modules.iptvVod)) },
+        )
+    }
+}
+
+@Composable
+private fun PlexOnboardingStep(
+    firstFocus: FocusRequester,
+    state: MainUiState,
+    qrMatrixProvider: (String) -> com.dialbird.app.data.config.QrMatrix?,
+    onStartPinAuth: () -> Unit,
+    onCancelPinAuth: () -> Unit,
+    onConfigureManualServer: (String, String, String, String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = stringResource(Res.string.onboarding_plex_prompt),
+            color = DialbirdTextMuted,
+            fontSize = 13.sp,
+        )
+        PlexQuickSignInCard(
+            plex = state.plex,
+            qrMatrixProvider = qrMatrixProvider,
+            onStartPinAuth = onStartPinAuth,
+            onCancelPinAuth = onCancelPinAuth,
+            onConfigureManualServer = onConfigureManualServer,
+            primaryFocusRequester = firstFocus,
+        )
+        Text(
+            text = stringResource(Res.string.onboarding_plex_skip_note),
+            color = DialbirdTextSubtle,
+            fontSize = 12.sp,
+        )
+    }
+}
+
+@Composable
+private fun JellyfinOnboardingStep(
+    firstFocus: FocusRequester,
+    state: MainUiState,
+    onOpenConnectModal: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = stringResource(Res.string.onboarding_jellyfin_prompt),
+            color = DialbirdTextMuted,
+            fontSize = 13.sp,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(OnboardingChoiceTileShape)
+                .background(DialbirdCardSurface)
+                .border(1.dp, DialbirdBorderSubtle, OnboardingChoiceTileShape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = if (state.jellyfin.isConfigured) {
+                    stringResource(
+                        Res.string.settings_jellyfin_status_on,
+                        state.jellyfin.serverName.ifBlank { state.jellyfin.serverUrl },
+                        state.jellyfin.username.ifBlank { stringResource(Res.string.jellyfin_label) },
+                    )
+                } else {
+                    stringResource(Res.string.settings_jellyfin_status_off)
+                },
+                color = DialbirdWhite,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            DialbirdActionPill(
+                label = stringResource(
+                    if (state.jellyfin.isConfigured) Res.string.settings_jellyfin_reconnect
+                    else Res.string.settings_jellyfin_connect_btn,
+                ),
+                selected = true,
+                accentTint = DialbirdGold,
+                focusRequester = firstFocus,
+                onClick = onOpenConnectModal,
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MarketsStep(
@@ -531,7 +813,7 @@ private fun MarketsStep(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
+        item(key = "markets_header", span = { GridItemSpan(maxLineSpan) }) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(Res.string.onboarding_markets_prompt),
@@ -567,7 +849,7 @@ private fun MarketsStep(
                 )
             }
         }
-        if (filteredMetros.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+        if (filteredMetros.isEmpty()) item(key = "markets_empty", span = { GridItemSpan(maxLineSpan) }) {
             Text(stringResource(Res.string.onboarding_markets_empty), color = DialbirdTextMuted, modifier = Modifier.padding(vertical = 12.dp))
         }
         items(filteredMetros, key = { it.key }) { metro ->
@@ -692,7 +974,7 @@ private fun TeamsStep(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
+        item(key = "teams_header", span = { GridItemSpan(maxLineSpan) }) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = pluralStringResource(Res.plurals.onboarding_teams_prompt, enabledCount, enabledCount),
@@ -736,7 +1018,7 @@ private fun TeamsStep(
                 }
             }
         }
-        if (filteredTeams.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+        if (filteredTeams.isEmpty()) item(key = "teams_empty", span = { GridItemSpan(maxLineSpan) }) {
             Text(stringResource(Res.string.onboarding_teams_empty), color = DialbirdTextMuted, modifier = Modifier.padding(vertical = 12.dp))
         }
         items(filteredTeams, key = { it.teamKey }, contentType = { "choice_tile" }) { team ->

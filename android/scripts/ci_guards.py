@@ -1,0 +1,470 @@
+"""Shared CI guardrails for GitHub Actions and GitLab CI."""
+import argparse
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from urllib.parse import parse_qs, urlparse
+
+
+CRED_PATTERNS = [
+    (
+        "xtream_query",
+        re.compile(
+            r'(?:https?://[^"\'\s]+/)?(?:get|player_api)\.php\?[^"\'\s]*'
+            r'(?:username=[^&"\'\s$<>{}\\]+&[^"\'\s]*password=[^&"\'\s$<>{}\\]+|'
+            r'password=[^&"\'\s$<>{}\\]+&[^"\'\s]*username=[^&"\'\s$<>{}\\]+)'
+        ),
+    ),
+    (
+        "xtream_path",
+        re.compile(r'https?://[^"\'\s]+/(?:live|movie|series)/[^/"\'\s$<>{}\\]+/[^/"\'\s$<>{}\\]+/[^"\'\s$<>{}\\]*'),
+    ),
+    (
+        "plex_token",
+        re.compile(r'X-Plex-Token["\']?(?:\s*[=:]\s*["\']?[A-Za-z0-9._-]{6,}|,\s*["\'][A-Za-z0-9._-]{6,})'),
+    ),
+    (
+        "emby_token",
+        re.compile(r'MediaBrowser\s+[^"\'\n]*Token=["\']?[A-Za-z0-9._-]{6,}'),
+    ),
+    (
+        "private_key",
+        re.compile(r'BEGIN (?:RSA |EC |OPENSSH )?' + r'PRIVATE KEY'),
+    ),
+]
+
+ALLOWED_HOSTS = {"example.invalid", "example.com", "localhost", "127.0.0.1"}
+TEST_PATH_RE = re.compile(r'(?:^|/)(?:src/(?:test|jvmTest|commonTest|androidTest)|DialbirdTests)/')
+TEST_ALLOWED_HOSTS = ALLOWED_HOSTS | {"example", "host"}
+TEST_ALLOWED_LAN_IPS = {"192.168.1.50", "192.168.0.50"}
+TEST_ALLOWED_TOKENS = {
+    "plex-secret-token",
+    "plex-secret-xyz",
+    "tok-123",
+    "tok123",
+    "srv-tok",
+    "secret",
+    "SuperSecretPlexTok99",
+}
+
+FORBIDDEN_NATIVE_MARKERS = (
+    b"--enable-gpl",
+    b"--enable-nonfree",
+    b"-Dgpl=true",
+    b"libx264",
+    b"x264_encoder_open",
+    b"libx265",
+    b"x265_encoder_open",
+    b"This build of mpv is licensed under the GPL",
+)
+FORBIDDEN_NATIVE_MARKERS_LOWER = tuple(m.lower() for m in FORBIDDEN_NATIVE_MARKERS)
+
+REQUIRED_LICENSE_FILES = (
+    "Apache-2.0.txt",
+    "LGPL-2.1.txt",
+    "LGPL-3.0.txt",
+    "LGPL-3.0-GPL-reference.txt",
+    "OFL-IBM-Plex-Sans.txt",
+    "THIRD-PARTY-NOTICES.txt",
+)
+
+EXPECTED_LOCALE_DIRS = {
+    "values",
+    "values-es",
+    "values-fr",
+    "values-pt-rBR",
+    "values-zh-rCN",
+    "values-hi",
+    "values-ar",
+}
+
+PRINTF_SPECIFIER_RE = re.compile(r'%(?:\d+\$)?[sScdoxXeEfgGaAtTbBhH]')
+
+
+def is_allowed_host(host: str, is_test: bool) -> bool:
+    h = (host or "").strip().rstrip(".").lower()
+    if not h:
+        return False
+    allowed = TEST_ALLOWED_HOSTS if is_test else ALLOWED_HOSTS
+    if h in allowed:
+        return True
+    if any(h.endswith("." + d) for d in ("example.invalid", "example.com")):
+        return True
+    if is_test:
+        if h == "example" or h.endswith(".example"):
+            return True
+        if h in TEST_ALLOWED_LAN_IPS:
+            return True
+        if h.endswith(".plex.direct") and (h.startswith("192-168-0-50.") or h.startswith("192-168-1-10.")):
+            return True
+    return False
+
+
+def is_match_allowlisted(rule: str, match_text: str, rel_path: str) -> bool:
+    is_test = bool(TEST_PATH_RE.search(rel_path))
+    if rule == "xtream_query":
+        if "://" in match_text:
+            parsed = urlparse(match_text)
+            if is_allowed_host(parsed.hostname or "", is_test):
+                return True
+            qs = parse_qs(parsed.query)
+            return qs.get("username") == ["REDACTED"] and qs.get("password") == ["REDACTED"]
+        if not is_test:
+            return False
+        parsed = urlparse("http://" + match_text.lstrip("/"))
+        qs = parse_qs(parsed.query)
+        return (
+            (parsed.hostname == "192.168.1.50" and qs.get("username") == ["a"] and qs.get("password") == ["b"])
+            or qs.get("username") == ["example"]
+        )
+    if rule == "xtream_path":
+        return is_allowed_host(urlparse(match_text).hostname or "", is_test)
+    if rule == "plex_token":
+        m_val = re.search(r'[A-Za-z0-9._-]{6,}$', match_text.rstrip("\"'"))
+        tok = m_val.group(0) if m_val else ""
+        return tok == "REDACTED" or (is_test and tok in TEST_ALLOWED_TOKENS)
+    if rule == "emby_token":
+        m_val = re.search(r'Token=["\']?([A-Za-z0-9._-]{6,})', match_text)
+        tok = m_val.group(1) if m_val else ""
+        return tok == "REDACTED" or (is_test and tok in TEST_ALLOWED_TOKENS)
+    if rule == "private_key":
+        return (
+            is_test
+            and rel_path == "android/app-desktop/src/test/kotlin/com/dialbird/app/windows/desktop/Wave3BDesktopSecurityAndEglTest.kt"
+        )
+    return False
+
+
+def cmd_credentials() -> int:
+    res = subprocess.run(
+        ["git", "ls-files", "-z", "--", "android", "apple", "windows"],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        print(f"::error::git ls-files credential guard failed with exit code {res.returncode}")
+        return res.returncode or 1
+
+    findings = []
+    for raw_rel in res.stdout.split(b"\x00"):
+        if not raw_rel:
+            continue
+        rel_path = raw_rel.decode("utf-8", errors="replace")
+        p = pathlib.Path(rel_path)
+        if not p.is_file():
+            continue
+        raw_bytes = p.read_bytes()
+        if b"\x00" in raw_bytes[:8192]:
+            continue
+        text = raw_bytes.decode("utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for rule, pattern in CRED_PATTERNS:
+                for m in pattern.finditer(line):
+                    if not is_match_allowlisted(rule, m.group(0), rel_path):
+                        findings.append(f"{rel_path}:{lineno} [{rule}]")
+
+    if findings:
+        for item in findings:
+            print(item)
+        print("::error::Potential hardcoded IPTV credential or private key detected in repository!")
+        return 1
+    print("Credential guard clean (per-match evaluation).")
+    return 0
+
+
+def find_forbidden_markers(data: bytes) -> list[str]:
+    lower = data.lower()
+    return [
+        marker.decode("ascii")
+        for marker, needle in zip(FORBIDDEN_NATIVE_MARKERS, FORBIDDEN_NATIVE_MARKERS_LOWER)
+        if needle in lower
+    ]
+
+
+def element_text(el: ET.Element) -> str:
+    return "".join(el.itertext())
+
+
+def format_signature(text: str) -> tuple[str, ...]:
+    return tuple(sorted(PRINTF_SPECIFIER_RE.findall(text.replace("%%", ""))))
+
+
+def cmd_static() -> int:
+    root = pathlib.Path(".")
+    gpl_files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in {".git", ".gradle", "build"}]
+        for fname in filenames:
+            if fname.casefold() == "gpl-3.0.txt":
+                gpl_files.append(pathlib.Path(dirpath) / fname)
+    if gpl_files:
+        print("Forbidden GPL-3.0.txt found:", [str(p) for p in sorted(gpl_files)])
+        return 1
+
+    for base in (root / "android/app/src/main/assets/licenses", root / "android/app-desktop/src/main/resources/licenses"):
+        for fname in REQUIRED_LICENSE_FILES:
+            fpath = base / fname
+            if not fpath.is_file() or fpath.stat().st_size <= 0:
+                print(f"Missing or empty required license file: {fpath}")
+                return 1
+
+    x86_so = root / "android/app/src/main/jniLibs/x86"
+    if x86_so.exists():
+        print(f"Unused x86 jniLibs directory must be removed: {x86_so}")
+        return 1
+
+    for so in sorted((root / "android/app/src/main/jniLibs").rglob("*.so")):
+        hits = find_forbidden_markers(so.read_bytes())
+        if hits:
+            print(f"Forbidden GPL/nonfree marker(s) {hits} in {so}")
+            return 1
+
+    for res_root in (root / "android/shared-ui/src/commonMain/composeResources", root / "android/app/src/main/res"):
+        dirs = {p.name for p in res_root.glob("values*") if p.is_dir()}
+        if dirs != EXPECTED_LOCALE_DIRS:
+            print(f"Locale directory drift in {res_root}: got {sorted(dirs)}, expected {sorted(EXPECTED_LOCALE_DIRS)}")
+            return 1
+
+        base_root = ET.parse(res_root / "values/strings.xml").getroot()
+        base_txt = (res_root / "values/strings.xml").read_text(encoding="utf-8")
+        if "libvlc" in base_txt.casefold():
+            print(f"Stale LibVLC string in {res_root / 'values/strings.xml'}")
+            return 1
+
+        base_strings = base_root.findall("string")
+        req_keys = {el.attrib["name"] for el in base_strings if el.attrib.get("translatable", "true") != "false"}
+        all_base_keys = {el.attrib["name"] for el in base_strings}
+        base_fmt = {el.attrib["name"]: format_signature(element_text(el)) for el in base_strings}
+        req_plurals = {el.attrib["name"] for el in base_root.findall("plurals")}
+        plural_fmt = {
+            el.attrib["name"]: {item.attrib["quantity"]: format_signature(element_text(item)) for item in el.findall("item")}
+            for el in base_root.findall("plurals")
+        }
+
+        for loc_dir in sorted(EXPECTED_LOCALE_DIRS - {"values"}):
+            xml_path = res_root / loc_dir / "strings.xml"
+            txt = xml_path.read_text(encoding="utf-8")
+            if "libvlc" in txt.casefold():
+                print(f"Stale LibVLC string in {xml_path}")
+                return 1
+            doc = ET.parse(xml_path).getroot()
+            s_elems = doc.findall("string")
+            p_elems = doc.findall("plurals")
+            s_keys = {el.attrib["name"] for el in s_elems}
+            p_keys = {el.attrib["name"] for el in p_elems}
+            miss_s = sorted(req_keys - s_keys)
+            miss_p = sorted(req_plurals - p_keys)
+            extra_s = sorted(s_keys - all_base_keys)
+            extra_p = sorted(p_keys - req_plurals)
+            if miss_s or miss_p:
+                print(f"Missing keys in {xml_path}: strings={miss_s[:10]} plurals={miss_p[:10]}")
+                return 1
+            if extra_s or extra_p:
+                print(f"Extra keys in {xml_path}: strings={extra_s[:10]} plurals={extra_p[:10]}")
+                return 1
+            for el in s_elems:
+                name = el.attrib["name"]
+                loc_sig = format_signature(element_text(el))
+                if loc_sig != base_fmt.get(name, ()):
+                    print(f"Format mismatch in {xml_path} key={name}: base={base_fmt.get(name)} loc={loc_sig}")
+                    return 1
+            for el in p_elems:
+                name = el.attrib["name"]
+                base_p_map = plural_fmt.get(name, {})
+                expected_sigs = set(base_p_map.values())
+                if len(expected_sigs) == 1:
+                    expected_sig = next(iter(expected_sigs))
+                    for item in el.findall("item"):
+                        loc_sig = format_signature(element_text(item))
+                        if loc_sig != expected_sig:
+                            print(f"Plural format mismatch in {xml_path} key={name}[{item.attrib.get('quantity')}]: base={expected_sig} loc={loc_sig}")
+                            return 1
+
+    manifest_path = root / "android/app/src/main/AndroidManifest.xml"
+    manifest_root = ET.parse(manifest_path).getroot()
+    android_ns = "{http://schemas.android.com/apk/res/android}"
+    forbidden_query_data_attrs = ("port", "path", "pathPrefix", "pathPattern", "pathSuffix", "pathAdvancedPattern")
+    for idx, intent_el in enumerate(manifest_root.findall("./queries/intent"), start=1):
+        actions = intent_el.findall("action")
+        if len(actions) != 1:
+            print(f"{manifest_path}: <queries>/<intent> #{idx} must declare exactly 1 <action>, found {len(actions)}")
+            return 1
+        data_nodes = intent_el.findall("data")
+        if len(data_nodes) > 1:
+            print(
+                f"{manifest_path}: <queries>/<intent> #{idx} declares {len(data_nodes)} <data> tags; "
+                "Android PackageManager allows at most 1 <data> (one scheme/mimeType) per <queries>/<intent>"
+            )
+            return 1
+        if data_nodes:
+            for attr in forbidden_query_data_attrs:
+                if f"{android_ns}{attr}" in data_nodes[0].attrib:
+                    print(f"{manifest_path}: <queries>/<intent> #{idx} uses forbidden <data android:{attr}> attribute")
+                    return 1
+
+    print("Static LGPL compliance & 7-locale parity guard passed.")
+    return 0
+
+
+def cmd_post_build(apk_dir_str: str, required_abis: tuple[str, ...], forbid_x86_64: bool) -> int:
+    root = pathlib.Path(".")
+    scanned_so_count = 0
+
+    jnilibs_so = sorted((root / "android/app/src/main/jniLibs").rglob("*.so"))
+    if not jnilibs_so:
+        print("::error::Expected staged jniLibs .so binaries, found 0")
+        return 1
+    for so in jnilibs_so:
+        scanned_so_count += 1
+        hits = find_forbidden_markers(so.read_bytes())
+        if hits:
+            print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {so}")
+            return 1
+
+    aar = root / "android/app/libs/libmpv-lgpl-0.41.0-3.aar"
+    if not aar.is_file():
+        print(f"::error::Resolved LGPL libmpv AAR missing after Gradle build: {aar}")
+        return 1
+    aar_so_count = 0
+    with zipfile.ZipFile(aar) as zf:
+        for name in sorted(zf.namelist()):
+            if name.startswith("jni/") and name.endswith(".so"):
+                aar_so_count += 1
+                scanned_so_count += 1
+                hits = find_forbidden_markers(zf.read(name))
+                if hits:
+                    print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {aar}:{name}")
+                    return 1
+    if aar_so_count == 0:
+        print(f"::error::Zero .so libraries found inside {aar}")
+        return 1
+
+    apks = sorted((root / apk_dir_str).glob("*.apk"))
+    if not apks:
+        print(f"::error::Expected built APK(s) under {apk_dir_str}, found 0")
+        return 1
+
+    required_lic_set = set(REQUIRED_LICENSE_FILES)
+    apk_so_count = 0
+    for apk in apks:
+        with zipfile.ZipFile(apk) as zf:
+            packaged_lics = set()
+            packaged_abis: dict[str, set[str]] = {}
+            for info in sorted(zf.infolist(), key=lambda e: e.filename):
+                name = info.filename
+                if name.startswith("assets/licenses/") and not info.is_dir():
+                    lic_name = pathlib.Path(name).name
+                    if lic_name.casefold() == "gpl-3.0.txt":
+                        print(f"::error::Forbidden GPL-3.0.txt packaged in {apk}:{name}")
+                        return 1
+                    if info.file_size <= 0:
+                        print(f"::error::Empty license asset packaged in {apk}:{name}")
+                        return 1
+                    packaged_lics.add(lic_name)
+                if name.startswith("lib/x86/") and name.endswith(".so"):
+                    print(f"::error::Unexpected x86 .so packaged in {apk}:{name}")
+                    return 1
+                if forbid_x86_64 and name.startswith("lib/x86_64/") and name.endswith(".so"):
+                    print(f"::error::Unexpected x86_64 .so packaged in {apk}:{name}")
+                    return 1
+                if name.startswith("lib/") and name.endswith(".so"):
+                    apk_so_count += 1
+                    scanned_so_count += 1
+                    parts = name.split("/")
+                    if len(parts) == 3:
+                        packaged_abis.setdefault(parts[1], set()).add(parts[2])
+                    hits = find_forbidden_markers(zf.read(name))
+                    if hits:
+                        print(f"::error::Forbidden GPL/nonfree marker(s) {hits} in {apk}:{name}")
+                        return 1
+            missing_lic = sorted(required_lic_set - packaged_lics)
+            if missing_lic:
+                print(f"::error::Missing required license assets in {apk}: {missing_lic}")
+                return 1
+            for abi in required_abis:
+                libs = packaged_abis.get(abi, set())
+                for req_so in ("libmpv.so", "libffmpegJNI.so"):
+                    if req_so not in libs:
+                        print(f"::error::Missing {req_so} for ABI {abi} in {apk}")
+                        return 1
+
+    if apk_so_count == 0 or scanned_so_count == 0:
+        print(f"::error::Fail-closed native scan failed: apk_so_count={apk_so_count}, scanned_so_count={scanned_so_count}")
+        return 1
+
+    print(f"Post-build LGPL native ELF scan passed: jniLibs={len(jnilibs_so)}, aar={aar_so_count}, apk={apk_so_count}, total_scanned={scanned_so_count}.")
+    return 0
+
+
+def cmd_android_test_results(results_dir_str: str) -> int:
+    xmls = sorted(pathlib.Path(results_dir_str).rglob("TEST-*.xml"))
+    if not xmls:
+        print(f"::error::No androidTest XML results found under {results_dir_str}/")
+        return 1
+
+    total_tests = 0
+    total_failures = 0
+    total_errors = 0
+    total_skipped = 0
+    executed_cases = set()
+    for xf in xmls:
+        root = ET.parse(xf).getroot()
+        suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+        for suite in suites:
+            total_tests += int(suite.attrib.get("tests", "0"))
+            total_failures += int(suite.attrib.get("failures", "0"))
+            total_errors += int(suite.attrib.get("errors", "0"))
+            total_skipped += int(suite.attrib.get("skipped", "0"))
+        for tc in root.iter("testcase"):
+            if tc.find("skipped") is not None:
+                continue
+            cls = tc.attrib.get("classname", "")
+            if cls:
+                executed_cases.add(cls.rsplit(".", 1)[-1])
+
+    executed_tests = total_tests - total_skipped
+    print(
+        f"androidTest summary: files={len(xmls)} tests={total_tests} executed={executed_tests} "
+        f"failures={total_failures} errors={total_errors} skipped={total_skipped} classes={sorted(executed_cases)}"
+    )
+    if total_tests == 0 or executed_tests <= 0 or total_failures > 0 or total_errors > 0:
+        print("::error::Android instrumentation run failed or executed zero non-skipped tests")
+        return 1
+    for required_suite in ("DialbirdMigrationTest", "OnDemandTvFocusTest"):
+        if required_suite not in executed_cases:
+            print(f"::error::Required instrumentation suite did not execute: {required_suite}")
+            return 1
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("credentials")
+    sub.add_parser("static")
+    pb = sub.add_parser("post-build")
+    pb.add_argument("--apk-dir", default="android/app/build/outputs/apk/debug")
+    pb.add_argument("--abis", default="arm64-v8a,armeabi-v7a,x86_64")
+    pb.add_argument("--forbid-x86-64", action="store_true")
+    at = sub.add_parser("android-test-results")
+    at.add_argument("--results-dir", default="android/app/build/outputs/androidTest-results/connected")
+
+    args = parser.parse_args()
+    if args.cmd == "credentials":
+        return cmd_credentials()
+    if args.cmd == "static":
+        return cmd_static()
+    if args.cmd == "post-build":
+        abis = tuple(a.strip() for a in args.abis.split(",") if a.strip())
+        return cmd_post_build(args.apk_dir, abis, args.forbid_x86_64)
+    if args.cmd == "android-test-results":
+        return cmd_android_test_results(args.results_dir)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

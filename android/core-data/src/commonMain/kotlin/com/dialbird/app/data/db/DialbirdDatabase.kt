@@ -6,9 +6,11 @@ import androidx.room.RoomDatabase
 import androidx.room.RoomDatabaseConstructor
 import androidx.room.Transactor
 import androidx.room.migration.Migration
+import androidx.room.useReaderConnection
 import androidx.room.useWriterConnection
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingDao
 
@@ -34,8 +36,13 @@ expect open class DialbirdDatabaseCompanionBase()
         MultiViewPresetEntity::class,
         ExtraEpgSourceEntity::class,
         AutoDvrRuleEntity::class,
+        UserProfileEntity::class,
+        VodDownloadEntity::class,
+        VodMetadataCacheEntity::class,
+        PlexOfflineProgressOutboxEntity::class,
+        PlexDownloadRuleEntity::class,
     ],
-    version = 8,
+    version = 10,
     exportSchema = true,
 )
 @ConstructedBy(DialbirdDatabaseConstructor::class)
@@ -55,6 +62,19 @@ abstract class DialbirdDatabase : RoomDatabase() {
     abstract fun multiViewPresetDao(): MultiViewPresetDao
     abstract fun extraEpgSourceDao(): ExtraEpgSourceDao
     abstract fun autoDvrRuleDao(): AutoDvrRuleDao
+    abstract fun userProfileDao(): UserProfileDao
+    abstract fun vodDownloadDao(): VodDownloadDao
+    abstract fun vodMetadataCacheDao(): VodMetadataCacheDao
+    abstract fun plexOfflineProgressOutboxDao(): PlexOfflineProgressOutboxDao
+    abstract fun plexDownloadRuleDao(): PlexDownloadRuleDao
+
+    data class IntegrityCheckResult(
+        val ok: Boolean,
+        val messages: List<String> = emptyList(),
+    )
+
+    suspend fun runIntegrityQuickCheck(): IntegrityCheckResult =
+        runIntegrityQuickCheck(this)
 
     companion object : DialbirdDatabaseCompanionBase() {
         val RECORDING_MIGRATION = object : Migration(1, 2) {
@@ -76,8 +96,6 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 connection.execSQL("ALTER TABLE playlist_sources ADD COLUMN providerConnectionLimit INTEGER")
             }
         }
-        val MIGRATION_1_2: Migration = RECORDING_MIGRATION
-        val MIGRATION_2_3: Migration = SOURCE_CAPABILITIES
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(connection: SQLiteConnection) {
                 connection.execSQL(
@@ -145,29 +163,124 @@ abstract class DialbirdDatabase : RoomDatabase() {
                         "`title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `description` TEXT NOT NULL, `category` TEXT NOT NULL, " +
                         "tokenize=unicode61, content=`epg_programs`)",
                 )
-                connection.execSQL(
-                    "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_BEFORE_UPDATE " +
-                        "BEFORE UPDATE OF `title`, `subtitle`, `description`, `category` ON `epg_programs` " +
-                        "BEGIN DELETE FROM `epg_programs_fts` WHERE `docid`=OLD.`rowid`; END",
-                )
-                connection.execSQL(
-                    "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_BEFORE_DELETE " +
-                        "BEFORE DELETE ON `epg_programs` " +
-                        "BEGIN DELETE FROM `epg_programs_fts` WHERE `docid`=OLD.`rowid`; END",
-                )
-                connection.execSQL(
-                    "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_AFTER_UPDATE " +
-                        "AFTER UPDATE OF `title`, `subtitle`, `description`, `category` ON `epg_programs` " +
-                        "BEGIN INSERT INTO `epg_programs_fts`(`docid`, `title`, `subtitle`, `description`, `category`) " +
-                        "VALUES (NEW.`rowid`, NEW.`title`, NEW.`subtitle`, NEW.`description`, NEW.`category`); END",
-                )
-                connection.execSQL(
-                    "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_AFTER_INSERT " +
-                        "AFTER INSERT ON `epg_programs` " +
-                        "BEGIN INSERT INTO `epg_programs_fts`(`docid`, `title`, `subtitle`, `description`, `category`) " +
-                        "VALUES (NEW.`rowid`, NEW.`title`, NEW.`subtitle`, NEW.`description`, NEW.`category`); END",
-                )
+                for (sql in EPG_FTS_CREATE_TRIGGER_SQL) {
+                    connection.execSQL(sql)
+                }
                 connection.execSQL("INSERT INTO `epg_programs_fts`(`epg_programs_fts`) VALUES('rebuild')")
+            }
+        }
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE `channels` ADD COLUMN `drmScheme` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `channels` ADD COLUMN `drmLicenseRef` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `channel_prefs` ADD COLUMN `preferredEngine` TEXT NOT NULL DEFAULT 'AUTO'")
+                connection.execSQL("ALTER TABLE `channel_prefs` ADD COLUMN `audioGainPercent` INTEGER NOT NULL DEFAULT 100")
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `user_profiles` (" +
+                        "`id` TEXT NOT NULL, `name` TEXT NOT NULL, " +
+                        "`avatarColor` TEXT NOT NULL DEFAULT '#38BDF8', " +
+                        "`isKidsProfile` INTEGER NOT NULL DEFAULT 0, " +
+                        "`pinHash` TEXT NOT NULL DEFAULT '', " +
+                        "`allowedGroupsJson` TEXT, `countryFilterJson` TEXT, " +
+                        "`createdAtEpochMs` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`id`))",
+                )
+                connection.execSQL(
+                    "INSERT OR IGNORE INTO `user_profiles` (`id`, `name`, `avatarColor`, `isKidsProfile`, `pinHash`, `allowedGroupsJson`, `countryFilterJson`, `createdAtEpochMs`) " +
+                        "VALUES ('default', 'Default', '#38BDF8', 0, '', NULL, NULL, 0)",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `favorite_channels_v9` (" +
+                        "`channelId` TEXT NOT NULL, `addedEpochSec` INTEGER NOT NULL, `sortOrder` INTEGER NOT NULL, " +
+                        "`profileId` TEXT NOT NULL DEFAULT 'default', PRIMARY KEY(`profileId`, `channelId`))",
+                )
+                connection.execSQL(
+                    "INSERT INTO `favorite_channels_v9` (`channelId`, `addedEpochSec`, `sortOrder`, `profileId`) " +
+                        "SELECT `channelId`, `addedEpochSec`, `sortOrder`, 'default' FROM `favorite_channels`",
+                )
+                connection.execSQL("DROP TABLE `favorite_channels`")
+                connection.execSQL("ALTER TABLE `favorite_channels_v9` RENAME TO `favorite_channels`")
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `recent_channels_v9` (" +
+                        "`channelId` TEXT NOT NULL, `lastWatchedEpochSec` INTEGER NOT NULL, " +
+                        "`profileId` TEXT NOT NULL DEFAULT 'default', PRIMARY KEY(`profileId`, `channelId`))",
+                )
+                connection.execSQL(
+                    "INSERT INTO `recent_channels_v9` (`channelId`, `lastWatchedEpochSec`, `profileId`) " +
+                        "SELECT `channelId`, `lastWatchedEpochSec`, 'default' FROM `recent_channels`",
+                )
+                connection.execSQL("DROP TABLE `recent_channels`")
+                connection.execSQL("ALTER TABLE `recent_channels_v9` RENAME TO `recent_channels`")
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `playback_progress_v9` (" +
+                        "`itemKey` TEXT NOT NULL, `itemType` TEXT NOT NULL, `itemId` TEXT NOT NULL, " +
+                        "`title` TEXT NOT NULL, `channelId` TEXT, `positionMs` INTEGER NOT NULL, " +
+                        "`durationMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, " +
+                        "`partIndex` INTEGER NOT NULL DEFAULT 0, `partPositionMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "`profileId` TEXT NOT NULL DEFAULT 'default', PRIMARY KEY(`profileId`, `itemKey`))",
+                )
+                connection.execSQL(
+                    "INSERT INTO `playback_progress_v9` (`itemKey`, `itemType`, `itemId`, `title`, `channelId`, `positionMs`, `durationMs`, `updatedAtEpochMs`, `partIndex`, `partPositionMs`, `profileId`) " +
+                        "SELECT `itemKey`, `itemType`, `itemId`, `title`, `channelId`, `positionMs`, `durationMs`, `updatedAtEpochMs`, `partIndex`, `partPositionMs`, 'default' FROM `playback_progress`",
+                )
+                connection.execSQL("DROP TABLE `playback_progress`")
+                connection.execSQL("ALTER TABLE `playback_progress_v9` RENAME TO `playback_progress`")
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_playback_progress_profileId_updatedAtEpochMs` ON `playback_progress` (`profileId`, `updatedAtEpochMs`)",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `vod_downloads` (" +
+                        "`downloadId` TEXT NOT NULL, `profileId` TEXT NOT NULL DEFAULT 'default', " +
+                        "`sourceId` TEXT NOT NULL, `itemKind` TEXT NOT NULL, `itemId` TEXT NOT NULL, " +
+                        "`seriesId` TEXT, `seasonNumber` INTEGER NOT NULL, `episodeNumber` INTEGER NOT NULL, " +
+                        "`title` TEXT NOT NULL, `subtitle` TEXT NOT NULL, `posterUrl` TEXT NOT NULL, " +
+                        "`streamRef` TEXT NOT NULL, `localPath` TEXT NOT NULL, " +
+                        "`bytesDownloaded` INTEGER NOT NULL DEFAULT 0, `totalBytes` INTEGER NOT NULL DEFAULT -1, " +
+                        "`status` TEXT NOT NULL, `errorDetail` TEXT NOT NULL, " +
+                        "`updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`downloadId`))",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_vod_downloads_profileId_updatedAtEpochMs` ON `vod_downloads` (`profileId`, `updatedAtEpochMs`)",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `vod_metadata_cache` (" +
+                        "`cacheKey` TEXT NOT NULL, `tmdbId` INTEGER, `imdbId` TEXT, " +
+                        "`title` TEXT NOT NULL, `year` TEXT NOT NULL, `overview` TEXT NOT NULL, " +
+                        "`posterUrl` TEXT NOT NULL, `backdropUrl` TEXT NOT NULL, `ratingVoteAvg` REAL NOT NULL, " +
+                        "`castJson` TEXT NOT NULL, `directorsJson` TEXT NOT NULL, `genresJson` TEXT NOT NULL, " +
+                        "`fetchedAtEpochSec` INTEGER NOT NULL, PRIMARY KEY(`cacheKey`))",
+                )
+            }
+        }
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE `user_profiles` ADD COLUMN `plexHomeUserUuid` TEXT")
+                connection.execSQL("ALTER TABLE `vod_downloads` ADD COLUMN `downloadMode` TEXT NOT NULL DEFAULT 'ORIGINAL'")
+                connection.execSQL("ALTER TABLE `vod_downloads` ADD COLUMN `subtitleSidecarsJson` TEXT NOT NULL DEFAULT '[]'")
+                connection.execSQL("ALTER TABLE `vod_downloads` ADD COLUMN `markersJson` TEXT NOT NULL DEFAULT '[]'")
+                connection.execSQL("ALTER TABLE `vod_downloads` ADD COLUMN `plexServerMachineId` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL("ALTER TABLE `vod_downloads` ADD COLUMN `plexUserUuid` TEXT NOT NULL DEFAULT ''")
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `plex_offline_progress_outbox` (" +
+                        "`profileId` TEXT NOT NULL, `plexUserUuid` TEXT NOT NULL, `serverMachineId` TEXT NOT NULL, " +
+                        "`ratingKey` TEXT NOT NULL, `positionMs` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, " +
+                        "`markedWatched` INTEGER NOT NULL DEFAULT 0, `updatedAtEpochMs` INTEGER NOT NULL, " +
+                        "`syncedAtEpochMs` INTEGER, `retryCount` INTEGER NOT NULL DEFAULT 0, " +
+                        "`lastError` TEXT NOT NULL DEFAULT '', " +
+                        "PRIMARY KEY(`profileId`, `plexUserUuid`, `serverMachineId`, `ratingKey`))",
+                )
+                connection.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_plex_offline_progress_outbox_syncedAtEpochMs_updatedAtEpochMs` " +
+                        "ON `plex_offline_progress_outbox` (`syncedAtEpochMs`, `updatedAtEpochMs`)",
+                )
+                connection.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `plex_download_rules` (" +
+                        "`profileId` TEXT NOT NULL, `serverMachineId` TEXT NOT NULL, `seriesRatingKey` TEXT NOT NULL, " +
+                        "`seriesTitle` TEXT NOT NULL DEFAULT '', `keepNextUnwatchedCount` INTEGER NOT NULL DEFAULT 3, " +
+                        "`autoDeleteWatchedAndSynced` INTEGER NOT NULL DEFAULT 1, `wifiOnly` INTEGER NOT NULL DEFAULT 1, " +
+                        "`downloadMode` TEXT NOT NULL DEFAULT 'ORIGINAL', `enabled` INTEGER NOT NULL DEFAULT 1, " +
+                        "`updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0, " +
+                        "PRIMARY KEY(`profileId`, `serverMachineId`, `seriesRatingKey`))",
+                )
             }
         }
 
@@ -179,6 +292,66 @@ abstract class DialbirdDatabase : RoomDatabase() {
             MIGRATION_5_6,
             MIGRATION_6_7,
             MIGRATION_7_8,
+            MIGRATION_8_9,
+            MIGRATION_9_10,
+        )
+
+        internal val CHANNELS_FTS_TRIGGER_NAMES = listOf(
+            "room_fts_content_sync_channels_fts_BEFORE_UPDATE",
+            "room_fts_content_sync_channels_fts_BEFORE_DELETE",
+            "room_fts_content_sync_channels_fts_AFTER_UPDATE",
+            "room_fts_content_sync_channels_fts_AFTER_INSERT",
+        )
+
+        private const val CHANNELS_FTS_BEFORE_UPDATE_SQL =
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_channels_fts_BEFORE_UPDATE " +
+                "BEFORE UPDATE OF `title`, `rawGroup`, `bucket`, `callSign`, `network`, `normBlob` ON `channels` " +
+                "BEGIN DELETE FROM `channels_fts` WHERE `docid`=OLD.`rowid`; END"
+
+        private const val CHANNELS_FTS_AFTER_UPDATE_SQL =
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_channels_fts_AFTER_UPDATE " +
+                "AFTER UPDATE OF `title`, `rawGroup`, `bucket`, `callSign`, `network`, `normBlob` ON `channels` " +
+                "BEGIN INSERT INTO `channels_fts`(`docid`, `title`, `rawGroup`, `bucket`, `callSign`, `network`, `normBlob`) " +
+                "VALUES (NEW.`rowid`, NEW.`title`, NEW.`rawGroup`, NEW.`bucket`, NEW.`callSign`, NEW.`network`, NEW.`normBlob`); END"
+
+        internal val CHANNELS_FTS_CREATE_TRIGGER_SQL = listOf(
+            CHANNELS_FTS_BEFORE_UPDATE_SQL,
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_channels_fts_BEFORE_DELETE " +
+                "BEFORE DELETE ON `channels` BEGIN DELETE FROM `channels_fts` WHERE `docid`=OLD.`rowid`; END",
+            CHANNELS_FTS_AFTER_UPDATE_SQL,
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_channels_fts_AFTER_INSERT " +
+                "AFTER INSERT ON `channels` " +
+                "BEGIN INSERT INTO `channels_fts`(`docid`, `title`, `rawGroup`, `bucket`, `callSign`, `network`, `normBlob`) " +
+                "VALUES (NEW.`rowid`, NEW.`title`, NEW.`rawGroup`, NEW.`bucket`, NEW.`callSign`, NEW.`network`, NEW.`normBlob`); END",
+        )
+
+        internal val EPG_FTS_TRIGGER_NAMES = listOf(
+            "room_fts_content_sync_epg_programs_fts_BEFORE_UPDATE",
+            "room_fts_content_sync_epg_programs_fts_BEFORE_DELETE",
+            "room_fts_content_sync_epg_programs_fts_AFTER_UPDATE",
+            "room_fts_content_sync_epg_programs_fts_AFTER_INSERT",
+        )
+
+        private const val EPG_FTS_BEFORE_UPDATE_SQL =
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_BEFORE_UPDATE " +
+                "BEFORE UPDATE OF `title`, `subtitle`, `description`, `category` ON `epg_programs` " +
+                "BEGIN DELETE FROM `epg_programs_fts` WHERE `docid`=OLD.`rowid`; END"
+
+        private const val EPG_FTS_AFTER_UPDATE_SQL =
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_AFTER_UPDATE " +
+                "AFTER UPDATE OF `title`, `subtitle`, `description`, `category` ON `epg_programs` " +
+                "BEGIN INSERT INTO `epg_programs_fts`(`docid`, `title`, `subtitle`, `description`, `category`) " +
+                "VALUES (NEW.`rowid`, NEW.`title`, NEW.`subtitle`, NEW.`description`, NEW.`category`); END"
+
+        internal val EPG_FTS_CREATE_TRIGGER_SQL = listOf(
+            EPG_FTS_BEFORE_UPDATE_SQL,
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_BEFORE_DELETE " +
+                "BEFORE DELETE ON `epg_programs` BEGIN DELETE FROM `epg_programs_fts` WHERE `docid`=OLD.`rowid`; END",
+            EPG_FTS_AFTER_UPDATE_SQL,
+            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_AFTER_INSERT " +
+                "AFTER INSERT ON `epg_programs` " +
+                "BEGIN INSERT INTO `epg_programs_fts`(`docid`, `title`, `subtitle`, `description`, `category`) " +
+                "VALUES (NEW.`rowid`, NEW.`title`, NEW.`subtitle`, NEW.`description`, NEW.`category`); END",
         )
 
         fun applyPerformancePragmasAndScopedFtsTriggers(
@@ -222,13 +395,11 @@ abstract class DialbirdDatabase : RoomDatabase() {
             hasScopedUpdateTrigger: (String) -> Boolean,
             runInTx: (((String) -> Unit) -> Unit) -> Unit,
         ) {
-            runCatching {
-                runPragma("PRAGMA synchronous = NORMAL")
-                runPragma("PRAGMA temp_store = MEMORY")
-                runPragma("PRAGMA busy_timeout = 5000")
-                if (cacheSizeKb < 0) {
-                    runPragma("PRAGMA cache_size = $cacheSizeKb")
-                }
+            runCatching { runPragma("PRAGMA synchronous = NORMAL") }
+            runCatching { runPragma("PRAGMA temp_store = MEMORY") }
+            runCatching { runPragma("PRAGMA busy_timeout = 5000") }
+            if (cacheSizeKb != 0) {
+                runCatching { runPragma("PRAGMA cache_size = $cacheSizeKb") }
             }
             // Scope Room's FTS4 UPDATE triggers to indexed text columns only so visibility/sortOrder/sourceId
             // updates never thrash the inverted index (Room FtsTableInfo validates only table/columns/options).
@@ -246,33 +417,15 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 runInTx { execSql ->
                     if (needChannelsTriggers) {
                         execSql("DROP TRIGGER IF EXISTS room_fts_content_sync_channels_fts_BEFORE_UPDATE")
-                        execSql(
-                            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_channels_fts_BEFORE_UPDATE " +
-                                "BEFORE UPDATE OF `title`, `rawGroup`, `bucket`, `callSign`, `network`, `normBlob` ON `channels` " +
-                                "BEGIN DELETE FROM `channels_fts` WHERE `docid`=OLD.`rowid`; END",
-                        )
+                        execSql(CHANNELS_FTS_BEFORE_UPDATE_SQL)
                         execSql("DROP TRIGGER IF EXISTS room_fts_content_sync_channels_fts_AFTER_UPDATE")
-                        execSql(
-                            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_channels_fts_AFTER_UPDATE " +
-                                "AFTER UPDATE OF `title`, `rawGroup`, `bucket`, `callSign`, `network`, `normBlob` ON `channels` " +
-                                "BEGIN INSERT INTO `channels_fts`(`docid`, `title`, `rawGroup`, `bucket`, `callSign`, `network`, `normBlob`) " +
-                                "VALUES (NEW.`rowid`, NEW.`title`, NEW.`rawGroup`, NEW.`bucket`, NEW.`callSign`, NEW.`network`, NEW.`normBlob`); END",
-                        )
+                        execSql(CHANNELS_FTS_AFTER_UPDATE_SQL)
                     }
                     if (needEpgTriggers) {
                         execSql("DROP TRIGGER IF EXISTS room_fts_content_sync_epg_programs_fts_BEFORE_UPDATE")
-                        execSql(
-                            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_BEFORE_UPDATE " +
-                                "BEFORE UPDATE OF `title`, `subtitle`, `description`, `category` ON `epg_programs` " +
-                                "BEGIN DELETE FROM `epg_programs_fts` WHERE `docid`=OLD.`rowid`; END",
-                        )
+                        execSql(EPG_FTS_BEFORE_UPDATE_SQL)
                         execSql("DROP TRIGGER IF EXISTS room_fts_content_sync_epg_programs_fts_AFTER_UPDATE")
-                        execSql(
-                            "CREATE TRIGGER IF NOT EXISTS room_fts_content_sync_epg_programs_fts_AFTER_UPDATE " +
-                                "AFTER UPDATE OF `title`, `subtitle`, `description`, `category` ON `epg_programs` " +
-                                "BEGIN INSERT INTO `epg_programs_fts`(`docid`, `title`, `subtitle`, `description`, `category`) " +
-                                "VALUES (NEW.`rowid`, NEW.`title`, NEW.`subtitle`, NEW.`description`, NEW.`category`); END",
-                        )
+                        execSql(EPG_FTS_AFTER_UPDATE_SQL)
                     }
                 }
             }
@@ -280,7 +433,7 @@ abstract class DialbirdDatabase : RoomDatabase() {
 
         /** Runs low-impact WAL maintenance + query planner optimization after background sync. */
         suspend fun runWalMaintenance(db: DialbirdDatabase, truncate: Boolean = true) {
-            runCatching {
+            runSuspendCatching {
                 db.useWriterConnection { transactor ->
                     val mode = if (truncate) "TRUNCATE" else "PASSIVE"
                     transactor.usePrepared("PRAGMA wal_checkpoint($mode)") { it.step() }
@@ -288,6 +441,29 @@ abstract class DialbirdDatabase : RoomDatabase() {
                 }
             }
         }
+
+        /**
+         * Runs SQLite `PRAGMA quick_check` safely without throwing on corruption so callers can
+         * surface diagnostics or fall back cleanly rather than silently crash-looping.
+         */
+        suspend fun runIntegrityQuickCheck(db: DialbirdDatabase): IntegrityCheckResult =
+            runSuspendCatching {
+                val rows = ArrayList<String>()
+                db.useReaderConnection { transactor ->
+                    transactor.usePrepared("PRAGMA quick_check") { stmt ->
+                        while (stmt.step()) {
+                            rows.add(stmt.getText(0))
+                        }
+                    }
+                }
+                val isOk = rows.size == 1 && rows[0].equals("ok", ignoreCase = true)
+                IntegrityCheckResult(ok = isOk, messages = rows)
+            }.getOrElse { err ->
+                IntegrityCheckResult(
+                    ok = false,
+                    messages = listOf(err.message ?: err::class.simpleName ?: "quick_check_failed"),
+                )
+            }
     }
 }
 
@@ -302,5 +478,55 @@ suspend fun <R> DialbirdDatabase.runInWriteTransaction(
 ): R = useWriterConnection { transactor ->
     transactor.withTransaction(Transactor.SQLiteTransactionType.IMMEDIATE) {
         block()
+    }
+}
+
+/**
+ * Runs [block] inside an immediate Room write transaction while temporarily suspending FTS4
+ * content-sync triggers for [deferChannelsFts] / [deferEpgFts], then restores the scoped
+ * triggers and executes a single bulk `rebuild` before committing.
+ */
+suspend fun <R> DialbirdDatabase.runWithDeferredFtsRebuild(
+    deferChannelsFts: Boolean = false,
+    deferEpgFts: Boolean = false,
+    block: suspend () -> R,
+): R {
+    if (!deferChannelsFts && !deferEpgFts) {
+        return runInWriteTransaction(block)
+    }
+    return useWriterConnection { transactor ->
+        transactor.withTransaction(Transactor.SQLiteTransactionType.IMMEDIATE) {
+            suspend fun hasFtsTable(name: String): Boolean =
+                transactor.usePrepared("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1") { stmt ->
+                    stmt.bindText(1, name)
+                    stmt.step()
+                }
+            val dropChannelsFts = deferChannelsFts && hasFtsTable("channels_fts")
+            val dropEpgFts = deferEpgFts && hasFtsTable("epg_programs_fts")
+            if (dropChannelsFts) {
+                for (trigger in DialbirdDatabase.CHANNELS_FTS_TRIGGER_NAMES) {
+                    transactor.usePrepared("DROP TRIGGER IF EXISTS $trigger") { it.step() }
+                }
+            }
+            if (dropEpgFts) {
+                for (trigger in DialbirdDatabase.EPG_FTS_TRIGGER_NAMES) {
+                    transactor.usePrepared("DROP TRIGGER IF EXISTS $trigger") { it.step() }
+                }
+            }
+            val result = block()
+            if (dropChannelsFts) {
+                for (sql in DialbirdDatabase.CHANNELS_FTS_CREATE_TRIGGER_SQL) {
+                    transactor.usePrepared(sql) { it.step() }
+                }
+                transactor.usePrepared("INSERT INTO `channels_fts`(`channels_fts`) VALUES('rebuild')") { it.step() }
+            }
+            if (dropEpgFts) {
+                for (sql in DialbirdDatabase.EPG_FTS_CREATE_TRIGGER_SQL) {
+                    transactor.usePrepared(sql) { it.step() }
+                }
+                transactor.usePrepared("INSERT INTO `epg_programs_fts`(`epg_programs_fts`) VALUES('rebuild')") { it.step() }
+            }
+            result
+        }
     }
 }

@@ -49,7 +49,12 @@ object LiveTimeshiftCache {
     private fun releaseLegacyDirLocked(appContext: Context) {
         val dir = File(appContext.cacheDir, LEGACY_DIR_NAME)
         if (dir.exists()) {
-            runCatching { SimpleCache.delete(dir, StandaloneDatabaseProvider(appContext)) }
+            val dbProvider = StandaloneDatabaseProvider(appContext)
+            try {
+                runCatching { SimpleCache.delete(dir, dbProvider) }
+            } finally {
+                runCatching { dbProvider.close() }
+            }
             runCatching { dir.deleteRecursively() }
         }
         sweepOrphanSessionFiles(appContext.cacheDir)

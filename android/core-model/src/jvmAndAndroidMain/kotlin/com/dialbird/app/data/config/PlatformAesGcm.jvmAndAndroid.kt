@@ -16,16 +16,18 @@ internal actual object PlatformAesGcm {
 
     actual fun randomBytes(count: Int): ByteArray = ByteArray(count).also(random::nextBytes)
 
-    actual fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray): ByteArray {
+    actual fun seal(keyBytes: ByteArray, iv: ByteArray, plaintext: ByteArray, aad: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+        if (aad.isNotEmpty()) cipher.updateAAD(aad)
         return cipher.doFinal(plaintext)
     }
 
-    actual fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray): ByteArray =
+    actual fun open(keyBytes: ByteArray, iv: ByteArray, ciphertextWithTag: ByteArray, aad: ByteArray): ByteArray =
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+            if (aad.isNotEmpty()) cipher.updateAAD(aad)
             cipher.doFinal(ciphertextWithTag)
         } catch (e: GeneralSecurityException) {
             throw IOException("Could not decrypt stream reference; re-sync source", e)

@@ -1,5 +1,9 @@
 package com.dialbird.app.recording
 
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.vm.ExternalProfilePolicy
+import com.dialbird.app.vm.ProfileController
 import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -7,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.dialbird.app.CustomSeedApplier
 import com.dialbird.app.MainActivity
 import com.dialbird.app.R
 import com.dialbird.app.data.config.CredentialStore
@@ -14,6 +19,7 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.player.MultiViewBudgetPolicy
+import com.dialbird.app.recording.LiveCapture
 import kotlinx.coroutines.*
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
@@ -22,12 +28,17 @@ import java.util.concurrent.atomic.AtomicReference
 class RecordingService : Service() {
     private class Task {
         var endMs = Long.MAX_VALUE
-        var stopped = false
-        var interruption = ""
-        var capture: LiveCapture? = null
-        var linkJob: Job? = null
+        @Volatile var stopped = false
+        @Volatile var networkStopped = false
+        @Volatile var interruption = ""
+        @Volatile var capture: LiveCapture? = null
+        @Volatile var linkJob: Job? = null
+        @Volatile var backupJob: Job? = null
+        val finalizationDone = CompletableDeferred<Unit>()
         fun stopNetwork() {
+            networkStopped = true
             linkJob?.cancel()
+            backupJob?.cancel()
             capture?.stop()
         }
         var deadline: Job? = null
@@ -36,13 +47,26 @@ class RecordingService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val tasks = mutableMapOf<String, Task>()
     private var lastStartId: Int = -1
+    private var maxTimedOutStartId: Int = -1
+    private var timeoutStopJob: Job? = null
+    @Volatile
+    private var cachedParentalRestricted: Boolean = true
+
+    private suspend fun externalPolicy() = withContext(Dispatchers.IO) {
+        val id = getSharedPreferences("dialbird_prefs", MODE_PRIVATE)
+            .getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
+        ExternalProfilePolicy.load(DialbirdDatabase.getInstance(this@RecordingService), id, ParentalControls(this@RecordingService))
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        StreamUrlResolver.hydrateStrictHttpsPref(this)
         ensureNotificationChannel()
+        scope.launch(Dispatchers.IO) {
+            StreamUrlResolver.hydrateStrictHttpsPref(this@RecordingService)
+            cachedParentalRestricted = runSuspendCatching { externalPolicy().mutationRestricted }.getOrDefault(true)
+        }
     }
 
     private fun locStr(@androidx.annotation.StringRes id: Int, vararg args: Any): String {
@@ -73,18 +97,19 @@ class RecordingService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val builder = NotificationCompat.Builder(localized, CHANNEL)
-            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setSmallIcon(R.drawable.ic_stat_dialbird)
             .setContentTitle(localized.getString(R.string.notif_recording_title, localized.getString(R.string.app_name)))
             .setContentText(localized.getString(R.string.notif_recording_body))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
-        if (tasks.size == 1 && !com.dialbird.app.data.config.ParentalControls(this).rules().enabled) {
+        if (tasks.size == 1 && !cachedParentalRestricted) {
             val id = tasks.keys.first()
             val stop = PendingIntent.getService(
                 this,
                 0,
                 RecordingScheduler.service(this, RecordingScheduler.STOP, id)
+                    .putExtra(EXTRA_NOTIFICATION_STOP, true)
                     .setData(android.net.Uri.parse("dialbird-recording:$id")),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
@@ -97,7 +122,17 @@ class RecordingService : Service() {
         lastStartId = startId
         val id = intent?.getStringExtra("id")
         if (intent?.action == RecordingScheduler.STOP) {
-            tasks[id]?.let { it.stopped = true; it.stopNetwork() }
+            val task = tasks[id]
+            if (task != null) {
+                scope.launch {
+                    if (intent.getBooleanExtra(EXTRA_NOTIFICATION_STOP, false) &&
+                        runSuspendCatching { externalPolicy().mutationRestricted }.getOrDefault(true)) return@launch
+                    if (tasks[id] === task) {
+                        task.stopped = true
+                        task.stopNetwork()
+                    }
+                }
+            }
             if (tasks.isEmpty()) stopSelfResult(lastStartId)
             return START_NOT_STICKY
         }
@@ -105,17 +140,18 @@ class RecordingService : Service() {
             if (tasks.isEmpty()) stopSelfResult(lastStartId)
             return START_NOT_STICKY
         }
-        if (tasks.containsKey(id)) return START_REDELIVER_INTENT
         val fromBootRecovery = intent?.getBooleanExtra(RecordingScheduler.EXTRA_BOOT_RECOVERY, false) == true
-        if (tasks.isEmpty()) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                } else {
-                    startForeground(NOTIFICATION, notification())
-                }
-            } catch (_: RuntimeException) {
-                // A scheduled/boot alarm can create this service even when FGS promotion is denied.
+        // Android 12-15 requires every startForegroundService() delivery to promote via startForeground()
+        // within 5 seconds, even if another overlapping recording task is already active.
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIFICATION, notification())
+            }
+        } catch (_: RuntimeException) {
+            // A scheduled/boot alarm can create this service even when FGS promotion is denied.
+            if (!tasks.containsKey(id)) {
                 val app = applicationContext
                 scope.launch {
                     try {
@@ -129,11 +165,16 @@ class RecordingService : Service() {
                                 RecordingDetailCodes.ANDROID_LIMIT,
                             )
                         }
-                    } finally { stopSelfResult(startId) }
+                    } finally {
+                        if (tasks.isEmpty()) stopSelfResult(startId)
+                    }
                 }
-                return START_NOT_STICKY
+            } else if (tasks.isEmpty()) {
+                stopSelfResult(startId)
             }
+            return START_NOT_STICKY
         }
+        if (tasks.containsKey(id)) return START_REDELIVER_INTENT
         val task = Task()
         tasks[id] = task
         running.add(id)
@@ -168,7 +209,10 @@ class RecordingService : Service() {
         var smbTargetIdSnapshot: String? = null
         var wake: PowerManager.WakeLock? = null
         try {
-            StreamUrlResolver.hydrateStrictHttpsPref(this)
+            withContext(Dispatchers.IO) {
+                StreamUrlResolver.hydrateStrictHttpsPref(this@RecordingService)
+                cachedParentalRestricted = runSuspendCatching { externalPolicy().mutationRestricted }.getOrDefault(true)
+            }
             val item = dao.find(id) ?: return
             // Remote household NAS index rows belong to the peer TV that is recording them — never capture locally.
             if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return
@@ -204,6 +248,9 @@ class RecordingService : Service() {
             wake.acquire(remaining + 30_000)
             getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
             task.deadline = scope.launch { delay(remaining); task.stopNetwork() }
+            withContext(Dispatchers.IO) {
+                CustomSeedApplier.recoverPendingIfNeeded(applicationContext)
+            }
             val sources = db.playlistSourceDao().getEnabled()
             val source = sources.firstOrNull { it.id == item.sourceId } ?: run {
                 disabled = true
@@ -214,16 +261,18 @@ class RecordingService : Service() {
                 detailCode = RecordingDetailCodes.STREAM_ERROR
                 throw CaptureError(locStr(R.string.recordings_detail_channel_removed), RecordingDetailCodes.STREAM_ERROR)
             }
-            val store = CredentialStore.getInstance(this)
-            if (!StreamUrlResolver.areConfiguredSecretsInitialized()) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        StreamUrlResolver.updateActiveConfiguredSecrets(
-                            allSecrets = store.allSecrets().values,
-                            extraEpgUrls = store.allExtraEpgUrls().values,
-                        )
-                    }
+            val store = withContext(Dispatchers.IO) {
+                val cs = CredentialStore.getInstance(this@RecordingService)
+                runCatching {
+                    syncSecretRedactionRegistry(
+                        allSecrets = cs.allSecrets().values,
+                        extraEpgUrls = cs.allExtraEpgUrls().values,
+                        smbDvrConfig = cs.getSmbDvrConfig(),
+                        jellyfinConfig = cs.getJellyfinConfig(),
+                        plexConfig = cs.getPlexConfig(),
+                    )
                 }
+                cs
             }
             val groups = withContext(Dispatchers.IO) { MultiViewBudgetPolicy.groupAccounts(sources, store::getSecrets) }
             val quota = ProviderQuota.forSource(source.id, sources, groups)
@@ -249,101 +298,178 @@ class RecordingService : Service() {
                 throw CaptureError(locStr(R.string.err_prev_stream_closing), RecordingDetailCodes.STREAM_ERROR)
             }
             if (task.stopped || System.currentTimeMillis() >= item.endMs) return
-            val uaPref = getSharedPreferences("dialbird_prefs", MODE_PRIVATE).getString("default_user_agent", null)
-                ?: StreamUrlResolver.DEFAULT_USER_AGENT
+            val uaPref = withContext(Dispatchers.IO) {
+                getSharedPreferences("dialbird_prefs", MODE_PRIVATE).getString("default_user_agent", null)
+                    ?: StreamUrlResolver.DEFAULT_USER_AGENT
+            }
             val req = coroutineScope {
-                val link = async {
+                val link = async(Dispatchers.IO) {
                     com.dialbird.app.data.ingest.SyncRequests.run {
                         StreamUrlResolver.resolveLivePlayback(channel, source, store.getSecrets(source.id), uaPref).materialize()
                     }
                 }
                 task.linkJob = link
+                if (task.stopped || task.networkStopped) link.cancel()
                 try { link.await() } finally { task.linkJob = null }
             }
-            // Build ordered mid-recording failover queue: explicit backupChannelId first, then cross-source canonical peers.
-            val backupQueue = ArrayDeque<Pair<com.dialbird.app.data.db.ChannelEntity, com.dialbird.app.data.db.PlaylistSourceEntity>>()
+            // Build ordered finite failover cursor: primary Xtream mirrors first, then explicit/canonical peers + all their mirrors.
+            val failoverQueue = ArrayDeque<LiveCapture.Companion.DvrFailoverTarget>()
+            val seenFailoverUrls = HashSet<String>().apply { add(req.url) }
             withContext(Dispatchers.IO) {
-                val parentalRules = com.dialbird.app.data.config.ParentalControls(this@RecordingService).rules()
+                val policy = externalPolicy()
                 val channelPrefsById = db.channelPrefDao().getAll().associateBy { it.channelId }
                 val enabledById = sources.associateBy { it.id }
                 val seenBackupIds = HashSet<String>().apply { add(channel.channelId) }
+                val peers = ArrayList<Pair<com.dialbird.app.data.db.ChannelEntity, com.dialbird.app.data.db.PlaylistSourceEntity>>()
                 val explicitId = channelPrefsById[channel.channelId]?.backupChannelId?.trim()
                 if (!explicitId.isNullOrEmpty() && seenBackupIds.add(explicitId)) {
                     val explicitCh = db.channelDao().getById(explicitId)
                     val explicitSrc = explicitCh?.let { enabledById[it.sourceId] }
                     if (explicitCh != null && explicitSrc != null &&
-                        com.dialbird.app.data.config.ParentalGate.allowsChannel(
-                            explicitCh,
-                            parentalRules,
-                            channelPrefsById[explicitCh.channelId]?.customGroup,
-                        )
+                        policy.allowsChannel(explicitCh)
                     ) {
-                        backupQueue.add(explicitCh to explicitSrc)
+                        peers.add(explicitCh to explicitSrc)
                     }
                 }
                 if (channel.canonicalKey.isNotBlank()) {
-                    val peers = db.channelDao().getAllEnabledChannels()
+                    val candidateIds = db.channelDao().getDedupRowsForEnabledSources()
+                        .asSequence()
                         .filter {
                             it.channelId !in seenBackupIds &&
                                 it.canonicalKey == channel.canonicalKey &&
-                                it.sourceId != channel.sourceId &&
-                                com.dialbird.app.data.config.ParentalGate.allowsChannel(
-                                    it,
-                                    parentalRules,
-                                    channelPrefsById[it.channelId]?.customGroup,
-                                )
+                                it.sourceId != channel.sourceId
+                        }
+                        .map { it.channelId }
+                        .take(16)
+                        .toList()
+                    val candidatesById = if (candidateIds.isEmpty()) {
+                        emptyMap()
+                    } else {
+                        db.channelDao().getByIds(candidateIds).associateBy { it.channelId }
+                    }
+                    val canonicalPeers = candidateIds.mapNotNull { candidatesById[it] }
+                        .filter {
+                            policy.allowsChannel(it)
                         }
                         .take(2)
-                    for (peer in peers) {
+                    for (peer in canonicalPeers) {
                         val peerSrc = enabledById[peer.sourceId] ?: continue
                         if (seenBackupIds.add(peer.channelId)) {
-                            backupQueue.add(peer to peerSrc)
+                            peers.add(peer to peerSrc)
                         }
                     }
                 }
+                val primarySecrets = store.getSecrets(source.id)
+                failoverQueue.addAll(
+                    LiveCapture.buildOrderedDvrFailoverTargets(
+                        primaryChannel = channel,
+                        primarySource = source,
+                        primarySecrets = primarySecrets,
+                        peers = peers,
+                        secretsForSource = { sid -> store.getSecrets(sid) },
+                        primaryDnsIndex = 0,
+                    ),
+                )
             }
             val backupRequestProvider: () -> com.dialbird.app.data.config.ResolvedPlaybackRequest? = {
                 var resolvedBackup: com.dialbird.app.data.config.ResolvedPlaybackRequest? = null
-                while (backupQueue.isNotEmpty() && resolvedBackup == null && !task.stopped) {
-                    val (bCh, bSrc) = backupQueue.removeFirst()
-                    val bQuota = ProviderQuota.forSource(bSrc.id, sources, groups)
+                while (resolvedBackup == null && !task.stopped && !task.networkStopped) {
+                    val nextTarget = synchronized(failoverQueue) {
+                        if (failoverQueue.isEmpty()) null else failoverQueue.removeFirst()
+                    } ?: break
+                    val bCh = nextTarget.channel
+                    val bSrc = nextTarget.source ?: continue
+                    if (!nextTarget.isSamePrimarySource &&
+                        !runBlocking(Dispatchers.IO) { externalPolicy().allowsChannel(bCh) }
+                    ) {
+                        continue
+                    }
                     val currentQuota = activeQuotaRef.get() ?: quota
                     var transferredAccount = false
-                    if (bQuota.account != currentQuota.account) {
-                        val transferred = runCatching {
-                            runBlocking(Dispatchers.Main.immediate) {
+                    if (!nextTarget.isSamePrimarySource) {
+                        val bQuota = ProviderQuota.forSource(bSrc.id, sources, groups)
+                        if (bQuota.account != currentQuota.account) {
+                            val transferJob = scope.async(Dispatchers.Main.immediate) {
                                 StreamCapacity.device.transferRecording(task, bQuota)
                             }
-                        }.getOrDefault(false)
-                        if (!transferred) continue
-                        val handedOff = runCatching {
-                            runBlocking(Dispatchers.Main.immediate) {
+                            task.backupJob = transferJob
+                            if (task.stopped || task.networkStopped) transferJob.cancel()
+                            val transferred = try {
+                                runCatching { runBlocking { transferJob.await() } }.getOrDefault(false)
+                            } finally {
+                                if (task.backupJob === transferJob) task.backupJob = null
+                            }
+                            if (!transferred || task.stopped || task.networkStopped) {
+                                if (transferred) {
+                                    runCatching {
+                                        runBlocking(Dispatchers.Main.immediate) {
+                                            StreamCapacity.device.transferRecording(task, currentQuota)
+                                        }
+                                    }
+                                }
+                                continue
+                            }
+                            val handoffJob = scope.async(Dispatchers.Main.immediate) {
                                 com.dialbird.app.player.ViewerTransport.awaitHandoff(bQuota.account)
                             }
-                        }.getOrDefault(false)
-                        if (!handedOff) {
+                            task.backupJob = handoffJob
+                            if (task.stopped || task.networkStopped) handoffJob.cancel()
+                            val handedOff = try {
+                                runCatching { runBlocking { handoffJob.await() } }.getOrDefault(false)
+                            } finally {
+                                if (task.backupJob === handoffJob) task.backupJob = null
+                            }
+                            if (!handedOff) {
+                                val rolledBack = runCatching {
+                                    runBlocking(Dispatchers.Main.immediate) {
+                                        StreamCapacity.device.transferRecording(task, currentQuota)
+                                    }
+                                }.getOrDefault(false)
+                                if (!rolledBack) {
+                                    activeQuotaRef.set(bQuota)
+                                }
+                                continue
+                            }
+                            com.dialbird.app.player.ViewerTransport.captureClosed(currentQuota.account)
+                            transferredAccount = true
+                            activeQuotaRef.set(bQuota)
+                        }
+                    }
+                    if (task.stopped || task.networkStopped) {
+                        if (transferredAccount) {
                             val rolledBack = runCatching {
                                 runBlocking(Dispatchers.Main.immediate) {
                                     StreamCapacity.device.transferRecording(task, currentQuota)
                                 }
                             }.getOrDefault(false)
-                            if (!rolledBack) {
-                                activeQuotaRef.set(bQuota)
+                            if (rolledBack) {
+                                activeQuotaRef.set(currentQuota)
                             }
-                            continue
                         }
-                        com.dialbird.app.player.ViewerTransport.captureClosed(currentQuota.account)
-                        transferredAccount = true
-                        activeQuotaRef.set(bQuota)
+                        break
                     }
-                    val candidate = runCatching {
-                        runBlocking {
-                            com.dialbird.app.data.ingest.SyncRequests.run {
-                                StreamUrlResolver.resolveLivePlayback(bCh, bSrc, store.getSecrets(bSrc.id), uaPref).materialize()
-                            }
+                    val resolveJob = scope.async(Dispatchers.IO) {
+                        com.dialbird.app.data.ingest.SyncRequests.run {
+                            StreamUrlResolver.resolveLivePlaybackAtDnsIndex(
+                                bCh,
+                                bSrc,
+                                store.getSecrets(bSrc.id),
+                                uaPref,
+                                nextTarget.dnsIndex,
+                            ).materialize()
                         }
-                    }.getOrNull()
-                    if (candidate != null) {
+                    }
+                    task.backupJob = resolveJob
+                    if (task.stopped || task.networkStopped) resolveJob.cancel()
+                    val candidate = try {
+                        runCatching { runBlocking { resolveJob.await() } }.getOrNull()
+                    } finally {
+                        if (task.backupJob === resolveJob) task.backupJob = null
+                    }
+                    val isUniqueCandidate = candidate != null && synchronized(seenFailoverUrls) {
+                        seenFailoverUrls.add(candidate.url)
+                    }
+                    if (isUniqueCandidate && !task.stopped && !task.networkStopped) {
                         resolvedBackup = candidate
                     } else if (transferredAccount) {
                         val rolledBack = runCatching {
@@ -463,15 +589,15 @@ class RecordingService : Service() {
                                         if (!staleSmb.isNullOrBlank()) {
                                             activeIndexPublishJob.getAndSet(null)?.let { job ->
                                                 job.cancel()
-                                                withTimeoutOrNull(5_000L) { runCatching { job.join() } }
+                                                withTimeoutOrNull(5_000L) { runSuspendCatching { job.join() } }
                                             }
-                                            runCatching { dao.updateSmbRelativePath(id, null, null) }
+                                            runSuspendCatching { dao.updateSmbRelativePath(id, null, null) }
                                             runCatching { SmbRecordingStorage.deleteRecording(smbConfigSnapshot, staleSmb) }
                                             val staleSub = SmbRecordingStorage.sanitizeRelativeFilePath(staleSmb)?.substringBeforeLast('\\', "")
                                             runCatching { SmbSharedDvrIndex.removeRecording(smbConfigSnapshot, id, subdirOverride = staleSub) }
                                         }
                                         if (!staleSaf.isNullOrBlank()) {
-                                            runCatching { dao.updateSafDocumentUri(id, null) }
+                                            runSuspendCatching { dao.updateSafDocumentUri(id, null) }
                                             runCatching { RecordingStorage.deleteSafDocument(this@RecordingService, staleSaf) }
                                         }
                                     }
@@ -537,6 +663,8 @@ class RecordingService : Service() {
                     incomplete = true
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             if (!task.stopped && (record?.endMs ?: 0L) > System.currentTimeMillis()) {
                 val (msg, code) = recordingFailure(this@RecordingService, e)
@@ -550,15 +678,15 @@ class RecordingService : Service() {
                 StreamCapacity.device.release(task)
             }
             task.deadline?.cancel()
-            if (wake?.isHeld == true) wake.release()
             withContext(NonCancellable) {
+                runCatching { if (wake?.isHeld == true) wake.release() }
                 try {
                     activeIndexPublishJob.getAndSet(null)?.let { job ->
                         job.cancel()
-                        withTimeoutOrNull(5_000L) { runCatching { job.join() } }
+                        withTimeoutOrNull(5_000L) { runSuspendCatching { job.join() } }
                     }
                     fallbackCleanupJob.getAndSet(null)?.let { job ->
-                        withTimeoutOrNull(5_000L) { runCatching { job.join() } }
+                        withTimeoutOrNull(5_000L) { runSuspendCatching { job.join() } }
                     }
                     record?.let { item ->
                         val didFallback = fellBackToInternal.get()
@@ -575,11 +703,11 @@ class RecordingService : Service() {
                                         val purgeSub = SmbRecordingStorage.sanitizeRelativeFilePath(smbToPurge)?.substringBeforeLast('\\', "")
                                         runCatching { SmbRecordingStorage.deleteRecording(smbConfigSnapshot, smbToPurge) }
                                         runCatching { SmbSharedDvrIndex.removeRecording(smbConfigSnapshot, id, subdirOverride = purgeSub) }
-                                        runCatching { dao.updateSmbRelativePath(id, null, null) }
+                                        runSuspendCatching { dao.updateSmbRelativePath(id, null, null) }
                                     }
                                     if (!safToPurge.isNullOrBlank()) {
                                         runCatching { RecordingStorage.deleteSafDocument(this@RecordingService, safToPurge) }
-                                        runCatching { dao.updateSafDocumentUri(id, null) }
+                                        runSuspendCatching { dao.updateSafDocumentUri(id, null) }
                                     }
                                 }
                             }
@@ -618,8 +746,10 @@ class RecordingService : Service() {
                             if (!hasMedia) {
                                 item.directory(this@RecordingService).deleteRecursively()
                                 if (!finalSafUri.isNullOrBlank()) {
-                                    RecordingStorage.deleteSafDocument(this@RecordingService, finalSafUri)
-                                    dao.updateSafDocumentUri(id, null)
+                                    val safDel = RecordingStorage.deleteSafDocumentResult(this@RecordingService, finalSafUri)
+                                    if (safDel is SafDeleteResult.Deleted || safDel is SafDeleteResult.NotFound) {
+                                        dao.updateSafDocumentUri(id, null)
+                                    }
                                 }
                                 // Never wipe smbRelativePath or delete NAS file if the NAS is merely unreachable right now.
                                 if (!finalSmbPath.isNullOrBlank() && !smbUnreachableAtFinalize && effectiveItem.matchesSmbConfig(smbConfigSnapshot)) {
@@ -690,21 +820,51 @@ class RecordingService : Service() {
                         }
                     }
                 } finally {
+                    task.finalizationDone.complete(Unit)
                     activeBytes.remove(id)
                     tasks.remove(id)
                     running.remove(id)
-                    if (tasks.isEmpty()) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(lastStartId) }
-                    else getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
+                    if (tasks.isEmpty()) {
+                        timeoutStopJob?.cancel()
+                        timeoutStopJob = null
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelfResult(maxOf(lastStartId, maxTimedOutStartId))
+                    } else {
+                        getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
+                    }
                 }
             }
         }
     }
 
+    override fun onTimeout(startId: Int) {
+        onTimeout(startId, 0)
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
+        maxTimedOutStartId = maxOf(maxTimedOutStartId, startId)
         val msg = locStr(R.string.recordings_detail_android_timeout)
-        tasks.values.forEach { it.interruption = msg; it.stopNetwork() }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelfResult(startId)
+        tasks.values.forEach {
+            it.deadline?.cancel()
+            it.interruption = msg
+            it.stopNetwork()
+        }
+        val pendingFinalizations = tasks.values.map { it.finalizationDone }
+        if (pendingFinalizations.isEmpty()) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(maxOf(lastStartId, maxTimedOutStartId))
+            return
+        }
+        timeoutStopJob?.cancel()
+        timeoutStopJob = scope.launch {
+            try {
+                awaitFinalizationsWithinGrace(pendingFinalizations, ON_TIMEOUT_FINALIZE_GRACE_MS)
+            } finally {
+                timeoutStopJob = null
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(maxOf(lastStartId, maxTimedOutStartId))
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -719,8 +879,37 @@ class RecordingService : Service() {
 
     companion object {
         const val OPEN_LIBRARY = "com.dialbird.app.OPEN_RECORDINGS"
+        private const val EXTRA_NOTIFICATION_STOP = "notification_stop"
         private const val NOTIFICATION = 2801
         private const val CHANNEL = "dialbird_recordings"
+        internal const val ON_TIMEOUT_FINALIZE_GRACE_MS = 3_500L
+
+        internal fun syncSecretRedactionRegistry(
+            allSecrets: Collection<com.dialbird.app.data.config.SourceSecrets>,
+            extraEpgUrls: Collection<String>,
+            smbDvrConfig: com.dialbird.app.data.config.SmbDvrConfig?,
+            jellyfinConfig: com.dialbird.app.data.config.JellyfinConfig?,
+            plexConfig: com.dialbird.app.data.config.PlexConfig?,
+        ) {
+            StreamUrlResolver.updateActiveConfiguredSecrets(
+                allSecrets = allSecrets,
+                extraEpgUrls = extraEpgUrls,
+                smbDvrConfig = smbDvrConfig,
+                jellyfinConfig = jellyfinConfig,
+                plexConfig = plexConfig,
+            )
+        }
+
+        internal suspend fun awaitFinalizationsWithinGrace(
+            finalizations: List<CompletableDeferred<Unit>>,
+            graceMs: Long = ON_TIMEOUT_FINALIZE_GRACE_MS,
+        ): Boolean {
+            if (finalizations.isEmpty()) return true
+            return withTimeoutOrNull(graceMs.coerceAtLeast(1L)) {
+                finalizations.awaitAll()
+                true
+            } ?: false
+        }
         private val running = ConcurrentHashMap.newKeySet<String>()
         private val activeBytes = ConcurrentHashMap<String, Long>()
 

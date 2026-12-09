@@ -8,11 +8,11 @@ import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 
 /** Retain installed IDs when only a request signature rotates. Distinct feeds stay distinct. */
-class M3uChannelStorage(previous: List<StoredStreamIdentity>, private val secrets: SourceSecrets) {
+class M3uChannelStorage(previous: List<StoredStreamIdentity>, secrets: SourceSecrets) {
     private data class OpenedIdentity(val stored: StoredStreamIdentity, val openedRef: String)
     private val cipher = StreamFieldCipher(secrets.streamStorageKey)
     private val openedRows = previous.mapNotNull { row ->
-        val opened = runCatching { StreamFieldCipher.open(row.streamRef, secrets) }.getOrNull() ?: return@mapNotNull null
+        val opened = runCatching { cipher.open(row.streamRef) }.getOrNull() ?: return@mapNotNull null
         OpenedIdentity(row, opened)
     }
     private val existing = openedRows.groupBy {
@@ -39,14 +39,26 @@ class M3uChannelStorage(previous: List<StoredStreamIdentity>, private val secret
                 null
             }
         val suggested = prior?.stored?.channelId ?: stableId
-        val id = if (claimed.add(suggested)) suggested else channel.channelId.also(claimed::add)
+        val id = claimUniqueId(suggested, channel.channelId, channel.sourceId)
         return channel.copy(
             channelId = id,
             tvgIdLower = if (channel.tvgId.isBlank()) "dialbird-name:$id" else channel.tvgIdLower,
             streamRef = cipher.seal(channel.streamRef),
             catchupSource = cipher.seal(channel.catchupSource),
             streamReferer = cipher.seal(channel.streamReferer),
+            drmLicenseRef = cipher.seal(channel.drmLicenseRef),
         )
+    }
+
+    private fun claimUniqueId(suggested: String, fallbackId: String, sourceId: String): String {
+        if (claimed.add(suggested)) return suggested
+        if (claimed.add(fallbackId)) return fallbackId
+        var suffix = 2
+        while (true) {
+            val candidate = SmartChannelMapper.makeDeterministicChannelId(sourceId, "$fallbackId#$suffix")
+            if (claimed.add(candidate)) return candidate
+            suffix++
+        }
     }
 
     private fun identity(ref: String, tvgId: String, title: String, group: String): List<String> {

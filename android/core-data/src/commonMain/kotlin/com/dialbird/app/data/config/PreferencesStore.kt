@@ -1,7 +1,11 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.data.db.UserProfileEntity
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.datetime.Clock
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
  * Platform-neutral key/value preferences abstraction so configuration, parental controls,
@@ -76,5 +80,564 @@ class InMemoryPreferencesStore : PreferencesStore {
             values.putAll(staged)
             return true
         }
+    }
+}
+
+/** Canonical preference keys for module gating across Android, Desktop, and Apple targets. */
+object ModulePreferenceKeys {
+    const val KEY_ENABLED_APP_MODULES_JSON = "enabled_app_modules_json"
+    const val KEY_MODULES_CONFIGURED = "modules_configured"
+    const val KEY_IPTV_VOD_ENABLED = "iptv_vod_enabled"
+
+    const val PREF_MODULE_IPTV_LIVE = "pref_module_iptv_live"
+    const val PREF_MODULE_SPORTS = "pref_module_sports"
+    const val PREF_MODULE_DVR = "pref_module_dvr"
+    const val PREF_MODULE_PLEX = "pref_module_plex"
+    const val PREF_MODULE_JELLYFIN = "pref_module_jellyfin"
+
+    const val DESKTOP_MODULE_IPTV_LIVE = "module_iptv_live_enabled"
+    const val DESKTOP_MODULE_SPORTS = "module_sports_enabled"
+    const val DESKTOP_MODULE_DVR = "module_dvr_enabled"
+    const val DESKTOP_MODULE_PLEX = "module_plex_enabled"
+    const val DESKTOP_MODULE_JELLYFIN = "module_jellyfin_enabled"
+}
+
+/** Observed saved data signals used to safely infer enabled modules on v3.3.0 upgrade or backup restore. */
+data class ModuleUpgradeSignals(
+    val onboardingCompleted: Boolean = false,
+    val hasIptvSources: Boolean = false,
+    val hasDvrData: Boolean = false,
+    val hasMyTeams: Boolean = false,
+    val iptvVodConfigured: Boolean = false,
+    val plexConfigured: Boolean = false,
+    val jellyfinConfigured: Boolean = false,
+    val explicitModulesOverride: EnabledAppModules? = null,
+    val isPreToggleBackupRestore: Boolean = false,
+)
+
+/**
+ * Shared multiplatform module-gating persistence and upgrade/restore inference policy.
+ * Preserves explicit user `false` choices once persisted, while inferring `enabled = true`
+ * when upgrading from v3.3.0 or restoring pre-toggle payloads that lack explicit module keys.
+ */
+object ModuleGatingPolicy {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    fun readExplicitFlagOrNull(prefs: PreferencesStore, vararg keys: String): Boolean? {
+        for (key in keys) {
+            if (prefs.contains(key)) {
+                return prefs.getBoolean(key, false)
+            }
+        }
+        return null
+    }
+
+    fun readPersistedModulesOrNull(prefs: PreferencesStore): EnabledAppModules? {
+        val raw = prefs.getString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, null)
+            ?.takeIf { it.isNotBlank() }
+        if (raw != null) {
+            val decoded = runCatching { json.decodeFromString<EnabledAppModules>(raw) }.getOrNull()
+            if (decoded != null) return decoded.ensureValidSelection()
+        }
+        if (!prefs.getBoolean(ModulePreferenceKeys.KEY_MODULES_CONFIGURED, false)) {
+            return null
+        }
+        val iptvLive = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE,
+            ModulePreferenceKeys.DESKTOP_MODULE_IPTV_LIVE,
+        ) ?: true
+        val sportsHub = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_SPORTS,
+            ModulePreferenceKeys.DESKTOP_MODULE_SPORTS,
+        ) ?: true
+        val dvrRecordings = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_DVR,
+            ModulePreferenceKeys.DESKTOP_MODULE_DVR,
+        ) ?: true
+        val iptvVod = readExplicitFlagOrNull(prefs, ModulePreferenceKeys.KEY_IPTV_VOD_ENABLED) ?: false
+        val plex = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_PLEX,
+            ModulePreferenceKeys.DESKTOP_MODULE_PLEX,
+        ) ?: false
+        val jellyfin = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_JELLYFIN,
+            ModulePreferenceKeys.DESKTOP_MODULE_JELLYFIN,
+        ) ?: false
+        return EnabledAppModules(
+            iptvLive = iptvLive,
+            sportsHub = sportsHub,
+            dvrRecordings = dvrRecordings,
+            iptvVod = iptvVod,
+            plex = plex,
+            jellyfin = jellyfin,
+        ).ensureValidSelection()
+    }
+
+    fun persistModules(
+        prefs: PreferencesStore,
+        modules: EnabledAppModules,
+        configured: Boolean = true,
+    ) {
+        val normalized = modules.ensureValidSelection()
+        val encoded = json.encodeToString(normalized)
+        prefs.edit {
+            putString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, encoded)
+            putBoolean(ModulePreferenceKeys.KEY_MODULES_CONFIGURED, configured)
+            putBoolean(ModulePreferenceKeys.KEY_IPTV_VOD_ENABLED, normalized.iptvVod)
+            putBoolean(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE, normalized.iptvLive)
+            putBoolean(ModulePreferenceKeys.PREF_MODULE_SPORTS, normalized.effectiveSports)
+            putBoolean(ModulePreferenceKeys.PREF_MODULE_DVR, normalized.effectiveDvr)
+            putBoolean(ModulePreferenceKeys.PREF_MODULE_PLEX, normalized.plex)
+            putBoolean(ModulePreferenceKeys.PREF_MODULE_JELLYFIN, normalized.jellyfin)
+            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_IPTV_LIVE, normalized.iptvLive)
+            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_SPORTS, normalized.effectiveSports)
+            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_DVR, normalized.effectiveDvr)
+            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_PLEX, normalized.plex)
+            putBoolean(ModulePreferenceKeys.DESKTOP_MODULE_JELLYFIN, normalized.jellyfin)
+        }
+    }
+
+    fun isDvrModuleEnabledInPrefs(prefs: PreferencesStore): Boolean {
+        val explicitIptv = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE,
+            ModulePreferenceKeys.DESKTOP_MODULE_IPTV_LIVE,
+        )
+        val explicitDvr = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_DVR,
+            ModulePreferenceKeys.DESKTOP_MODULE_DVR,
+        )
+        if (explicitIptv != null || explicitDvr != null) {
+            return (explicitIptv ?: true) && (explicitDvr ?: true)
+        }
+        return readPersistedModulesOrNull(prefs)?.effectiveDvr ?: true
+    }
+
+    fun resolveModulesForUpgradeOrRestore(
+        prefs: PreferencesStore,
+        currentModules: EnabledAppModules,
+        modulesAlreadyConfigured: Boolean,
+        signals: ModuleUpgradeSignals,
+    ): Pair<EnabledAppModules, Boolean> {
+        signals.explicitModulesOverride?.let { explicit ->
+            return explicit.ensureValidSelection() to true
+        }
+
+        if (signals.isPreToggleBackupRestore) {
+            val inferred = if (!modulesAlreadyConfigured) {
+                val hasAnyVodConfigured = signals.plexConfigured || signals.jellyfinConfigured || signals.iptvVodConfigured
+                val iptvLive = signals.hasIptvSources || signals.hasDvrData || signals.onboardingCompleted || !hasAnyVodConfigured
+                EnabledAppModules(
+                    iptvLive = iptvLive,
+                    sportsHub = iptvLive,
+                    dvrRecordings = iptvLive && (signals.hasDvrData || signals.onboardingCompleted),
+                    iptvVod = signals.iptvVodConfigured,
+                    plex = signals.plexConfigured,
+                    jellyfin = signals.jellyfinConfigured,
+                )
+            } else {
+                val base = readPersistedModulesOrNull(prefs) ?: currentModules
+                val nextIptv = base.iptvLive || signals.hasIptvSources || signals.hasDvrData
+                val nextDvr = base.dvrRecordings || (nextIptv && signals.hasDvrData)
+                val nextSports = base.sportsHub || (nextIptv && (signals.hasIptvSources || signals.hasMyTeams))
+                EnabledAppModules(
+                    iptvLive = nextIptv,
+                    sportsHub = nextSports,
+                    dvrRecordings = nextDvr,
+                    iptvVod = base.iptvVod || signals.iptvVodConfigured,
+                    plex = base.plex || signals.plexConfigured,
+                    jellyfin = base.jellyfin || signals.jellyfinConfigured,
+                    pinPlexRail = base.pinPlexRail,
+                )
+            }
+            return inferred.ensureValidSelection() to true
+        }
+
+        val persisted = readPersistedModulesOrNull(prefs)
+        if (modulesAlreadyConfigured && persisted != null) {
+            return persisted.ensureValidSelection() to true
+        }
+
+        val explicitIptv = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE,
+            ModulePreferenceKeys.DESKTOP_MODULE_IPTV_LIVE,
+        )
+        val explicitSports = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_SPORTS,
+            ModulePreferenceKeys.DESKTOP_MODULE_SPORTS,
+        )
+        val explicitDvr = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_DVR,
+            ModulePreferenceKeys.DESKTOP_MODULE_DVR,
+        )
+        val explicitVod = readExplicitFlagOrNull(prefs, ModulePreferenceKeys.KEY_IPTV_VOD_ENABLED)
+        val explicitPlex = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_PLEX,
+            ModulePreferenceKeys.DESKTOP_MODULE_PLEX,
+        )
+        val explicitJellyfin = readExplicitFlagOrNull(
+            prefs,
+            ModulePreferenceKeys.PREF_MODULE_JELLYFIN,
+            ModulePreferenceKeys.DESKTOP_MODULE_JELLYFIN,
+        )
+        val hasAnyPartialExplicitKey = listOf(
+            explicitIptv,
+            explicitSports,
+            explicitDvr,
+            explicitVod,
+            explicitPlex,
+            explicitJellyfin,
+        ).any { it != null }
+        val hasLegacyData = signals.onboardingCompleted ||
+            signals.hasIptvSources ||
+            signals.hasDvrData ||
+            signals.iptvVodConfigured ||
+            signals.plexConfigured ||
+            signals.jellyfinConfigured
+
+        if (!hasLegacyData && !hasAnyPartialExplicitKey) {
+            return currentModules to false
+        }
+
+        val inferredIptv = explicitIptv ?: (
+            signals.hasIptvSources ||
+                signals.hasDvrData ||
+                signals.onboardingCompleted ||
+                !(signals.plexConfigured || signals.jellyfinConfigured)
+            )
+        val inferredSports = explicitSports ?: inferredIptv
+        val inferredDvr = explicitDvr ?: (signals.hasDvrData || signals.onboardingCompleted)
+        val inferredVod = explicitVod ?: signals.iptvVodConfigured
+        val inferredPlex = explicitPlex ?: signals.plexConfigured
+        val inferredJellyfin = explicitJellyfin ?: signals.jellyfinConfigured
+
+        val inferred = EnabledAppModules(
+            iptvLive = inferredIptv,
+            sportsHub = inferredSports,
+            dvrRecordings = inferredDvr,
+            iptvVod = inferredVod,
+            plex = inferredPlex,
+            jellyfin = inferredJellyfin,
+            pinPlexRail = currentModules.pinPlexRail,
+        ).ensureValidSelection()
+        return inferred to true
+    }
+}
+
+/** Canonical preference keys for v3.4.0 synced UX settings, watchlist, follow rules, and diagnostics. */
+object UxPreferenceKeys {
+    const val KEY_SHOW_FORMAT_BADGES = "pref_show_format_badges"
+    const val KEY_SUB_USE_MARGINS = "pref_sub_use_margins"
+    const val KEY_SIMPLE_TV_MODE = "pref_simple_tv_mode"
+    const val KEY_REWIND_ON_RESUME_SEC = "pref_rewind_on_resume_sec"
+    const val KEY_WATCHED_THRESHOLD_PERCENT = "pref_watched_threshold_percent"
+    const val KEY_DOH_ENABLED = "pref_doh_enabled"
+    const val KEY_DOH_PROVIDER = "pref_doh_provider"
+    const val KEY_UX_SETTINGS_UPDATED_AT_MS = "pref_ux_settings_updated_at_ms"
+    const val KEY_VOD_WATCHLIST_JSON = "pref_vod_watchlist_json"
+    const val KEY_FOLLOWED_PROGRAMMES_JSON = "pref_followed_programmes_json"
+    const val KEY_SPEED_TEST_HISTORY_JSON = "pref_speed_test_history_json"
+}
+
+/**
+ * Multiplatform persistence helpers for synced UX preferences, profile-scoped VOD watchlist,
+ * Follow-a-Programme rules, and Speed Test / Diagnostics history without any Room schema bump.
+ */
+object UxPreferencesStore {
+    private const val MAX_WATCHLIST_TOMBSTONES = 500
+    private const val MAX_FOLLOWED_TOMBSTONES = 500
+    const val DEFAULT_MAX_SPEED_TEST_ENTRIES = 50
+
+    private val lock = SynchronizedObject()
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        isLenient = true
+    }
+
+    fun hasPersistedUxSettings(prefs: PreferencesStore): Boolean = synchronized(lock) {
+        prefs.contains(UxPreferenceKeys.KEY_UX_SETTINGS_UPDATED_AT_MS) ||
+            prefs.contains(UxPreferenceKeys.KEY_SHOW_FORMAT_BADGES) ||
+            prefs.contains(UxPreferenceKeys.KEY_SUB_USE_MARGINS) ||
+            prefs.contains(UxPreferenceKeys.KEY_SIMPLE_TV_MODE) ||
+            prefs.contains(UxPreferenceKeys.KEY_REWIND_ON_RESUME_SEC) ||
+            prefs.contains(UxPreferenceKeys.KEY_WATCHED_THRESHOLD_PERCENT) ||
+            prefs.contains(UxPreferenceKeys.KEY_DOH_ENABLED) ||
+            prefs.contains(UxPreferenceKeys.KEY_DOH_PROVIDER)
+    }
+
+    fun readUxSettings(prefs: PreferencesStore): SyncedUxSettings = synchronized(lock) {
+        SyncedUxSettings(
+            showFormatBadges = prefs.getBoolean(UxPreferenceKeys.KEY_SHOW_FORMAT_BADGES, true),
+            subUseMargins = prefs.getBoolean(UxPreferenceKeys.KEY_SUB_USE_MARGINS, false),
+            simpleTvMode = prefs.getBoolean(UxPreferenceKeys.KEY_SIMPLE_TV_MODE, false),
+            rewindOnResumeSec = prefs.getInt(UxPreferenceKeys.KEY_REWIND_ON_RESUME_SEC, 0),
+            watchedThresholdPercent = prefs.getInt(UxPreferenceKeys.KEY_WATCHED_THRESHOLD_PERCENT, 90),
+            dohEnabled = prefs.getBoolean(UxPreferenceKeys.KEY_DOH_ENABLED, false),
+            dohProvider = prefs.getString(UxPreferenceKeys.KEY_DOH_PROVIDER, "cloudflare") ?: "cloudflare",
+            updatedAtEpochMs = prefs.getLong(UxPreferenceKeys.KEY_UX_SETTINGS_UPDATED_AT_MS, 0L),
+        ).normalized()
+    }
+
+    fun writeUxSettings(
+        prefs: PreferencesStore,
+        settings: SyncedUxSettings,
+        updatedAtMs: Long = settings.updatedAtEpochMs.takeIf { it > 0L } ?: Clock.System.now().toEpochMilliseconds(),
+    ): SyncedUxSettings = synchronized(lock) {
+        val norm = settings.normalized().copy(updatedAtEpochMs = updatedAtMs)
+        prefs.edit(commit = true) {
+            putBoolean(UxPreferenceKeys.KEY_SHOW_FORMAT_BADGES, norm.showFormatBadges)
+            putBoolean(UxPreferenceKeys.KEY_SUB_USE_MARGINS, norm.subUseMargins)
+            putBoolean(UxPreferenceKeys.KEY_SIMPLE_TV_MODE, norm.simpleTvMode)
+            putInt(UxPreferenceKeys.KEY_REWIND_ON_RESUME_SEC, norm.rewindOnResumeSec)
+            putInt(UxPreferenceKeys.KEY_WATCHED_THRESHOLD_PERCENT, norm.watchedThresholdPercent)
+            putBoolean(UxPreferenceKeys.KEY_DOH_ENABLED, norm.dohEnabled)
+            putString(UxPreferenceKeys.KEY_DOH_PROVIDER, norm.dohProvider)
+            putLong(UxPreferenceKeys.KEY_UX_SETTINGS_UPDATED_AT_MS, norm.updatedAtEpochMs)
+        }
+        norm
+    }
+
+    private fun readVodWatchlistLocked(
+        prefs: PreferencesStore,
+        profileId: String?,
+        includeDeleted: Boolean,
+    ): List<VodWatchlistItem> {
+        val raw = prefs.getString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, null)
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val all = runCatching { json.decodeFromString<List<VodWatchlistItem>>(raw) }.getOrDefault(emptyList())
+        return all.filter { item ->
+            (profileId == null || item.profileId == profileId) &&
+                (includeDeleted || !item.deleted)
+        }.sortedByDescending { it.addedAtEpochMs }
+    }
+
+    private fun replaceVodWatchlistAllLocked(prefs: PreferencesStore, items: List<VodWatchlistItem>) {
+        val active = items.filterNot { it.deleted }.sortedByDescending { it.addedAtEpochMs }
+        val tombstones = items.filter { it.deleted }
+            .sortedByDescending { it.updatedAtEpochMs }
+            .take(MAX_WATCHLIST_TOMBSTONES)
+        val encoded = json.encodeToString(active + tombstones)
+        prefs.edit(commit = true) {
+            putString(UxPreferenceKeys.KEY_VOD_WATCHLIST_JSON, encoded)
+        }
+    }
+
+    fun readVodWatchlist(
+        prefs: PreferencesStore,
+        profileId: String? = null,
+        includeDeleted: Boolean = false,
+    ): List<VodWatchlistItem> = synchronized(lock) {
+        readVodWatchlistLocked(prefs, profileId, includeDeleted)
+    }
+
+    fun isInVodWatchlist(
+        prefs: PreferencesStore,
+        profileId: String,
+        itemKey: String,
+    ): Boolean = synchronized(lock) {
+        readVodWatchlistLocked(prefs, profileId = profileId, includeDeleted = false)
+            .any { it.itemKey == itemKey }
+    }
+
+    fun upsertVodWatchlistItem(
+        prefs: PreferencesStore,
+        item: VodWatchlistItem,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ): List<VodWatchlistItem> = synchronized(lock) {
+        val scopedProfile = item.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
+        val normalized = item.copy(
+            profileId = scopedProfile,
+            addedAtEpochMs = if (item.addedAtEpochMs > 0L) item.addedAtEpochMs else nowMs,
+            updatedAtEpochMs = maxOf(item.updatedAtEpochMs, nowMs),
+            deleted = false,
+        )
+        val cur = readVodWatchlistLocked(prefs, profileId = null, includeDeleted = true)
+            .filterNot { it.profileId == scopedProfile && it.itemKey == normalized.itemKey }
+        val updated = listOf(normalized) + cur
+        replaceVodWatchlistAllLocked(prefs, updated)
+        updated.filter { it.profileId == scopedProfile && !it.deleted }
+    }
+
+    fun removeVodWatchlistItem(
+        prefs: PreferencesStore,
+        profileId: String,
+        itemKey: String,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ): List<VodWatchlistItem> = synchronized(lock) {
+        val scopedProfile = profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
+        val cur = readVodWatchlistLocked(prefs, profileId = null, includeDeleted = true)
+        val existing = cur.firstOrNull { it.profileId == scopedProfile && it.itemKey == itemKey }
+        val tombstone = (existing ?: VodWatchlistItem(
+            profileId = scopedProfile,
+            itemKey = itemKey,
+            itemKind = "",
+            itemId = itemKey,
+            title = "",
+        )).copy(deleted = true, updatedAtEpochMs = nowMs)
+        val updated = listOf(tombstone) + cur.filterNot { it.profileId == scopedProfile && it.itemKey == itemKey }
+        replaceVodWatchlistAllLocked(prefs, updated)
+        updated.filter { it.profileId == scopedProfile && !it.deleted }
+    }
+
+    fun replaceVodWatchlistAll(prefs: PreferencesStore, items: List<VodWatchlistItem>) = synchronized(lock) {
+        replaceVodWatchlistAllLocked(prefs, items)
+    }
+
+    private fun readFollowedProgrammesLocked(
+        prefs: PreferencesStore,
+        profileId: String?,
+        includeDeleted: Boolean,
+    ): List<FollowedProgrammeRule> {
+        val raw = prefs.getString(UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON, null)
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
+        val all = runCatching { json.decodeFromString<List<FollowedProgrammeRule>>(raw) }.getOrDefault(emptyList())
+        return all.filter { rule ->
+            (profileId == null || rule.profileId == profileId) &&
+                (includeDeleted || !rule.deleted)
+        }.sortedByDescending { it.createdAtEpochMs }
+    }
+
+    private fun replaceFollowedProgrammesAllLocked(prefs: PreferencesStore, rules: List<FollowedProgrammeRule>) {
+        val active = rules.filterNot { it.deleted }.sortedByDescending { it.createdAtEpochMs }
+        val tombstones = rules.filter { it.deleted }
+            .sortedByDescending { it.updatedAtEpochMs }
+            .take(MAX_FOLLOWED_TOMBSTONES)
+        val encoded = json.encodeToString(active + tombstones)
+        prefs.edit(commit = true) {
+            putString(UxPreferenceKeys.KEY_FOLLOWED_PROGRAMMES_JSON, encoded)
+        }
+    }
+
+    fun readFollowedProgrammes(
+        prefs: PreferencesStore,
+        profileId: String? = null,
+        includeDeleted: Boolean = false,
+    ): List<FollowedProgrammeRule> = synchronized(lock) {
+        readFollowedProgrammesLocked(prefs, profileId, includeDeleted)
+    }
+
+    fun upsertFollowedProgramme(
+        prefs: PreferencesStore,
+        rule: FollowedProgrammeRule,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ): List<FollowedProgrammeRule> = synchronized(lock) {
+        val scopedProfile = rule.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
+        val normalized = rule.copy(
+            profileId = scopedProfile,
+            titleQuery = rule.titleQuery.trim(),
+            notifyBeforeMinutes = rule.notifyBeforeMinutes.coerceIn(0, 120),
+            createdAtEpochMs = if (rule.createdAtEpochMs > 0L) rule.createdAtEpochMs else nowMs,
+            updatedAtEpochMs = maxOf(rule.updatedAtEpochMs, nowMs),
+            deleted = false,
+        )
+        val cur = readFollowedProgrammesLocked(prefs, profileId = null, includeDeleted = true)
+            .filterNot { it.profileId == scopedProfile && it.id == normalized.id }
+        val updated = listOf(normalized) + cur
+        replaceFollowedProgrammesAllLocked(prefs, updated)
+        updated.filter { it.profileId == scopedProfile && !it.deleted }
+    }
+
+    fun removeFollowedProgramme(
+        prefs: PreferencesStore,
+        profileId: String,
+        ruleId: String,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ): List<FollowedProgrammeRule> = synchronized(lock) {
+        val scopedProfile = profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
+        val cur = readFollowedProgrammesLocked(prefs, profileId = null, includeDeleted = true)
+        val existing = cur.firstOrNull { it.profileId == scopedProfile && it.id == ruleId }
+        val tombstone = (existing ?: FollowedProgrammeRule(
+            id = ruleId,
+            profileId = scopedProfile,
+            titleQuery = "",
+        )).copy(deleted = true, updatedAtEpochMs = nowMs)
+        val updated = listOf(tombstone) + cur.filterNot { it.profileId == scopedProfile && it.id == ruleId }
+        replaceFollowedProgrammesAllLocked(prefs, updated)
+        updated.filter { it.profileId == scopedProfile && !it.deleted }
+    }
+
+    fun replaceFollowedProgrammesAll(prefs: PreferencesStore, rules: List<FollowedProgrammeRule>) = synchronized(lock) {
+        replaceFollowedProgrammesAllLocked(prefs, rules)
+    }
+
+    fun matchesFollowedProgramme(
+        rule: FollowedProgrammeRule,
+        programmeTitle: String,
+        channelId: String? = null,
+    ): Boolean {
+        if (rule.deleted) return false
+        val q = rule.titleQuery.trim()
+        if (q.isEmpty()) return false
+        val ruleChan = rule.channelId?.trim()?.takeIf { it.isNotEmpty() }
+        if (ruleChan != null && !ruleChan.equals(channelId?.trim(), ignoreCase = true)) {
+            return false
+        }
+        return programmeTitle.contains(q, ignoreCase = true)
+    }
+
+    private fun readSpeedTestHistoryLocked(prefs: PreferencesStore): List<SpeedTestHistoryEntry> {
+        val raw = prefs.getString(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON, null)
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return runCatching { json.decodeFromString<List<SpeedTestHistoryEntry>>(raw) }
+            .getOrDefault(emptyList())
+            .sortedByDescending { it.testedAtEpochMs }
+    }
+
+    private fun replaceSpeedTestHistoryLocked(
+        prefs: PreferencesStore,
+        entries: List<SpeedTestHistoryEntry>,
+        maxEntries: Int,
+    ) {
+        val trimmed = entries
+            .distinctBy { it.id }
+            .sortedByDescending { it.testedAtEpochMs }
+            .take(maxEntries.coerceAtLeast(1))
+        val encoded = json.encodeToString(trimmed)
+        prefs.edit(commit = true) {
+            putString(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON, encoded)
+        }
+    }
+
+    fun readSpeedTestHistory(prefs: PreferencesStore): List<SpeedTestHistoryEntry> = synchronized(lock) {
+        readSpeedTestHistoryLocked(prefs)
+    }
+
+    fun appendSpeedTestHistory(
+        prefs: PreferencesStore,
+        entry: SpeedTestHistoryEntry,
+        maxEntries: Int = DEFAULT_MAX_SPEED_TEST_ENTRIES,
+    ): List<SpeedTestHistoryEntry> = synchronized(lock) {
+        val updated = (listOf(entry) + readSpeedTestHistoryLocked(prefs).filterNot { it.id == entry.id })
+            .sortedByDescending { it.testedAtEpochMs }
+            .take(maxEntries.coerceAtLeast(1))
+        replaceSpeedTestHistoryLocked(prefs, updated, maxEntries)
+        updated
+    }
+
+    fun replaceSpeedTestHistory(
+        prefs: PreferencesStore,
+        entries: List<SpeedTestHistoryEntry>,
+        maxEntries: Int = DEFAULT_MAX_SPEED_TEST_ENTRIES,
+    ) = synchronized(lock) {
+        replaceSpeedTestHistoryLocked(prefs, entries, maxEntries)
+    }
+
+    fun clearSpeedTestHistory(prefs: PreferencesStore) = synchronized(lock) {
+        prefs.edit(commit = true) {
+            remove(UxPreferenceKeys.KEY_SPEED_TEST_HISTORY_JSON)
+        }
+        Unit
     }
 }

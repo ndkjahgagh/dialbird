@@ -37,6 +37,16 @@ class CoreModelJvmTest {
         // PureAes256Gcm output opens cleanly under javax.crypto StreamFieldCipher.open.
         val pureEnvelope = StreamFieldCipher.PREFIX + Base64.Default.encode(jcaIv + pureBody)
         assertEquals(plainText, StreamFieldCipher.open(pureEnvelope, secrets))
+
+        // V2 AAD parity between javax.crypto and PureAes256Gcm
+        val aad = "source-7|channel-42".encodeToByteArray()
+        val jcaV2 = StreamFieldCipher(keyBase64).seal(plainText, aad)
+        val v2Combined = Base64.Default.decode(jcaV2.removePrefix(StreamFieldCipher.PREFIX_V2))
+        val v2Iv = v2Combined.copyOfRange(0, 12)
+        val v2Body = v2Combined.copyOfRange(12, v2Combined.size)
+        val pureV2Body = PureAes256Gcm.seal(rawKey, v2Iv, plainText.encodeToByteArray(), aad)
+        assertArrayEquals(v2Body, pureV2Body)
+        assertEquals(plainText, StreamFieldCipher.open(jcaV2, secrets, aad))
     }
 
     @Test

@@ -33,7 +33,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.material3.SwitchColors
 import androidx.compose.material3.SwitchDefaults
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.staticCompositionLocalOf
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdCheckGlyph
 import com.dialbird.app.ui.DialbirdChevronGlyph
@@ -45,7 +45,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,13 +59,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.foundation.layout.sizeIn
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.CornerRadius
@@ -85,6 +82,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -182,7 +180,6 @@ val DialbirdCardDivider: Color @Composable @androidx.compose.runtime.ReadOnlyCom
 val DialbirdFieldOutline: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.fieldOutline
 val ClubhouseFocus: Color @Composable @androidx.compose.runtime.ReadOnlyComposable get() = LocalDialbirdColors.current.focusRing
 
-val DialbirdDefaultColorScheme = dialbirdColorScheme(ClubhouseLightPalette)
 val TabularTextStyle = TextStyle(fontFeatureSettings = "tnum")
 
 val DialbirdShapeTag = RoundedCornerShape(4.dp)
@@ -278,7 +275,7 @@ fun DialbirdShimmerBox(
 /** Brand wordmark ("Dialbird") stays explicitly Serif across all locales. */
 val DialbirdWordmarkFontFamily: FontFamily = FontFamily.Serif
 
-private val TALL_SCRIPT_LANGS = setOf("hi", "ar", "fa", "ur", "th")
+private val TALL_SCRIPT_LANGS = setOf("hi", "ar")
 private val defaultType = Typography()
 
 private fun TextStyle.adaptForScript(
@@ -343,7 +340,8 @@ fun buildDialbirdTypography(
     )
 }
 
-val DialbirdTypography = buildDialbirdTypography(Locale.ENGLISH)
+/** Exposes the theme's loaded Plex Sans [FontFamily] (or null when a system-font locale is active). */
+internal val LocalDialbirdSansFontFamily = staticCompositionLocalOf<FontFamily?> { null }
 
 @Composable
 fun rememberActiveDialbirdLocale(): Locale = rememberDialbirdLocale()
@@ -352,7 +350,8 @@ fun rememberActiveDialbirdLocale(): Locale = rememberDialbirdLocale()
 fun dialbirdTypographyForLocale(
     locale: Locale = rememberActiveDialbirdLocale(),
 ): Typography {
-    val plexSans = rememberPlexSansFontFamily()
+    val useSystemFont = DialbirdLocales.needsSystemFont(locale)
+    val plexSans = if (useSystemFont) FontFamily.Default else rememberPlexSansFontFamily()
     return remember(locale.toLanguageTag(), plexSans) {
         buildDialbirdTypography(locale, plexSans)
     }
@@ -364,7 +363,11 @@ fun DialbirdAppTheme(
     locale: Locale = rememberActiveDialbirdLocale(),
     content: @Composable () -> Unit,
 ) {
-    val typography = dialbirdTypographyForLocale(locale)
+    val useSystemFont = DialbirdLocales.needsSystemFont(locale)
+    val plexSans = if (useSystemFont) FontFamily.Default else rememberPlexSansFontFamily()
+    val typography = remember(locale.toLanguageTag(), plexSans) {
+        buildDialbirdTypography(locale, plexSans)
+    }
     // UI-P0-01: Explicitly set Ltr when the selected in-app locale is LTR so Arabic/RTL OS users
     // switching Dialbird to English/Spanish/French/Hindi/Portuguese/Chinese aren't trapped in RTL.
     val effectiveLayoutDirection = if (DialbirdLocales.isRtlLocale(locale)) {
@@ -376,6 +379,7 @@ fun DialbirdAppTheme(
     CompositionLocalProvider(
         LocalDialbirdColors provides palette,
         LocalDialbirdLocale provides locale,
+        LocalDialbirdSansFontFamily provides plexSans,
         LocalLayoutDirection provides effectiveLayoutDirection,
     ) {
         MaterialTheme(
@@ -395,20 +399,6 @@ fun dialbirdSwitchColors(): SwitchColors = SwitchDefaults.colors(
     uncheckedThumbColor = DialbirdTextMuted,
     uncheckedTrackColor = DialbirdPillIdle,
     uncheckedBorderColor = DialbirdBorderSubtle,
-)
-
-/** Unified ClubhouseFocus ring modifier shared across focusable controls (UI-P2-02). */
-fun Modifier.dialbirdFocusRing(
-    focused: Boolean,
-    focusColor: Color,
-    unfocusedColor: Color = Color.Transparent,
-    shape: Shape = DialbirdShapeControl,
-    focusedWidth: Dp = 2.5.dp,
-    unfocusedWidth: Dp = 1.dp,
-): Modifier = border(
-    width = if (focused) focusedWidth else unfocusedWidth,
-    color = if (focused) focusColor else unfocusedColor,
-    shape = shape,
 )
 
 fun parseHexColor(hex: String?, fallback: Color): Color =
@@ -502,18 +492,6 @@ fun formatEpochClock(
     )
 }
 
-fun formatEpochClockInZone(
-    epochSec: Long,
-    timeZone: TimeZone,
-    locale: Locale = Locale.getDefault(),
-): String = formatEpochClock(epochSec, timeZone, use24Hour = false, locale = locale)
-
-fun formatEpochClock24InZone(
-    epochSec: Long,
-    timeZone: TimeZone,
-    locale: Locale = Locale.getDefault(),
-): String = formatEpochClock(epochSec, timeZone, use24Hour = true, locale = locale)
-
 @Composable
 fun rememberEpgNowBucketSecState(summaryEpochSec: Long = 0L): State<Long> {
     // A new now/next pair must be read against the same or a newer clock than the query.
@@ -533,6 +511,15 @@ fun rememberEpgNowBucketSec(summaryEpochSec: Long = 0L): Long =
 
 private val ChannelLogoPlateColor = Color(0xFF161F1C)
 
+internal fun resolveChannelLogoPlateColor(
+    colors: DialbirdPalette,
+    onVideoOverlay: Boolean,
+): Color = if (onVideoOverlay) {
+    ChannelLogoPlateColor
+} else {
+    colors.pillIdle
+}
+
 @Composable
 fun ChannelBadgeOrLogo(
     channel: ChannelEntity,
@@ -541,8 +528,7 @@ fun ChannelBadgeOrLogo(
     val code = channel.callSign.ifBlank { channel.network.ifBlank { channel.bucket } }.ifBlank { "TV" }
     val logoUrl = channel.logoUrl.trim()
     val colors = LocalDialbirdColors.current
-    val adaptivePlate = LocalIsTvDevice.current && !LocalVideoOverlaySurface.current
-    val plate = if (adaptivePlate) colors.pillIdle else ChannelLogoPlateColor
+    val plate = resolveChannelLogoPlateColor(colors, LocalVideoOverlaySurface.current)
     if (logoUrl.isEmpty()) {
         LocalVectorBadge(code = code, size = size)
         return
@@ -591,6 +577,7 @@ private fun SyncStatusSubtitle(
     hasEnabledSources: Boolean,
     hasLoadedCatalog: Boolean,
     compactLandscape: Boolean,
+    onOpenSources: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val statusColor = when {
@@ -612,10 +599,19 @@ private fun SyncStatusSubtitle(
         hasEnabledSources -> stringResource(Res.string.a11y_sync_status_ready, statusLabel)
         else -> statusLabel
     }
+    val canTapError = hasError && !isSyncing && onOpenSources != null
+    val clickModifier = if (canTapError) {
+        modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onOpenSources!!)
+            .padding(horizontal = 4.dp, vertical = 2.dp)
+    } else {
+        modifier
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compactLandscape) 4.dp else 6.dp),
-        modifier = modifier.semantics(mergeDescendants = true) {
+        modifier = clickModifier.semantics(mergeDescendants = true) {
             liveRegion = LiveRegionMode.Polite
             contentDescription = statusStateDesc
         },
@@ -629,7 +625,7 @@ private fun SyncStatusSubtitle(
         )
         Text(
             text = statusLabel,
-            color = DialbirdTextMuted,
+            color = if (hasError && !isSyncing) DialbirdRose else DialbirdTextMuted,
             fontSize = if (compactLandscape) 11.sp else 12.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -648,6 +644,8 @@ fun DialbirdTopUtilityRow(
     onToggleMenu: () -> Unit = {},
     onRefresh: () -> Unit,
     refreshFocusRequester: FocusRequester? = null,
+    onOpenProfilePicker: (() -> Unit)? = null,
+    onOpenSources: (() -> Unit)? = null,
 ) {
     val enabledSources = state.sources.count { it.enabled }
     val error = state.sources.any { it.enabled && it.lastSyncError.isNotBlank() }
@@ -683,6 +681,7 @@ fun DialbirdTopUtilityRow(
                     hasEnabledSources = enabledSources > 0,
                     hasLoadedCatalog = state.hasLoadedCatalog,
                     compactLandscape = true,
+                    onOpenSources = onOpenSources,
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
@@ -705,6 +704,7 @@ fun DialbirdTopUtilityRow(
                     hasEnabledSources = enabledSources > 0,
                     hasLoadedCatalog = state.hasLoadedCatalog,
                     compactLandscape = false,
+                    onOpenSources = onOpenSources,
                 )
             }
         }
@@ -728,6 +728,19 @@ fun DialbirdTopUtilityRow(
                 castState = state.cast,
                 onClick = showCastPicker,
                 modifier = Modifier,
+            )
+        }
+        if (onOpenProfilePicker != null && state.profiles.size > 1) {
+            DialbirdActionPill(
+                label = if (state.activeProfile.isKidsProfile) {
+                    "${state.activeProfile.name} · ${stringResource(Res.string.profiles_kids_badge)}"
+                } else {
+                    state.activeProfile.name
+                },
+                selected = state.activeProfile.isKidsProfile,
+                accentTint = if (state.activeProfile.isKidsProfile) DialbirdLiveGreen else DialbirdGold,
+                maxLines = 1,
+                onClick = onOpenProfilePicker,
             )
         }
         if (!compactLandscape && (!isPhoneCompact || !state.useDeviceLocalTimezone)) {
@@ -988,16 +1001,14 @@ fun DialbirdDoubleRingCard(
     var focused by remember { mutableStateOf(false) }
     var hasEverFocused by remember { mutableStateOf(false) }
     val keyHold = remember { CardKeyHoldState() }
-    val scope = if (onLongClick != null) rememberCoroutineScope() else null
+    val scope = rememberCoroutineScope()
     val currentOnClick by rememberUpdatedState(onClick)
     val currentOnLongClick by rememberUpdatedState(onLongClick)
     val interactionSource = remember { MutableInteractionSource() }
     val indication = LocalIndication.current
 
-    if (onLongClick != null) {
-        DisposableEffect(Unit) {
-            onDispose { keyHold.reset() }
-        }
+    DisposableEffect(Unit) {
+        onDispose { keyHold.reset() }
     }
 
     val palette = LocalDialbirdColors.current
@@ -1115,7 +1126,7 @@ fun DialbirdDoubleRingCard(
                             keyHold.okDownArmed = true
                             keyHold.longPressConsumed = false
                             keyHold.longPressJob?.cancel()
-                            keyHold.longPressJob = if (currentOnLongClick != null && scope != null) {
+                            keyHold.longPressJob = if (currentOnLongClick != null) {
                                 scope.launch {
                                     delay(560L)
                                     if (keyHold.okDownArmed && !keyHold.longPressConsumed) {
@@ -1389,11 +1400,12 @@ fun ChannelContextMenuDialog(
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 
     if (onSetCustomEpgTvgId != null && onSearchEpgChannels != null && showAdvancedOverrides) {
-        LaunchedEffect(channel.channelId, epgSearchQuery, onSearchEpgChannels, showAdvancedOverrides) {
+        val currentOnSearchEpg by androidx.compose.runtime.rememberUpdatedState(onSearchEpgChannels)
+        LaunchedEffect(channel.channelId, epgSearchQuery, showAdvancedOverrides) {
             isSearchingEpg = true
             if (epgSearchQuery.isNotBlank()) delay(180L)
             val hits = try {
-                onSearchEpgChannels(epgSearchQuery.trim())
+                currentOnSearchEpg(epgSearchQuery.trim())
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {

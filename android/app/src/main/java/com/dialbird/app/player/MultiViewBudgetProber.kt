@@ -9,26 +9,81 @@ import android.os.Build
 @Volatile
 private var cachedDecoderCap: Int? = null
 
+private fun isNonAliasHardwareDecoder(info: MediaCodecInfo): Boolean {
+    if (info.isEncoder) return false
+    if (Build.VERSION.SDK_INT >= 29 && info.isAlias) return false
+    return info.isHardwareAccelerated
+}
+
 private fun probeHardwareDecoderInstances(
     codecs: Array<MediaCodecInfo>,
     mimeType: String,
 ): Int = runCatching {
     codecs
         .filter { info ->
-            !info.isEncoder &&
-                info.isHardwareAccelerated &&
+            isNonAliasHardwareDecoder(info) &&
                 info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
         }
         .maxOfOrNull { info ->
+            val matchedType = info.supportedTypes.firstOrNull { it.equals(mimeType, ignoreCase = true) } ?: return@maxOfOrNull 0
             runCatching {
-                info.getCapabilitiesForType(mimeType).maxSupportedInstances
+                info.getCapabilitiesForType(matchedType).maxSupportedInstances
             }.getOrDefault(0)
         } ?: 0
 }.getOrDefault(0)
 
+internal fun computeThroughputTileCapForPerformancePoints(
+    points: List<MediaCodecInfo.VideoCapabilities.PerformancePoint>?,
+): Int {
+    if (points.isNullOrEmpty() || Build.VERSION.SDK_INT < 29) return 4
+    // 4 tiles of 720p60 / mixed 1080p+720p require roughly 4K30-4K60 aggregate macroblock throughput.
+    if (points.any { it.covers(MediaCodecInfo.VideoCapabilities.PerformancePoint.UHD_60) }) {
+        return 4
+    }
+    val threeTileFloor = MediaCodecInfo.VideoCapabilities.PerformancePoint(1920, 1080, 90)
+    val qhd60 = MediaCodecInfo.VideoCapabilities.PerformancePoint(2560, 1440, 60)
+    if (points.any {
+            it.covers(MediaCodecInfo.VideoCapabilities.PerformancePoint.UHD_30) ||
+                it.covers(MediaCodecInfo.VideoCapabilities.PerformancePoint.FHD_120) ||
+                it.covers(threeTileFloor) ||
+                it.covers(qhd60)
+        }
+    ) {
+        return 3
+    }
+    // Single 1080p60 or lower cannot safely sustain 3-4 concurrent live video decoders.
+    return 2
+}
+
+private fun probeHardwareThroughputTileCap(
+    codecs: Array<MediaCodecInfo>,
+    mimeType: String,
+): Int = runCatching {
+    if (Build.VERSION.SDK_INT < 29) return@runCatching 4
+    val matching = codecs.filter { info ->
+        isNonAliasHardwareDecoder(info) &&
+            info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
+    }
+    if (matching.isEmpty()) return@runCatching 4
+    var bestCap = 0
+    var sawPoints = false
+    for (info in matching) {
+        val matchedType = info.supportedTypes.firstOrNull { it.equals(mimeType, ignoreCase = true) } ?: continue
+        val points = runCatching {
+            info.getCapabilitiesForType(matchedType).videoCapabilities?.supportedPerformancePoints
+        }.getOrNull()
+        if (!points.isNullOrEmpty()) {
+            sawPoints = true
+            bestCap = maxOf(bestCap, computeThroughputTileCapForPerformancePoints(points))
+        }
+    }
+    if (sawPoints) bestCap.coerceIn(2, 4) else 4
+}.getOrDefault(4)
+
 /**
- * Probes device hardware video decoder instance count (AVC, HEVC, AV1) + system memory to pick a
- * safe default Multi-View decoder cap (`1..4`) tailored to low-RAM boxes vs flagship shields/phones.
+ * Probes non-alias device hardware video decoder instance count + `PerformancePoint` aggregate
+ * throughput (AVC, HEVC, AV1) + system memory to pick a safe default Multi-View decoder cap (`1..4`)
+ * tailored to low-RAM boxes vs flagship shields/phones.
  */
 fun MultiViewBudgetPolicy.probeRecommendedDecoderCap(context: Context): Int {
     cachedDecoderCap?.let { return it }
@@ -45,6 +100,10 @@ fun MultiViewBudgetPolicy.probeRecommendedDecoderCap(context: Context): Int {
         val hwAv1Instances = probeHardwareDecoderInstances(codecs, MediaFormat.MIMETYPE_VIDEO_AV1)
         val hardwareDecoderCap = computeHardwareDecoderCap(hwAvcInstances, hwHevcInstances, hwAv1Instances)
 
+        val avcThroughputCap = probeHardwareThroughputTileCap(codecs, MediaFormat.MIMETYPE_VIDEO_AVC)
+        val hevcThroughputCap = probeHardwareThroughputTileCap(codecs, MediaFormat.MIMETYPE_VIDEO_HEVC)
+        val throughputTileCap = minOf(avcThroughputCap, hevcThroughputCap)
+
         when {
             hardwareDecoderCap == 1 -> 1
             memInfo.totalMem > 0L && totalGiB < 2.6 -> 2
@@ -53,11 +112,12 @@ fun MultiViewBudgetPolicy.probeRecommendedDecoderCap(context: Context): Int {
             totalGiB >= 5.5 && hardwareDecoderCap == 0 -> 3
             else -> 2
         }.let { base ->
+            val cappedByThroughput = if (base > 2) minOf(base, throughputTileCap) else base
             val isFireTv = Build.MODEL.orEmpty().startsWith("AFT", ignoreCase = true)
             if (isFireTv && memInfo.totalMem > 0L && totalGiB < 3.0) {
-                base.coerceAtMost(2)
+                cappedByThroughput.coerceAtMost(2)
             } else {
-                base
+                cappedByThroughput
             }
         }.coerceIn(1, 4)
     }

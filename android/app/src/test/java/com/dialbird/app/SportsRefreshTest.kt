@@ -24,7 +24,7 @@ class SportsRefreshTest {
             Response.Builder().request(request.request()).protocol(Protocol.HTTP_1_1)
                 .code(200).message("OK").body(payload.toResponseBody("application/json".toMediaType())).build()
         }.build()
-        val client = EspnClient(IptvHttpClient(transport)) { now }
+        val client = EspnClient(IptvHttpClient(transport), nowMillis = { now })
         val league = ScoreboardConfig("nfl", "NFL", "football/nfl")
         val first = client.fetchMyTeamsAndLeague(emptyList(), league, listOf(league))
         assertEquals(3, calls.get())

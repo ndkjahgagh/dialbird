@@ -48,6 +48,43 @@ object SmbSharedDvrIndex {
     private const val MAX_INDEX_ENTRIES = 500
     const val STALE_ACTIVE_GRACE_MS = 30L * 60_000L
     private val processLock = SynchronizedObject()
+    private val shareLocks = HashMap<String, ShareLockEntry>()
+
+    private class ShareLockEntry {
+        val lock = SynchronizedObject()
+        var activeRefs = 0
+    }
+
+    private inline fun <T> withShareLock(
+        config: SmbDvrConfig,
+        lockPath: String,
+        crossinline block: () -> T,
+    ): T {
+        val targetId = SmbRecordingStorage.computeTargetId(config)
+            ?: "${config.host.trim().lowercase()}/${config.share.trim().lowercase()}"
+        val key = "$targetId|${lockPath.lowercase()}"
+        return SmbRecordingStorage.withProcessShareLock(
+            lockKey = key,
+            fallback = { runLocked ->
+                val entry = synchronized(processLock) {
+                    shareLocks.getOrPut(key) { ShareLockEntry() }.also { it.activeRefs++ }
+                }
+                try {
+                    synchronized(entry.lock) {
+                        runLocked()
+                    }
+                } finally {
+                    synchronized(processLock) {
+                        entry.activeRefs--
+                        if (entry.activeRefs <= 0 && shareLocks.size > 16) {
+                            shareLocks.remove(key)
+                        }
+                    }
+                }
+            },
+            block = { block() },
+        )
+    }
     private val SAFE_FILENAME_RE = Regex("""^[A-Za-z0-9._\- ()]{1,140}\.ts$""", RegexOption.IGNORE_CASE)
     private val CANONICAL_UUID_RE = Regex("""^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$""")
     private val SYNCABLE_STATUSES = setOf(Recording.ACTIVE, Recording.COMPLETE, Recording.PARTIAL)
@@ -99,7 +136,10 @@ object SmbSharedDvrIndex {
     fun readIndex(config: SmbDvrConfig): SharedNasDvrIndex? {
         if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return null
         val path = indexRelativePath(config) ?: return null
-        val text = (SmbRecordingStorage.readTextFileResult(config, path) as? SmbTextReadResult.Found)?.text ?: return null
+        val lockPath = lockRelativePath(config) ?: return null
+        val text = withShareLock(config, lockPath) {
+            (SmbRecordingStorage.readTextFileResult(config, path) as? SmbTextReadResult.Found)?.text
+        } ?: return null
         return decodeIndex(text)
     }
 
@@ -123,9 +163,16 @@ object SmbSharedDvrIndex {
                 }
             }
         }
-        val merged = (existing.entries.filterNot { it.id == entry.id } + entry)
+        val combined = (existing.entries.filterNot { it.id == entry.id } + entry)
             .sortedByDescending { it.startMs }
-            .take(MAX_INDEX_ENTRIES)
+        val merged = if (combined.size <= MAX_INDEX_ENTRIES) {
+            combined
+        } else {
+            val activeEntries = combined.filter { it.status == Recording.ACTIVE }
+            val nonActiveBudget = (MAX_INDEX_ENTRIES - activeEntries.size).coerceAtLeast(0)
+            val nonActiveKept = combined.filter { it.status != Recording.ACTIVE }.take(nonActiveBudget)
+            (activeEntries + nonActiveKept).sortedByDescending { it.startMs }
+        }
         return SharedNasDvrIndex(version = 1, updatedAtMs = nowMs, entries = merged)
     }
 
@@ -160,7 +207,7 @@ object SmbSharedDvrIndex {
             originDevice = recording.originDevice?.takeIf { it.isNotBlank() } ?: deviceLabel,
             updatedAtMs = nowMs,
         )
-        return synchronized(processLock) {
+        return withShareLock(config, lockPath) {
             SmbRecordingStorage.withExclusiveIndexLockSession(config, lockPath) { session ->
                 val readRes = session.readTextFileResult(path)
                 val updated = mergeEntrySafely(readRes, entry, nowMs) ?: return@withExclusiveIndexLockSession false
@@ -180,7 +227,7 @@ object SmbSharedDvrIndex {
         if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return false
         val path = indexRelativePath(config, subdirOverride) ?: return false
         val lockPath = lockRelativePath(config, subdirOverride) ?: return false
-        return synchronized(processLock) {
+        return withShareLock(config, lockPath) {
             SmbRecordingStorage.withExclusiveIndexLockSession(config, lockPath) { session ->
                 val readRes = session.readTextFileResult(path)
                 val existing = when (readRes) {

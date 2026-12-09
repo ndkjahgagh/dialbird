@@ -75,8 +75,10 @@ object SourceExpiryPolicy {
     ): String {
         val maxDate = LocalDate(MAX_YEAR, 12, 31)
         val minDate = LocalDate(MIN_YEAR, 1, 1)
-        val afterMonths = if (months != 0L) today.plus(months.toInt(), DateTimeUnit.MONTH) else today
-        val candidate = if (days != 0L) afterMonths.plus(days.toInt(), DateTimeUnit.DAY) else afterMonths
+        val safeMonths = months.coerceIn(-100_000L, 100_000L).toInt()
+        val safeDays = days.coerceIn(-100_000L, 100_000L).toInt()
+        val afterMonths = if (safeMonths != 0) today.plus(safeMonths, DateTimeUnit.MONTH) else today
+        val candidate = if (safeDays != 0) afterMonths.plus(safeDays, DateTimeUnit.DAY) else afterMonths
         val clamped = when {
             candidate > maxDate -> maxDate
             candidate < minDate -> minDate

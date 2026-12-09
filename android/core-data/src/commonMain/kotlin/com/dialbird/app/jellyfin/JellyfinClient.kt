@@ -4,6 +4,7 @@ import com.dialbird.app.data.BoundedLruCache
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.ParsedHttpUrl
@@ -13,6 +14,8 @@ import com.dialbird.app.player.DeviceCapabilitySnapshot
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -21,6 +24,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
@@ -32,6 +36,12 @@ expect open class JellyfinClientBase()
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class JellyfinClientCompanionBase()
+
+internal expect suspend fun discoverJellyfinServersUdpAsync(
+    timeoutMs: Long,
+    port: Int,
+    targetAddresses: List<String>,
+): List<JellyfinDiscoveredServer>
 
 /**
  * Lightweight, zero-dependency Jellyfin REST client backed by Dialbird's SSRF-guarded [IptvHttpClient].
@@ -67,13 +77,9 @@ class JellyfinClient(
 
     suspend fun isQuickConnectEnabledAsync(rawServerUrl: String): Boolean {
         val base = normalizeServerUrl(rawServerUrl)
-        val raw = runCatching {
+        val raw = runSuspendCatching {
             executeJsonAsync("GET", "$base/QuickConnect/Enabled", base, token = "", deviceId = "", deviceName = "Dialbird")
-        }.let { res ->
-            val err = res.exceptionOrNull()
-            if (err is CancellationException) throw err
-            res.getOrNull()?.trim().orEmpty()
-        }
+        }.getOrNull()?.trim().orEmpty()
         return raw.equals("true", ignoreCase = true)
     }
 
@@ -147,7 +153,7 @@ class JellyfinClient(
     suspend fun logoutAsync(config: JellyfinConfig, deviceName: String = "Dialbird") {
         if (!config.isConfigured) return
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
-        runCatching {
+        runSuspendCatching {
             executeJsonAsync(
                 method = "POST",
                 url = "$base/Sessions/Logout",
@@ -180,46 +186,53 @@ class JellyfinClient(
             else -> ""
         }
 
-        val resume = runCatching {
-            executeJsonAsync(
-                "GET",
-                "$base/Users/$uid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                base,
-                config.accessToken,
-                config.deviceId,
-                deviceName,
-            )
-        }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-            parseItemsEnvelopePage(page).items.map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-        }.orEmpty()
+        val (resume, nextUp, latest) = coroutineScope {
+            val resumeDeferred = async {
+                runSuspendCatching {
+                    executeJsonAsync(
+                        "GET",
+                        "$base/Users/$uid/Items/Resume?Limit=20&Recursive=true&Fields=Overview,Genres,PrimaryImageAspectRatio&MediaTypes=Video&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                        base,
+                        config.accessToken,
+                        config.deviceId,
+                        deviceName,
+                    )
+                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
+                    parseItemsEnvelopePage(page).items.map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                }.orEmpty()
+            }
+            val nextUpDeferred = async {
+                runSuspendCatching {
+                    executeJsonAsync(
+                        "GET",
+                        "$base/Shows/NextUp?UserId=$uid&Limit=20&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                        base,
+                        config.accessToken,
+                        config.deviceId,
+                        deviceName,
+                    )
+                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
+                    parseItemsEnvelopePage(page).items.map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                }.orEmpty()
+            }
+            val latestDeferred = async {
+                runSuspendCatching {
+                    executeJsonAsync(
+                        "GET",
+                        "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
+                        base,
+                        config.accessToken,
+                        config.deviceId,
+                        deviceName,
+                    )
+                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
+                    parseItemsArrayOrEnvelope(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
+                }.orEmpty()
+            }
+            Triple(resumeDeferred.await(), nextUpDeferred.await(), latestDeferred.await())
+        }
         cacheItems(config, resume)
-
-        val nextUp = runCatching {
-            executeJsonAsync(
-                "GET",
-                "$base/Shows/NextUp?UserId=$uid&Limit=20&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                base,
-                config.accessToken,
-                config.deviceId,
-                deviceName,
-            )
-        }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-            parseItemsEnvelopePage(page).items.map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-        }.orEmpty()
         cacheItems(config, nextUp)
-
-        val latest = runCatching {
-            executeJsonAsync(
-                "GET",
-                "$base/Users/$uid/Items/Latest?Limit=24&IncludeItemTypes=Movie,Series&Fields=Overview,Genres&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb",
-                base,
-                config.accessToken,
-                config.deviceId,
-                deviceName,
-            )
-        }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { page ->
-            parseItemsArrayOrEnvelope(page).map { if (homeScopeTag.isNotEmpty()) it.copy(libraryViewName = homeScopeTag) else it }
-        }.orEmpty()
         cacheItems(config, latest)
 
         return JellyfinHomeFeed(
@@ -311,6 +324,40 @@ class JellyfinClient(
         return item
     }
 
+    suspend fun fetchMediaSegments(
+        config: JellyfinConfig,
+        itemId: String,
+        deviceName: String = "Dialbird",
+    ): List<JellyfinMediaSegment> {
+        if (!config.isConfigured || itemId.isBlank()) return emptyList()
+        val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return emptyList()
+        val iid = urlEncodeFormUtf8(itemId)
+        val endpoints = listOf(
+            "$base/MediaSegments/$iid",
+            "$base/Episode/$iid/IntroSkipperSegments",
+            "$base/Episode/$iid/Timestamps",
+        )
+        for (endpoint in endpoints) {
+            val parsed = try {
+                val raw = executeJsonAsync(
+                    method = "GET",
+                    url = endpoint,
+                    serverBase = base,
+                    token = config.accessToken,
+                    deviceId = config.deviceId,
+                    deviceName = deviceName,
+                )
+                parseMediaSegmentsResponse(raw)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
     suspend fun fetchPlaybackPlanAsync(
         config: JellyfinConfig,
         itemId: String,
@@ -319,11 +366,22 @@ class JellyfinClient(
         deviceName: String = "Dialbird",
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
+        audioStreamIndex: Int? = null,
+        subtitleStreamIndex: Int? = null,
+        localMaxBitrateMbps: Int? = null,
+        remoteMaxBitrateMbps: Int? = null,
+        isLocalNetwork: Boolean? = null,
     ): JellyfinPlaybackPlan {
         val base = normalizeServerUrl(config.serverUrl)
         val parsedBase = base.toParsedHttpUrlOrNull() ?: throw IOException("Invalid Jellyfin server URL")
         val allowLan = StreamUrlResolver.isPrivateLanHostString(parsedBase.host)
-        val effectiveBitrate = maxBitrateOverrideBps ?: config.maxStreamingBitrateBps
+        val route = resolveNetworkRoute(base, isLocalTransport = isLocalNetwork)
+        val effectiveBitrate = maxBitrateOverrideBps ?: resolveEffectiveMaxBitrateBps(
+            route = route,
+            localMaxBitrateMbps = localMaxBitrateMbps,
+            remoteMaxBitrateMbps = remoteMaxBitrateMbps,
+            legacyFallbackBps = config.maxStreamingBitrateBps,
+        )
         val allowDirect = !forceTranscode && effectiveBitrate <= 0
         val effectiveCapBps = resolveEffectivePlaybackBitrateCapBps(effectiveBitrate, forceTranscode)
         val uid = urlEncodeFormUtf8(config.userId)
@@ -340,6 +398,8 @@ class JellyfinClient(
                 enableDirectPlay = !forceTx && effectiveBitrate <= 0,
                 deviceCapabilities = deviceCapabilities,
                 ffmpegAudioAvailable = ffmpegAudioAvailable,
+                audioStreamIndex = audioStreamIndex,
+                subtitleStreamIndex = subtitleStreamIndex,
             )
             val raw = executeJsonAsync(
                 method = "POST",
@@ -358,11 +418,17 @@ class JellyfinClient(
                 authHeaderValue = authHeader,
                 allowPrivateLan = allowLan,
                 forceTranscode = forceTx,
+                requestedAudioStreamIndex = audioStreamIndex,
+                requestedSubtitleStreamIndex = subtitleStreamIndex,
             )
         }
         val firstPlan = requestPlan(effectiveCapBps, forceTranscode)
-        if (allowDirect && !firstPlan.supportsDirectPlay && firstPlan.transcodeHlsUrl != null) {
-            return runCatching { requestPlan(DEFAULT_TRANSCODE_FALLBACK_BITRATE_BPS, true) }
+        if (allowDirect &&
+            !firstPlan.supportsDirectPlay &&
+            !firstPlan.supportsDirectStream &&
+            firstPlan.transcodeHlsUrl != null
+        ) {
+            return runSuspendCatching { requestPlan(DEFAULT_TRANSCODE_FALLBACK_BITRATE_BPS, true) }
                 .getOrDefault(firstPlan)
         }
         return firstPlan
@@ -371,18 +437,27 @@ class JellyfinClient(
     private fun buildPlaybackReportJson(
         plan: JellyfinPlaybackPlan,
         positionMs: Long,
-        isTranscoding: Boolean? = null,
+        playMethod: JellyfinPlayMethod,
+        includeCanSeek: Boolean = true,
         isPaused: Boolean? = null,
+        audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
+        subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
     ): String = buildJsonObject {
         put("ItemId", plan.itemId)
         put("MediaSourceId", plan.mediaSourceId)
         put("PlaySessionId", plan.playSessionId)
-        if (isTranscoding != null) {
+        if (includeCanSeek) {
             put("CanSeek", true)
-            put("PlayMethod", if (isTranscoding) "Transcode" else "DirectPlay")
         }
+        put("PlayMethod", playMethod.wireValue)
         if (isPaused != null) {
             put("IsPaused", isPaused)
+        }
+        if (audioStreamIndex != null && audioStreamIndex >= 0) {
+            put("AudioStreamIndex", audioStreamIndex)
+        }
+        if (subtitleStreamIndex != null && subtitleStreamIndex >= -1) {
+            put("SubtitleStreamIndex", subtitleStreamIndex)
         }
         put("PositionTicks", (positionMs.coerceAtLeast(0L)) * 10_000L)
     }.toString()
@@ -393,11 +468,22 @@ class JellyfinClient(
         positionMs: Long,
         isTranscoding: Boolean,
         deviceName: String = "Dialbird",
+        playMethod: JellyfinPlayMethod? = null,
+        audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
+        subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
     ) {
         if (!config.isConfigured) return
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
-        val body = buildPlaybackReportJson(plan, positionMs, isTranscoding = isTranscoding)
-        runCatching {
+        val resolvedMethod = resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
+        val body = buildPlaybackReportJson(
+            plan = plan,
+            positionMs = positionMs,
+            playMethod = resolvedMethod,
+            includeCanSeek = true,
+            audioStreamIndex = audioStreamIndex,
+            subtitleStreamIndex = subtitleStreamIndex,
+        )
+        runSuspendCatching {
             executeJsonAsync("POST", "$base/Sessions/Playing", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
         }
     }
@@ -409,11 +495,23 @@ class JellyfinClient(
         isPaused: Boolean,
         isTranscoding: Boolean,
         deviceName: String = "Dialbird",
+        playMethod: JellyfinPlayMethod? = null,
+        audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
+        subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
     ) {
         if (!config.isConfigured) return
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
-        val body = buildPlaybackReportJson(plan, positionMs, isTranscoding = isTranscoding, isPaused = isPaused)
-        runCatching {
+        val resolvedMethod = resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
+        val body = buildPlaybackReportJson(
+            plan = plan,
+            positionMs = positionMs,
+            playMethod = resolvedMethod,
+            includeCanSeek = true,
+            isPaused = isPaused,
+            audioStreamIndex = audioStreamIndex,
+            subtitleStreamIndex = subtitleStreamIndex,
+        )
+        runSuspendCatching {
             executeJsonAsync("POST", "$base/Sessions/Playing/Progress", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
         }
     }
@@ -424,15 +522,29 @@ class JellyfinClient(
         positionMs: Long,
         isTranscoding: Boolean,
         deviceName: String = "Dialbird",
+        playMethod: JellyfinPlayMethod? = null,
+        audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
+        subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
     ) {
         synchronized(cacheLock) { itemCache.remove(itemCacheKey(config, plan.itemId)) }
         if (!config.isConfigured) return
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
-        val body = buildPlaybackReportJson(plan, positionMs)
-        runCatching {
+        val resolvedMethod = resolveEffectivePlayMethod(plan, isTranscoding, playMethod)
+        val body = buildPlaybackReportJson(
+            plan = plan,
+            positionMs = positionMs,
+            playMethod = resolvedMethod,
+            includeCanSeek = false,
+            isPaused = null,
+            audioStreamIndex = audioStreamIndex,
+            subtitleStreamIndex = subtitleStreamIndex,
+        )
+        runSuspendCatching {
             executeJsonAsync("POST", "$base/Sessions/Playing/Stopped", base, config.accessToken, config.deviceId, deviceName, bodyJson = body)
         }
-        if (isTranscoding && plan.playSessionId.isNotBlank()) {
+        if ((isTranscoding || resolvedMethod == JellyfinPlayMethod.TRANSCODE || resolvedMethod == JellyfinPlayMethod.DIRECT_STREAM) &&
+            plan.playSessionId.isNotBlank()
+        ) {
             stopActiveTranscodeAsync(config, plan.playSessionId, deviceName)
         }
     }
@@ -446,7 +558,7 @@ class JellyfinClient(
         val base = runCatching { normalizeServerUrl(config.serverUrl) }.getOrNull() ?: return
         val devEnc = urlEncodeFormUtf8(config.deviceId.ifBlank { "dialbird" })
         val sessEnc = urlEncodeFormUtf8(playSessionId)
-        runCatching {
+        runSuspendCatching {
             executeJsonAsync(
                 method = "DELETE",
                 url = "$base/Videos/ActiveEncodings?deviceId=$devEnc&playSessionId=$sessEnc",
@@ -556,7 +668,10 @@ class JellyfinClient(
     }
 
     companion object : JellyfinClientCompanionBase() {
-        const val CLIENT_VERSION = "3.1.0"
+        const val CLIENT_VERSION = "3.4.0"
+        const val DISCOVERY_PORT = 7359
+        const val DISCOVERY_MESSAGE = "who is JellyfinServer?"
+        const val DEFAULT_DISCOVERY_TIMEOUT_MS = 1_500L
         private const val MAX_CACHED_ITEMS = 200
         private const val MAX_JSON_BYTES = 16L * 1024L * 1024L
         private const val AUTO_DIRECT_PLAY_CAP_BPS = 120_000_000
@@ -564,6 +679,157 @@ class JellyfinClient(
         private const val JSON_MEDIA_TYPE = "application/json; charset=utf-8"
 
         private val JELLYFIN_TRANSCODE_ERROR_CODES = setOf(4001, 4003, 4005, 4004)
+        private val DEFAULT_DIRECT_PLAY_CONTAINERS = "mkv,mp4,ts,mov,webm,m4v,mpegts"
+        private val DEFAULT_DIRECT_PLAY_VIDEO_CODECS = listOf("h264", "hevc", "av1", "vp9", "mpeg2video", "vc1", "vvc")
+        private val ALL_LGPL_AUDIO_CODECS = listOf(
+            "aac", "mp3", "mp2", "ac3", "eac3", "truehd", "dca", "dts",
+            "flac", "alac", "opus", "vorbis", "pcm_s16le", "pcm_s24le", "wmav2",
+            "wmapro", "wmalossless", "mlp", "wavpack", "ape", "ac4", "xhe-aac",
+        )
+        private val PASSTHROUGH_GATED_AUDIO_CODECS = setOf(
+            "ac3", "eac3", "dts", "dca", "truehd", "ac4", "dts-uhd", "dtsx", "mha1", "mhm1", "iamf",
+        )
+
+        suspend fun discoverServersAsync(
+            timeoutMs: Long = DEFAULT_DISCOVERY_TIMEOUT_MS,
+            port: Int = DISCOVERY_PORT,
+            targetAddresses: List<String> = emptyList(),
+        ): List<JellyfinDiscoveredServer> = discoverJellyfinServersUdpAsync(
+            timeoutMs = timeoutMs.coerceIn(100L, 10_000L),
+            port = port.coerceIn(1, 65535),
+            targetAddresses = targetAddresses,
+        )
+
+        fun parseDiscoveryResponse(rawJson: String, sourceHost: String? = null): JellyfinDiscoveredServer? {
+            val trimmed = rawJson.trim()
+            if (!trimmed.startsWith("{")) return null
+            val obj = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return null
+            val rawAddress = obj.str("Address")
+            val endpoint = obj.str("EndpointAddress").ifBlank { sourceHost.orEmpty().trim() }
+            val candidateUrl = rawAddress.ifBlank {
+                if (endpoint.isNotBlank()) "http://$endpoint:8096" else ""
+            }
+            if (candidateUrl.isBlank()) return null
+            val normalizedUrl = runCatching { normalizeServerUrl(candidateUrl, requireHttps = false) }.getOrNull()
+                ?: return null
+            val id = obj.str("Id")
+            val name = obj.str("Name")
+            if (id.isBlank() && name.isBlank()) return null
+            return JellyfinDiscoveredServer(
+                address = normalizedUrl,
+                id = id,
+                name = name.ifBlank { normalizedUrl },
+                endpointAddress = endpoint,
+            )
+        }
+
+        fun resolveNetworkRoute(
+            serverUrl: String,
+            isLocalTransport: Boolean? = null,
+        ): JellyfinNetworkRoute {
+            val parsed = serverUrl.trim().toParsedHttpUrlOrNull()
+            if (parsed == null) {
+                return when (isLocalTransport) {
+                    true -> JellyfinNetworkRoute.LOCAL_LAN
+                    false -> JellyfinNetworkRoute.REMOTE_WAN
+                    null -> JellyfinNetworkRoute.AUTO
+                }
+            }
+            val isLanHost = StreamUrlResolver.isPrivateLanHostString(parsed.host)
+            return if (isLanHost && isLocalTransport != false) {
+                JellyfinNetworkRoute.LOCAL_LAN
+            } else {
+                JellyfinNetworkRoute.REMOTE_WAN
+            }
+        }
+
+        fun resolveEffectiveMaxBitrateBps(
+            route: JellyfinNetworkRoute,
+            localMaxBitrateMbps: Int? = null,
+            remoteMaxBitrateMbps: Int? = null,
+            legacyFallbackBps: Int = 0,
+        ): Int {
+            val selectedMbps = when (route) {
+                JellyfinNetworkRoute.LOCAL_LAN -> localMaxBitrateMbps
+                JellyfinNetworkRoute.REMOTE_WAN -> remoteMaxBitrateMbps
+                JellyfinNetworkRoute.AUTO -> remoteMaxBitrateMbps ?: localMaxBitrateMbps
+            }
+            return when {
+                selectedMbps == null -> legacyFallbackBps.coerceAtLeast(0)
+                selectedMbps <= 0 -> 0
+                else -> selectedMbps.coerceAtMost(2_000) * 1_000_000
+            }
+        }
+
+        fun resolveEffectivePlayMethod(
+            plan: JellyfinPlaybackPlan,
+            isTranscoding: Boolean,
+            explicitPlayMethod: JellyfinPlayMethod? = null,
+        ): JellyfinPlayMethod = when {
+            explicitPlayMethod != null -> explicitPlayMethod
+            !isTranscoding -> if (plan.playMethod == JellyfinPlayMethod.DIRECT_STREAM) {
+                JellyfinPlayMethod.DIRECT_STREAM
+            } else {
+                JellyfinPlayMethod.DIRECT_PLAY
+            }
+            plan.playMethod == JellyfinPlayMethod.DIRECT_STREAM -> JellyfinPlayMethod.DIRECT_STREAM
+            else -> JellyfinPlayMethod.TRANSCODE
+        }
+
+        fun buildItemDownloadUrl(serverUrl: String, itemId: String): String {
+            if (serverUrl.isBlank() || itemId.isBlank()) return ""
+            val cleanBase = serverUrl.trim().trimEnd('/')
+            return "$cleanBase/Items/${urlEncodeFormUtf8(itemId)}/Download"
+        }
+
+        fun buildStaticDirectStreamUrl(
+            serverUrl: String,
+            itemId: String,
+            mediaSourceId: String = "",
+        ): String {
+            if (serverUrl.isBlank() || itemId.isBlank()) return ""
+            val cleanBase = serverUrl.trim().trimEnd('/')
+            val encId = urlEncodeFormUtf8(itemId)
+            val msPart = if (mediaSourceId.isNotBlank()) "&mediaSourceId=${urlEncodeFormUtf8(mediaSourceId)}" else ""
+            return "$cleanBase/Videos/$encId/stream?Static=true$msPart"
+        }
+
+        fun isItemDownloadUrl(url: String): Boolean {
+            val parsed = url.trim().toParsedHttpUrlOrNull() ?: return false
+            val path = parsed.encodedPath.trimEnd('/').lowercase()
+            return path.startsWith("/items/") && path.endsWith("/download") ||
+                "/items/" in path && path.endsWith("/download")
+        }
+
+        fun buildDownloadFallbackUrl(
+            downloadUrl: String,
+            itemId: String,
+            mediaSourceId: String = "",
+        ): String? {
+            val parsed = downloadUrl.trim().toParsedHttpUrlOrNull() ?: return null
+            val path = parsed.encodedPath.trimEnd('/')
+            val idx = path.lowercase().lastIndexOf("/items/")
+            if (idx < 0) return null
+            val basePath = path.substring(0, idx)
+            val fallbackItemId = itemId.trim().ifBlank {
+                path.substring(idx + "/items/".length).substringBefore('/')
+            }.ifBlank { return null }
+            val ms = mediaSourceId.trim().ifBlank {
+                parsed.queryParameter("mediaSourceId").orEmpty()
+            }
+            val query = buildString {
+                append("Static=true")
+                if (ms.isNotBlank()) {
+                    append("&mediaSourceId=").append(urlEncodeFormUtf8(ms))
+                }
+            }
+            return parsed.newBuilder()
+                .encodedPath("$basePath/Videos/${urlEncodeFormUtf8(fallbackItemId)}/stream")
+                .encodedQuery(query)
+                .fragment(null)
+                .build()
+                .toString()
+        }
 
         fun shouldFallbackToTranscode(
             errorCode: Int,
@@ -769,33 +1035,143 @@ class JellyfinClient(
             enableDirectPlay: Boolean,
             deviceCapabilities: DeviceCapabilitySnapshot? = null,
             ffmpegAudioAvailable: Boolean = true,
+            audioStreamIndex: Int? = null,
+            subtitleStreamIndex: Int? = null,
         ): String {
-            val videoCodecCsv = deviceCapabilities?.directPlayVideoCodecs()?.joinToString(",")
-                ?: "h264,hevc,vp8,vp9,av1,mpeg2video"
-            val audioCodecCsv = deviceCapabilities?.directPlayAudioCodecs(ffmpegAudioAvailable)?.joinToString(",")
-                ?: "aac,mp3,ac3,eac3,dts,flac,opus,vorbis,pcm,truehd"
+            val videoCodecCsv = if (deviceCapabilities == null) {
+                DEFAULT_DIRECT_PLAY_VIDEO_CODECS.joinToString(",")
+            } else {
+                deviceCapabilities.directPlayVideoCodecs().joinToString(",")
+            }
+            val audioCodecCsv = if (deviceCapabilities == null) {
+                ALL_LGPL_AUDIO_CODECS.joinToString(",")
+            } else {
+                val effectivePassthrough = if (deviceCapabilities.bluetoothAudioActive) {
+                    emptySet()
+                } else {
+                    deviceCapabilities.passthroughAudioCodecs
+                }
+                val out = LinkedHashSet<String>(deviceCapabilities.directPlayAudioCodecs(ffmpegAudioAvailable))
+                if (ffmpegAudioAvailable) {
+                    out.addAll(ALL_LGPL_AUDIO_CODECS)
+                } else {
+                    for (c in ALL_LGPL_AUDIO_CODECS) {
+                        if (c !in PASSTHROUGH_GATED_AUDIO_CODECS ||
+                            c in effectivePassthrough ||
+                            (c == "dca" && "dts" in effectivePassthrough)
+                        ) {
+                            out.add(c)
+                        }
+                    }
+                }
+                if ("dts-uhd" in effectivePassthrough || "dtsx" in effectivePassthrough) {
+                    out.add("dts-uhd")
+                    out.add("dtsx")
+                }
+                if ("mha1" in effectivePassthrough || "mhm1" in effectivePassthrough) {
+                    out.add("mha1")
+                    out.add("mhm1")
+                }
+                if (deviceCapabilities.supportsSpatializer || "iamf" in deviceCapabilities.passthroughAudioCodecs) {
+                    out.add("iamf")
+                }
+                out.joinToString(",")
+            }
+            val supportsDolbyVision = deviceCapabilities?.supportsDolbyVisionDisplay != false
+            val hdrVideoRangeTypes = if (supportsDolbyVision) {
+                "SDR|HDR10|HDR10Plus|HLG|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR"
+            } else {
+                "SDR|HDR10|HDR10Plus|HLG"
+            }
+            val transcodeVideoCodecs = if (deviceCapabilities == null || "hevc" in deviceCapabilities.videoCodecs) {
+                "h264,hevc"
+            } else {
+                "h264"
+            }
             val root = buildJsonObject {
                 put("UserId", userId)
                 put("MaxStreamingBitrate", maxStreamingBitrateBps.coerceAtLeast(1_000_000))
                 put("EnableDirectPlay", enableDirectPlay)
-                put("EnableDirectStream", enableDirectPlay)
+                put("EnableDirectStream", true)
                 put("EnableTranscoding", true)
                 put("AllowVideoStreamCopy", true)
                 put("AllowAudioStreamCopy", true)
+                if (audioStreamIndex != null && audioStreamIndex >= 0) {
+                    put("AudioStreamIndex", audioStreamIndex)
+                }
+                if (subtitleStreamIndex != null && subtitleStreamIndex >= -1) {
+                    put("SubtitleStreamIndex", subtitleStreamIndex)
+                }
                 put(
                     "DeviceProfile",
                     buildJsonObject {
                         put("Name", "Dialbird")
                         put("MaxStreamingBitrate", maxStreamingBitrateBps.coerceAtLeast(1_000_000))
+                        put("MaxStaticBitrate", AUTO_DIRECT_PLAY_CAP_BPS)
                         put(
                             "DirectPlayProfiles",
                             buildJsonArray {
                                 add(
                                     buildJsonObject {
                                         put("Type", "Video")
-                                        put("Container", "mp4,m4v,mkv,webm,mov,ts,mpegts")
+                                        put("Container", DEFAULT_DIRECT_PLAY_CONTAINERS)
                                         put("VideoCodec", videoCodecCsv)
                                         put("AudioCodec", audioCodecCsv)
+                                    },
+                                )
+                            },
+                        )
+                        put(
+                            "CodecProfiles",
+                            buildJsonArray {
+                                val hdrVideoCodecs = buildList {
+                                    add("hevc")
+                                    add("av1")
+                                    if (deviceCapabilities == null ||
+                                        "vvc" in deviceCapabilities.videoCodecs ||
+                                        deviceCapabilities.supportsVvcHardware
+                                    ) {
+                                        add("vvc")
+                                    }
+                                }
+                                for (hdrCodec in hdrVideoCodecs) {
+                                    add(
+                                        buildJsonObject {
+                                            put("Type", "Video")
+                                            put("Codec", hdrCodec)
+                                            put(
+                                                "Conditions",
+                                                buildJsonArray {
+                                                    add(
+                                                        buildJsonObject {
+                                                            put("Condition", "EqualsAny")
+                                                            put("Property", "VideoRangeType")
+                                                            put("Value", hdrVideoRangeTypes)
+                                                            put("IsRequired", false)
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        },
+                                    )
+                                }
+                                add(
+                                    buildJsonObject {
+                                        put("Type", "Video")
+                                        put("Codec", "vp9")
+                                        put(
+                                            "Conditions",
+                                            buildJsonArray {
+                                                add(
+                                                    buildJsonObject {
+                                                        put("Condition", "EqualsAny")
+                                                        put("Property", "VideoRangeType")
+                                                        put("Value", "SDR|HDR10|HDR10Plus|HLG")
+                                                        put("IsRequired", false)
+                                                    },
+                                                )
+                                            },
+                                        )
                                     },
                                 )
                             },
@@ -809,9 +1185,10 @@ class JellyfinClient(
                                         put("Context", "Streaming")
                                         put("Protocol", "hls")
                                         put("Container", "ts")
-                                        put("VideoCodec", "h264")
-                                        put("AudioCodec", "aac,mp3,ac3")
+                                        put("VideoCodec", transcodeVideoCodecs)
+                                        put("AudioCodec", "aac,mp3,ac3,eac3,opus")
                                         put("MaxAudioChannels", "6")
+                                        put("CopyTimestamps", true)
                                         put("BreakOnNonKeyFrames", true)
                                     },
                                 )
@@ -823,7 +1200,7 @@ class JellyfinClient(
                                 for (fmt in listOf("vtt", "srt", "subrip", "ass", "ssa", "ttml")) {
                                     add(buildJsonObject { put("Format", fmt); put("Method", "External") })
                                 }
-                                for (fmt in listOf("pgssub", "dvdsub")) {
+                                for (fmt in listOf("pgssub", "dvdsub", "ass", "ssa", "srt", "vtt")) {
                                     add(buildJsonObject { put("Format", fmt); put("Method", "Embed") })
                                 }
                             },
@@ -842,6 +1219,8 @@ class JellyfinClient(
             authHeaderValue: String,
             allowPrivateLan: Boolean,
             forceTranscode: Boolean = false,
+            requestedAudioStreamIndex: Int? = null,
+            requestedSubtitleStreamIndex: Int? = null,
         ): JellyfinPlaybackPlan {
             val cleanBase = serverUrl.trim().trimEnd('/')
             val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
@@ -852,23 +1231,69 @@ class JellyfinClient(
             val mediaSourceId = source.str("Id").ifBlank { itemId }
             val container = source.str("Container")
             val bitrate = source.int("Bitrate")
-            val supportsDirect = !forceTranscode && maxBitrateBps <= 0 && (source.bool("SupportsDirectPlay") != false)
+            val supportsDirectPlayFlag = source.bool("SupportsDirectPlay") != false
+            val supportsDirectStreamFlag = source.bool("SupportsDirectStream") == true
+            val supportsDirect = !forceTranscode && maxBitrateBps <= 0 && supportsDirectPlayFlag
             val encItem = urlEncodeFormUtf8(itemId)
             val encMs = urlEncodeFormUtf8(mediaSourceId)
             val directUrl = "$cleanBase/Videos/$encItem/stream?static=true&mediaSourceId=$encMs"
+            val rawDirectStream = source.str("DirectStreamUrl")
+            val safeDirectStreamUrl = if (rawDirectStream.isNotBlank()) {
+                resolveSafeSameOriginPath(cleanBase, rawDirectStream, stripApiKey = true)
+            } else if (supportsDirectStreamFlag) {
+                val audioQs = requestedAudioStreamIndex?.takeIf { it >= 0 }?.let { "&audioStreamIndex=$it" }.orEmpty()
+                val subQs = requestedSubtitleStreamIndex?.takeIf { it >= -1 }?.let { "&subtitleStreamIndex=$it" }.orEmpty()
+                "$cleanBase/Videos/$encItem/stream?static=false&mediaSourceId=$encMs$audioQs$subQs"
+            } else {
+                null
+            }
             val rawTranscode = source.str("TranscodingUrl")
             val safeTranscodeUrl = if (rawTranscode.isNotBlank()) {
                 resolveSafeSameOriginPath(cleanBase, rawTranscode, stripApiKey = true)
             } else {
                 null
             }
+            val bitrateCapActive = maxBitrateBps > 0
+            val bitrateCapExceeded = bitrateCapActive && (bitrate <= 0 || bitrate > maxBitrateBps)
+            val playMethod = when {
+                forceTranscode || bitrateCapActive -> when {
+                    safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
+                    !forceTranscode && !bitrateCapExceeded && supportsDirectStreamFlag && safeDirectStreamUrl != null ->
+                        JellyfinPlayMethod.DIRECT_STREAM
+                    else -> throw IOException(
+                        "Jellyfin playback requires transcoding, but server provided no safe TranscodingUrl",
+                    )
+                }
+                supportsDirect -> JellyfinPlayMethod.DIRECT_PLAY
+                supportsDirectStreamFlag && safeDirectStreamUrl != null -> JellyfinPlayMethod.DIRECT_STREAM
+                safeTranscodeUrl != null -> JellyfinPlayMethod.TRANSCODE
+                else -> throw IOException(
+                    "Jellyfin media source disallowed DirectPlay and provided no safe DirectStream or Transcode URL",
+                )
+            }
             val externalSubs = ArrayList<JellyfinExternalSubtitle>()
+            val mediaStreams = ArrayList<JellyfinMediaStream>()
             val streams = (source["MediaStreams"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             for (st in streams) {
-                if (!st.str("Type").equals("Subtitle", ignoreCase = true)) continue
-                val isExternal = st.bool("IsExternal") == true || st.str("DeliveryMethod").equals("External", ignoreCase = true)
-                if (!isExternal) continue
+                val stType = st.str("Type")
                 val codec = st.str("Codec").lowercase()
+                val isExternal = st.bool("IsExternal") == true || st.str("DeliveryMethod").equals("External", ignoreCase = true)
+                val idx = st.int("Index")
+                mediaStreams.add(
+                    JellyfinMediaStream(
+                        index = idx,
+                        type = stType,
+                        codec = codec,
+                        language = st.str("Language"),
+                        displayTitle = st.str("DisplayTitle").ifBlank { st.str("Language").ifBlank { codec.uppercase() } },
+                        isDefault = st.bool("IsDefault") == true,
+                        isForced = st.bool("IsForced") == true,
+                        isExternal = isExternal,
+                        channels = st.int("Channels"),
+                        videoRangeType = st.str("VideoRangeType"),
+                    ),
+                )
+                if (!stType.equals("Subtitle", ignoreCase = true) || !isExternal) continue
                 val mimeType = when (codec) {
                     "vtt", "webvtt" -> "text/vtt"
                     "srt", "subrip" -> "application/x-subrip"
@@ -880,7 +1305,7 @@ class JellyfinClient(
                 val safeDelivery = resolveSafeSameOriginPath(cleanBase, rawDelivery, stripApiKey = true) ?: continue
                 externalSubs.add(
                     JellyfinExternalSubtitle(
-                        index = st.int("Index"),
+                        index = idx,
                         language = st.str("Language"),
                         displayTitle = st.str("DisplayTitle").ifBlank { st.str("Language").ifBlank { codec.uppercase() } },
                         codec = codec,
@@ -891,6 +1316,11 @@ class JellyfinClient(
                     ),
                 )
             }
+            val selectedAudio = requestedAudioStreamIndex
+                ?: source.intOrNull("DefaultAudioStreamIndex")
+                ?: mediaStreams.firstOrNull { it.type.equals("Audio", ignoreCase = true) && it.isDefault }?.index
+            val selectedSub = requestedSubtitleStreamIndex
+                ?: source.intOrNull("DefaultSubtitleStreamIndex")
             return JellyfinPlaybackPlan(
                 itemId = itemId,
                 mediaSourceId = mediaSourceId,
@@ -903,6 +1333,12 @@ class JellyfinClient(
                 bitrateBps = bitrate,
                 allowPrivateLan = allowPrivateLan,
                 authHeaderValue = authHeaderValue,
+                supportsDirectStream = !supportsDirect && supportsDirectStreamFlag,
+                directStreamUrl = safeDirectStreamUrl,
+                playMethod = playMethod,
+                selectedAudioStreamIndex = selectedAudio,
+                selectedSubtitleStreamIndex = selectedSub,
+                mediaStreams = mediaStreams,
             )
         }
 
@@ -949,6 +1385,96 @@ class JellyfinClient(
                 is JsonObject -> parseItemArray(elem["Items"] as? JsonArray)
                 else -> emptyList()
             }
+        }
+
+        fun parseMediaSegmentsResponse(rawJson: String): List<JellyfinMediaSegment> {
+            val elem = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return emptyList()
+            val out = ArrayList<JellyfinMediaSegment>()
+
+            fun parseObjectSegment(obj: JsonObject, fallbackTypeRaw: String? = null) {
+                if (obj.bool("Valid") == false) return
+                val startTicks = obj.long("StartTicks")
+                val endTicks = obj.long("EndTicks")
+                val startMs: Long
+                val endMs: Long
+                if (endTicks > 0L) {
+                    startMs = startTicks / 10_000L
+                    endMs = endTicks / 10_000L
+                } else {
+                    val startSec = obj.doubleOrNull("Start") ?: obj.doubleOrNull("IntroStart")
+                    val endSec = obj.doubleOrNull("End") ?: obj.doubleOrNull("IntroEnd")
+                    if (startSec == null || endSec == null) return
+                    startMs = (startSec * 1_000.0).toLong()
+                    endMs = (endSec * 1_000.0).toLong()
+                }
+                if (startMs < 0L || endMs <= startMs) return
+                val typeRaw = obj.str("Type").ifBlank { fallbackTypeRaw.orEmpty() }
+                val type = MediaSegmentType.fromString(typeRaw)
+                val id = obj.str("Id").ifBlank { "${type.name.lowercase()}_$startMs" }
+                out.add(
+                    JellyfinMediaSegment(
+                        id = id,
+                        type = type,
+                        startMs = startMs,
+                        endMs = endMs,
+                    ),
+                )
+            }
+
+            when (elem) {
+                is JsonArray -> {
+                    for (entry in elem) {
+                        (entry as? JsonObject)?.let { parseObjectSegment(it) }
+                    }
+                }
+                is JsonObject -> {
+                    val itemsArray = elem["Items"] as? JsonArray
+                    if (itemsArray != null) {
+                        for (entry in itemsArray) {
+                            (entry as? JsonObject)?.let { parseObjectSegment(it) }
+                        }
+                    } else {
+                        // Intro Skipper /Episode/{id}/IntroSkipperSegments map keyed by segment name
+                        for ((key, value) in elem) {
+                            val subObj = value as? JsonObject ?: continue
+                            val segType = MediaSegmentType.fromString(subObj.str("Type").ifBlank { key })
+                            if (segType != MediaSegmentType.UNKNOWN) {
+                                parseObjectSegment(subObj, fallbackTypeRaw = key)
+                            }
+                        }
+                        // Legacy Intro Skipper /Episode/{id}/Timestamps flat object
+                        if (out.isEmpty() && elem.bool("Valid") != false) {
+                            val legacyPrefixes = listOf(
+                                "Intro" to MediaSegmentType.INTRO,
+                                "Introduction" to MediaSegmentType.INTRO,
+                                "Credits" to MediaSegmentType.OUTRO,
+                                "Outro" to MediaSegmentType.OUTRO,
+                                "Commercial" to MediaSegmentType.COMMERCIAL,
+                                "Recap" to MediaSegmentType.RECAP,
+                                "Preview" to MediaSegmentType.PREVIEW,
+                            )
+                            for ((prefix, segType) in legacyPrefixes) {
+                                val sSec = elem.doubleOrNull("${prefix}Start") ?: continue
+                                val eSec = elem.doubleOrNull("${prefix}End") ?: continue
+                                val sMs = (sSec * 1_000.0).toLong()
+                                val eMs = (eSec * 1_000.0).toLong()
+                                if (sMs >= 0L && eMs > sMs && out.none { it.type == segType && it.startMs == sMs }) {
+                                    out.add(
+                                        JellyfinMediaSegment(
+                                            id = "${segType.name.lowercase()}_$sMs",
+                                            type = segType,
+                                            startMs = sMs,
+                                            endMs = eMs,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> Unit
+            }
+            return out.sortedBy { it.startMs }
         }
 
         private fun parseItemObject(obj: JsonObject): JellyfinItem? {
@@ -1031,6 +1557,7 @@ class JellyfinClient(
         private fun JsonObject.int(key: String): Int = (this[key] as? JsonPrimitive)?.intOrNull ?: 0
         private fun JsonObject.intOrNull(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
         private fun JsonObject.long(key: String): Long = (this[key] as? JsonPrimitive)?.longOrNull ?: 0L
+        private fun JsonObject.doubleOrNull(key: String): Double? = (this[key] as? JsonPrimitive)?.doubleOrNull
         private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
     }
 }

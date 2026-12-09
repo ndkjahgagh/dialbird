@@ -6,5 +6,7 @@
     <array>
         <string>group.com.dialbird.app</string>
     </array>
+    <key>com.apple.developer.networking.multicast</key>
+    <true/>
 </dict>
 </plist>

@@ -1,0 +1,891 @@
+package com.dialbird.app.windows.desktop
+
+import com.dialbird.app.data.config.PreferencesStore
+import com.dialbird.app.i18n.DialbirdLocales
+import com.sun.jna.Native
+import com.sun.jna.Platform
+import com.sun.jna.platform.win32.User32
+import com.sun.jna.platform.win32.WinDef
+import com.sun.jna.platform.win32.WinUser
+import java.awt.BasicStroke
+import java.awt.CheckboxMenuItem
+import java.awt.Cursor
+import java.awt.Frame
+import java.awt.GraphicsEnvironment
+import java.awt.MenuItem
+import java.awt.Point
+import java.awt.PopupMenu
+import java.awt.RenderingHints
+import java.awt.SystemTray
+import java.awt.Toolkit
+import java.awt.TrayIcon
+import java.awt.Window
+import java.awt.datatransfer.StringSelection
+import java.awt.image.BufferedImage
+import java.io.Closeable
+import java.io.File
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.imageio.ImageIO
+import javax.swing.SwingUtilities
+
+/**
+ * Single-instance coordinator combining an advisory [FileLock] (`desktop-ui.lock`) with an
+ * authenticated `127.0.0.1` loopback wakeup socket (`desktop-ui.wakeup`).
+ *
+ * When a second Dialbird Desktop process launches for the same [rootDir], it sends `RAISE <nonce>`
+ * to the running instance and exits cleanly so the primary window raises & focuses itself.
+ */
+class DesktopSingleInstanceCoordinator private constructor(
+    private val channel: FileChannel,
+    private val lock: FileLock,
+    private val wakeupFile: File,
+    private val serverSocket: ServerSocket,
+    private val nonce: String,
+    private val onRaiseRequested: () -> Unit,
+) : Closeable {
+
+    private val closed = AtomicBoolean(false)
+    private val acceptThread: Thread
+
+    val wakeupPort: Int get() = serverSocket.localPort
+
+    init {
+        acceptThread = Thread({
+            while (!closed.get() && !serverSocket.isClosed) {
+                val client = runCatching { serverSocket.accept() }.getOrNull() ?: break
+                runCatching {
+                    client.use { sock ->
+                        sock.soTimeout = 1_000
+                        val reader = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8)
+                        val line = readBoundedLine(reader, maxChars = 256) ?: return@use
+                        val expected = "RAISE $nonce"
+                        val matched = MessageDigest.isEqual(
+                            line.toByteArray(StandardCharsets.UTF_8),
+                            expected.toByteArray(StandardCharsets.UTF_8),
+                        )
+                        if (matched) {
+                            sock.getOutputStream().write("OK\n".toByteArray(StandardCharsets.UTF_8))
+                            sock.getOutputStream().flush()
+                            onRaiseRequested()
+                        }
+                    }
+                }
+            }
+        }, "dialbird-single-instance-wakeup").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { serverSocket.close() }
+        runCatching { wakeupFile.delete() }
+        runCatching { lock.release() }
+        runCatching { channel.close() }
+    }
+
+    companion object {
+        private const val LOCK_FILE_NAME = "desktop-ui.lock"
+        private const val WAKEUP_FILE_NAME = "desktop-ui.wakeup"
+        private const val STARTUP_SIGNAL_RETRY_BUDGET_MS = 1_500L
+        private const val STARTUP_SIGNAL_RETRY_INTERVAL_MS = 60L
+        private val secureRandom = SecureRandom()
+
+        fun acquireOrSignalExisting(
+            rootDir: File,
+            onRaiseRequested: () -> Unit,
+            wakeupTimeoutMs: Int = 800,
+        ): DesktopSingleInstanceCoordinator? {
+            if (!rootDir.exists()) {
+                rootDir.mkdirs()
+            }
+            val lockFile = File(rootDir, LOCK_FILE_NAME)
+            val wakeupFile = File(rootDir, WAKEUP_FILE_NAME)
+            val ch = runCatching {
+                FileChannel.open(
+                    lockFile.toPath(),
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE,
+                )
+            }.getOrNull() ?: return null
+
+            var lock = tryLockQuietly(ch)
+            if (lock == null) {
+                val deadlineMs = System.currentTimeMillis() + STARTUP_SIGNAL_RETRY_BUDGET_MS
+                var signaled = false
+                while (true) {
+                    if (signalExistingInstance(wakeupFile, wakeupTimeoutMs)) {
+                        signaled = true
+                        break
+                    }
+                    lock = tryLockQuietly(ch)
+                    if (lock != null) {
+                        break
+                    }
+                    if (System.currentTimeMillis() >= deadlineMs) {
+                        break
+                    }
+                    try {
+                        Thread.sleep(STARTUP_SIGNAL_RETRY_INTERVAL_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                if (lock == null) {
+                    runCatching { ch.close() }
+                    if (!signaled) {
+                        signalExistingInstance(wakeupFile, wakeupTimeoutMs)
+                    }
+                    return null
+                }
+            }
+
+            val nonceBytes = ByteArray(16).also { secureRandom.nextBytes(it) }
+            val nonce = nonceBytes.joinToString("") { "%02x".format(it) }
+            val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            val server = bindLoopbackServerWithRetry(loopback) ?: run {
+                runCatching { lock.release() }
+                runCatching { ch.close() }
+                return null
+            }
+            writeWakeupFileAtomically(wakeupFile, "${server.localPort}:$nonce")
+            return DesktopSingleInstanceCoordinator(
+                channel = ch,
+                lock = lock,
+                wakeupFile = wakeupFile,
+                serverSocket = server,
+                nonce = nonce,
+                onRaiseRequested = onRaiseRequested,
+            )
+        }
+
+        private fun tryLockQuietly(ch: FileChannel): FileLock? = try {
+            ch.tryLock()
+        } catch (_: OverlappingFileLockException) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+
+        private fun bindLoopbackServerWithRetry(loopback: InetAddress): ServerSocket? {
+            repeat(3) { attempt ->
+                val bound = runCatching { ServerSocket(0, 4, loopback) }.getOrNull()
+                if (bound != null) return bound
+                if (attempt < 2) {
+                    try {
+                        Thread.sleep(40L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return null
+                    }
+                }
+            }
+            return null
+        }
+
+        private fun writeWakeupFileAtomically(wakeupFile: File, payload: String) {
+            val tmpFile = File(wakeupFile.parentFile, "$WAKEUP_FILE_NAME.tmp")
+            val moved = runCatching {
+                tmpFile.writeText(payload, StandardCharsets.UTF_8)
+                Files.move(
+                    tmpFile.toPath(),
+                    wakeupFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                true
+            }.getOrDefault(false)
+            if (!moved) {
+                runCatching { tmpFile.delete() }
+                runCatching { wakeupFile.writeText(payload, StandardCharsets.UTF_8) }
+            }
+        }
+
+        internal fun signalExistingInstance(wakeupFile: File, timeoutMs: Int = 800): Boolean {
+            if (!wakeupFile.isFile) return false
+            val raw = runCatching { wakeupFile.readText(StandardCharsets.UTF_8).trim() }.getOrNull() ?: return false
+            val sep = raw.indexOf(':')
+            if (sep <= 0) return false
+            val port = raw.substring(0, sep).toIntOrNull() ?: return false
+            val nonce = raw.substring(sep + 1).trim()
+            if (port !in 1..65535 || nonce.isEmpty()) return false
+
+            return runCatching {
+                val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+                Socket().use { sock ->
+                    sock.soTimeout = timeoutMs
+                    sock.connect(InetSocketAddress(loopback, port), timeoutMs)
+                    val out = sock.getOutputStream()
+                    out.write("RAISE $nonce\n".toByteArray(StandardCharsets.UTF_8))
+                    out.flush()
+                    val resp = sock.getInputStream().bufferedReader(StandardCharsets.UTF_8).readLine()
+                    resp == "OK"
+                }
+            }.getOrDefault(false)
+        }
+
+        private fun readBoundedLine(reader: java.io.BufferedReader, maxChars: Int): String? {
+            val sb = StringBuilder(64)
+            while (sb.length < maxChars) {
+                val ch = reader.read()
+                if (ch == -1) return if (sb.isEmpty()) null else sb.toString()
+                if (ch == '\n'.code) break
+                if (ch != '\r'.code) sb.append(ch.toChar())
+            }
+            return sb.toString()
+        }
+
+        fun raiseAwtWindow(window: Window?) {
+            if (window == null) return
+            SwingUtilities.invokeLater {
+                val frame = window as? Frame
+                val wasIconified = frame != null && (frame.extendedState and Frame.ICONIFIED) != 0
+                window.isVisible = true
+                frame?.let { f ->
+                    if (wasIconified) {
+                        f.extendedState = f.extendedState and Frame.ICONIFIED.inv()
+                    }
+                }
+                if (Platform.isWindows() && window.isDisplayable) {
+                    runCatching {
+                        val hwnd = WinDef.HWND(Native.getWindowPointer(window))
+                        val isIconic = runCatching {
+                            Win32RestoreHelper.INSTANCE?.IsIconic(hwnd) ?: false
+                        }.getOrDefault(wasIconified)
+                        User32.INSTANCE.ShowWindow(
+                            hwnd,
+                            if (isIconic) WinUser.SW_RESTORE else WinUser.SW_SHOW,
+                        )
+                        User32.INSTANCE.SetForegroundWindow(hwnd)
+                    }
+                }
+                window.toFront()
+                window.requestFocus()
+            }
+        }
+
+        private interface Win32RestoreHelper : com.sun.jna.win32.StdCallLibrary {
+            fun IsIconic(hWnd: WinDef.HWND): Boolean
+
+            companion object {
+                val INSTANCE: Win32RestoreHelper? by lazy {
+                    if (!Platform.isWindows()) null
+                    else runCatching { Native.load("user32", Win32RestoreHelper::class.java) }.getOrNull()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Cross-OS desktop System Tray controller (`dialbird_tray.png`) with graceful fallback
+ * for headless, Wayland, or tiling WM environments where [SystemTray.isSupported] is false.
+ */
+class DesktopTrayManager(
+    private val prefs: PreferencesStore? = null,
+    private val isTraySupportedProvider: () -> Boolean = {
+        !GraphicsEnvironment.isHeadless() && SystemTray.isSupported()
+    },
+) {
+    enum class CloseBehavior {
+        HIDE_TO_TRAY,
+        EXIT_APP,
+    }
+
+    @Volatile
+    var windowRef: Window? = null
+
+    private val trayInstalled = AtomicBoolean(false)
+
+    val isInstalled: Boolean
+        get() = trayInstalled.get()
+
+    @Volatile private var trayIcon: TrayIcon? = null
+    @Volatile private var openItemRef: MenuItem? = null
+    @Volatile private var playPauseItem: MenuItem? = null
+    @Volatile private var popOutMvItem: MenuItem? = null
+    @Volatile private var dvrStatusItem: MenuItem? = null
+    @Volatile private var copySecretItemRef: MenuItem? = null
+    @Volatile private var closeToTrayCheckbox: CheckboxMenuItem? = null
+    @Volatile private var minimizeToTrayCheckbox: CheckboxMenuItem? = null
+    @Volatile private var nativeHdrCheckbox: CheckboxMenuItem? = null
+    @Volatile private var quitItemRef: MenuItem? = null
+
+    @Volatile private var currentLanguageTag: String = Locale.getDefault().toLanguageTag()
+    @Volatile private var lastPlayerOpen: Boolean = false
+    @Volatile private var lastPaused: Boolean = false
+    @Volatile private var lastHasMvTiles: Boolean = false
+    @Volatile private var hasDvrSummary: Boolean = false
+    @Volatile private var lastActiveDvr: Int = 0
+    @Volatile private var lastScheduledDvr: Int = 0
+
+    private val preferenceWriter = DesktopPreferenceWriter()
+    @Volatile private var closeToTray = prefs?.getBoolean(PREF_CLOSE_TO_TRAY, false) ?: false
+    @Volatile private var minimizeToTray = prefs?.getBoolean(PREF_MINIMIZE_TO_TRAY, false) ?: false
+    @Volatile private var nativeHdr = Platform.isWindows() && (prefs?.getBoolean(PREF_NATIVE_HDR_SURFACE, false) ?: false)
+
+    fun finishPreferenceWrites() = preferenceWriter.close()
+
+    fun isCloseToTrayEnabled(): Boolean = closeToTray
+
+    fun setCloseToTrayEnabled(enabled: Boolean) {
+        closeToTray = enabled
+        preferenceWriter.queue(PREF_CLOSE_TO_TRAY) { prefs?.edit { putBoolean(PREF_CLOSE_TO_TRAY, enabled) } }
+        SwingUtilities.invokeLater {
+            closeToTrayCheckbox?.state = enabled
+        }
+    }
+
+    fun isMinimizeToTrayEnabled(): Boolean = minimizeToTray
+
+    fun setMinimizeToTrayEnabled(enabled: Boolean) {
+        minimizeToTray = enabled
+        preferenceWriter.queue(PREF_MINIMIZE_TO_TRAY) { prefs?.edit { putBoolean(PREF_MINIMIZE_TO_TRAY, enabled) } }
+        SwingUtilities.invokeLater {
+            minimizeToTrayCheckbox?.state = enabled
+        }
+    }
+
+    fun isNativeHdrSurfaceEnabled(): Boolean = nativeHdr
+
+    fun setNativeHdrSurfaceEnabled(enabled: Boolean) {
+        val effective = Platform.isWindows() && enabled
+        nativeHdr = effective
+        preferenceWriter.queue(PREF_NATIVE_HDR_SURFACE) { prefs?.edit { putBoolean(PREF_NATIVE_HDR_SURFACE, effective) } }
+        SwingUtilities.invokeLater {
+            nativeHdrCheckbox?.state = effective
+        }
+    }
+
+    fun resolveCloseBehavior(): CloseBehavior =
+        resolveWindowCloseBehavior(
+            trayInstalled = isInstalled,
+            closeToTrayEnabled = isCloseToTrayEnabled(),
+        )
+
+    fun install(
+        onOpen: () -> Unit,
+        onTogglePause: () -> Unit,
+        onPopOutMultiView: () -> Unit,
+        onQuit: () -> Unit,
+        onToggleNativeHdrSurface: (Boolean) -> Unit = {},
+        onCopyPairingSecret: (() -> Unit)? = null,
+        initialLanguageTag: String = Locale.getDefault().toLanguageTag(),
+    ): Boolean {
+        if (!isTraySupportedProvider()) {
+            trayInstalled.set(false)
+            return false
+        }
+        if (!trayInstalled.compareAndSet(false, true)) {
+            return true
+        }
+        currentLanguageTag = initialLanguageTag
+        hasDvrSummary = false
+        val strings = DesktopTrayAndDialogStrings.forLanguageTag(initialLanguageTag)
+        return runCatching {
+            val img = loadTrayAwtImage()
+            val popup = PopupMenu()
+            val openItem = MenuItem(strings.openApp).apply { addActionListener { onOpen() } }
+            val pauseItem = MenuItem(strings.pauseOrResume).apply {
+                isEnabled = false
+                addActionListener { onTogglePause() }
+            }
+            val popMvItem = MenuItem(strings.popOutMultiView).apply {
+                isEnabled = false
+                addActionListener { onPopOutMultiView() }
+            }
+            val dvrStatus = MenuItem(strings.dvrInitialStatus).apply { isEnabled = false }
+            val copySecretItem = onCopyPairingSecret?.let { copyAction ->
+                MenuItem(strings.copyPairingSecret).apply {
+                    addActionListener { copyAction() }
+                }
+            }
+            val closeTrayItem = CheckboxMenuItem(strings.closeToTray, isCloseToTrayEnabled()).apply {
+                addItemListener { setCloseToTrayEnabled(state) }
+            }
+            val minimizeTrayItem = CheckboxMenuItem(strings.minimizeToTray, isMinimizeToTrayEnabled()).apply {
+                addItemListener { setMinimizeToTrayEnabled(state) }
+            }
+            val nativeHdrItem = if (Platform.isWindows()) {
+                CheckboxMenuItem(strings.nativeHdrSurface, isNativeHdrSurfaceEnabled()).apply {
+                    addItemListener {
+                        val enabled = state
+                        setNativeHdrSurfaceEnabled(enabled)
+                        onToggleNativeHdrSurface(enabled)
+                    }
+                }
+            } else {
+                null
+            }
+            val quitItem = MenuItem(strings.quitKeepDvrActive).apply { addActionListener { onQuit() } }
+
+            popup.add(openItem)
+            popup.add(pauseItem)
+            popup.add(popMvItem)
+            popup.addSeparator()
+            popup.add(dvrStatus)
+            if (copySecretItem != null) {
+                popup.add(copySecretItem)
+            }
+            popup.add(closeTrayItem)
+            popup.add(minimizeTrayItem)
+            if (nativeHdrItem != null) {
+                popup.add(nativeHdrItem)
+            }
+            popup.addSeparator()
+            popup.add(quitItem)
+
+            val icon = TrayIcon(img, strings.trayDefaultTooltip, popup).apply {
+                isImageAutoSize = true
+                addActionListener { onOpen() }
+            }
+            SystemTray.getSystemTray().add(icon)
+            openItemRef = openItem
+            playPauseItem = pauseItem
+            popOutMvItem = popMvItem
+            dvrStatusItem = dvrStatus
+            copySecretItemRef = copySecretItem
+            closeToTrayCheckbox = closeTrayItem
+            minimizeToTrayCheckbox = minimizeTrayItem
+            nativeHdrCheckbox = nativeHdrItem
+            quitItemRef = quitItem
+            trayIcon = icon
+            true
+        }.getOrElse {
+            trayInstalled.set(false)
+            false
+        }
+    }
+
+    fun updateLocale(languageTag: String) {
+        currentLanguageTag = languageTag
+        if (!isInstalled) return
+        SwingUtilities.invokeLater {
+            refreshTrayLabelsOnEdt()
+        }
+    }
+
+    private fun refreshTrayLabelsOnEdt() {
+        val strings = DesktopTrayAndDialogStrings.forLanguageTag(currentLanguageTag)
+        openItemRef?.label = strings.openApp
+        playPauseItem?.apply {
+            isEnabled = lastPlayerOpen
+            label = resolvePlayPauseLabel(strings, lastPlayerOpen, lastPaused)
+        }
+        popOutMvItem?.apply {
+            isEnabled = lastHasMvTiles
+            label = strings.popOutMultiView
+        }
+        val dvrLabel = resolveDvrStatusLabel(strings, hasDvrSummary, lastActiveDvr, lastScheduledDvr)
+        dvrStatusItem?.label = dvrLabel
+        copySecretItemRef?.label = strings.copyPairingSecret
+        closeToTrayCheckbox?.label = strings.closeToTray
+        minimizeToTrayCheckbox?.label = strings.minimizeToTray
+        nativeHdrCheckbox?.label = strings.nativeHdrSurface
+        quitItemRef?.label = strings.quitKeepDvrActive
+        trayIcon?.toolTip = if (hasDvrSummary) {
+            strings.trayDvrTooltipFmt(dvrLabel)
+        } else {
+            strings.trayDefaultTooltip
+        }
+    }
+
+    fun updatePlaybackAndMultiViewState(
+        isPlayerOpen: Boolean,
+        isPaused: Boolean,
+        hasMultiViewTiles: Boolean,
+    ) {
+        lastPlayerOpen = isPlayerOpen
+        lastPaused = isPaused
+        lastHasMvTiles = hasMultiViewTiles
+        if (!isInstalled) return
+        SwingUtilities.invokeLater {
+            val strings = DesktopTrayAndDialogStrings.forLanguageTag(currentLanguageTag)
+            playPauseItem?.apply {
+                isEnabled = isPlayerOpen
+                label = resolvePlayPauseLabel(strings, isPlayerOpen, isPaused)
+            }
+            popOutMvItem?.isEnabled = hasMultiViewTiles
+        }
+    }
+
+    fun updateDvrSummary(activeCount: Int, scheduledCount: Int) {
+        hasDvrSummary = true
+        lastActiveDvr = activeCount
+        lastScheduledDvr = scheduledCount
+        if (!isInstalled) return
+        SwingUtilities.invokeLater {
+            val strings = DesktopTrayAndDialogStrings.forLanguageTag(currentLanguageTag)
+            val label = resolveDvrStatusLabel(strings, hasSummary = true, activeCount = activeCount, scheduledCount = scheduledCount)
+            dvrStatusItem?.label = label
+            trayIcon?.toolTip = strings.trayDvrTooltipFmt(label)
+        }
+    }
+
+    fun uninstall() {
+        if (!trayInstalled.compareAndSet(true, false)) {
+            return
+        }
+        trayIcon?.let { icon ->
+            runCatching { SystemTray.getSystemTray().remove(icon) }
+        }
+        trayIcon = null
+        openItemRef = null
+        playPauseItem = null
+        popOutMvItem = null
+        dvrStatusItem = null
+        copySecretItemRef = null
+        closeToTrayCheckbox = null
+        minimizeToTrayCheckbox = null
+        nativeHdrCheckbox = null
+        quitItemRef = null
+        hasDvrSummary = false
+        lastPlayerOpen = false
+        lastPaused = false
+        lastHasMvTiles = false
+        lastActiveDvr = 0
+        lastScheduledDvr = 0
+    }
+
+    companion object {
+        const val PREF_CLOSE_TO_TRAY = "desktop_close_to_tray"
+        const val PREF_MINIMIZE_TO_TRAY = "desktop_minimize_to_tray"
+        const val PREF_NATIVE_HDR_SURFACE = "desktop_native_hdr_surface"
+
+        internal fun resolvePlayPauseLabel(
+            strings: DesktopTrayAndDialogStrings,
+            isPlayerOpen: Boolean,
+            isPaused: Boolean,
+        ): String = when {
+            !isPlayerOpen -> strings.pauseOrResume
+            isPaused -> strings.resumePlayback
+            else -> strings.pausePlayback
+        }
+
+        internal fun resolveDvrStatusLabel(
+            strings: DesktopTrayAndDialogStrings,
+            hasSummary: Boolean,
+            activeCount: Int,
+            scheduledCount: Int,
+        ): String = when {
+            !hasSummary -> strings.dvrInitialStatus
+            activeCount > 0 -> strings.dvrRecordingFmt(activeCount, scheduledCount)
+            else -> strings.dvrScheduledFmt(scheduledCount)
+        }
+
+        internal fun copyTextToClipboard(
+            text: String,
+            isHeadless: () -> Boolean = { GraphicsEnvironment.isHeadless() },
+            clipboardWriter: (String) -> Unit = { value ->
+                Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(value), null)
+            },
+        ): Boolean {
+            if (text.isEmpty() || isHeadless()) return false
+            return runCatching {
+                clipboardWriter(text)
+                true
+            }.getOrDefault(false)
+        }
+
+        fun resolveWindowCloseBehavior(
+            trayInstalled: Boolean,
+            closeToTrayEnabled: Boolean,
+        ): CloseBehavior = if (trayInstalled && closeToTrayEnabled) {
+            CloseBehavior.HIDE_TO_TRAY
+        } else {
+            CloseBehavior.EXIT_APP
+        }
+
+        fun loadTrayAwtImage(): BufferedImage = runCatching {
+            WindowsPlatformUiBridge::class.java.classLoader
+                .getResourceAsStream("dialbird_tray.png")
+                ?.use { ImageIO.read(it) }
+        }.getOrNull() ?: createFallbackTrayIcon()
+
+        fun createFallbackTrayIcon(): BufferedImage {
+            val size = 64
+            val img = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
+            val g = img.createGraphics()
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g.color = java.awt.Color(0x0A, 0x11, 0x0E)
+            g.fillRoundRect(2, 2, size - 4, size - 4, 16, 16)
+            g.color = java.awt.Color(0xDC, 0xAF, 0x4A)
+            g.stroke = BasicStroke(4f)
+            g.drawOval(14, 14, 36, 36)
+            g.fillPolygon(intArrayOf(27, 27, 43), intArrayOf(23, 41, 32), 3)
+            g.dispose()
+            return img
+        }
+    }
+}
+
+internal data class DesktopTrayAndDialogStrings(
+    val trayDefaultTooltip: String,
+    val openApp: String,
+    val pauseOrResume: String,
+    val pausePlayback: String,
+    val resumePlayback: String,
+    val popOutMultiView: String,
+    val dvrInitialStatus: String,
+    val dvrRecordingFmt: (Int, Int) -> String,
+    val dvrScheduledFmt: (Int) -> String,
+    val trayDvrTooltipFmt: (String) -> String,
+    val copyPairingSecret: String,
+    val closeToTray: String,
+    val minimizeToTray: String,
+    val nativeHdrSurface: String,
+    val quitKeepDvrActive: String,
+    val selectDvrFolderTitle: String,
+) {
+    companion object {
+        fun forLanguageTag(rawTag: String): DesktopTrayAndDialogStrings {
+            val norm = DialbirdLocales.normalizeTag(rawTag).lowercase(Locale.ROOT)
+            return when {
+                norm.startsWith("es") -> DesktopTrayAndDialogStrings(
+                    trayDefaultTooltip = "Dialbird Escritorio",
+                    openApp = "Abrir Dialbird",
+                    pauseOrResume = "Pausar / Reanudar",
+                    pausePlayback = "Pausar reproducción",
+                    resumePlayback = "Reanudar reproducción",
+                    popOutMultiView = "Desacoplar Multivista",
+                    dvrInitialStatus = "DVR: Listo (0 activas · 0 programadas)",
+                    dvrRecordingFmt = { a, s -> "DVR: Grabando $a activa(s) · $s programada(s)" },
+                    dvrScheduledFmt = { s -> "DVR: $s programada(s)" },
+                    trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
+                    copyPairingSecret = "Copiar clave de vinculación DVR LAN",
+                    closeToTray = "Cerrar a la bandeja",
+                    minimizeToTray = "Minimizar a la bandeja",
+                    nativeHdrSurface = "Superficie HDR nativa (Windows GPU-Next)",
+                    quitKeepDvrActive = "Salir de la interfaz — Mantener DVR activo",
+                    selectDvrFolderTitle = "Seleccionar carpeta de grabaciones DVR de Dialbird",
+                )
+                norm.startsWith("fr") -> DesktopTrayAndDialogStrings(
+                    trayDefaultTooltip = "Dialbird Bureau",
+                    openApp = "Ouvrir Dialbird",
+                    pauseOrResume = "Pause / Reprendre",
+                    pausePlayback = "Mettre la lecture en pause",
+                    resumePlayback = "Reprendre la lecture",
+                    popOutMultiView = "Détacher Multi-Vues",
+                    dvrInitialStatus = "DVR : Prêt (0 actif · 0 programmé)",
+                    dvrRecordingFmt = { a, s -> "DVR : $a enregistrement(s) actif(s) · $s programmé(s)" },
+                    dvrScheduledFmt = { s -> "DVR : $s programmé(s)" },
+                    trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
+                    copyPairingSecret = "Copier la clé d'appairage DVR LAN",
+                    closeToTray = "Fermer dans la barre d'état",
+                    minimizeToTray = "Réduire dans la barre d'état",
+                    nativeHdrSurface = "Surface HDR native (Windows GPU-Next)",
+                    quitKeepDvrActive = "Quitter l'interface — Garder le DVR actif",
+                    selectDvrFolderTitle = "Sélectionner le dossier d'enregistrements DVR Dialbird",
+                )
+                norm.startsWith("pt") -> DesktopTrayAndDialogStrings(
+                    trayDefaultTooltip = "Dialbird Desktop",
+                    openApp = "Abrir Dialbird",
+                    pauseOrResume = "Pausar / Retomar",
+                    pausePlayback = "Pausar reprodução",
+                    resumePlayback = "Retomar reprodução",
+                    popOutMultiView = "Destacar Multivisualização",
+                    dvrInitialStatus = "DVR: Pronto (0 ativa · 0 agendada)",
+                    dvrRecordingFmt = { a, s -> "DVR: Gravando $a ativa(s) · $s agendada(s)" },
+                    dvrScheduledFmt = { s -> "DVR: $s agendada(s)" },
+                    trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
+                    copyPairingSecret = "Copiar chave de pareamento DVR LAN",
+                    closeToTray = "Fechar para a bandeja",
+                    minimizeToTray = "Minimizar para a bandeja",
+                    nativeHdrSurface = "Superfície HDR nativa (Windows GPU-Next)",
+                    quitKeepDvrActive = "Sair da interface — Manter DVR ativo",
+                    selectDvrFolderTitle = "Selecionar pasta de gravações DVR do Dialbird",
+                )
+                norm.startsWith("zh") -> DesktopTrayAndDialogStrings(
+                    trayDefaultTooltip = "Dialbird 桌面版",
+                    openApp = "打开 Dialbird",
+                    pauseOrResume = "暂停 / 继续",
+                    pausePlayback = "暂停播放",
+                    resumePlayback = "继续播放",
+                    popOutMultiView = "弹出多画面",
+                    dvrInitialStatus = "DVR：就绪（0 个活动 · 0 个已计划）",
+                    dvrRecordingFmt = { a, s -> "DVR：正在录制 $a 个 · 已计划 $s 个" },
+                    dvrScheduledFmt = { s -> "DVR：已计划 $s 个" },
+                    trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
+                    copyPairingSecret = "复制局域网 DVR 配对密钥",
+                    closeToTray = "关闭到托盘",
+                    minimizeToTray = "最小化到托盘",
+                    nativeHdrSurface = "原生 HDR 渲染表面 (Windows GPU-Next)",
+                    quitKeepDvrActive = "退出界面 — 保持 DVR 后台运行",
+                    selectDvrFolderTitle = "选择 Dialbird DVR 录制文件夹",
+                )
+                norm.startsWith("hi") -> DesktopTrayAndDialogStrings(
+                    trayDefaultTooltip = "Dialbird डेस्कटॉप",
+                    openApp = "Dialbird खोलें",
+                    pauseOrResume = "रोकें / फिर चलाएँ",
+                    pausePlayback = "प्लेबैक रोकें",
+                    resumePlayback = "प्लेबैक फिर चलाएँ",
+                    popOutMultiView = "मल्टी-व्यू पॉप-आउट करें",
+                    dvrInitialStatus = "DVR: तैयार (0 सक्रिय · 0 शेड्यूल)",
+                    dvrRecordingFmt = { a, s -> "DVR: $a सक्रिय रिकॉर्डिंग · $s शेड्यूल" },
+                    dvrScheduledFmt = { s -> "DVR: $s शेड्यूल" },
+                    trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
+                    copyPairingSecret = "LAN DVR पेयरिंग सीक्रेट कॉपी करें",
+                    closeToTray = "ट्रे में बंद करें",
+                    minimizeToTray = "ट्रे में छोटा करें",
+                    nativeHdrSurface = "नेटिव HDR सरफ़ेस (Windows GPU-Next)",
+                    quitKeepDvrActive = "UI बंद करें — DVR सक्रिय रखें",
+                    selectDvrFolderTitle = "Dialbird DVR रिकॉर्डिंग फ़ोल्डर चुनें",
+                )
+                norm.startsWith("ar") -> DesktopTrayAndDialogStrings(
+                    trayDefaultTooltip = "Dialbird لسطح المكتب",
+                    openApp = "فتح Dialbird",
+                    pauseOrResume = "إيقاف مؤقت / استئناف",
+                    pausePlayback = "إيقاف التشغيل مؤقتاً",
+                    resumePlayback = "استئناف التشغيل",
+                    popOutMultiView = "فصل العرض المتعدد",
+                    dvrInitialStatus = "التسجيل: جاهز (0 نشط · 0 مجدول)",
+                    dvrRecordingFmt = { a, s -> "التسجيل: $a قيد التسجيل · $s مجدول" },
+                    dvrScheduledFmt = { s -> "التسجيل: $s مجدول" },
+                    trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
+                    copyPairingSecret = "نسخ رمز إقران مسجل الشبكة المحلية",
+                    closeToTray = "الإغلاق إلى شريط النظام",
+                    minimizeToTray = "التصغير إلى شريط النظام",
+                    nativeHdrSurface = "سطح HDR الأصلي (Windows GPU-Next)",
+                    quitKeepDvrActive = "إغلاق الواجهة — إبقاء التسجيل نشطاً",
+                    selectDvrFolderTitle = "اختر مجلد تسجيلات Dialbird DVR",
+                )
+                else -> DesktopTrayAndDialogStrings(
+                    trayDefaultTooltip = "Dialbird Desktop",
+                    openApp = "Open Dialbird",
+                    pauseOrResume = "Pause / Resume",
+                    pausePlayback = "Pause Playback",
+                    resumePlayback = "Resume Playback",
+                    popOutMultiView = "Pop Out Multi-View",
+                    dvrInitialStatus = "DVR: Ready (0 active · 0 scheduled)",
+                    dvrRecordingFmt = { a, s -> "DVR: Recording $a active · $s scheduled" },
+                    dvrScheduledFmt = { s -> "DVR: $s scheduled" },
+                    trayDvrTooltipFmt = { lbl -> "Dialbird — $lbl" },
+                    copyPairingSecret = "Copy LAN DVR Pairing Secret",
+                    closeToTray = "Close to Tray",
+                    minimizeToTray = "Minimize to Tray",
+                    nativeHdrSurface = "Native HDR Surface (Windows GPU-Next)",
+                    quitKeepDvrActive = "Quit UI — Keep DVR Active",
+                    selectDvrFolderTitle = "Select Dialbird DVR Recordings Folder",
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Pure testable state machine + AWT helper for hiding the mouse cursor after ~3 seconds of
+ * inactivity during fullscreen playback and restoring it immediately on mouse motion, key press,
+ * or exiting fullscreen.
+ */
+class IdleCursorController(
+    val idleTimeoutMs: Long = DEFAULT_IDLE_HIDE_DELAY_MS,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) {
+    @Volatile
+    var lastActivityMs: Long = nowMs()
+        private set
+
+    @Volatile
+    var isFullscreen: Boolean = false
+        private set
+
+    @Volatile
+    var isPlaybackActive: Boolean = false
+        private set
+
+    @Volatile
+    var isCursorHidden: Boolean = false
+        private set
+
+    fun onUserActivity(timestampMs: Long = nowMs()): Boolean {
+        lastActivityMs = timestampMs
+        val wasHidden = isCursorHidden
+        isCursorHidden = false
+        return wasHidden
+    }
+
+    fun updatePlaybackContext(
+        fullscreen: Boolean,
+        playbackActive: Boolean,
+        timestampMs: Long = nowMs(),
+    ): Boolean {
+        val enteredFullscreen = fullscreen && !isFullscreen
+        isFullscreen = fullscreen
+        isPlaybackActive = playbackActive
+        if (!fullscreen || !playbackActive) {
+            isCursorHidden = false
+            return false
+        }
+        if (enteredFullscreen) {
+            lastActivityMs = timestampMs
+            isCursorHidden = false
+        }
+        return evaluate(timestampMs)
+    }
+
+    fun evaluate(timestampMs: Long = nowMs()): Boolean {
+        if (!isFullscreen || !isPlaybackActive) {
+            isCursorHidden = false
+            return false
+        }
+        val shouldHide = (timestampMs - lastActivityMs) >= idleTimeoutMs
+        isCursorHidden = shouldHide
+        return shouldHide
+    }
+
+    fun remainingUntilHideMs(timestampMs: Long = nowMs()): Long {
+        if (!isFullscreen || !isPlaybackActive) return idleTimeoutMs
+        return (idleTimeoutMs - (timestampMs - lastActivityMs)).coerceAtLeast(0L)
+    }
+
+    companion object {
+        const val DEFAULT_IDLE_HIDE_DELAY_MS = 3_000L
+
+        fun createTransparentBlankCursor(): Cursor? {
+            if (GraphicsEnvironment.isHeadless()) return null
+            return runCatching {
+                val blankImg = BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB)
+                Toolkit.getDefaultToolkit().createCustomCursor(
+                    blankImg,
+                    Point(0, 0),
+                    "dialbird-blank-cursor",
+                )
+            }.getOrNull()
+        }
+
+        fun applyCursorHidden(window: Window?, blankCursor: Cursor?, hidden: Boolean) {
+            if (window == null || GraphicsEnvironment.isHeadless()) return
+            val targetCursor = if (hidden && blankCursor != null) {
+                blankCursor
+            } else {
+                Cursor.getDefaultCursor()
+            }
+            SwingUtilities.invokeLater {
+                if (window.cursor !== targetCursor) {
+                    window.cursor = targetCursor
+                }
+                (window as? javax.swing.RootPaneContainer)?.contentPane?.let { cp ->
+                    if (cp.cursor !== targetCursor) {
+                        cp.cursor = targetCursor
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,7 +1,12 @@
 package com.dialbird.app.data.ingest
 
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.StreamResetException
+import java.io.EOFException
+import java.net.BindException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
@@ -14,8 +19,40 @@ internal actual fun platformClassifySyncNetworkError(e: Throwable): SyncStringKe
             is ConnectException, is NoRouteToHostException -> return SyncStringKey.ERR_PROVIDER_CONNECT
             is UnknownHostException -> return SyncStringKey.ERR_PROVIDER_HOST
             is SSLException -> return SyncStringKey.ERR_PROVIDER_SSL
+            is SocketException -> return SyncStringKey.ERR_PROVIDER_CONNECT
         }
         t = t.cause
     }
     return null
+}
+
+internal actual fun platformIsTransientSyncStreamAbort(e: Throwable): Boolean {
+    var t: Throwable? = e
+    while (t != null) {
+        when (t) {
+            is SSLException,
+            is UnknownHostException,
+            is ConnectException,
+            is NoRouteToHostException,
+            is BindException,
+            is CredentialTransportException -> return false
+            is ConnectionShutdownException,
+            is StreamResetException,
+            is SocketException -> return true
+            is EOFException -> {
+                val msg = t.message.orEmpty()
+                if (msg.contains("unexpected end of stream", ignoreCase = true) ||
+                    msg.contains("EOF", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+        }
+        t = t.cause
+    }
+    return false
+}
+
+internal actual fun platformPrepareTransientSyncRetry(httpClient: IptvHttpClient) {
+    runCatching { httpClient.client.connectionPool.evictAll() }
 }

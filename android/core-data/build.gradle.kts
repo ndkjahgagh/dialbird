@@ -48,7 +48,7 @@ kotlin {
             api(project(":core-model"))
             api(project(":core-player-api"))
             api(libs.androidx.room.runtime)
-            api(libs.ktor.client.core)
+            implementation(libs.ktor.http)
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.serialization.json)
             implementation(libs.kotlinx.datetime)
@@ -58,8 +58,6 @@ kotlin {
         val jvmAndAndroidMain by getting {
             dependencies {
                 api(libs.okhttp)
-                implementation(libs.ktor.client.okhttp)
-                implementation(libs.gson)
                 implementation(libs.smbj)
                 implementation(libs.slf4j.nop)
                 implementation(libs.tukaani.xz)
@@ -77,6 +75,7 @@ kotlin {
             implementation(libs.jna.platform)
         }
         appleMain.dependencies {
+            implementation(libs.ktor.client.core)
             implementation(libs.ktor.client.darwin)
             implementation(libs.androidx.sqlite.bundled)
         }
@@ -109,8 +108,10 @@ android {
 
 dependencies {
     constraints {
-        implementation("org.bouncycastle:bcprov-jdk18on:1.80") {
-            because("G-L2: pin current BouncyCastle JCA provider for SMBJ")
+        for (configName in listOf("implementation", "jvmAndAndroidMainImplementation", "jvmMainImplementation")) {
+            add(configName, "org.bouncycastle:bcprov-jdk18on:1.80") {
+                because("G-L2: pin current BouncyCastle JCA provider for SMBJ")
+            }
         }
     }
     add("kspAndroid", libs.androidx.room.compiler)

@@ -165,4 +165,128 @@ class GuideHealthPolicyTest {
         assertEquals(GuideHealthStatus.HEALTHY, summary.status)
         assertFalse(summary.shouldShowBanner)
     }
+
+    @Test
+    fun zeroVisibleChannelsWithPlaylistSyncErrorSurfacesBannerAndSourceLines() {
+        val summary = GuideHealthPolicy.evaluate(
+            enabledSources = listOf(
+                source(
+                    id = "src_1",
+                    name = "Dream4k",
+                    lastSyncEpochSec = 0L,
+                    lastSyncEpgCount = 0,
+                    lastSyncError = "Connection failed (Software caused connection abort)",
+                ),
+                source(
+                    id = "src_2",
+                    name = "Backup",
+                    lastSyncEpochSec = 0L,
+                    lastSyncEpgCount = 0,
+                    lastSyncError = "HTTP 503",
+                ),
+            ),
+            entriesBySourceId = emptyMap(),
+            extraEpgSources = emptyList(),
+            totalVisibleChannels = 0,
+            totalGuidePrograms = 0,
+            isSyncing = false,
+            nowEpochSec = 1_700_000_100L,
+        )
+        assertEquals(GuideHealthStatus.GUIDE_STALE, summary.status)
+        assertEquals(true, summary.hasPlaylistSyncError)
+        assertEquals(true, summary.shouldShowBanner)
+        assertEquals(listOf("Dream4k", "Backup"), summary.affectedSourceNames)
+        assertEquals(
+            listOf(
+                "Dream4k: Connection failed (Software caused connection abort)",
+                "Backup: HTTP 503",
+            ),
+            summary.sourceErrorLines,
+        )
+    }
+
+    @Test
+    fun mixedPlaylistAndExtraEpgErrorsPopulateCombinedSourceErrorLines() {
+        val summary = GuideHealthPolicy.evaluate(
+            enabledSources = listOf(
+                source(
+                    id = "src_1",
+                    name = "Main IPTV",
+                    lastSyncError = "Connect timed out",
+                ),
+            ),
+            entriesBySourceId = emptyMap(),
+            extraEpgSources = listOf(
+                ExtraEpgSourceEntity(
+                    id = "x_1",
+                    name = "Extra XMLTV",
+                    epgUrl = "https://epg.example.com/guide.xml",
+                    enabled = true,
+                    lastError = "HTTP 502",
+                ),
+            ),
+            totalVisibleChannels = 50,
+            totalGuidePrograms = 0,
+            isSyncing = false,
+            nowEpochSec = 1_700_000_100L,
+        )
+        assertEquals(GuideHealthStatus.GUIDE_STALE, summary.status)
+        assertFalse(summary.hasPlaylistSyncError)
+        assertEquals(true, summary.shouldShowBanner)
+        assertEquals(listOf("Main IPTV", "Extra XMLTV"), summary.affectedSourceNames)
+        assertEquals(
+            listOf("Main IPTV: Connect timed out", "Extra XMLTV: HTTP 502"),
+            summary.sourceErrorLines,
+        )
+
+        val summaryWithZeroChSource = GuideHealthPolicy.evaluate(
+            enabledSources = listOf(
+                source(
+                    id = "src_1",
+                    name = "Main IPTV",
+                    lastSyncError = "Connect timed out",
+                ),
+                PlaylistSourceEntity(
+                    id = "src_2",
+                    name = "Dream4k",
+                    sourceType = "M3U_PLAYLIST",
+                    classificationMode = "RAW_PROVIDER_SMART_FILTER",
+                    enabled = true,
+                    lastSyncEpochSec = 0L,
+                    lastSyncChannelCount = 0,
+                    lastSyncEpgCount = 0,
+                    lastSyncError = "Software caused connection abort",
+                ),
+            ),
+            entriesBySourceId = emptyMap(),
+            extraEpgSources = listOf(
+                ExtraEpgSourceEntity(
+                    id = "x_1",
+                    name = "Extra XMLTV",
+                    epgUrl = "https://epg.example.com/guide.xml",
+                    enabled = true,
+                    lastError = "HTTP 502",
+                ),
+            ),
+            totalVisibleChannels = 50,
+            totalGuidePrograms = 0,
+            isSyncing = false,
+            nowEpochSec = 1_700_000_100L,
+        )
+        assertEquals(GuideHealthStatus.GUIDE_STALE, summaryWithZeroChSource.status)
+        assertEquals(true, summaryWithZeroChSource.hasPlaylistSyncError)
+        assertEquals(true, summaryWithZeroChSource.shouldShowBanner)
+        assertEquals(
+            listOf("Main IPTV", "Dream4k", "Extra XMLTV"),
+            summaryWithZeroChSource.affectedSourceNames,
+        )
+        assertEquals(
+            listOf(
+                "Main IPTV: Connect timed out",
+                "Dream4k: Software caused connection abort",
+                "Extra XMLTV: HTTP 502",
+            ),
+            summaryWithZeroChSource.sourceErrorLines,
+        )
+    }
 }

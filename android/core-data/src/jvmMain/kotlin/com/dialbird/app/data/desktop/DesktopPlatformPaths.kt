@@ -1,0 +1,179 @@
+package com.dialbird.app.data.desktop
+
+import com.sun.jna.Native
+import com.sun.jna.Platform
+import com.sun.jna.ptr.IntByReference
+import com.sun.jna.win32.StdCallLibrary
+import com.sun.jna.win32.W32APIOptions
+import java.io.File
+
+enum class DesktopOs {
+    WINDOWS,
+    MACOS,
+    LINUX,
+}
+
+fun detectDesktopOs(osName: String = System.getProperty("os.name").orEmpty()): DesktopOs {
+    val lower = osName.trim().lowercase()
+    return when {
+        "mac" in lower || "darwin" in lower -> DesktopOs.MACOS
+        "win" in lower -> DesktopOs.WINDOWS
+        else -> DesktopOs.LINUX
+    }
+}
+
+/**
+ * Cross-OS desktop per-user storage path resolver for Windows, macOS, and Linux.
+ * - Windows: `%LOCALAPPDATA%\Packages\<PFN>\LocalState\Dialbird` (MSIX) or `%LOCALAPPDATA%\Dialbird\LocalState\Dialbird`
+ * - macOS: `~/Library/Application Support/Dialbird`
+ * - Linux: `${XDG_DATA_HOME:-~/.local/share}/Dialbird`
+ */
+class DesktopPlatformPaths internal constructor(
+    val os: DesktopOs,
+    val isPackaged: Boolean,
+    val packageFullName: String?,
+    val packageFamilyName: String?,
+    val rootDir: File,
+) {
+    val databaseFile: File get() = File(rootDir, "dialbird.db")
+    val parentalPrefsFile: File get() = File(rootDir, "parental-prefs.json")
+    val prefsFile: File get() = File(rootDir, "prefs.json")
+    val secretsFile: File
+        get() = File(rootDir, if (os == DesktopOs.WINDOWS) "secrets.dpapi.json" else "secrets.vault.json")
+    val tlsKeysFile: File
+        get() = File(rootDir, if (os == DesktopOs.WINDOWS) "tls-keys.dpapi.json" else "tls-keys.vault.json")
+    val pairedClientsFile: File
+        get() = File(rootDir, if (os == DesktopOs.WINDOWS) "companion-clients.dpapi.json" else "companion-clients.vault.json")
+    val recordingsDir: File get() = File(rootDir, "Recordings")
+    val downloadsDir: File get() = File(rootDir, "Downloads")
+    val cacheDir: File get() = File(rootDir, "Cache")
+    val backupsDir: File get() = File(rootDir, "Backups")
+    val dvrLogsDir: File get() = File(rootDir, "DvrLogs")
+    val pendingNasRemovalsFile: File get() = File(rootDir, "pending-nas-removals.json")
+    val dvrRuntimeConfigFile: File get() = File(rootDir, "dvr-runtime.json")
+
+    fun dvrRecordingDir(recordingId: String): File {
+        require(recordingId.isNotBlank()) { "Recording ID must not be blank" }
+        require(recordingId != "." && recordingId != "..") { "Invalid recording ID: $recordingId" }
+        require(recordingId.none { it == '/' || it == '\\' || it.code < 0x20 || it.code == 0x7F }) {
+            "Recording ID contains illegal path or control characters"
+        }
+        require(!recordingId.contains("..")) { "Recording ID must not contain path traversal sequences" }
+        val safeId = recordingId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        require(safeId.isNotBlank() && safeId != "." && safeId != "..") {
+            "Invalid sanitized recording ID"
+        }
+        val basePath = recordingsDir.toPath().normalize()
+        val resolvedPath = basePath.resolve(safeId).normalize()
+        require(resolvedPath.parent == basePath) { "Recording directory escaped recordings root" }
+        return resolvedPath.toFile()
+    }
+
+    fun ensureDirectories(): DesktopPlatformPaths {
+        listOf(rootDir, recordingsDir, downloadsDir, cacheDir, backupsDir, dvrLogsDir).forEach { dir ->
+            if (!dir.exists()) {
+                dir.mkdirs()
+            }
+        }
+        return this
+    }
+
+    private interface AppModelKernel32 : StdCallLibrary {
+        fun GetCurrentPackageFullName(packageFullNameLength: IntByReference, packageFullName: CharArray?): Int
+        fun GetCurrentPackageFamilyName(packageFamilyNameLength: IntByReference, packageFamilyName: CharArray?): Int
+
+        companion object {
+            val INSTANCE: AppModelKernel32? by lazy {
+                if (!Platform.isWindows()) null
+                else runCatching {
+                    Native.load("kernel32", AppModelKernel32::class.java, W32APIOptions.UNICODE_OPTIONS)
+                }.getOrNull()
+            }
+        }
+    }
+
+    companion object {
+        private const val ERROR_SUCCESS = 0
+        private const val ERROR_INSUFFICIENT_BUFFER = 122
+        private const val APPMODEL_ERROR_NO_PACKAGE = 15700
+
+        const val PROP_DATA_DIR = "dialbird.dataDir"
+        const val ENV_DATA_DIR = "DIALBIRD_DATA_DIR"
+        const val PROP_PACKAGE_FAMILY = "dialbird.packageFamilyName"
+
+        fun detect(
+            overrideRootDir: File? = null,
+            osOverride: DesktopOs? = null,
+            homeDirOverride: File? = null,
+            envOverride: Map<String, String>? = null,
+            useDataDirOverrides: Boolean = true,
+        ): DesktopPlatformPaths {
+            val os = osOverride ?: detectDesktopOs()
+            val env: (String) -> String? = { k -> envOverride?.get(k) ?: System.getenv(k) }
+            val homeDir = homeDirOverride ?: File(System.getProperty("user.home"))
+
+            val fullName = if (os == DesktopOs.WINDOWS) {
+                queryPackageString { k32, lenRef, buf -> k32.GetCurrentPackageFullName(lenRef, buf) }
+            } else {
+                null
+            }
+            val familyName = if (os == DesktopOs.WINDOWS) {
+                queryPackageString { k32, lenRef, buf -> k32.GetCurrentPackageFamilyName(lenRef, buf) }
+                    ?: System.getProperty(PROP_PACKAGE_FAMILY)?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val packaged = fullName != null
+
+            val explicitDir = if (!useDataDirOverrides) null else overrideRootDir
+                ?: System.getProperty(PROP_DATA_DIR)?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+                ?: env(ENV_DATA_DIR)?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+
+            val resolvedRoot = when {
+                explicitDir != null -> explicitDir
+                os == DesktopOs.WINDOWS -> {
+                    val localAppData = env("LOCALAPPDATA")?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+                        ?: File(homeDir, "AppData/Local")
+                    if (familyName != null) {
+                        localAppData.resolve("Packages").resolve(familyName).resolve("LocalState").resolve("Dialbird")
+                    } else {
+                        localAppData.resolve("Dialbird").resolve("LocalState").resolve("Dialbird")
+                    }
+                }
+                os == DesktopOs.MACOS -> {
+                    homeDir.resolve("Library").resolve("Application Support").resolve("Dialbird")
+                }
+                else -> {
+                    val xdgDataHome = env("XDG_DATA_HOME")?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+                    val base = if (xdgDataHome != null && xdgDataHome.isAbsolute) xdgDataHome else homeDir.resolve(".local/share")
+                    base.resolve("Dialbird")
+                }
+            }
+
+            return DesktopPlatformPaths(
+                os = os,
+                isPackaged = packaged,
+                packageFullName = fullName,
+                packageFamilyName = familyName,
+                rootDir = resolvedRoot.absoluteFile,
+            )
+        }
+
+        private fun queryPackageString(
+            call: (AppModelKernel32, IntByReference, CharArray?) -> Int,
+        ): String? {
+            val k32 = AppModelKernel32.INSTANCE ?: return null
+            val lenRef = IntByReference(0)
+            val firstStatus = call(k32, lenRef, null)
+            if (firstStatus == APPMODEL_ERROR_NO_PACKAGE || (firstStatus != ERROR_INSUFFICIENT_BUFFER && firstStatus != ERROR_SUCCESS)) {
+                return null
+            }
+            val length = lenRef.value
+            if (length <= 1) return null
+            val buf = CharArray(length)
+            val secondStatus = call(k32, lenRef, buf)
+            if (secondStatus != ERROR_SUCCESS) return null
+            return Native.toString(buf).trim().takeIf { it.isNotEmpty() }
+        }
+    }
+}

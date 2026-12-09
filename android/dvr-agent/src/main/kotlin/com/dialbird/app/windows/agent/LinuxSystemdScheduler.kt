@@ -1,0 +1,470 @@
+package com.dialbird.app.windows.agent
+
+import com.dialbird.app.data.windows.WindowsPlatformPaths
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+/**
+ * Per-user Linux `systemd --user` oneshot `.service` + `.timer` DVR scheduler.
+ *
+ * Writes deterministic unit files under `${XDG_CONFIG_HOME:-~/.config}/systemd/user`
+ * using validated `recordingId`s and safely quoted `ExecStart=` arguments (escaping
+ * `%` -> `%%` and `$` -> `$$` and rejecting control/newline characters).
+ */
+class LinuxSystemdScheduler(
+    private val paths: WindowsPlatformPaths,
+    private val unitDirOverride: File? = null,
+    private val agentExeOverride: File? = null,
+    private val commandRunner: ((List<String>) -> Result<String>)? = null,
+    private val processTimeoutSeconds: Long = DEFAULT_PROCESS_TIMEOUT_SECONDS,
+    private val maxOutputBytes: Int = DEFAULT_MAX_OUTPUT_BYTES,
+    private val selfCommandProvider: () -> File? = {
+        ProcessHandle.current().info().command().orElse(null)?.let(::File)
+    },
+) : DesktopDvrScheduler {
+
+    data class ResolvedAgentCommand(
+        val command: String,
+        val baseArguments: List<String>,
+    )
+
+    val unitDir: File
+        get() = unitDirOverride ?: resolveDefaultUnitDir()
+
+    override fun recordingTaskName(recordingId: String, prefix: String): String {
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        require(VALID_PREFIX_RE.matches(prefix)) { "Invalid task prefix: $prefix" }
+        val normalizedPrefix = prefix.trimEnd('_', '-').lowercase(Locale.ROOT)
+        require(normalizedPrefix != "recovery") { "Reserved task prefix: $prefix" }
+        val unitName = "dialbird-dvr-$prefix$recordingId"
+        require(!unitName.equals(RECOVERY_UNIT_NAME, ignoreCase = true)) {
+            "Recording unit name cannot collide with recovery unit: $unitName"
+        }
+        return unitName
+    }
+
+    override fun logonRecoveryTaskName(): String = RECOVERY_UNIT_NAME
+
+    fun serviceUnitFile(taskName: String): File {
+        validateUnitName(taskName)
+        return File(unitDir, "$taskName.service")
+    }
+
+    fun timerUnitFile(taskName: String): File {
+        validateUnitName(taskName)
+        return File(unitDir, "$taskName.timer")
+    }
+
+    fun resolveAgentCommand(allowJvmFallback: Boolean = true): ResolvedAgentCommand {
+        val explicitProp = System.getProperty(WindowsTaskScheduler.PROP_AGENT_EXE_OVERRIDE)
+            ?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+        val overrideFile = agentExeOverride ?: explicitProp
+        if (overrideFile != null && overrideFile.isFile) {
+            return ResolvedAgentCommand(
+                command = overrideFile.absolutePath,
+                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
+            )
+        }
+
+        val selfDir = selfCommandProvider()?.parentFile
+        val siblingAgent = selfDir?.resolve(AGENT_BIN_NAME)
+        if (siblingAgent != null && siblingAgent.isFile) {
+            return ResolvedAgentCommand(
+                command = siblingAgent.absolutePath,
+                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
+            )
+        }
+
+        val desktopLauncher = selfDir?.let { dir ->
+            DESKTOP_LAUNCHER_NAMES.firstNotNullOfOrNull { name ->
+                dir.resolve(name).takeIf { it.isFile }
+            }
+        }
+        if (desktopLauncher != null) {
+            return ResolvedAgentCommand(
+                command = desktopLauncher.absolutePath,
+                baseArguments = listOf("--dvr-agent", "--data-dir", paths.rootDir.absolutePath),
+            )
+        }
+
+        if (!allowJvmFallback) {
+            throw IllegalStateException("Could not locate $AGENT_BIN_NAME")
+        }
+
+        val javaHome = System.getProperty("java.home")
+        val javaBin = File(javaHome, "bin/java").absolutePath
+        val argsFile = DesktopSchedulerProcessRunner.writeJvmAgentArgsFile(paths)
+        return ResolvedAgentCommand(
+            command = javaBin,
+            baseArguments = listOf(
+                "@${argsFile.absolutePath}",
+                "--data-dir",
+                paths.rootDir.absolutePath,
+            ),
+        )
+    }
+
+    internal fun buildRecordingArguments(
+        resolved: ResolvedAgentCommand,
+        recordingId: String,
+        allowLoopback: Boolean,
+    ): List<String> {
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        return buildList {
+            add(resolved.command)
+            addAll(resolved.baseArguments)
+            add("--record")
+            add(recordingId)
+            if (allowLoopback) add("--allow-loopback")
+        }
+    }
+
+    internal fun buildServiceUnit(
+        description: String,
+        execArgs: List<String>,
+        wantedBy: String? = null,
+    ): String {
+        val safeDesc = stripControlChars(description)
+        val execLine = execArgs.joinToString(" ") { quoteSystemdExecArg(it) }
+        return buildString {
+            appendLine("[Unit]")
+            appendLine("Description=$safeDesc")
+            appendLine()
+            appendLine("[Service]")
+            appendLine("Type=oneshot")
+            appendLine("ExecStart=$execLine")
+            if (!wantedBy.isNullOrBlank()) {
+                appendLine()
+                appendLine("[Install]")
+                appendLine("WantedBy=${stripControlChars(wantedBy)}")
+            }
+        }
+    }
+
+    internal fun buildTimerUnit(
+        taskName: String,
+        recordingId: String,
+        startEpochMs: Long,
+    ): String {
+        validateUnitName(taskName)
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        val fireAtMs = maxOf(startEpochMs, System.currentTimeMillis() + 1_000L)
+        val onCalendar = Instant.ofEpochMilli(fireAtMs)
+            .atOffset(ZoneOffset.UTC)
+            .format(ON_CALENDAR_FORMATTER)
+        return buildString {
+            appendLine("[Unit]")
+            appendLine("Description=Dialbird Scheduled DVR Timer ($recordingId)")
+            appendLine()
+            appendLine("[Timer]")
+            appendLine("OnCalendar=$onCalendar")
+            appendLine("AccuracySec=1s")
+            appendLine("Persistent=true")
+            appendLine("Unit=$taskName.service")
+            appendLine()
+            appendLine("[Install]")
+            appendLine("WantedBy=timers.target")
+        }
+    }
+
+    override fun scheduleRecordingTask(
+        recordingId: String,
+        startEpochMs: Long,
+        taskName: String,
+        wakeToRun: Boolean,
+        allowLoopback: Boolean,
+    ): Result<String> {
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        validateUnitName(taskName)
+        require(!taskName.equals(RECOVERY_UNIT_NAME, ignoreCase = true)) {
+            "Recording unit name cannot collide with recovery unit: $taskName"
+        }
+        val resolved = resolveAgentCommand()
+        val execArgs = buildRecordingArguments(resolved, recordingId, allowLoopback)
+        val serviceContent = buildServiceUnit(
+            description = "Dialbird Scheduled DVR Task ($recordingId)",
+            execArgs = execArgs,
+        )
+        val timerContent = buildTimerUnit(
+            taskName = taskName,
+            recordingId = recordingId,
+            startEpochMs = startEpochMs,
+        )
+        val serviceFile = serviceUnitFile(taskName)
+        val timerFile = timerUnitFile(taskName)
+        val dir = unitDir
+        val prevServiceBytes = if (serviceFile.isFile) runCatching { serviceFile.readBytes() }.getOrNull() else null
+        val prevTimerBytes = if (timerFile.isFile) runCatching { timerFile.readBytes() }.getOrNull() else null
+        return runCatching {
+            if (!dir.exists()) dir.mkdirs()
+            DesktopSchedulerProcessRunner.writeBytesAtomic(dir, serviceFile, serviceFile.name, serviceContent.toByteArray(StandardCharsets.UTF_8))
+            DesktopSchedulerProcessRunner.writeBytesAtomic(dir, timerFile, timerFile.name, timerContent.toByteArray(StandardCharsets.UTF_8))
+            runSystemctl("systemctl", "--user", "daemon-reload").getOrThrow()
+            runSystemctl("systemctl", "--user", "enable", "--now", "--no-block", "$taskName.timer").getOrThrow()
+            taskName
+        }.onFailure {
+            if (prevServiceBytes != null) {
+                runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, serviceFile, serviceFile.name, prevServiceBytes) }
+            } else {
+                runCatching { serviceFile.delete() }
+            }
+            if (prevTimerBytes != null) {
+                runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, timerFile, timerFile.name, prevTimerBytes) }
+            } else {
+                runCatching { timerFile.delete() }
+            }
+            runCatching { runSystemctl("systemctl", "--user", "daemon-reload") }
+            if (prevTimerBytes != null) {
+                runCatching {
+                    runSystemctl("systemctl", "--user", "enable", "--now", "--no-block", "$taskName.timer")
+                }
+            }
+        }
+    }
+
+    override fun registerLogonRecoveryTask(): Result<String> {
+        val resolved = resolveAgentCommand()
+        val execArgs = buildList {
+            add(resolved.command)
+            addAll(resolved.baseArguments)
+            add("--recover")
+        }
+        val serviceContent = buildServiceUnit(
+            description = "Dialbird DVR Logon Recovery",
+            execArgs = execArgs,
+            wantedBy = "default.target",
+        )
+        val dir = unitDir
+        val recoveryFile = serviceUnitFile(RECOVERY_UNIT_NAME)
+        val prevBytes = if (recoveryFile.isFile) runCatching { recoveryFile.readBytes() }.getOrNull() else null
+        return runCatching {
+            if (!dir.exists()) dir.mkdirs()
+            DesktopSchedulerProcessRunner.writeBytesAtomic(dir, recoveryFile, recoveryFile.name, serviceContent.toByteArray(StandardCharsets.UTF_8))
+            runSystemctl("systemctl", "--user", "daemon-reload").getOrThrow()
+            runSystemctl("systemctl", "--user", "enable", "$RECOVERY_UNIT_NAME.service").getOrThrow()
+            RECOVERY_UNIT_NAME
+        }.onFailure {
+            if (prevBytes != null) {
+                runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, recoveryFile, recoveryFile.name, prevBytes) }
+                runCatching { runSystemctl("systemctl", "--user", "daemon-reload") }
+                runCatching { runSystemctl("systemctl", "--user", "enable", "$RECOVERY_UNIT_NAME.service") }
+            } else {
+                runCatching { recoveryFile.delete() }
+                runCatching { runSystemctl("systemctl", "--user", "daemon-reload") }
+            }
+        }
+    }
+
+    override fun runTaskNow(taskName: String): Result<Unit> {
+        validateUnitName(taskName)
+        return runSystemctl("systemctl", "--user", "start", "--no-block", "$taskName.service").map { Unit }
+    }
+
+    override fun queryTaskExists(taskName: String): Boolean {
+        validateUnitName(taskName)
+        val hasLocalUnit = timerUnitFile(taskName).isFile || serviceUnitFile(taskName).isFile
+        if (!hasLocalUnit) return false
+        return runSystemctl("systemctl", "--user", "cat", "$taskName.timer").isSuccess
+    }
+
+    override fun deleteTask(taskName: String): Boolean {
+        validateUnitName(taskName)
+        val timerFile = timerUnitFile(taskName)
+        val serviceFile = serviceUnitFile(taskName)
+        val hadFiles = timerFile.exists() || serviceFile.exists()
+        val disableRes = runSystemctl("systemctl", "--user", "disable", "--now", "--no-block", "$taskName.timer")
+        runSystemctl("systemctl", "--user", "stop", "--no-block", "$taskName.service")
+        runSystemctl("systemctl", "--user", "reset-failed", "$taskName.service", "$taskName.timer")
+        val deletedTimer = !timerFile.exists() || timerFile.delete()
+        val deletedService = !serviceFile.exists() || serviceFile.delete()
+        if (hadFiles) {
+            runSystemctl("systemctl", "--user", "daemon-reload")
+        }
+        return (disableRes.isSuccess || hadFiles) && deletedTimer && deletedService
+    }
+
+    /**
+     * Cleans up timer and unit files after a recording finishes without stopping the currently
+     * running `.service` unit from inside itself.
+     */
+    fun cleanupCompletedRecordingUnits(recordingId: String): Boolean {
+        val taskName = recordingTaskName(recordingId)
+        val timerFile = timerUnitFile(taskName)
+        val serviceFile = serviceUnitFile(taskName)
+        val hadFiles = timerFile.exists() || serviceFile.exists()
+        runSystemctl("systemctl", "--user", "disable", "--now", "--no-block", "$taskName.timer")
+        val deletedTimer = !timerFile.exists() || timerFile.delete()
+        val deletedService = !serviceFile.exists() || serviceFile.delete()
+        if (hadFiles) {
+            runSystemctl("systemctl", "--user", "daemon-reload")
+        }
+        return deletedTimer && deletedService
+    }
+
+    private fun isServiceUnitActive(taskName: String): Boolean {
+        val res = runSystemctl("systemctl", "--user", "is-active", "$taskName.service")
+        if (res.isFailure) return false
+        val state = res.getOrDefault("").trim().lowercase(Locale.ROOT)
+        return state in ACTIVE_SYSTEMD_STATES
+    }
+
+    override fun isRecordingActiveOrLocked(recordingId: String): Boolean {
+        if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return false
+        if (WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId)) return true
+        return isServiceUnitActive(recordingTaskName(recordingId))
+    }
+
+    override fun deleteOrphanedTrigger(recordingId: String): Boolean {
+        if (!WindowsTaskScheduler.isValidRecordingId(recordingId)) return false
+        if (isRecordingActiveOrLocked(recordingId)) return false
+        val taskName = recordingTaskName(recordingId)
+        val timerFile = timerUnitFile(taskName)
+        val hadTimer = timerFile.exists()
+        val disableRes = runSystemctl("systemctl", "--user", "disable", "--now", "--no-block", "$taskName.timer")
+        runSystemctl("systemctl", "--user", "reset-failed", "$taskName.timer")
+        val deletedTimer = !timerFile.exists() || timerFile.delete()
+        if (hadTimer) {
+            runSystemctl("systemctl", "--user", "daemon-reload")
+        }
+        return (disableRes.isSuccess || hadTimer) && deletedTimer
+    }
+
+    override fun listScheduledRecordingIds(): Set<String> {
+        val ids = LinkedHashSet<String>()
+        val res = runSystemctl(
+            "systemctl",
+            "--user",
+            "list-units",
+            "--type=timer",
+            "--all",
+            "--no-legend",
+            "--plain",
+            "--no-pager",
+        )
+        if (res.isSuccess) {
+            for (line in res.getOrDefault("").lineSequence()) {
+                val token = line.trim().split(WHITESPACE_RE).firstOrNull {
+                    it.endsWith(".timer")
+                } ?: continue
+                extractRecordingIdFromTimerName(token)?.let(ids::add)
+            }
+        }
+        val dir = unitDir
+        if (dir.isDirectory) {
+            for (file in dir.listFiles().orEmpty()) {
+                if (!file.isFile || !file.name.endsWith(".timer")) continue
+                extractRecordingIdFromTimerName(file.name)?.let(ids::add)
+            }
+        }
+        return ids
+    }
+
+    private fun runSystemctl(vararg cmd: String): Result<String> {
+        commandRunner?.let { runner ->
+            return runner(cmd.toList())
+        }
+        return executeBoundedProcess(
+            cmd = cmd.toList(),
+            timeoutSeconds = processTimeoutSeconds,
+            maxOutputBytes = maxOutputBytes,
+        )
+    }
+
+    internal fun executeBoundedProcess(
+        cmd: List<String>,
+        timeoutSeconds: Long = processTimeoutSeconds,
+        maxOutputBytes: Int = this.maxOutputBytes,
+    ): Result<String> = DesktopSchedulerProcessRunner.run(
+        cmd = cmd,
+        toolLabel = "systemctl",
+        timeoutSeconds = timeoutSeconds,
+        maxOutputBytes = maxOutputBytes,
+        charset = StandardCharsets.UTF_8,
+    )
+
+    companion object {
+        const val AGENT_BIN_NAME = "dialbird-dvr-agent"
+        val DESKTOP_LAUNCHER_NAMES = listOf("DialbirdDesktop", "dialbird-desktop")
+        const val RECOVERY_UNIT_NAME = "dialbird-dvr-recovery"
+        const val DEFAULT_PROCESS_TIMEOUT_SECONDS = 20L
+        const val DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+
+        private val VALID_PREFIX_RE = Regex("^[A-Za-z0-9_-]{1,32}$")
+        private val VALID_UNIT_NAME_RE = Regex("^[A-Za-z0-9_-]{1,128}$")
+        private val WHITESPACE_RE = Regex("\\s+")
+        private val ON_CALENDAR_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'")
+        private const val DVR_UNIT_PREFIX = "dialbird-dvr-DVR_"
+        private val ACTIVE_SYSTEMD_STATES = setOf("active", "activating", "reloading")
+
+        internal fun extractRecordingIdFromTimerName(unitName: String): String? {
+            if (!unitName.endsWith(".timer")) return null
+            return extractRecordingIdFromUnitName(unitName)
+        }
+
+        internal fun extractRecordingIdFromUnitName(unitName: String): String? {
+            val base = when {
+                unitName.endsWith(".timer") -> unitName.removeSuffix(".timer")
+                unitName.endsWith(".service") -> unitName.removeSuffix(".service")
+                else -> return null
+            }
+            if (base == RECOVERY_UNIT_NAME) return null
+            if (!base.startsWith(DVR_UNIT_PREFIX)) return null
+            val candidateId = base.removePrefix(DVR_UNIT_PREFIX)
+            if (candidateId.startsWith("Test_", ignoreCase = true)) return null
+            return candidateId.takeIf { WindowsTaskScheduler.isValidRecordingId(it) }
+        }
+
+        fun resolveDefaultUnitDir(
+            homeDir: File = File(System.getProperty("user.home")),
+            xdgConfigHome: String? = System.getenv("XDG_CONFIG_HOME"),
+        ): File {
+            val cfgBase = xdgConfigHome?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+                ?.takeIf { it.isAbsolute }
+                ?: File(homeDir, ".config")
+            return File(cfgBase, "systemd/user")
+        }
+
+        internal fun validateUnitName(taskName: String) {
+            require(VALID_UNIT_NAME_RE.matches(taskName) && !taskName.contains("..")) {
+                "Invalid systemd unit name: $taskName"
+            }
+        }
+
+        private fun stripControlChars(raw: String): String {
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                if (ch.code < 0x20 || ch.code == 0x7F) continue
+                sb.append(ch)
+            }
+            return sb.toString()
+        }
+
+        internal fun quoteSystemdExecArg(arg: String): String {
+            require(arg.none { it == '\r' || it == '\n' || it == '\u0000' }) {
+                "Systemd ExecStart argument must not contain control/newline characters"
+            }
+            val escapedSpecifiers = arg
+                .replace("%", "%%")
+                .replace("$", "$$")
+            val needsQuotes = escapedSpecifiers.isEmpty() || escapedSpecifiers.any {
+                it.isWhitespace() || it == '"' || it == '\'' || it == '\\' || it == ';'
+            }
+            if (!needsQuotes) return escapedSpecifiers
+            val sb = StringBuilder(escapedSpecifiers.length + 4)
+            sb.append('"')
+            for (ch in escapedSpecifiers) {
+                when (ch) {
+                    '\\' -> sb.append("\\\\")
+                    '"' -> sb.append("\\\"")
+                    else -> sb.append(ch)
+                }
+            }
+            sb.append('"')
+            return sb.toString()
+        }
+    }
+}

@@ -1,17 +1,20 @@
 package com.dialbird.app.windows.desktop.player
 
-import com.dialbird.app.data.windows.WindowsCredentialStore
+import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.sun.jna.Platform
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class WindowsSavedRecordingPlayerTest {
 
@@ -21,12 +24,16 @@ class WindowsSavedRecordingPlayerTest {
 
         val tempDir = Files.createTempDirectory("dialbird-saved-player-").toFile()
         val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
-        val creds = WindowsCredentialStore(paths)
+        val creds = DesktopCredentialStore(paths.secretsFile)
         val mediaFile = System.getProperty("dialbird.testMedia.dir")?.let(::File)
             ?.resolve("test_1080p60_ch1.ts")
             ?.takeIf { it.isFile }
-            ?: File("spikes/windows-mpv-dvr/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
+            ?: File("windows/.tools/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
+            ?: File("../windows/.tools/test-media/test_1080p60_ch1.ts").takeIf { it.isFile }
         assumeTrue("Test TS media available", mediaFile != null)
+        val stagedMediaFile = File(paths.recordingsDir, mediaFile!!.name).also {
+            mediaFile.copyTo(it, overwrite = true)
+        }
 
         val player = WindowsSavedRecordingPlayer(
             paths = paths,
@@ -39,7 +46,7 @@ class WindowsSavedRecordingPlayerTest {
         )
         try {
             player.updateViewportSize(960, 540)
-            player.setMediaItems(listOf(mediaFile!!.toURI().toString()), startPartIndex = 0, startPositionMs = 0L)
+            player.setMediaItems(listOf(stagedMediaFile.toURI().toString()), startPartIndex = 0, startPositionMs = 0L)
             player.prepareAndPlay()
 
             val frame = withTimeout(15_000L) {
@@ -59,6 +66,30 @@ class WindowsSavedRecordingPlayerTest {
         } finally {
             player.release()
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun smbProxyWorkerPoolServesConcurrentConnectionsWithoutQueueFilling() {
+        // C12: a stalled full-file stream must not block the seek connection libavformat opens next.
+        val pool = WindowsSavedRecordingPlayer.newSmbProxyWorkerPool()
+        val workers = WindowsSavedRecordingPlayer.SMB_PROXY_MAX_WORKERS
+        val started = CountDownLatch(workers)
+        val release = CountDownLatch(1)
+        try {
+            assertEquals(workers, pool.corePoolSize)
+            assertEquals(workers, pool.maximumPoolSize)
+            assertTrue(pool.allowsCoreThreadTimeOut())
+            repeat(workers) {
+                pool.execute {
+                    started.countDown()
+                    release.await(30, TimeUnit.SECONDS)
+                }
+            }
+            assertTrue("all proxy workers run concurrently", started.await(10, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
         }
     }
 }

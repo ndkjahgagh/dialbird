@@ -1,6 +1,8 @@
 package com.dialbird.app.vm.core
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.SystemClock
 import com.dialbird.app.data.config.CredentialStore
@@ -17,6 +19,17 @@ class AndroidJellyfinPlatform(private val app: Application) : JellyfinPlatform {
         IptvHttpClient.setJellyfinArtworkAuth(origin.toString(), authHeader)
     override fun deviceModel(): String? = Build.MODEL
     override fun elapsedRealtime(): Long = SystemClock.elapsedRealtime()
+    override fun isOnLocalLanNetwork(): Boolean? = runCatching {
+        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return@runCatching null
+        val network = cm.activeNetwork ?: return@runCatching null
+        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching null
+        when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> true
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> false
+            else -> null
+        }
+    }.getOrNull()
 }
 
 class CredentialJellyfinSecretStore(private val store: CredentialStore) : JellyfinSecretStore {

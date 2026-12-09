@@ -43,10 +43,11 @@ class RecorderDeviceTest {
 
     /** A fresh, one-second H.264 test card per live window. Works entirely on the test device. */
     private class Feed(private val ts: ByteArray) : Closeable {
+        private val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<Inet4Address>().firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
+            .also { org.junit.Assume.assumeTrue("Requires RFC1918 IPv4 interface", it != null) }!!
         private val socket = ServerSocket(0)
         private val start = SystemClock.elapsedRealtime()
-        private val address = NetworkInterface.getNetworkInterfaces().toList().flatMap { it.inetAddresses.toList() }
-            .filterIsInstance<Inet4Address>().first { it.isSiteLocalAddress && !it.isLoopbackAddress }
         val base = "http://${address.hostAddress}:${socket.localPort}"
         private val worker = thread(isDaemon = true, name = "recording-fixture") {
             while (!socket.isClosed) {
@@ -85,6 +86,8 @@ class RecorderDeviceTest {
             feedKey = source, title = "Live test", startMs = now, endMs = now + 120_000)
         val scheduled = mutableListOf<Recording>()
         val scenario = ActivityScenario.launch(MainActivity::class.java)
+        var testFailure: Throwable? = null
+        val hadExactAccessBefore = RecordingScheduler.hasExactAccess(context)
         try {
             feed().use { feed ->
                 db.playlistSourceDao().upsert(PlaylistSourceEntity(source, "Recorder test", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
@@ -108,6 +111,13 @@ class RecorderDeviceTest {
                 assertEquals(Recording.COMPLETE, db.recordingDao().find(live.id)?.status)
                 assertTrue(live.media(context)!!.readText().contains("#EXT-X-ENDLIST"))
                 assertFalse(live.media(context)!!.readText().contains("http"))
+                if (!hadExactAccessBefore) {
+                    runCatching {
+                        instrument.uiAutomation.executeShellCommand(
+                            "appops set ${context.packageName} SCHEDULE_EXACT_ALARM allow",
+                        ).close()
+                    }
+                }
                 assertTrue("Exact alarms must be enabled on the test device", RecordingScheduler.hasExactAccess(context))
                 val start = System.currentTimeMillis() + 9000
                 val timed = live.copy(id = UUID.randomUUID().toString(), title = "Future game", startMs = start, endMs = start + 8000)
@@ -130,37 +140,74 @@ class RecorderDeviceTest {
             scenario.moveToState(Lifecycle.State.RESUMED)
             val frame = CountDownLatch(1)
             var failure: PlaybackException? = null
-            lateinit var texture: SurfaceTexture
-            lateinit var surface: Surface
-            lateinit var player: ExoPlayer
-            instrument.runOnMainSync {
-                texture = SurfaceTexture(false)
-                surface = Surface(texture)
-                player = ExoPlayer.Builder(context).build()
-                player.addListener(object : Player.Listener {
-                    override fun onRenderedFirstFrame() { frame.countDown() }
-                    override fun onPlayerError(error: PlaybackException) { failure = error; frame.countDown() }
-                })
-                player.setVideoSurface(surface)
-                player.setMediaItem(MediaItem.fromUri(Uri.fromFile(live.media(context)!!)))
-                player.prepare()
-                player.play()
-            }
-            try { assertTrue("Timed out waiting for the saved frame", frame.await(15, TimeUnit.SECONDS)); assertNull(failure) }
-            finally { instrument.runOnMainSync { player.release(); surface.release(); texture.release() } }
-        } finally {
-            for (item in listOf(live) + scheduled) {
-                if (RecordingService.isRunning(item.id)) {
-                    context.startService(RecordingScheduler.service(context, RecordingScheduler.STOP, item.id))
-                    withTimeout(15_000) { while (RecordingService.isRunning(item.id)) delay(100) }
+            var texture: SurfaceTexture? = null
+            var surface: Surface? = null
+            var player: ExoPlayer? = null
+            try {
+                instrument.runOnMainSync {
+                    val createdTexture = SurfaceTexture(false).also { texture = it }
+                    val createdSurface = Surface(createdTexture).also { surface = it }
+                    val createdPlayer = ExoPlayer.Builder(context).build().also { player = it }
+                    createdPlayer.addListener(object : Player.Listener {
+                        override fun onRenderedFirstFrame() { frame.countDown() }
+                        override fun onPlayerError(error: PlaybackException) { failure = error; frame.countDown() }
+                    })
+                    createdPlayer.setVideoSurface(createdSurface)
+                    createdPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(live.media(context)!!)))
+                    createdPlayer.prepare()
+                    createdPlayer.play()
                 }
-                RecordingScheduler.remove(context, item)
-                assertFalse(item.directory(context).exists())
+                assertTrue("Timed out waiting for the saved frame", frame.await(15, TimeUnit.SECONDS))
+                assertNull(failure)
+            } finally {
+                instrument.runOnMainSync {
+                    runCatching { player?.release() }
+                    runCatching { surface?.release() }
+                    runCatching { texture?.release() }
+                }
             }
-            db.channelDao().deleteBySource(source)
-            db.playlistSourceDao().deleteById(source)
-            CredentialStore.getInstance(context).deleteSecrets(source)
-            scenario.close()
+        } catch (failure: Throwable) {
+            testFailure = failure
+            throw failure
+        } finally {
+            val cleanupErrors = mutableListOf<Throwable>()
+            suspend fun cleanup(block: suspend () -> Unit) {
+                try {
+                    block()
+                } catch (failure: Throwable) {
+                    cleanupErrors.add(failure)
+                }
+            }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                for (item in listOf(live) + scheduled) {
+                    cleanup {
+                        if (RecordingService.isRunning(item.id)) {
+                            context.startService(RecordingScheduler.service(context, RecordingScheduler.STOP, item.id))
+                            withTimeout(15_000) { while (RecordingService.isRunning(item.id)) delay(100) }
+                        }
+                    }
+                    cleanup {
+                        RecordingScheduler.remove(context, item)
+                        assertFalse(item.directory(context).exists())
+                    }
+                }
+                cleanup { db.channelDao().deleteBySource(source) }
+                cleanup { db.playlistSourceDao().deleteById(source) }
+                cleanup { CredentialStore.getInstance(context).deleteSecrets(source) }
+                if (!hadExactAccessBefore) {
+                    cleanup {
+                        instrument.uiAutomation.executeShellCommand(
+                            "appops set ${context.packageName} SCHEDULE_EXACT_ALARM default",
+                        ).close()
+                    }
+                }
+                cleanup { scenario.close() }
+            }
+            if (cleanupErrors.isNotEmpty()) {
+                val primary = testFailure ?: cleanupErrors.removeAt(0)
+                cleanupErrors.forEach(primary::addSuppressed)
+                if (testFailure == null) throw primary
+            }
         }
     }
 
@@ -186,26 +233,28 @@ class RecorderDeviceTest {
                 }
                 val reachedLastPart = CountDownLatch(1)
                 var playbackFailure: PlaybackException? = null
-                lateinit var player: ExoPlayer
-                instrument.runOnMainSync {
-                    player = ExoPlayer.Builder(context).build()
-                    player.addListener(object : Player.Listener {
-                        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                            if (player.currentMediaItemIndex == parts.lastIndex) reachedLastPart.countDown()
-                        }
-                        override fun onPlayerError(error: PlaybackException) {
-                            playbackFailure = error
-                            reachedLastPart.countDown()
-                        }
-                    })
-                    player.setMediaItems(parts.map { MediaItem.fromUri(Uri.fromFile(it)) })
-                    player.prepare()
-                    player.play()
-                }
+                var player: ExoPlayer? = null
                 try {
+                    instrument.runOnMainSync {
+                        val createdPlayer = ExoPlayer.Builder(context).build().also { player = it }
+                        createdPlayer.addListener(object : Player.Listener {
+                            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                                if (createdPlayer.currentMediaItemIndex == parts.lastIndex) reachedLastPart.countDown()
+                            }
+                            override fun onPlayerError(error: PlaybackException) {
+                                playbackFailure = error
+                                reachedLastPart.countDown()
+                            }
+                        })
+                        createdPlayer.setMediaItems(parts.map { MediaItem.fromUri(Uri.fromFile(it)) })
+                        createdPlayer.prepare()
+                        createdPlayer.play()
+                    }
                     assertTrue("Saved playback did not reach the last part", reachedLastPart.await(20, TimeUnit.SECONDS))
                     assertNull(playbackFailure)
-                } finally { instrument.runOnMainSync { player.release() } }
+                } finally {
+                    instrument.runOnMainSync { runCatching { player?.release() } }
+                }
                 val error = runCatching { capture("/protected.m3u8", "protected") }.exceptionOrNull()
                 assertTrue(error?.message.orEmpty(), error is CaptureError)
                 assertFalse(dir.resolve("protected/index.m3u8").exists())

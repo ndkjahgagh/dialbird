@@ -1,5 +1,6 @@
 ﻿package com.dialbird.app.data.config
 
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -95,6 +96,7 @@ data class StartupCatalogSnapshot(
     val recentChannelIds: List<String> = emptyList(),
     val channels: List<CachedChannelProjection>,
     val guideSummaries: Map<String, List<CachedProgramSummary>> = emptyMap(),
+    val profileId: String = "default",
 )
 
 data class StartupCacheStats(
@@ -120,6 +122,8 @@ expect open class StartupCatalogCacheBase()
 object StartupCatalogCache : StartupCatalogCacheBase() {
     const val CURRENT_VERSION = 1
     const val PREF_ENABLED = "startup_catalog_cache_enabled"
+    const val PREF_ACTIVE_PROFILE_RESTRICTED = "startup_cache_profile_restricted"
+    const val PREF_ACTIVE_PROFILE_RESTRICTION_ID = "startup_cache_profile_restriction_id"
     const val MAX_CACHED_CHANNELS = 2_500
     const val MAX_CACHED_EPG_CHANNELS = 300
     private const val MAX_CACHE_BYTES = 4L * 1024L * 1024L
@@ -131,10 +135,15 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         encodeDefaults = false
     }
 
-    private fun deleteFilesLocked(file: Path, fs: FileSystem = platformFileSystem()) {
-        runCatching { fs.delete(file) }
-        val tmp = file.parent?.resolve("$FILE_NAME.tmp")
-        if (tmp != null) runCatching { fs.delete(tmp) }
+    private fun deleteFilesLocked(
+        file: Path,
+        fs: FileSystem = platformFileSystem(),
+        requireSuccess: Boolean = false,
+    ) {
+        for (path in listOfNotNull(file, file.parent?.resolve("$FILE_NAME.tmp"))) {
+            val result = runCatching { fs.delete(path) }
+            if (requireSuccess) result.getOrThrow()
+        }
     }
 
     fun buildSnapshot(
@@ -145,6 +154,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         recentChannelIds: List<String>,
         epgByChannelId: Map<String, List<EpgProgramEntity>> = emptyMap(),
         nowEpochSec: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
+        profileId: String = "default",
     ): StartupCatalogSnapshot {
         val cachedSources = sources.map { src ->
             CachedSourceSummary(
@@ -263,6 +273,7 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
             recentChannelIds = cleanRecentIds,
             channels = projected,
             guideSummaries = guideMap,
+            profileId = profileId.trim().ifBlank { "default" },
         )
     }
 
@@ -296,31 +307,36 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         snapshot: StartupCatalogSnapshot,
         parentRules: ParentRules = ParentRules(),
         channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
-    ): List<ChannelEntity> = snapshot.channels.mapNotNull { c ->
-        val entity = ChannelEntity(
-            channelId = c.channelId,
-            sourceId = c.sourceId,
-            streamRef = "", // Intentionally blank; resolved from Room on tune if tapped before DB finishes hydrating.
-            tvgId = c.tvgId,
-            tvgIdLower = c.tvgIdLower,
-            tvgName = c.tvgName,
-            title = c.title,
-            rawGroup = c.rawGroup,
-            bucket = c.bucket,
-            visibility = c.visibility,
-            channelNumber = c.channelNumber,
-            logoUrl = c.logoUrl,
-            callSign = c.callSign,
-            network = c.network,
-            canonicalKey = c.canonicalKey,
-            secondaryNetworkKey = c.secondaryNetworkKey,
-            fpsTier = c.fpsTier,
-            heightPx = c.heightPx,
-            hasCatchup = c.hasCatchup,
-            catchupDays = c.catchupDays,
-            sortOrder = c.sortOrder,
-        )
-        if (ParentalGate.allowsChannel(entity, parentRules, channelPrefs[entity.channelId]?.customGroup)) entity else null
+        activeProfile: UserProfileEntity? = null,
+    ): List<ChannelEntity> {
+        if (activeProfile != null && activeProfile.id != snapshot.profileId) return emptyList()
+        val effective = if (activeProfile == null) parentRules else ParentalGate.effectiveRules(parentRules, activeProfile)
+        return snapshot.channels.mapNotNull { c ->
+            val entity = ChannelEntity(
+                channelId = c.channelId,
+                sourceId = c.sourceId,
+                streamRef = "", // Intentionally blank; resolved from Room on tune if tapped before DB finishes hydrating.
+                tvgId = c.tvgId,
+                tvgIdLower = c.tvgIdLower,
+                tvgName = c.tvgName,
+                title = c.title,
+                rawGroup = c.rawGroup,
+                bucket = c.bucket,
+                visibility = c.visibility,
+                channelNumber = c.channelNumber,
+                logoUrl = c.logoUrl,
+                callSign = c.callSign,
+                network = c.network,
+                canonicalKey = c.canonicalKey,
+                secondaryNetworkKey = c.secondaryNetworkKey,
+                fpsTier = c.fpsTier,
+                heightPx = c.heightPx,
+                hasCatchup = c.hasCatchup,
+                catchupDays = c.catchupDays,
+                sortOrder = c.sortOrder,
+            )
+            if (ParentalGate.allowsChannel(entity, effective, channelPrefs[entity.channelId]?.customGroup)) entity else null
+        }
     }
 
     fun toEpgSummaryMap(
@@ -466,8 +482,8 @@ object StartupCatalogCache : StartupCatalogCacheBase() {
         effectiveSnap to stats
     }
 
-    fun clearPath(file: Path, fs: FileSystem = platformFileSystem()) = synchronized(writeLock) {
-        deleteFilesLocked(file, fs)
+    fun clearPath(file: Path, fs: FileSystem = platformFileSystem(), requireSuccess: Boolean = false) = synchronized(writeLock) {
+        deleteFilesLocked(file, fs, requireSuccess)
     }
 
     fun statsPath(file: Path, fs: FileSystem = platformFileSystem()): StartupCacheStats = synchronized(writeLock) {

@@ -1,0 +1,605 @@
+package com.dialbird.app.windows.desktop
+
+import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.MainUiState
+import com.dialbird.app.MultiViewUiState
+import com.dialbird.app.NavSection
+import com.dialbird.app.cast.CastConnectionState
+import com.dialbird.app.cast.CastSessionUiState
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.dialbird.app.data.windows.WindowsPreferencesStore
+import com.dialbird.app.player.AfrMode
+import com.dialbird.app.player.AfrScope
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.recording.Recording
+import com.dialbird.app.sports.EspnFetchSnapshot
+import com.dialbird.app.vm.core.EspnFetcher
+import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
+import com.sun.jna.Pointer
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class Wave6BDesktopOsIntegrationTest {
+
+    @Test
+    fun desktopHostsReportSupportsJellyfinFfmpegAudioTrueAndGateEspnClient() = runTest {
+        val tempDir = Files.createTempDirectory("dialbird-wave6b-hosts-").toFile()
+        try {
+            val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+            val rawEngine = LibMpvPlaybackEngine(paths = paths)
+            val desktopEngine = DesktopPlaybackEngine(rawEngine)
+            try {
+                assertTrue(desktopEngine.supportsJellyfinFfmpegAudio())
+            } finally {
+                desktopEngine.releaseAll()
+            }
+
+            var sportsEnabled = false
+            val delegateCalls = AtomicInteger(0)
+            val gatedFetcher = createDesktopEspnFetcher(
+                httpClient = IptvHttpClient(),
+                isSportsModuleEnabled = { sportsEnabled },
+                delegateFactory = {
+                    EspnFetcher { _, _, _, _, _ ->
+                        delegateCalls.incrementAndGet()
+                        EspnFetchSnapshot(
+                            scoreboardEventsByLeague = mapOf("nfl" to emptyList()),
+                            teamSchedules = emptyMap(),
+                            allEvents = emptyList(),
+                            scoresStale = false,
+                            lastSuccessEpochSec = 1234.0,
+                        )
+                    }
+                },
+            )
+
+            val disabledSnap = gatedFetcher.fetchMyTeamsAndLeague(emptyList(), null, emptyList(), false, emptySet())
+            assertEquals(0, delegateCalls.get())
+            assertTrue(disabledSnap.scoreboardEventsByLeague.isEmpty())
+            assertEquals(0.0, disabledSnap.lastSuccessEpochSec, 0.001)
+
+            sportsEnabled = true
+            val enabledSnap = gatedFetcher.fetchMyTeamsAndLeague(emptyList(), null, emptyList(), false, emptySet())
+            assertEquals(1, delegateCalls.get())
+            assertTrue("nfl" in enabledSnap.scoreboardEventsByLeague)
+            assertEquals(1234.0, enabledSnap.lastSuccessEpochSec, 0.001)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun powerInhibitorTransitionsCleanlyAcrossWindowsMacOsAndLinux() {
+        // Windows SetThreadExecutionState state transitions
+        val winCalls = CopyOnWriteArrayList<Int>()
+        val winBackend = DesktopPowerInhibitor.WindowsPowerInhibitorBackend { flags ->
+            winCalls.add(flags)
+            1
+        }
+        val winInhibitor = DesktopPowerInhibitor(os = DesktopOs.WINDOWS, backend = winBackend)
+        winInhibitor.setPlaybackActive(false) // No-op when not inhibited
+        assertTrue(winCalls.isEmpty())
+        winInhibitor.setPlaybackActive(true)
+        winInhibitor.setPlaybackActive(true) // Idempotent
+        assertEquals(1, winCalls.size)
+        assertEquals(
+            DesktopPowerInhibitor.ES_CONTINUOUS or
+                DesktopPowerInhibitor.ES_DISPLAY_REQUIRED or
+                DesktopPowerInhibitor.ES_SYSTEM_REQUIRED,
+            winCalls[0],
+        )
+        winInhibitor.setPlaybackActive(false)
+        assertEquals(2, winCalls.size)
+        assertEquals(DesktopPowerInhibitor.ES_CONTINUOUS, winCalls[1])
+        winInhibitor.close()
+
+        // macOS caffeinate child process lifecycle
+        val macCommands = ArrayList<List<String>>()
+        val macProc = FakeProcess(stayAlive = true, exitCode = 0)
+        val macInhibitor = DesktopPowerInhibitor(
+            os = DesktopOs.MACOS,
+            backend = DesktopPowerInhibitor.MacOsCaffeinateBackend(
+                pidProvider = { 4242L },
+                processStarter = { cmd ->
+                    macCommands.add(cmd)
+                    macProc
+                },
+            ),
+        )
+        macInhibitor.acquire()
+        assertTrue(macInhibitor.isInhibited)
+        assertEquals(listOf("caffeinate", "-disu", "-w", "4242"), macCommands.single())
+        macInhibitor.release()
+        assertFalse(macInhibitor.isInhibited)
+        assertTrue(macProc.destroyed)
+        macInhibitor.close()
+
+        // Linux fallback to D-Bus ScreenSaver.Inhibit + UnInhibit when systemd-inhibit exits immediately
+        val linuxCommands = ArrayList<List<String>>()
+        val linuxInhibitor = DesktopPowerInhibitor(
+            os = DesktopOs.LINUX,
+            backend = DesktopPowerInhibitor.LinuxPowerInhibitorBackend(
+                processStarter = { cmd ->
+                    linuxCommands.add(cmd)
+                    when {
+                        cmd.first() == "systemd-inhibit" -> FakeProcess(stayAlive = false, exitCode = 1)
+                        cmd.contains("org.freedesktop.ScreenSaver.Inhibit") ->
+                            FakeProcess(stayAlive = false, exitCode = 0, stdout = "(uint32 98765,)\n")
+                        else -> FakeProcess(stayAlive = false, exitCode = 0)
+                    }
+                },
+            ),
+        )
+        linuxInhibitor.acquire()
+        assertTrue(linuxInhibitor.isInhibited)
+        linuxInhibitor.release()
+        assertFalse(linuxInhibitor.isInhibited)
+        assertTrue(linuxCommands.any { it.contains("org.freedesktop.ScreenSaver.Inhibit") })
+        assertTrue(linuxCommands.any { it.contains("org.freedesktop.ScreenSaver.UnInhibit") && it.contains("98765") })
+        linuxInhibitor.close()
+    }
+
+    @Test
+    fun shouldInhibitDesktopSleepTracksPlaybackPauseCastAndMultiView() {
+        val ch = ChannelEntity(channelId = "ch1", sourceId = "src1", title = "ESPN", streamRef = "http://x")
+        val playingSingle = MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true, isPaused = false))
+        assertTrue(DesktopPowerInhibitor.shouldInhibitDesktopSleep(playingSingle, emptyMap()))
+
+        val pausedSingle = MainUiState(singlePlayer = ActivePlaybackState(isSinglePlayerOpen = true, isPaused = true))
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(pausedSingle, emptyMap()))
+
+        val castingSingle = playingSingle.copy(cast = CastSessionUiState(connectionState = CastConnectionState.CONNECTED))
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(castingSingle, emptyMap()))
+
+        val multiViewPlaying = MainUiState(
+            activeSection = NavSection.MULTI_VIEW,
+            multiView = MultiViewUiState(tileChannels = listOf(ch)),
+        )
+        assertTrue(
+            DesktopPowerInhibitor.shouldInhibitDesktopSleep(
+                multiViewPlaying,
+                mapOf(0 to PlayerSlotState(slotId = 0, isPlaying = true, hasMediaItem = true)),
+            ),
+        )
+        assertFalse(DesktopPowerInhibitor.shouldInhibitDesktopSleep(multiViewPlaying, emptyMap()))
+    }
+
+    @Test
+    fun windowsDisplayAfrMatchesDiscreteRatesAndRestoresBaseline() {
+        val mode60 = WindowsDisplayAfrManager.DisplayModeSpec(3840, 2160, 32, 60f, 60)
+        val mode59 = WindowsDisplayAfrManager.DisplayModeSpec(
+            3840,
+            2160,
+            32,
+            WindowsDisplayAfrManager.normalizeWin32FrequencyHz(59),
+            59,
+        )
+        val mode50 = WindowsDisplayAfrManager.DisplayModeSpec(3840, 2160, 32, 50f, 50)
+        val mode24 = WindowsDisplayAfrManager.DisplayModeSpec(3840, 2160, 32, 24f, 24)
+        val mode23 = WindowsDisplayAfrManager.DisplayModeSpec(
+            3840,
+            2160,
+            32,
+            WindowsDisplayAfrManager.normalizeWin32FrequencyHz(23),
+            23,
+        )
+
+        // 23.976 prefers exact 23.976 when available, or falls back to 24Hz within 0.11% tolerance
+        assertEquals(
+            mode23,
+            WindowsDisplayAfrManager.selectBestWindowsAfrMode(
+                videoFpsFloat = 23.976f,
+                baselineMode = mode60,
+                supportedModes = listOf(mode60, mode50, mode24, mode23),
+            ),
+        )
+        assertEquals(
+            mode24,
+            WindowsDisplayAfrManager.selectBestWindowsAfrMode(
+                videoFpsFloat = 23.976f,
+                baselineMode = mode60,
+                supportedModes = listOf(mode60, mode50, mode24),
+            ),
+        )
+        // 59.94 -> 60 when 59.94 omitted, 50 -> 50, 25 -> 50
+        assertEquals(
+            mode60,
+            WindowsDisplayAfrManager.selectBestWindowsAfrMode(
+                videoFpsFloat = 59.94f,
+                baselineMode = mode50,
+                supportedModes = listOf(mode60, mode50, mode24),
+            ),
+        )
+        assertEquals(
+            mode50,
+            WindowsDisplayAfrManager.selectBestWindowsAfrMode(
+                videoFpsFloat = 50f,
+                baselineMode = mode60,
+                supportedModes = listOf(mode60, mode50, mode24),
+            ),
+        )
+        assertEquals(
+            mode50,
+            WindowsDisplayAfrManager.selectBestWindowsAfrMode(
+                videoFpsFloat = 25f,
+                baselineMode = mode60,
+                supportedModes = listOf(mode60, mode50, mode24),
+            ),
+        )
+        assertEquals(
+            mode59,
+            WindowsDisplayAfrManager.selectBestWindowsAfrMode(
+                videoFpsFloat = 29.97f,
+                baselineMode = mode60,
+                supportedModes = listOf(mode60, mode59, mode50),
+            ),
+        )
+
+        // End-to-end manager lifecycle with fake Win32 backend & preference guard
+        val applied = ArrayList<Pair<Int, Int>>()
+        var restored = 0
+        var activeMode = mode60
+        val fakeBackend = object : WindowsDisplayAfrManager.AfrDisplayBackend {
+            override fun resolveDeviceName(window: java.awt.Window?): String = "\\\\.\\DISPLAY1"
+            override fun getCurrentMode(deviceName: String?) = activeMode
+            override fun enumerateModes(deviceName: String?) = listOf(mode60, mode50, mode24)
+            override fun applyMode(deviceName: String?, mode: WindowsDisplayAfrManager.DisplayModeSpec, cdsFlags: Int): Boolean {
+                applied.add(mode.rawDmDisplayFrequency to cdsFlags)
+                activeMode = mode
+                return true
+            }
+            override fun restoreDefaultMode(deviceName: String?, baselineMode: WindowsDisplayAfrManager.DisplayModeSpec?): Boolean {
+                restored++
+                activeMode = baselineMode ?: mode60
+                return true
+            }
+        }
+        val manager = WindowsDisplayAfrManager(backend = fakeBackend, isWindowsHost = { true })
+
+        // Guarded off by default SEAMLESS_ONLY when windowsAfrPrefEnabled = false
+        assertFalse(
+            manager.updateForPlayback(
+                WindowsDisplayAfrManager.AfrUpdateRequest(
+                    afrMode = AfrMode.SEAMLESS_ONLY,
+                    afrScope = AfrScope.ALL,
+                    windowsAfrPrefEnabled = false,
+                    videoActive = true,
+                    isLiveStream = false,
+                    videoFpsFloat = 23.976f,
+                ),
+            ),
+        )
+        assertTrue(applied.isEmpty())
+
+        // ALWAYS_MATCH switches to 24Hz with CDS_FULLSCREEN
+        assertTrue(
+            manager.updateForPlayback(
+                WindowsDisplayAfrManager.AfrUpdateRequest(
+                    afrMode = AfrMode.ALWAYS_MATCH,
+                    afrScope = AfrScope.VOD_ONLY,
+                    windowsAfrPrefEnabled = false,
+                    videoActive = true,
+                    isLiveStream = false,
+                    videoFpsFloat = 23.976f,
+                ),
+            ),
+        )
+        assertEquals(listOf(24 to WindowsDisplayAfrManager.CDS_FULLSCREEN), applied)
+        assertEquals(mode24, manager.currentAppliedMode())
+        assertEquals(mode60, manager.currentBaselineMode())
+
+        // Stopping playback restores baseline cleanly
+        assertFalse(
+            manager.updateForPlayback(
+                WindowsDisplayAfrManager.AfrUpdateRequest(
+                    afrMode = AfrMode.ALWAYS_MATCH,
+                    afrScope = AfrScope.VOD_ONLY,
+                    windowsAfrPrefEnabled = false,
+                    videoActive = false,
+                    isLiveStream = false,
+                    videoFpsFloat = 0f,
+                ),
+            ),
+        )
+        assertEquals(1, restored)
+        assertEquals(mode60, activeMode)
+        assertNull(manager.currentAppliedMode())
+        manager.close()
+    }
+
+    @Test
+    fun taskbarProgressBridgeComputesStatesAndDispatchesComSafely() {
+        // Taskbar progress computation: VOD download, playback, DVR, paused, idle
+        val dlState = MainUiState(
+            vodDownloads = listOf(
+                VodDownloadEntity(
+                    downloadId = "d1",
+                    sourceId = "s1",
+                    itemKind = "movie",
+                    itemId = "m1",
+                    title = "Movie",
+                    streamRef = "http://x/m.mp4",
+                    localPath = "m.mp4",
+                    status = VodDownloadEntity.STATUS_DOWNLOADING,
+                    bytesDownloaded = 250L,
+                    totalBytes = 1000L,
+                ),
+            ),
+        )
+        assertEquals(
+            WindowsMediaAndTaskbarBridge.TaskbarProgressState(
+                WindowsMediaAndTaskbarBridge.TaskbarProgressFlag.NORMAL,
+                250L,
+                1000L,
+            ),
+            WindowsMediaAndTaskbarBridge.computeDesktopTaskbarProgress(dlState, 0L, 0L, 100L),
+        )
+
+        val vodPlayState = MainUiState(
+            singlePlayer = ActivePlaybackState(
+                isSinglePlayerOpen = true,
+                isLiveStream = false,
+                isPaused = false,
+            ),
+        )
+        assertEquals(
+            WindowsMediaAndTaskbarBridge.TaskbarProgressState(
+                WindowsMediaAndTaskbarBridge.TaskbarProgressFlag.NORMAL,
+                30_000L,
+                120_000L,
+            ),
+            WindowsMediaAndTaskbarBridge.computeDesktopTaskbarProgress(vodPlayState, 30_000L, 120_000L, 100L),
+        )
+        assertEquals(
+            WindowsMediaAndTaskbarBridge.TaskbarProgressState(
+                WindowsMediaAndTaskbarBridge.TaskbarProgressFlag.PAUSED,
+                30_000L,
+                120_000L,
+            ),
+            WindowsMediaAndTaskbarBridge.computeDesktopTaskbarProgress(
+                vodPlayState.copy(singlePlayer = vodPlayState.singlePlayer.copy(isPaused = true)),
+                30_000L,
+                120_000L,
+                100L,
+            ),
+        )
+
+        val dvrState = MainUiState(
+            recordings = listOf(
+                Recording(
+                    id = "r1",
+                    channelId = "c1",
+                    sourceId = "s1",
+                    channelTitle = "NBC",
+                    groupKey = "News",
+                    feedKey = "nbc",
+                    title = "News",
+                    startMs = 1_000_000L,
+                    endMs = 2_000_000L,
+                    status = Recording.ACTIVE,
+                ),
+            ),
+        )
+        assertEquals(
+            WindowsMediaAndTaskbarBridge.TaskbarProgressState(
+                WindowsMediaAndTaskbarBridge.TaskbarProgressFlag.NORMAL,
+                400_000L,
+                1_000_000L,
+            ),
+            WindowsMediaAndTaskbarBridge.computeDesktopTaskbarProgress(dvrState, 0L, 0L, nowSec = 1400L),
+        )
+
+        // COM backend STA invocation verification
+        val comCalls = CopyOnWriteArrayList<String>()
+        val comLatch = CountDownLatch(2)
+        val comBackend = WindowsMediaAndTaskbarBridge.Win32ComTaskbarProgressBackend(
+            comBridge = object : WindowsMediaAndTaskbarBridge.Win32ComTaskbarProgressBackend.ComTaskbarInvoker {
+                override fun init(): Boolean {
+                    comCalls.add("init")
+                    return true
+                }
+                override fun setProgressState(hwnd: Pointer, flags: Int) {
+                    comCalls.add("state:$flags")
+                    comLatch.countDown()
+                }
+                override fun setProgressValue(hwnd: Pointer, completed: Long, total: Long) {
+                    comCalls.add("value:$completed/$total")
+                    comLatch.countDown()
+                }
+                override fun release() {
+                    comCalls.add("release")
+                }
+            },
+        )
+        comBackend.apply(
+            Pointer.createConstant(0x1234L),
+            WindowsMediaAndTaskbarBridge.TaskbarProgressState(
+                WindowsMediaAndTaskbarBridge.TaskbarProgressFlag.NORMAL,
+                40L,
+                100L,
+            ),
+        )
+        assertTrue(comLatch.await(2, TimeUnit.SECONDS))
+        comBackend.close()
+        assertEquals(listOf("init", "state:2", "value:40/100", "release"), comCalls)
+    }
+
+    @Test
+    fun wheelVolumeIdleCursorSingleInstanceAndTrayBehaveCleanly() {
+        val tempDir = Files.createTempDirectory("dialbird-wave6b-polish-").toFile()
+        try {
+            val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+            val prefs = WindowsPreferencesStore(paths)
+            val engine = LibMpvPlaybackEngine(paths = paths)
+            val bridge = WindowsPlatformUiBridge(
+                localeHost = WindowsLocaleHost(prefs) {},
+                playbackEngine = engine,
+                initialDirProvider = { paths.recordingsDir },
+                prefs = prefs,
+            )
+            try {
+                assertEquals(1.0f, bridge.getMediaVolumeFraction(), 0.001f)
+                // Scroll down (-5%), clamped
+                val afterDown = adjustVolumeFromWheelDelta(1.0f, bridge)!!
+                assertEquals(0.95f, afterDown, 0.001f)
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while (prefs.getInt(WindowsPlatformUiBridge.PREF_DESKTOP_VOLUME_PERCENT, -1) != 95 && System.nanoTime() < deadline) {
+                    Thread.sleep(10)
+                }
+                assertEquals(95, prefs.getInt(WindowsPlatformUiBridge.PREF_DESKTOP_VOLUME_PERCENT, -1))
+                // Scroll up (+5%), clamped at 1.0f
+                assertEquals(1.0f, adjustVolumeFromWheelDelta(-1.0f, bridge)!!, 0.001f)
+                assertEquals(1.0f, adjustVolumeFromWheelDelta(-1.0f, bridge)!!, 0.001f)
+
+                bridge.setMediaVolumeFraction(0.40f)
+                assertTrue(bridge.toggleMuteSlot(0))
+                assertFalse(bridge.toggleMuteSlot(0))
+                assertEquals(0.40f, bridge.getMediaVolumeFraction(), 0.001f)
+            } finally {
+                bridge.close()
+                engine.releaseAll()
+            }
+
+            // IdleCursorController ~3s auto-hide and immediate restore
+            var clock = 10_000L
+            val cursorCtrl = IdleCursorController(idleTimeoutMs = 3_000L, nowMs = { clock })
+            assertFalse(cursorCtrl.updatePlaybackContext(fullscreen = true, playbackActive = true, timestampMs = clock))
+            clock += 2_900L
+            assertFalse(cursorCtrl.evaluate(clock))
+            clock += 100L
+            assertTrue(cursorCtrl.evaluate(clock))
+            // Mouse motion restores immediately
+            assertTrue(cursorCtrl.onUserActivity(clock))
+            assertFalse(cursorCtrl.isCursorHidden)
+            // Exit fullscreen restores immediately
+            clock += 3_500L
+            assertTrue(cursorCtrl.evaluate(clock))
+            assertFalse(cursorCtrl.updatePlaybackContext(fullscreen = false, playbackActive = true, timestampMs = clock))
+            assertFalse(cursorCtrl.isCursorHidden)
+
+            // Single-instance lock + loopback wakeup socket
+            val raisedLatch = CountDownLatch(1)
+            val lockRoot = File(tempDir, "single-instance")
+            val primary = DesktopSingleInstanceCoordinator.acquireOrSignalExisting(
+                rootDir = lockRoot,
+                onRaiseRequested = { raisedLatch.countDown() },
+            )
+            assertNotNull(primary)
+            primary!!.use {
+                val secondary = DesktopSingleInstanceCoordinator.acquireOrSignalExisting(
+                    rootDir = lockRoot,
+                    onRaiseRequested = {},
+                )
+                assertNull("Second instance must return null and exit", secondary)
+                assertTrue("Primary instance must receive wakeup raise signal", raisedLatch.await(2, TimeUnit.SECONDS))
+            }
+            assertFalse(File(lockRoot, "desktop-ui.wakeup").exists())
+
+            // Tray close behavior and graceful fallback when SystemTray is unsupported
+            assertEquals(
+                DesktopTrayManager.CloseBehavior.HIDE_TO_TRAY,
+                DesktopTrayManager.resolveWindowCloseBehavior(trayInstalled = true, closeToTrayEnabled = true),
+            )
+            assertEquals(
+                DesktopTrayManager.CloseBehavior.EXIT_APP,
+                DesktopTrayManager.resolveWindowCloseBehavior(trayInstalled = false, closeToTrayEnabled = true),
+            )
+            val unsupportedTray = DesktopTrayManager(prefs = prefs, isTraySupportedProvider = { false })
+            assertFalse(unsupportedTray.install({}, {}, {}, {}))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun desktopLicensesExcludeGpl3AndLoadThirdPartyNotices() {
+        val cl = WindowsPlatformUiBridge::class.java.classLoader
+        assertNull("Desktop classpath must not ship GPL-3.0.txt", cl.getResource("licenses/GPL-3.0.txt"))
+        val gplLicenseFile = listOf(
+            File("src/main/resources/licenses/GPL-3.0.txt"),
+            File("app-desktop/src/main/resources/licenses/GPL-3.0.txt"),
+        )
+        assertFalse(
+            "Desktop resources dir must not contain GPL-3.0.txt",
+            gplLicenseFile.any { it.exists() },
+        )
+        assertNotNull("Desktop classpath must ship LGPL-3.0.txt", cl.getResource("licenses/LGPL-3.0.txt"))
+        assertNotNull(
+            "Desktop classpath must ship LGPL-3.0-GPL-reference.txt",
+            cl.getResource("licenses/LGPL-3.0-GPL-reference.txt"),
+        )
+        val notices = WindowsPlatformUiBridge.readBundledResourceText("licenses/THIRD-PARTY-NOTICES.txt")
+        assertTrue(notices.contains("LGPL-2.1.txt"))
+        assertTrue(notices.contains("LGPL-3.0.txt"))
+        assertTrue(notices.contains("LGPL-3.0-GPL-reference.txt"))
+        assertTrue(notices.contains("libmpv"))
+        assertTrue(notices.contains("FFmpeg"))
+        assertTrue(notices.contains("Apache-2.0.txt"))
+        assertTrue(notices.contains("OFL-IBM-Plex-Sans.txt"))
+        assertTrue(notices.contains("zero GPL-3.0 runtime components"))
+        assertTrue(notices.contains("Skia") && notices.contains("BSD-3-Clause"))
+        assertTrue(notices.contains("ICU"))
+        assertTrue(notices.contains("ISC License") && notices.contains("libass"))
+        assertTrue(notices.contains("GPL-2.0") && notices.contains("Classpath Exception") && notices.contains("OpenJDK"))
+        val desktopComponents = com.dialbird.app.ui.settings.OpenSourceLicenses.activeComponents(
+            WindowsPlatformUiBridge.DESKTOP_EXTRA_OSS_COMPONENTS,
+        )
+        val desktopAssets = com.dialbird.app.ui.settings.OpenSourceLicenses.textAssetsFor(desktopComponents)
+        assertFalse(
+            "Desktop licence assets must never reference GPL-3.0.txt",
+            desktopAssets.any { it == "licenses/GPL-3.0.txt" },
+        )
+    }
+
+    private class FakeProcess(
+        private val stayAlive: Boolean,
+        private val exitCode: Int,
+        stdout: String = "",
+    ) : Process() {
+        private val alive = AtomicBoolean(stayAlive)
+        var destroyed = false
+            private set
+        private val out = ByteArrayOutputStream()
+        private val inp = ByteArrayInputStream(stdout.toByteArray(Charsets.UTF_8))
+
+        override fun getOutputStream(): OutputStream = out
+        override fun getInputStream(): InputStream = inp
+        override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+        override fun waitFor(): Int {
+            alive.set(false)
+            return exitCode
+        }
+        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = !alive.get()
+        override fun exitValue(): Int = exitCode
+        override fun destroy() {
+            destroyed = true
+            alive.set(false)
+        }
+        override fun destroyForcibly(): Process {
+            destroyed = true
+            alive.set(false)
+            return this
+        }
+        override fun isAlive(): Boolean = alive.get()
+    }
+}

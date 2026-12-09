@@ -4,9 +4,12 @@ import com.dialbird.app.ActivePlaybackTarget
 import com.dialbird.app.IptvVodUiState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.config.SourceSecretProvider
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.ingest.SyncRequests
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import com.dialbird.app.vod.IptvVodRepository
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodDetailInfo
@@ -19,6 +22,8 @@ import com.dialbird.app.vm.core.UiStateAccess
 import com.dialbird.app.vm.core.vmIoDispatcher
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -47,12 +52,49 @@ class IptvVodController(
     private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
 ) : DomainController(parent) {
     private val repoLock = SynchronizedObject()
-    private var iptvVodLoadJob: Job? = null
-    private var iptvVodDetailJob: Job? = null
+    @Volatile private var iptvVodLoadJob: Job? = null
+    @Volatile private var iptvVodDetailJob: Job? = null
     @Volatile private var iptvVodRepoInstance: IptvVodRepository? = null
+
+    private fun launchVodRequest(detail: Boolean = false, block: suspend CoroutineScope.() -> Unit) {
+        val previous = if (detail) iptvVodDetailJob else iptvVodLoadJob
+        val job = scope.launch(start = CoroutineStart.LAZY, block = block)
+        if (detail) iptvVodDetailJob = job else iptvVodLoadJob = job
+        previous?.cancel()
+        job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                ui.update { state ->
+                    when {
+                        detail && iptvVodDetailJob === job -> state.copy(iptvVod = state.iptvVod.copy(isLoadingDetail = false))
+                        !detail && iptvVodLoadJob === job -> state.copy(
+                            iptvVod = state.iptvVod.copy(isLoadingCategories = false, isLoadingItems = false),
+                        )
+                        else -> state
+                    }
+                }
+            }
+        }
+        job.start()
+    }
 
     /** The repository if one was created; null otherwise (cache clears are then no-ops). */
     val repo: IptvVodRepository? get() = iptvVodRepoInstance
+
+    private fun allowsVodCategory(
+        categoryName: String,
+        state: MainUiState = ui.value,
+        contentRating: String? = ParentalGate.CATEGORY_ONLY_RATING,
+    ): Boolean =
+        ParentalGate.allowsVodCategory(
+            categoryName,
+            ParentalGate.effectiveRules(state.parent, state.activeProfile),
+            contentRating = contentRating,
+        ) && ProfileController.allowsVodCategory(categoryName, state.activeProfile)
+
+    private fun isVodRestricted(st: MainUiState): Boolean {
+        val eff = ParentalGate.effectiveRules(st.parent, st.activeProfile)
+        return !st.iptvVodEnabled || (eff.restricted && eff.lockReplays)
+    }
 
     /** iptvVodRepoInstance?.clearSource(sourceId) (source delete, refreshActiveOnDemand). */
     fun clearSourceCache(sourceId: String) {
@@ -65,6 +107,7 @@ class IptvVodController(
         iptvVodLoadJob = null
         iptvVodDetailJob?.cancel()
         iptvVodDetailJob = null
+        ui.update { cur -> cur.copy(iptvVod = cur.iptvVod.copy(isLoadingCategories = false, isLoadingItems = false, isLoadingDetail = false)) }
     }
 
     /** Second half of the parental-lock invalidation: clears the repo caches (keeps the instance). */
@@ -74,8 +117,7 @@ class IptvVodController(
 
     /** Backup restore with VOD disabled (verbatim from importBackupJson). */
     fun resetForDisabled() {
-        iptvVodLoadJob?.cancel()
-        iptvVodLoadJob = null
+        cancelJobsForRestriction()
         iptvVodRepoInstance?.clearAll()
         iptvVodRepoInstance = null
         if (playback.isSinglePlayerOpen() && playback.activeTarget is ActivePlaybackTarget.IptvVodItem) {
@@ -85,6 +127,7 @@ class IptvVodController(
     }
 
     override fun onCleared() {
+        super.onCleared()
         iptvVodRepoInstance?.clearAll()
         iptvVodRepoInstance = null
     }
@@ -96,6 +139,7 @@ class IptvVodController(
     }
 
     fun setIptvVodEnabled(enabled: Boolean) {
+        if (ui.value.isMutationRestricted) return
         persistEnabled(enabled)
         if (!enabled) {
             iptvVodLoadJob?.cancel()
@@ -112,10 +156,11 @@ class IptvVodController(
         ui.update { cur ->
             val updated = cur.copy(
                 iptvVodEnabled = enabled,
+                enabledModules = cur.enabledModules.copy(iptvVod = enabled),
                 iptvVod = if (enabled) cur.iptvVod else IptvVodUiState(),
             )
             val nextSection = if (updated.activeSection == NavSection.VOD_LIBRARY && !updated.showOnDemandTab) {
-                NavSection.TV_GUIDE
+                if (updated.enabledModules.iptvLive) NavSection.TV_GUIDE else NavSection.HOME
             } else {
                 updated.activeSection
             }
@@ -125,7 +170,7 @@ class IptvVodController(
 
     fun selectIptvVodSource(sourceId: String) {
         val st = ui.value
-        if (!st.iptvVodEnabled || (st.parent.restricted && st.parent.lockReplays)) return
+        if (isVodRestricted(st)) return
         val source = st.vodCapableSources.firstOrNull { it.id == sourceId } ?: return
         val kind = st.iptvVod.selectedKind
         ui.update { cur ->
@@ -143,7 +188,7 @@ class IptvVodController(
 
     fun selectIptvVodKind(kind: VodKind) {
         val st = ui.value
-        if (!st.iptvVodEnabled || (st.parent.restricted && st.parent.lockReplays)) return
+        if (isVodRestricted(st)) return
         val sourceId = st.iptvVod.selectedSourceId ?: st.vodCapableSources.firstOrNull()?.id ?: return
         val source = st.vodCapableSources.firstOrNull { it.id == sourceId } ?: return
         ui.update { cur ->
@@ -169,12 +214,11 @@ class IptvVodController(
     }
 
     fun loadIptvVodCategoriesInternal(source: PlaylistSourceEntity, kind: VodKind, forceRefresh: Boolean) {
-        iptvVodLoadJob?.cancel()
         val repo = getOrCreateIptvVodRepo()
-        iptvVodLoadJob = scope.launch {
+        launchVodRequest {
             val defaultUa = ui.value.defaultUserAgent
             val result = withContext(ioDispatcher) {
-                runCatching {
+                runSuspendCatching {
                     val secrets = secretStore.getSecrets(source.id)
                     SyncRequests.run {
                         repo.getCategoriesAsync(source, secrets, kind, defaultUa, forceRefresh = forceRefresh)
@@ -182,10 +226,14 @@ class IptvVodController(
                 }
             }
             val afterSt = ui.value
-            if (!afterSt.iptvVodEnabled || (afterSt.parent.restricted && afterSt.parent.lockReplays)) return@launch
+            if (isVodRestricted(afterSt)) {
+                ui.update { it.copy(iptvVod = it.iptvVod.copy(isLoadingCategories = false)) }
+                return@launchVodRequest
+            }
             result.onSuccess { rawCats ->
+                val curSt = ui.value
                 val cats = rawCats.distinctBy { it.id }
-                    .filter { com.dialbird.app.data.config.ParentalGate.allowsVodCategory(it.name, ui.value.parent) }
+                    .filter { allowsVodCategory(it.name, curSt) }
                 val firstCat = cats.firstOrNull()
                 ui.update { cur ->
                     cur.copy(
@@ -202,11 +250,13 @@ class IptvVodController(
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
+                val safeError = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(err.message.orEmpty())
+                    .ifBlank { strings.str(VmStringKey.VOD_ERR_LOAD_FAILED) }
                 ui.update { cur ->
                     cur.copy(
                         iptvVod = cur.iptvVod.copy(
                             isLoadingCategories = false,
-                            errorMessage = err.message ?: strings.str(VmStringKey.VOD_ERR_LOAD_FAILED),
+                            errorMessage = safeError,
                         ),
                     )
                 }
@@ -216,7 +266,7 @@ class IptvVodController(
 
     fun selectIptvVodCategory(categoryId: String, categoryName: String) {
         val st = ui.value
-        if (!st.iptvVodEnabled || (st.parent.restricted && (st.parent.lockReplays || !com.dialbird.app.data.config.ParentalGate.allowsVodCategory(categoryName, st.parent)))) return
+        if (isVodRestricted(st) || !allowsVodCategory(categoryName, st)) return
         val sourceId = st.iptvVod.selectedSourceId ?: return
         val source = st.vodCapableSources.firstOrNull { it.id == sourceId } ?: return
         val kind = st.iptvVod.selectedKind
@@ -239,26 +289,26 @@ class IptvVodController(
 
     fun updateIptvVodSearchQuery(query: String) {
         val st = ui.value
-        if (!st.iptvVodEnabled || (st.parent.restricted && st.parent.lockReplays)) return
+        if (isVodRestricted(st)) return
         val curVod = st.iptvVod
         ui.update { it.copy(iptvVod = it.iptvVod.copy(searchQuery = query)) }
         val sourceId = curVod.selectedSourceId ?: return
         val source = st.vodCapableSources.firstOrNull { it.id == sourceId } ?: return
         val catId = curVod.selectedCategoryId ?: return
         val catName = curVod.categories.firstOrNull { it.id == catId }?.name.orEmpty()
-        if (!com.dialbird.app.data.config.ParentalGate.allowsVodCategory(catName, st.parent)) return
+        if (!allowsVodCategory(catName, st)) return
         loadIptvVodItemsPageInternal(source, curVod.selectedKind, catId, catName, page = 1, searchQuery = query, append = false)
     }
 
     fun loadMoreIptvVodItems() {
         val st = ui.value
         val curVod = st.iptvVod
-        if (!st.iptvVodEnabled || (st.parent.restricted && st.parent.lockReplays) || curVod.isLoadingItems || !curVod.hasMorePages) return
+        if (isVodRestricted(st) || curVod.isLoadingItems || !curVod.hasMorePages) return
         val sourceId = curVod.selectedSourceId ?: return
         val source = st.vodCapableSources.firstOrNull { it.id == sourceId } ?: return
         val catId = curVod.selectedCategoryId ?: return
         val catName = curVod.categories.firstOrNull { it.id == catId }?.name.orEmpty()
-        if (!com.dialbird.app.data.config.ParentalGate.allowsVodCategory(catName, st.parent)) return
+        if (!allowsVodCategory(catName, st)) return
         ui.update { it.copy(iptvVod = it.iptvVod.copy(isLoadingItems = true)) }
         loadIptvVodItemsPageInternal(
             source = source,
@@ -280,12 +330,11 @@ class IptvVodController(
         searchQuery: String,
         append: Boolean,
     ) {
-        iptvVodLoadJob?.cancel()
         val repo = getOrCreateIptvVodRepo()
-        iptvVodLoadJob = scope.launch {
+        launchVodRequest {
             val defaultUa = ui.value.defaultUserAgent
             val result = withContext(ioDispatcher) {
-                runCatching {
+                runSuspendCatching {
                     val secrets = secretStore.getSecrets(source.id)
                     SyncRequests.run {
                         repo.getItemsAsync(
@@ -302,12 +351,16 @@ class IptvVodController(
                 }
             }
             val postSt = ui.value
-            if (!postSt.iptvVodEnabled || (postSt.parent.restricted && (postSt.parent.lockReplays || !com.dialbird.app.data.config.ParentalGate.allowsVodCategory(categoryName, postSt.parent)))) return@launch
+            if (isVodRestricted(postSt) || !allowsVodCategory(categoryName, postSt)) {
+                ui.update { it.copy(iptvVod = it.iptvVod.copy(isLoadingItems = false)) }
+                return@launchVodRequest
+            }
             result.onSuccess { pageRes ->
                 val filteredItems = pageRes.items.filter { item ->
-                    com.dialbird.app.data.config.ParentalGate.allowsVodCategory(
+                    allowsVodCategory(
                         item.categoryName.ifBlank { categoryName },
-                        ui.value.parent,
+                        postSt,
+                        contentRating = item.rating,
                     )
                 }
                 ui.update { cur ->
@@ -325,11 +378,13 @@ class IptvVodController(
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
+                val safeError = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(err.message.orEmpty())
+                    .ifBlank { strings.str(VmStringKey.VOD_ERR_LOAD_FAILED) }
                 ui.update { cur ->
                     cur.copy(
                         iptvVod = cur.iptvVod.copy(
                             isLoadingItems = false,
-                            errorMessage = err.message ?: strings.str(VmStringKey.VOD_ERR_LOAD_FAILED),
+                            errorMessage = safeError,
                         ),
                     )
                 }
@@ -337,15 +392,23 @@ class IptvVodController(
         }
     }
 
-    fun resolveVodCategoryName(item: VodCatalogItem, st: MainUiState): String =
-        item.categoryName
-            .ifBlank { st.iptvVod.selectedDetail?.item?.takeIf { it.id == item.id }?.categoryName.orEmpty() }
-            .ifBlank { st.iptvVod.categories.firstOrNull { it.id == item.categoryId || it.id == st.iptvVod.selectedCategoryId }?.name.orEmpty() }
+    fun resolveVodCategoryName(item: VodCatalogItem, st: MainUiState): String {
+        if (item.categoryName.isNotBlank()) return item.categoryName
+        val vod = st.iptvVod
+        val detail = vod.selectedDetail?.item
+        if (detail != null && detail.sourceId == item.sourceId && detail.kind == item.kind &&
+            detail.id == item.id && detail.categoryName.isNotBlank()
+        ) return detail.categoryName
+        if (vod.selectedSourceId != null && vod.selectedSourceId != item.sourceId) return ""
+        val category = vod.categories.firstOrNull { it.kind == item.kind && it.id == item.categoryId }
+            ?: vod.categories.firstOrNull { it.kind == item.kind && it.id == vod.selectedCategoryId }
+        return category?.name.orEmpty()
+    }
 
     fun openIptvVodDetail(item: VodCatalogItem) {
         val st = ui.value
         val effectiveCategory = resolveVodCategoryName(item, st)
-        if (!st.iptvVodEnabled || (st.parent.restricted && (st.parent.lockReplays || !com.dialbird.app.data.config.ParentalGate.allowsVodCategory(effectiveCategory, st.parent)))) {
+        if (isVodRestricted(st) || !allowsVodCategory(effectiveCategory, st, contentRating = item.rating)) {
             return
         }
         val normalizedItem = if (item.categoryName == effectiveCategory) item else item.copy(categoryName = effectiveCategory)
@@ -353,9 +416,8 @@ class IptvVodController(
         ui.update { cur ->
             cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = VodDetailInfo(item = normalizedItem), isLoadingDetail = true))
         }
-        iptvVodDetailJob?.cancel()
         val repo = getOrCreateIptvVodRepo()
-        iptvVodDetailJob = scope.launch {
+        launchVodRequest(detail = true) {
             val defaultUa = ui.value.defaultUserAgent
             val detail = withContext(ioDispatcher) {
                 try {
@@ -376,8 +438,17 @@ class IptvVodController(
                 detail.copy(item = detail.item.copy(categoryName = finalCategory))
             }
             val afterDetailSt = ui.value
-            if (!afterDetailSt.iptvVodEnabled || (afterDetailSt.parent.restricted && (afterDetailSt.parent.lockReplays || !com.dialbird.app.data.config.ParentalGate.allowsVodCategory(finalCategory, afterDetailSt.parent)))) {
-                return@launch
+            if (isVodRestricted(afterDetailSt) ||
+                !allowsVodCategory(finalCategory, afterDetailSt, contentRating = normalizedDetail.item.rating)
+            ) {
+                ui.update { cur ->
+                    if (cur.iptvVod.selectedDetail?.item?.id == item.id) {
+                        cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = null, isLoadingDetail = false))
+                    } else {
+                        cur
+                    }
+                }
+                return@launchVodRequest
             }
             ui.update { cur ->
                 if (cur.iptvVod.selectedDetail?.item?.id == item.id) {

@@ -1,0 +1,767 @@
+package com.dialbird.app.player
+
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.player.api.PlaybackEngine
+import com.dialbird.app.player.api.PlaybackEngineListener
+import com.dialbird.app.player.api.PlayerSlotHandle
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotErrorEvent
+import com.dialbird.app.player.api.SlotPlaybackConfig
+import com.dialbird.app.player.api.SlotPlaybackStatus
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Pure routing and Media3 -> LGPL libmpv automatic fallback policy for [AndroidDualPlaybackEngine].
+ */
+object DualEngineRoutingPolicy {
+
+    enum class EngineTarget(val backendName: String) {
+        MEDIA3("Media3"),
+        LIBMPV(AndroidMpvPlaybackEngine.BACKEND_NAME),
+    }
+
+    /** Optional pre-open stream hints derived from URL, headers, or caller metadata. */
+    data class StreamRoutingHints(
+        val isH264Hi10p: Boolean = false,
+        val isVvc: Boolean = false,
+        val dolbyVisionProfile: Int = 0,
+        val isVc1Mkv: Boolean = false,
+        val isInterlaced1080Broadcast: Boolean = false,
+    ) {
+        companion object {
+            private val INTERLACED_1080I_REGEX =
+                Regex("""(?:^|[^a-z0-9])1080i(?:\d+)?(?:[^a-z0-9]|$)""", RegexOption.IGNORE_CASE)
+            private val DV_P10_REGEX =
+                Regex("""(?:dav1\.10|dv[a-z0-9._-]{0,12}p10|profile[._-]?10|dvav110)""", RegexOption.IGNORE_CASE)
+            private val VC1_TOKEN_REGEX =
+                Regex("""(?:^|[^a-z0-9])vc-?1(?:[^a-z0-9]|$)""", RegexOption.IGNORE_CASE)
+
+            fun fromRequest(
+                request: ResolvedPlaybackRequest,
+                config: SlotPlaybackConfig,
+            ): StreamRoutingHints {
+                val urlLower = request.url.lowercase(Locale.US)
+                val headersJoined = MpvStreamSecurity.stripSensitiveAuthHeaders(request.headers).entries
+                    .joinToString(" ") { "${it.key}:${it.value}" }
+                    .lowercase(Locale.US)
+                val channelLower = config.channelId.lowercase(Locale.US)
+                val combined = "$urlLower $headersJoined $channelLower"
+                val isMkv = ".mkv" in urlLower ||
+                    "matroska" in headersJoined ||
+                    "webm" in headersJoined
+                val isVc1 = "video/wvc1" in combined ||
+                    "video/vc1" in combined ||
+                    "wvc1" in combined ||
+                    VC1_TOKEN_REGEX.containsMatchIn(combined)
+                return StreamRoutingHints(
+                    isH264Hi10p = "hi10p" in combined ||
+                        "high10" in combined ||
+                        "avc1.6e" in combined ||
+                        "avc3.6e" in combined,
+                    isVvc = "video/vvc" in combined ||
+                        "vvc1" in combined ||
+                        "h266" in combined ||
+                        "h.266" in combined ||
+                        ".vvc" in urlLower,
+                    dolbyVisionProfile = if (DV_P10_REGEX.containsMatchIn(combined)) 10 else 0,
+                    isVc1Mkv = isMkv && isVc1,
+                    isInterlaced1080Broadcast = config.isLive && INTERLACED_1080I_REGEX.containsMatchIn(combined),
+                )
+            }
+        }
+    }
+
+    private const val MEDIA3_ERROR_CODE_PARSING_CONTAINER_MALFORMED = 3001
+    private const val MEDIA3_ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED = 3004
+
+    fun selectInitialEngine(
+        slotId: Int,
+        isMultiView: Boolean,
+        request: ResolvedPlaybackRequest,
+        config: SlotPlaybackConfig,
+        capabilities: DeviceCapabilitySnapshot? = null,
+        supportsH264Hi10pHardware: Boolean = false,
+        hasMediaTekVc1Quirk: Boolean = false,
+        hints: StreamRoutingHints = StreamRoutingHints.fromRequest(request, config),
+    ): EngineTarget {
+        if (isMultiView || config.isMultiView || slotId > 0) {
+            return EngineTarget.MEDIA3
+        }
+        val drm = request.drmConfig
+        if (drm != null && drm.scheme != DrmScheme.NONE) {
+            return EngineTarget.MEDIA3
+        }
+        val effectivePref = if (request.preferredEngine != PlaybackEnginePreference.AUTO) {
+            request.preferredEngine
+        } else {
+            config.engineConfig.playbackEnginePreference
+        }
+        if (effectivePref == PlaybackEnginePreference.COMPATIBILITY) {
+            return EngineTarget.LIBMPV
+        }
+        if (effectivePref == PlaybackEnginePreference.AUTO &&
+            shouldRouteHintsToLibMpv(
+                capabilities = capabilities,
+                supportsH264Hi10pHardware = supportsH264Hi10pHardware,
+                hasMediaTekVc1Quirk = hasMediaTekVc1Quirk,
+                hints = hints,
+            )
+        ) {
+            return EngineTarget.LIBMPV
+        }
+        return EngineTarget.MEDIA3
+    }
+
+    internal fun shouldRouteHintsToLibMpv(
+        capabilities: DeviceCapabilitySnapshot?,
+        supportsH264Hi10pHardware: Boolean,
+        hasMediaTekVc1Quirk: Boolean,
+        hints: StreamRoutingHints,
+    ): Boolean {
+        if (hints.isH264Hi10p && !supportsH264Hi10pHardware) return true
+        if (hints.isVvc && capabilities?.supportsVvcHardware == false) return true
+        if (hints.dolbyVisionProfile == 10 && capabilities?.supportsDvProfile10 == false) return true
+        if (hints.isVc1Mkv && (hasMediaTekVc1Quirk || capabilities?.supportsVc1Hardware == false)) return true
+        if (hints.isInterlaced1080Broadcast) return true
+        return false
+    }
+
+    fun shouldAutoFallbackToLibMpv(
+        slotId: Int,
+        isMultiView: Boolean,
+        request: ResolvedPlaybackRequest?,
+        config: SlotPlaybackConfig?,
+        event: SlotErrorEvent,
+        alreadyAttemptedFallback: Boolean,
+    ): Boolean {
+        if (alreadyAttemptedFallback) return false
+        if (slotId != 0 || isMultiView || config?.isMultiView == true) return false
+        if (request == null) return false
+        val drm = request.drmConfig
+        if (drm != null && drm.scheme != DrmScheme.NONE) return false
+        val effectivePref = if (request.preferredEngine != PlaybackEnginePreference.AUTO) {
+            request.preferredEngine
+        } else {
+            config?.engineConfig?.playbackEnginePreference ?: PlaybackEnginePreference.AUTO
+        }
+        if (effectivePref != PlaybackEnginePreference.AUTO) return false
+        if (event.errorCode == PlaybackErrorCode.TRANSPORT_BLOCKED ||
+            event.errorCode == PlaybackErrorCode.RECORDING_HANDOFF
+        ) {
+            return false
+        }
+        if (event.httpStatusCode != null) return false
+        val isContainerOrParserError =
+            event.rawErrorCode in MEDIA3_ERROR_CODE_PARSING_CONTAINER_MALFORMED..MEDIA3_ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
+        return event.isDecoderFailure ||
+            event.isAudioDecoderError ||
+            event.isUnrecognizedFormat ||
+            event.errorCode == PlaybackErrorCode.CODEC_EXHAUSTED ||
+            isContainerOrParserError
+    }
+}
+
+/**
+ * Dual [PlaybackEngine] delegating primarily to [media3] and falling back once to [mpv]
+ * (LGPL libmpv 0.41.0 + FFmpeg 9.0.1 + libplacebo + libass) for compatibility streams or
+ * non-HTTP Media3 decoder/extractor/container failures.
+ *
+ * Live Multi-View and `#KODIPROP` DRM streams always remain on Media3.
+ */
+class AndroidDualPlaybackEngine @JvmOverloads constructor(
+    val media3: PlaybackEngine,
+    val mpv: PlaybackEngine,
+    private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
+    smbLoopbackResolver: (suspend (ResolvedPlaybackRequest) -> String?)? = null,
+    smbLoopbackRevoker: ((String?) -> Unit)? = null,
+) : PlaybackEngine {
+
+    private val scope = CoroutineScope(SupervisorJob() + mainImmediate)
+    private val stateLock = Any()
+    private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
+    private val handles = LinkedHashMap<Int, DualSlotHandle>()
+    private val activeSlotEngines = LinkedHashMap<Int, DualEngineRoutingPolicy.EngineTarget>()
+    private val lastRequests = LinkedHashMap<Int, ResolvedPlaybackRequest>()
+    private val lastConfigs = LinkedHashMap<Int, SlotPlaybackConfig>()
+    private val fallbackAttemptedSlots = HashSet<Int>()
+    private val fallbackJobs = LinkedHashMap<Int, Job>()
+    private val slotOpenGen = AtomicLong(0L)
+    private val slotGenerations = LinkedHashMap<Int, Long>()
+
+    private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+    override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
+
+    private val _errors = MutableSharedFlow<SlotErrorEvent>(extraBufferCapacity = 16)
+    val errors: Flow<SlotErrorEvent> = _errors.asSharedFlow()
+
+    private val media3Listener = ChildEngineListener(DualEngineRoutingPolicy.EngineTarget.MEDIA3)
+    private val mpvListener = ChildEngineListener(DualEngineRoutingPolicy.EngineTarget.LIBMPV)
+
+    private var slotsCollectorJob: Job? = null
+
+    init {
+        if (smbLoopbackResolver != null || smbLoopbackRevoker != null) {
+            (mpv as? AndroidMpvPlaybackEngine)?.configureSmbLoopback(smbLoopbackResolver, smbLoopbackRevoker)
+        }
+        media3.addListener(media3Listener)
+        mpv.addListener(mpvListener)
+        slotsCollectorJob = scope.launch {
+            launch {
+                media3.slots.collectLatest { rebuildUnifiedSlots() }
+            }
+            launch {
+                mpv.slots.collectLatest { rebuildUnifiedSlots() }
+            }
+        }
+    }
+
+    fun detach() {
+        slotsCollectorJob?.cancel()
+        slotsCollectorJob = null
+        val jobsToCancel: List<Job>
+        synchronized(stateLock) {
+            handles.clear()
+            activeSlotEngines.clear()
+            lastRequests.clear()
+            lastConfigs.clear()
+            fallbackAttemptedSlots.clear()
+            slotGenerations.clear()
+            slotOpenGen.incrementAndGet()
+            jobsToCancel = fallbackJobs.values.toList()
+            fallbackJobs.clear()
+        }
+        jobsToCancel.forEach { it.cancel() }
+        media3.removeListener(media3Listener)
+        mpv.removeListener(mpvListener)
+        (media3 as? AndroidMedia3PlaybackEngine)?.detach()
+        (mpv as? AndroidMpvPlaybackEngine)?.detach()
+        listeners.clear()
+        _slots.value = emptyMap()
+        scope.cancel()
+    }
+
+    fun activeBackendForSlot(slotId: Int): String = synchronized(stateLock) {
+        (activeSlotEngines[slotId] ?: DualEngineRoutingPolicy.EngineTarget.MEDIA3).backendName
+    }
+
+    private fun engineFor(target: DualEngineRoutingPolicy.EngineTarget): PlaybackEngine =
+        if (target == DualEngineRoutingPolicy.EngineTarget.LIBMPV) mpv else media3
+
+    private fun activeTargetFor(slotId: Int): DualEngineRoutingPolicy.EngineTarget = synchronized(stateLock) {
+        activeSlotEngines[slotId] ?: DualEngineRoutingPolicy.EngineTarget.MEDIA3
+    }
+
+    private fun activeEngineFor(slotId: Int): PlaybackEngine =
+        engineFor(activeTargetFor(slotId))
+
+    private fun rebuildUnifiedSlots() {
+        val media3Slots = media3.slots.value
+        val mpvSlots = mpv.slots.value
+        val snapshot = synchronized(stateLock) {
+            val allIds = LinkedHashSet<Int>(media3Slots.size + mpvSlots.size + activeSlotEngines.size)
+            allIds.addAll(activeSlotEngines.keys)
+            allIds.addAll(media3Slots.keys)
+            allIds.addAll(mpvSlots.keys)
+            val merged = LinkedHashMap<Int, PlayerSlotState>(allIds.size)
+            for (id in allIds) {
+                val target = activeSlotEngines[id] ?: when {
+                    id in mpvSlots && id !in media3Slots -> DualEngineRoutingPolicy.EngineTarget.LIBMPV
+                    else -> DualEngineRoutingPolicy.EngineTarget.MEDIA3
+                }
+                val raw = if (target == DualEngineRoutingPolicy.EngineTarget.LIBMPV) {
+                    mpvSlots[id]
+                } else {
+                    media3Slots[id]
+                }
+                if (raw != null) {
+                    merged[id] = if (raw.activeEngineBackend == target.backendName) {
+                        raw
+                    } else {
+                        raw.copy(activeEngineBackend = target.backendName)
+                    }
+                } else if (id in activeSlotEngines) {
+                    val cfg = lastConfigs[id]
+                    merged[id] = PlayerSlotState(
+                        slotId = id,
+                        channelId = cfg?.channelId.orEmpty(),
+                        isLive = cfg?.isLive ?: true,
+                        isMultiView = cfg?.isMultiView ?: false,
+                        status = SlotPlaybackStatus.BUFFERING,
+                        playWhenReady = cfg?.playWhenReady ?: true,
+                        isBuffering = true,
+                        activeEngineBackend = target.backendName,
+                    )
+                }
+            }
+            merged
+        }
+        _slots.value = snapshot
+    }
+
+    override fun addListener(listener: PlaybackEngineListener) {
+        listeners.addIfAbsent(listener)
+    }
+
+    override fun removeListener(listener: PlaybackEngineListener) {
+        listeners.remove(listener)
+    }
+
+    override fun acquireSlot(slotId: Int): PlayerSlotHandle = synchronized(stateLock) {
+        handles.getOrPut(slotId) { DualSlotHandle(slotId) }
+    }
+
+    override fun hasSlot(slotId: Int): Boolean =
+        activeEngineFor(slotId).hasSlot(slotId) || synchronized(stateLock) { fallbackJobs[slotId]?.isActive == true }
+
+    override fun hasActivePlayback(): Boolean =
+        media3.hasActivePlayback() || mpv.hasActivePlayback()
+
+    override fun supportsSoftwareVideoDecoder(): Boolean =
+        media3.supportsSoftwareVideoDecoder() || mpv.supportsSoftwareVideoDecoder()
+
+    override fun supportsSoftwareVideoOrAudioDecoding(): Boolean =
+        media3.supportsSoftwareVideoOrAudioDecoding() || mpv.supportsSoftwareVideoOrAudioDecoding()
+
+    override fun supportsJellyfinFfmpegAudio(): Boolean =
+        media3.supportsJellyfinFfmpegAudio() || mpv.supportsJellyfinFfmpegAudio()
+
+    override fun recommendedMaxMultiViewSlots(): Int =
+        media3.recommendedMaxMultiViewSlots()
+
+    override fun setBackgroundAudioOnly(enabled: Boolean) {
+        media3.setBackgroundAudioOnly(enabled)
+        mpv.setBackgroundAudioOnly(enabled)
+    }
+
+    override fun setFocusedAudioSlot(slotId: Int) {
+        media3.setFocusedAudioSlot(slotId)
+        mpv.setFocusedAudioSlot(slotId)
+    }
+
+    override fun updateCaptionOffsetMs(offsetMs: Long) {
+        media3.updateCaptionOffsetMs(offsetMs)
+        mpv.updateCaptionOffsetMs(offsetMs)
+    }
+
+    override fun updateAudioSyncOffsetMs(offsetMs: Int) {
+        val clamped = offsetMs.coerceIn(-1000, 1000)
+        synchronized(stateLock) {
+            for (slotId in lastConfigs.keys.toList()) {
+                lastConfigs[slotId]?.let { cfg ->
+                    lastConfigs[slotId] = cfg.copy(
+                        engineConfig = cfg.engineConfig.copy(audioSyncOffsetMs = clamped),
+                    )
+                }
+            }
+        }
+        media3.updateAudioSyncOffsetMs(clamped)
+        mpv.updateAudioSyncOffsetMs(clamped)
+    }
+
+    override fun updateBroadcastLoudnessMode(mode: BroadcastLoudnessMode) {
+        synchronized(stateLock) {
+            for (slotId in lastConfigs.keys.toList()) {
+                lastConfigs[slotId]?.let { cfg ->
+                    lastConfigs[slotId] = cfg.copy(
+                        loudnessMode = mode,
+                        engineConfig = cfg.engineConfig.copy(broadcastLoudnessMode = mode),
+                    )
+                }
+            }
+        }
+        media3.updateBroadcastLoudnessMode(mode)
+        mpv.updateBroadcastLoudnessMode(mode)
+    }
+
+    /** Binds [controller] to the underlying Media3 engine for ass-media subtitle overlay playback. */
+    fun bindMedia3AssOverlayController(controller: AssOverlayController?) {
+        (media3 as? AndroidMedia3PlaybackEngine)?.bindAssOverlayController(controller)
+    }
+
+    /** Toggles ExoPlayer scrubbing optimizations during scrubber drags when Media3 owns [slotId]. */
+    fun setScrubbingModeEnabled(slotId: Int, enabled: Boolean) {
+        if (activeTargetFor(slotId) == DualEngineRoutingPolicy.EngineTarget.MEDIA3) {
+            (media3 as? AndroidMedia3PlaybackEngine)?.setScrubbingModeEnabled(slotId, enabled)
+        }
+    }
+
+    /** Returns measured/applied local PCM gain in dB when Media3 is active on [slotId]. */
+    fun getAppliedLoudnessGainDb(slotId: Int): Float =
+        if (activeTargetFor(slotId) == DualEngineRoutingPolicy.EngineTarget.MEDIA3) {
+            (media3 as? AndroidMedia3PlaybackEngine)?.getAppliedLoudnessGainDb(slotId) ?: 0f
+        } else {
+            0f
+        }
+
+    override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
+        synchronized(stateLock) {
+            lastConfigs[slotId]?.let { cfg ->
+                lastConfigs[slotId] = cfg.copy(
+                    aspectMode = aspectMode,
+                    loudnessMode = config.broadcastLoudnessMode,
+                    engineConfig = config,
+                )
+            }
+        }
+        activeEngineFor(slotId).applyLiveSettings(slotId, config, aspectMode)
+    }
+
+    override fun releaseSlot(slotId: Int) {
+        val jobToCancel: Job?
+        synchronized(stateLock) {
+            handles.remove(slotId)
+            activeSlotEngines.remove(slotId)
+            lastRequests.remove(slotId)
+            lastConfigs.remove(slotId)
+            fallbackAttemptedSlots.remove(slotId)
+            slotGenerations[slotId] = slotOpenGen.incrementAndGet()
+            jobToCancel = fallbackJobs.remove(slotId)
+        }
+        jobToCancel?.cancel()
+        if (media3.hasSlot(slotId)) media3.releaseSlot(slotId)
+        if (mpv.hasSlot(slotId)) mpv.releaseSlot(slotId)
+        rebuildUnifiedSlots()
+    }
+
+    override fun releaseAll() {
+        val jobs: List<Job>
+        synchronized(stateLock) {
+            handles.clear()
+            activeSlotEngines.clear()
+            lastRequests.clear()
+            lastConfigs.clear()
+            fallbackAttemptedSlots.clear()
+            slotGenerations.clear()
+            slotOpenGen.incrementAndGet()
+            jobs = fallbackJobs.values.toList()
+            fallbackJobs.clear()
+        }
+        jobs.forEach { it.cancel() }
+        media3.releaseAll()
+        mpv.releaseAll()
+        _slots.value = emptyMap()
+    }
+
+    private fun maybeTriggerFallbackToMpv(slotId: Int, event: SlotErrorEvent): Boolean {
+        val (request, config, expectedGen, resumePos) = synchronized(stateLock) {
+            if (activeSlotEngines[slotId] != DualEngineRoutingPolicy.EngineTarget.MEDIA3) {
+                return false
+            }
+            val req = lastRequests[slotId]
+            val cfg = lastConfigs[slotId]
+            val alreadyAttempted = slotId in fallbackAttemptedSlots
+            val allowed = DualEngineRoutingPolicy.shouldAutoFallbackToLibMpv(
+                slotId = slotId,
+                isMultiView = cfg?.isMultiView == true,
+                request = req,
+                config = cfg,
+                event = event,
+                alreadyAttemptedFallback = alreadyAttempted,
+            )
+            if (!allowed || req == null || cfg == null) {
+                return false
+            }
+            fallbackAttemptedSlots.add(slotId)
+            activeSlotEngines[slotId] = DualEngineRoutingPolicy.EngineTarget.LIBMPV
+            val pos = if (!cfg.isLive && media3.hasSlot(slotId)) {
+                media3.acquireSlot(slotId).currentPositionMs()?.takeIf { it > 0L }
+            } else {
+                null
+            }
+            val gen = slotGenerations[slotId] ?: 0L
+            FallbackContext(req, cfg, gen, pos)
+        }
+
+        if (media3.hasSlot(slotId)) {
+            media3.releaseSlot(slotId)
+        }
+        rebuildUnifiedSlots()
+
+        var jobRef: Job? = null
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                val stillCurrent = synchronized(stateLock) {
+                    activeSlotEngines[slotId] == DualEngineRoutingPolicy.EngineTarget.LIBMPV &&
+                        (slotGenerations[slotId] ?: 0L) == expectedGen
+                }
+                if (!stillCurrent) return@launch
+                val fallbackConfig = if (resumePos != null && !config.isLive) {
+                    config.copy(startPositionMs = resumePos)
+                } else {
+                    config
+                }
+                mpv.acquireSlot(slotId).open(request, fallbackConfig)
+                rebuildUnifiedSlots()
+            } finally {
+                synchronized(stateLock) {
+                    if (fallbackJobs[slotId] === jobRef) {
+                        fallbackJobs.remove(slotId)
+                    }
+                }
+            }
+        }
+        jobRef = job
+        var shouldStart = false
+        synchronized(stateLock) {
+            if ((slotGenerations[slotId] ?: 0L) == expectedGen &&
+                activeSlotEngines[slotId] == DualEngineRoutingPolicy.EngineTarget.LIBMPV
+            ) {
+                fallbackJobs.remove(slotId)?.cancel()
+                fallbackJobs[slotId] = job
+                shouldStart = true
+            }
+        }
+        if (shouldStart) {
+            job.start()
+        } else {
+            job.cancel()
+        }
+        return true
+    }
+
+    private data class FallbackContext(
+        val request: ResolvedPlaybackRequest,
+        val config: SlotPlaybackConfig,
+        val expectedGen: Long,
+        val resumePos: Long?,
+    )
+
+    private inner class ChildEngineListener(
+        private val sourceTarget: DualEngineRoutingPolicy.EngineTarget,
+    ) : PlaybackEngineListener {
+
+        private fun isOwnerForSlot(slotId: Int): Boolean = synchronized(stateLock) {
+            activeSlotEngines[slotId] == sourceTarget
+        }
+
+        override fun onPoolChanged() {
+            rebuildUnifiedSlots()
+            listeners.forEach { it.onPoolChanged() }
+        }
+
+        override fun onPlaybackActivityChanged() {
+            listeners.forEach { it.onPlaybackActivityChanged() }
+        }
+
+        override fun onVideoFormatChanged(
+            slotId: Int,
+            width: Int,
+            height: Int,
+            fps: Int,
+            fpsFloat: Float,
+            displayAspectRatio: Float,
+            hdrFormat: String,
+        ) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach {
+                it.onVideoFormatChanged(slotId, width, height, fps, fpsFloat, displayAspectRatio, hdrFormat)
+            }
+        }
+
+        override fun onFirstVideoFrame(slotId: Int, streamUrl: String) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onFirstVideoFrame(slotId, streamUrl) }
+        }
+
+        override fun onPlayWhenReadyChanged(slotId: Int, playWhenReady: Boolean) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onPlayWhenReadyChanged(slotId, playWhenReady) }
+        }
+
+        override fun onPlaybackStatusChanged(slotId: Int, status: SlotPlaybackStatus) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onPlaybackStatusChanged(slotId, status) }
+        }
+
+        override fun onTracksChanged(slotId: Int) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onTracksChanged(slotId) }
+        }
+
+        override fun onCuesChanged(slotId: Int, cues: List<TextCue>) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onCuesChanged(slotId, cues) }
+        }
+
+        override fun onSeekableChanged(slotId: Int, isSeekable: Boolean) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onSeekableChanged(slotId, isSeekable) }
+        }
+
+        override fun onExternalPlaybackCommand(slotId: Int, wantPlay: Boolean) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onExternalPlaybackCommand(slotId, wantPlay) }
+        }
+
+        override fun onExternalStopCommand(slotId: Int) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onExternalStopCommand(slotId) }
+        }
+
+        override fun onStreamEnded(slotId: Int) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onStreamEnded(slotId) }
+        }
+
+        override fun onStreamUnavailable(slotId: Int, errorCode: PlaybackErrorCode, message: String) {
+            if (!isOwnerForSlot(slotId)) return
+            listeners.forEach { it.onStreamUnavailable(slotId, errorCode, message) }
+        }
+
+        override fun onSlotError(slotId: Int, event: SlotErrorEvent) {
+            if (!isOwnerForSlot(slotId)) return
+            if (sourceTarget == DualEngineRoutingPolicy.EngineTarget.MEDIA3 &&
+                maybeTriggerFallbackToMpv(slotId, event)
+            ) {
+                return
+            }
+            _errors.tryEmit(event)
+            listeners.forEach { it.onSlotError(slotId, event) }
+        }
+    }
+
+    private inner class DualSlotHandle(
+        private val slotId: Int,
+    ) : PlayerSlotHandle {
+
+        private fun child(): PlayerSlotHandle = activeEngineFor(slotId).acquireSlot(slotId)
+
+        override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+            val media3Engine = media3 as? AndroidMedia3PlaybackEngine
+            val target = DualEngineRoutingPolicy.selectInitialEngine(
+                slotId = slotId,
+                isMultiView = config.isMultiView,
+                request = request,
+                config = config,
+                capabilities = media3Engine?.deviceCapabilitySnapshotOrNull(),
+                supportsH264Hi10pHardware = media3Engine?.supportsH264Hi10pHardware() == true,
+                hasMediaTekVc1Quirk = media3Engine?.hasMediaTekVc1Quirk() == true,
+            )
+            val prevJob: Job?
+            val openGen: Long
+            synchronized(stateLock) {
+                openGen = slotOpenGen.incrementAndGet()
+                slotGenerations[slotId] = openGen
+                prevJob = fallbackJobs.remove(slotId)
+                fallbackAttemptedSlots.remove(slotId)
+                lastRequests[slotId] = request
+                lastConfigs[slotId] = config
+                activeSlotEngines[slotId] = target
+            }
+            prevJob?.cancel()
+            rebuildUnifiedSlots()
+
+            if ((synchronized(stateLock) { slotGenerations[slotId] ?: 0L }) != openGen) return
+
+            if (target == DualEngineRoutingPolicy.EngineTarget.LIBMPV) {
+                val mpvHandle = mpv.acquireSlot(slotId)
+                if (media3.hasSlot(slotId)) media3.releaseSlot(slotId)
+                mpvHandle.open(request, config)
+            } else {
+                val media3Handle = media3.acquireSlot(slotId)
+                if (mpv.hasSlot(slotId)) mpv.releaseSlot(slotId)
+                media3Handle.open(request, config)
+            }
+            val (stillCurrent, slotCleared) = synchronized(stateLock) {
+                val curGen = (slotGenerations[slotId] ?: 0L) == openGen
+                curGen to (slotId !in activeSlotEngines)
+            }
+            if (!stillCurrent && slotCleared) {
+                if (target == DualEngineRoutingPolicy.EngineTarget.LIBMPV) {
+                    if (mpv.hasSlot(slotId)) mpv.releaseSlot(slotId)
+                } else {
+                    if (media3.hasSlot(slotId)) media3.releaseSlot(slotId)
+                }
+            } else if (stillCurrent) {
+                rebuildUnifiedSlots()
+            }
+        }
+
+        private fun updateConfig(transform: (SlotPlaybackConfig) -> SlotPlaybackConfig) {
+            synchronized(stateLock) { lastConfigs[slotId]?.let { lastConfigs[slotId] = transform(it) } }
+        }
+
+        override fun play() {
+            updateConfig { it.copy(playWhenReady = true) }
+            child().play()
+        }
+
+        override fun pause() {
+            updateConfig { it.copy(playWhenReady = false) }
+            child().pause()
+        }
+
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            updateConfig { it.copy(playWhenReady = playWhenReady) }
+            child().setPlayWhenReady(playWhenReady)
+        }
+        override fun seekTo(positionMs: Long) = child().seekTo(positionMs)
+        override fun stop() = child().stop()
+        override fun stop(clearItems: Boolean) = child().stop(clearItems)
+        override fun setVolume(volume: Float) = child().setVolume(volume)
+        override fun setPlaybackSpeed(speed: Float) = child().setPlaybackSpeed(speed)
+        override fun setAudioDelayMs(delayMs: Long) {
+            val offset = delayMs.coerceIn(-1000L, 1000L).toInt()
+            updateConfig { it.copy(engineConfig = it.engineConfig.copy(audioSyncOffsetMs = offset)) }
+            child().setAudioDelayMs(offset.toLong())
+        }
+        override fun setLoudnessMode(mode: BroadcastLoudnessMode) {
+            updateConfig { it.copy(loudnessMode = mode, engineConfig = it.engineConfig.copy(broadcastLoudnessMode = mode)) }
+            child().setLoudnessMode(mode)
+        }
+
+        override fun setAudioGainPercent(percent: Int) {
+            val clamped = PlaybackConstants.clampAudioGainPercent(percent)
+            synchronized(stateLock) {
+                lastConfigs[slotId]?.let { cfg ->
+                    lastConfigs[slotId] = cfg.copy(
+                        engineConfig = cfg.engineConfig.copy(audioGainPercent = clamped),
+                    )
+                }
+            }
+            child().setAudioGainPercent(clamped)
+            rebuildUnifiedSlots()
+        }
+
+        override fun selectTrack(type: TrackType, trackId: String?) = child().selectTrack(type, trackId)
+
+        override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {
+            synchronized(stateLock) {
+                lastConfigs[slotId]?.let { cfg ->
+                    lastConfigs[slotId] = cfg.copy(videoDecoderOverride = mode)
+                }
+            }
+            child().setVideoDecoderOverride(mode)
+        }
+
+        override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = child().snapshotDiagnostics()
+        override fun currentPositionMs(): Long? = child().currentPositionMs()
+        override fun durationMs(): Long? = child().durationMs()
+        override fun bufferedPositionMs(): Long = child().bufferedPositionMs()
+        override fun currentLiveOffsetMs(): Long? = child().currentLiveOffsetMs()
+        override fun liveBehindOffsetMs(): Long = child().liveBehindOffsetMs()
+        override fun jumpToLiveEdge(): Boolean = child().jumpToLiveEdge()
+        override fun resetRetryFlags() = child().resetRetryFlags()
+        override fun markFormatFlipAttempted() = child().markFormatFlipAttempted()
+        override fun markAudioExtensionRetryAttempted() = child().markAudioExtensionRetryAttempted()
+        override fun markCodecRetryAttempted() = child().markCodecRetryAttempted()
+        override fun markJellyfinTranscodeFallbackAttempted() = child().markJellyfinTranscodeFallbackAttempted()
+        override fun ownsCapacityLease(): Boolean = child().ownsCapacityLease()
+    }
+}

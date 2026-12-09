@@ -123,14 +123,28 @@ class Dialbird232PoliciesTest {
     }
 
     @Test
-    fun channelAudioOffsetZeroInheritsGlobalOffset() {
-        val defaultPref = ChannelPrefEntity(channelId = "ch1", audioOffsetMs = 0)
-        val customPref = ChannelPrefEntity(channelId = "ch1", audioOffsetMs = -150)
-        val globalOffset = 100
-        val effectiveDefault = (defaultPref.audioOffsetMs.takeIf { it != 0 } ?: globalOffset).coerceIn(-1000, 1000)
-        val effectiveCustom = (customPref.audioOffsetMs.takeIf { it != 0 } ?: globalOffset).coerceIn(-1000, 1000)
-        assertEquals(100, effectiveDefault)
-        assertEquals(-150, effectiveCustom)
+    fun channelAudioOffsetRoundTripsAndClampsThroughBackupCodec() {
+        val json = ConfigBackupCodec.exportJson(
+            sources = emptyList(),
+            secretProvider = InMemorySecretStore(),
+            favoriteIds = emptyList(),
+            groupPrefs = emptyList(),
+            channelPrefs = listOf(
+                ChannelPrefEntity(channelId = "ch_inherit", audioOffsetMs = 0),
+                ChannelPrefEntity(channelId = "ch_custom", audioOffsetMs = -150),
+                ChannelPrefEntity(channelId = "ch_clamped", audioOffsetMs = -5000),
+            ),
+            myTeams = emptyList(),
+            settings = BackupPlaybackSettings(audioSyncOffsetMs = 100),
+            includeCredentials = false,
+        )
+        val decoded = ConfigBackupCodec.decodeJson(json)
+        assertEquals(100, decoded.settings.audioSyncOffsetMs)
+        val prefsById = decoded.channelPrefs.associate { it.channelId to it.toEntity() }
+        assertTrue("ch_inherit" in decoded.resetChannelPrefIds)
+        assertFalse(prefsById.containsKey("ch_inherit"))
+        assertEquals(-150, prefsById["ch_custom"]?.audioOffsetMs)
+        assertEquals(-1000, prefsById["ch_clamped"]?.audioOffsetMs)
     }
 
     @Test

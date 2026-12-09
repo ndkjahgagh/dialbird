@@ -57,7 +57,9 @@ class PortalAndRecordingPolicyTest {
         fun connect() = StalkerPortal(identities, "Dialbird", http).connect()
         val portal = connect()
         var live = ""
-        portal.channels { channel, cmd -> assertEquals("Match.One", channel.tvgId); assertEquals("Sports", channel.rawGroup); live = cmd }
+        kotlinx.coroutines.runBlocking {
+            portal.channelsAsync { channel, cmd -> assertEquals("Match.One", channel.tvgId); assertEquals("Sports", channel.rawGroup); live = cmd }
+        }
         assertEquals("Final", portal.guide("s", mapOf("24" to "Match.One")).single().title)
         val replay = portal.sportsReplays("s") { "protected/$it" }.single()
         assertEquals(listOf("9"), catalogRequests)

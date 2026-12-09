@@ -1,13 +1,20 @@
 import Foundation
+import Network
 import DialbirdCore
 #if canImport(AMSMB2)
 import AMSMB2
 #endif
 
-/// Native iOS/iPadOS/tvOS SMBv2/3 recording & index storage bridge backed by AMSMB2.
+/// Native iOS/iPadOS/tvOS SMBv2/3 recording, index storage, and streaming HTTP loopback proxy backed by AMSMB2.
 /// Registered into `:core-data` via `AppleSmbBridge.shared.register(delegate:)`.
 final class AppleSmbClient: NSObject, AppleSmbDelegate {
     static let shared = AppleSmbClient()
+    static let maxAtomicTextBytes = 2 * 1024 * 1024
+    private static let smbReadWindowBytes: UInt64 = 1024 * 1024
+
+    private let syncWorkQueue = DispatchQueue(label: "com.dialbird.smb.sync", attributes: .concurrent)
+    private var streamProxy: SmbLoopbackStreamProxy?
+    private let proxyLock = NSLock()
 
     private override init() {
         super.init()
@@ -19,15 +26,23 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func testConnection(config: SmbDvrConfig) -> SmbTestResult {
         #if canImport(AMSMB2)
-        return runSync {
+        let requireEncryption = !config.allowUnencryptedSmb2Fallback
+        return runSyncBounded(
+            timeoutSeconds: 12.0,
+            fallback: AppleResultFactories.shared.smbTestResult(
+                ok: false,
+                encrypted: false,
+                detail: "SMB connection test timed out",
+                errorCode: "SMB_ERR_TIMEOUT"
+            )
+        ) {
             do {
-                let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share)
+                let (client, share) = try self.makeClient(config: config, timeoutSeconds: 8.0)
+                try await client.connectShare(name: share, encrypted: requireEncryption)
                 let cleanSubdir = Self.cleanSubdir(config.subdir)
                 if !cleanSubdir.isEmpty {
                     try await self.ensureDirectory(client: client, path: cleanSubdir)
                 }
-                // Check write/read/delete probe if user entered subdir cleanly.
                 let probeName = cleanSubdir.isEmpty
                     ? ".dialbird_probe_\(UUID().uuidString.prefix(8))"
                     : "\(cleanSubdir)/.dialbird_probe_\(UUID().uuidString.prefix(8))"
@@ -35,12 +50,12 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
                 try? await client.removeItem(atPath: probeName)
                 return AppleResultFactories.shared.smbTestResult(
                     ok: true,
-                    encrypted: !config.allowUnencryptedSmb2Fallback,
+                    encrypted: requireEncryption,
                     detail: "",
                     errorCode: nil
                 )
             } catch {
-                let mapped = Self.mapSmbError(error)
+                let mapped = Self.mapSmbError(error, encryptionRequired: requireEncryption)
                 return AppleResultFactories.shared.smbTestResult(
                     ok: false,
                     encrypted: false,
@@ -64,7 +79,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         return runSync {
             do {
                 let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share)
+                try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
                 let clean = Self.cleanRelativePath(relativePath)
                 guard !clean.isEmpty else {
                     return AppleResultFactories.shared.smbDeleteFailed(reason: "INVALID_PATH")
@@ -89,11 +104,23 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 
     func recordingSizeResult(config: SmbDvrConfig, relativePath: String) -> SmbSizeResult {
         #if canImport(AMSMB2)
-        return runSync {
+        let clean = Self.cleanRelativePath(relativePath)
+        guard !clean.isEmpty else {
+            return AppleResultFactories.shared.smbSizeNotFound()
+        }
+        return runSyncBounded(
+            timeoutSeconds: 3.5,
+            fallback: AppleResultFactories.shared.smbSizeUnreachable()
+        ) {
+            let client: SMB2Manager
+            let share: String
             do {
-                let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share)
-                let clean = Self.cleanRelativePath(relativePath)
+                (client, share) = try self.makeClient(config: config, timeoutSeconds: 2.5)
+                try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
+            } catch {
+                return AppleResultFactories.shared.smbSizeUnreachable()
+            }
+            do {
                 let attrs = try await client.attributesOfItem(atPath: clean)
                 let size = (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0
                 return AppleResultFactories.shared.smbSizeFound(bytes: size)
@@ -114,7 +141,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         return runSync {
             do {
                 let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share)
+                try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
                 return await self.readTextFileInternal(client: client, cleanPath: Self.cleanRelativePath(relativePath), maxBytes: Int(maxBytes))
             } catch {
                 return AppleResultFactories.shared.smbTextReadError()
@@ -130,7 +157,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         return runSync {
             do {
                 let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share)
+                try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
                 return await self.writeTextAtomicInternal(client: client, cleanPath: Self.cleanRelativePath(relativePath), content: content)
             } catch {
                 return false
@@ -148,143 +175,299 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         block: @escaping (SmbIndexSession) -> KotlinBoolean
     ) -> Bool {
         #if canImport(AMSMB2)
-        return runSync {
-            do {
-                let (client, share) = try self.makeClient(config: config)
-                try await client.connectShare(name: share)
-                let cleanLock = Self.cleanRelativePath(lockRelativePath)
-                guard !cleanLock.isEmpty else { return false }
-                let lockParent = (cleanLock as NSString).deletingLastPathComponent
-                if !lockParent.isEmpty && lockParent != "." {
-                    try await self.ensureDirectory(client: client, path: lockParent)
-                }
+        let cleanLock = Self.cleanRelativePath(lockRelativePath)
+        guard !cleanLock.isEmpty else { return false }
 
-                // Lease-based exclusive lock file with stale recovery (> 30s) & atomic rename probe.
-                let tempLock = "\(cleanLock).tmp.\(UUID().uuidString.prefix(8))"
-                let token = "apple:\(UUID().uuidString)"
-                let attempts = max(1, Int(maxAttempts))
-                var acquired = false
-
-                for attempt in 0..<attempts {
-                    if let attrs = try? await client.attributesOfItem(atPath: cleanLock),
-                       let mod = attrs[.contentModificationDateKey] as? Date,
-                       Date().timeIntervalSince(mod) < 30.0 {
-                        let backoffNs = UInt64(min(500, 75 + attempt * 50)) * 1_000_000
-                        try? await Task.sleep(nanoseconds: backoffNs)
-                        continue
-                    } else if (try? await client.attributesOfItem(atPath: cleanLock)) != nil {
-                        try? await client.removeItem(atPath: cleanLock)
-                    }
-
-                    do {
-                        try await client.write(data: Data(token.utf8), toPath: tempLock, progress: { _ in true })
-                        try? await client.removeItem(atPath: cleanLock)
-                        try await client.moveItem(atPath: tempLock, toPath: cleanLock)
-                        acquired = true
-                        break
-                    } catch {
-                        try? await client.removeItem(atPath: tempLock)
-                        let backoffNs = UInt64(min(500, 75 + attempt * 50)) * 1_000_000
-                        try? await Task.sleep(nanoseconds: backoffNs)
-                    }
-                }
-
-                guard acquired else { return false }
-                defer {
-                    let semaphore = DispatchSemaphore(value: 0)
-                    Task.detached {
-                        try? await client.removeItem(atPath: cleanLock)
-                        semaphore.signal()
-                    }
-                    _ = semaphore.wait(timeout: .now() + 3.0)
-                }
-
-                let session = AppleSmbIndexSession(owner: self, client: client)
-                return block(session).boolValue
-            } catch {
-                return false
-            }
+        let host = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let share = Self.cleanShare(config.share)
+        guard !host.isEmpty, !share.isEmpty else { return false }
+        let credentials = Self.normalizeSmbCredentials(
+            username: config.username,
+            password: config.password,
+            domain: config.domain
+        )
+        let acquired = runSync {
+            await AppleSmbExclusiveIndexConnection.open(
+                host: host,
+                share: share,
+                user: credentials.user,
+                password: credentials.password,
+                domain: credentials.domain,
+                requireEncryption: !config.allowUnencryptedSmb2Fallback,
+                path: cleanLock,
+                maxAttempts: Int(maxAttempts)
+            )
         }
+        guard let connection = acquired else { return false }
+        defer { connection.close() }
+        let session = AppleSmbIndexSession(owner: self, ops: connection.makeFileOps())
+        return block(session).boolValue
         #else
         return false
         #endif
     }
 
-    /// Reads raw bytes from an SMB relative file path for playback staging when needed.
-    func readFileData(config: SmbDvrConfig, relativePath: String, maxBytes: Int = 64 * 1024 * 1024) async throws -> Data {
+    /// Returns a localhost HTTP range-streaming loopback URL backed by `AMSMB2` chunked reads,
+    /// avoiding full-file RAM buffering and supporting seeking & live chase-play.
+    func streamingLoopbackUrl(config: SmbDvrConfig, relativePath: String) -> String? {
         #if canImport(AMSMB2)
-        let (client, share) = try makeClient(config: config)
-        try await client.connectShare(name: share)
         let clean = Self.cleanRelativePath(relativePath)
-        var collected = Data()
-        for try await chunk in client.contents(atPath: clean, range: UInt64(0)..<UInt64(maxBytes)) {
-            collected.append(chunk)
+        guard !clean.isEmpty else { return nil }
+        proxyLock.lock()
+        if streamProxy == nil {
+            let proxy = SmbLoopbackStreamProxy(smbClient: self)
+            proxy.start()
+            streamProxy = proxy
         }
-        return collected
+        let proxy = streamProxy
+        proxyLock.unlock()
+        return proxy?.registerStreamUrl(config: config, cleanRelativePath: clean)
         #else
-        throw NSError(domain: "AppleSmbClient", code: -1)
+        _ = (config, relativePath)
+        return nil
+        #endif
+    }
+
+    func revokeStreamingLoopbackUrl(_ urlString: String?) {
+        #if canImport(AMSMB2)
+        guard let urlString, !urlString.isEmpty else { return }
+        proxyLock.lock()
+        let proxy = streamProxy
+        proxyLock.unlock()
+        proxy?.revokeStreamUrl(urlString)
+        #else
+        _ = urlString
+        #endif
+    }
+
+    /// Off-main-thread async probe + loopback registration for `plexsmb://` or `smb://` URIs with a
+    /// bounded timeout, returning `nil` when disabled, invalid, or unreachable so callers can
+    /// transparently fall back to the Plex HTTP URL.
+    func plexStreamingLoopbackUrlAsync(
+        plexSmbUri: String,
+        plexConfig: PlexConfig,
+        activeBaseUrl: String,
+        timeoutSeconds: TimeInterval = 2.5
+    ) async -> String? {
+        guard plexConfig.allowSmbDirectPath,
+              let parsed = ApplePlexSmbPathHelper.parseAnySmbUri(plexSmbUri),
+              let smbConfig = ApplePlexSmbPathHelper.buildSmbConfig(
+                  plexConfig: plexConfig,
+                  shareName: parsed.share,
+                  activeBaseUrl: activeBaseUrl,
+                  hostOverride: parsed.hostOverride
+              ) else {
+            return nil
+        }
+        #if canImport(AMSMB2)
+        let boundedTimeout = max(0.5, min(10.0, timeoutSeconds))
+        let reachable = await Self.withBoundedTimeout(seconds: boundedTimeout, fallback: false) {
+            await Task.detached(priority: .userInitiated) {
+                do {
+                    let (client, share) = try self.makeClient(config: smbConfig, timeoutSeconds: boundedTimeout)
+                    try await client.connectShare(name: share, encrypted: !smbConfig.allowUnencryptedSmb2Fallback)
+                    let attrs = try await client.attributesOfItem(atPath: parsed.relativePath)
+                    let fileSize = (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0
+                    guard fileSize > 0 else { return false }
+                    var readOk = false
+                    for try await chunk in client.contents(atPath: parsed.relativePath, range: UInt64(0)..<UInt64(1)) {
+                        if !chunk.isEmpty {
+                            readOk = true
+                            break
+                        }
+                    }
+                    return readOk
+                } catch {
+                    return false
+                }
+            }.value
+        }
+        guard reachable else { return nil }
+        return streamingLoopbackUrl(config: smbConfig, relativePath: parsed.relativePath)
+        #else
+        _ = (smbConfig, timeoutSeconds)
+        return nil
+        #endif
+    }
+
+    /// Synchronous wrapper resolving a `plexsmb://shareName/relative/path` URI into a localhost `AMSMB2`
+    /// HTTP Range loopback URL with a bounded timeout, returning `nil` if unreachable.
+    func plexStreamingLoopbackUrl(
+        plexSmbUri: String,
+        plexConfig: PlexConfig,
+        activeBaseUrl: String
+    ) -> String? {
+        #if canImport(AMSMB2)
+        return runSyncBounded(timeoutSeconds: 3.5, fallback: nil) {
+            await self.plexStreamingLoopbackUrlAsync(
+                plexSmbUri: plexSmbUri,
+                plexConfig: plexConfig,
+                activeBaseUrl: activeBaseUrl,
+                timeoutSeconds: 2.5
+            )
+        }
+        #else
+        _ = (plexSmbUri, plexConfig, activeBaseUrl)
+        return nil
+        #endif
+    }
+
+    /// Tests read-only reachability of a mapped Plex SMB share (used by Settings -> Test Route).
+    func testPlexSmbShare(
+        plexConfig: PlexConfig,
+        activeBaseUrl: String,
+        shareName: String
+    ) -> SmbTestResult {
+        guard let smbConfig = ApplePlexSmbPathHelper.buildSmbConfig(
+            plexConfig: plexConfig,
+            shareName: shareName,
+            activeBaseUrl: activeBaseUrl
+        ) else {
+            return AppleResultFactories.shared.smbTestResult(
+                ok: false,
+                encrypted: false,
+                detail: "Enter a private LAN SMB host or connect via LAN first.",
+                errorCode: "NON_LAN_HOST"
+            )
+        }
+        #if canImport(AMSMB2)
+        let requireEncryption = !smbConfig.allowUnencryptedSmb2Fallback
+        return runSyncBounded(
+            timeoutSeconds: 8.0,
+            fallback: AppleResultFactories.shared.smbTestResult(
+                ok: false,
+                encrypted: false,
+                detail: "SMB share test timed out",
+                errorCode: "SMB_ERR_TIMEOUT"
+            )
+        ) {
+            do {
+                let (client, share) = try self.makeClient(config: smbConfig, timeoutSeconds: 5.0)
+                try await client.connectShare(name: share, encrypted: requireEncryption)
+                _ = try? await client.contentsOfDirectory(atPath: "")
+                return AppleResultFactories.shared.smbTestResult(
+                    ok: true,
+                    encrypted: requireEncryption,
+                    detail: "SMB share /\(share) reachable on \(smbConfig.host)",
+                    errorCode: nil
+                )
+            } catch {
+                let mapped = Self.mapSmbError(error, encryptionRequired: requireEncryption)
+                return AppleResultFactories.shared.smbTestResult(
+                    ok: false,
+                    encrypted: false,
+                    detail: mapped.detail,
+                    errorCode: mapped.code
+                )
+            }
+        }
+        #else
+        return AppleResultFactories.shared.smbTestResult(
+            ok: false,
+            encrypted: false,
+            detail: "AMSMB2 framework not linked",
+            errorCode: "SMB_ERR_GENERIC"
+        )
         #endif
     }
 
     #if canImport(AMSMB2)
-    fileprivate func readTextFileInternal(client: SMB2Manager, cleanPath: String, maxBytes: Int) async -> SmbTextReadResult {
-        guard !cleanPath.isEmpty else {
-            return AppleResultFactories.shared.smbTextNotFound()
-        }
-        do {
-            var buf = Data()
-            let limit = UInt64(max(1024, maxBytes))
-            for try await chunk in client.contents(atPath: cleanPath, range: UInt64(0)..<limit) {
-                buf.append(chunk)
-                if buf.count >= Int(limit) { break }
-            }
-            guard let text = String(data: buf, encoding: .utf8) else {
-                return AppleResultFactories.shared.smbTextReadError()
-            }
-            return AppleResultFactories.shared.smbTextFound(text: text)
-        } catch {
-            if Self.isNotFoundError(error) {
-                return AppleResultFactories.shared.smbTextNotFound()
-            }
-            return AppleResultFactories.shared.smbTextReadError()
-        }
+    fileprivate func readTextFileInternal(
+        client: SMB2Manager,
+        cleanPath: String,
+        maxBytes: Int,
+        allowBackupFallback: Bool = true
+    ) async -> SmbTextReadResult {
+        await Self.readTextFileWithOps(
+            ops: makeAtomicFileOps(client: client),
+            cleanPath: cleanPath,
+            maxBytes: maxBytes,
+            allowBackupFallback: allowBackupFallback
+        )
     }
 
-    fileprivate func writeTextAtomicInternal(client: SMB2Manager, cleanPath: String, content: String) async -> Bool {
+    fileprivate func writeTextAtomicInternal(
+        client: SMB2Manager,
+        cleanPath: String,
+        content: String
+    ) async -> Bool {
         guard !cleanPath.isEmpty else { return false }
         let parent = (cleanPath as NSString).deletingLastPathComponent
         if !parent.isEmpty && parent != "." {
             try? await ensureDirectory(client: client, path: parent)
         }
-        let tempPath = "\(cleanPath).tmp.\(UUID().uuidString.prefix(8))"
-        do {
-            try await client.write(data: Data(content.utf8), toPath: tempPath, progress: { _ in true })
-            try? await client.removeItem(atPath: cleanPath)
-            try await client.moveItem(atPath: tempPath, toPath: cleanPath)
-            return true
-        } catch {
-            try? await client.removeItem(atPath: tempPath)
-            return false
-        }
+        return await Self.writeTextAtomicWithOps(
+            ops: makeAtomicFileOps(client: client),
+            cleanPath: cleanPath,
+            content: content
+        )
     }
 
-    private func makeClient(config: SmbDvrConfig) throws -> (SMB2Manager, String) {
+    private func makeAtomicFileOps(client: SMB2Manager) -> SmbAtomicFileOps {
+        SmbAtomicFileOps(
+            fileExists: { path in
+                do {
+                    _ = try await client.attributesOfItem(atPath: path)
+                    return true
+                } catch {
+                    if Self.isNotFoundError(error) {
+                        return false
+                    }
+                    throw error
+                }
+            },
+            readData: { path, limit in
+                let attrs = try await client.attributesOfItem(atPath: path)
+                if let fileSize = (attrs[.fileSizeKey] as? NSNumber)?.uint64Value, fileSize >= limit {
+                    throw NSError(
+                        domain: NSPOSIXErrorDomain,
+                        code: Int(EFBIG),
+                        userInfo: [NSLocalizedDescriptionKey: "SMB text file exceeds maximum allowed byte limit."]
+                    )
+                }
+                var buf = Data()
+                for try await chunk in client.contents(atPath: path, range: UInt64(0)..<limit) {
+                    if UInt64(buf.count + chunk.count) >= limit {
+                        throw NSError(
+                            domain: NSPOSIXErrorDomain,
+                            code: Int(EFBIG),
+                            userInfo: [NSLocalizedDescriptionKey: "SMB text file exceeds maximum allowed byte limit."]
+                        )
+                    }
+                    buf.append(chunk)
+                }
+                return buf
+            },
+            writeData: { data, path in
+                try await client.write(data: data, toPath: path, progress: { _ in true })
+            },
+            moveItem: { src, dst in
+                try await client.moveItem(atPath: src, toPath: dst)
+            },
+            removeItem: { path in
+                try await client.removeItem(atPath: path)
+            }
+        )
+    }
+
+    fileprivate func makeClient(config: SmbDvrConfig, timeoutSeconds: TimeInterval = 15.0) throws -> (SMB2Manager, String) {
         let host = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
         let share = Self.cleanShare(config.share)
+        let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
         guard !host.isEmpty, !share.isEmpty,
-              let url = URL(string: "smb://\(host)") else {
+              let url = URL(string: "smb://\(formattedHost)") else {
             throw NSError(domain: "AppleSmbClient", code: -2, userInfo: [NSLocalizedDescriptionKey: "Invalid SMB host or share"])
         }
-        let user: String
-        if !config.domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !config.username.isEmpty {
-            user = "\(config.domain.trimmingCharacters(in: .whitespacesAndNewlines))\\\(config.username)"
-        } else {
-            user = config.username.isEmpty ? "guest" : config.username
-        }
-        let credential = URLCredential(user: user, password: config.password, persistence: .forSession)
-        guard let manager = SMB2Manager(url: url, credential: credential) else {
+        let creds = Self.normalizeSmbCredentials(
+            username: config.username,
+            password: config.password,
+            domain: config.domain
+        )
+        let credential = URLCredential(user: creds.user, password: creds.password, persistence: .forSession)
+        guard let manager = SMB2Manager(url: url, domain: creds.domain, credential: credential) else {
             throw NSError(domain: "AppleSmbClient", code: -3, userInfo: [NSLocalizedDescriptionKey: "Could not initialize SMB2 client"])
         }
+        manager.timeout = max(0.5, timeoutSeconds)
         return (manager, share)
     }
 
@@ -297,7 +480,6 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
                 do {
                     try await client.createDirectory(atPath: cur)
                 } catch {
-                    // Directory may have been created concurrently.
                     if (try? await client.attributesOfItem(atPath: cur)) == nil {
                         throw error
                     }
@@ -309,14 +491,182 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
     fileprivate func runSync<T>(_ work: @escaping () async -> T) -> T {
         let semaphore = DispatchSemaphore(value: 0)
         var output: T!
-        Task.detached(priority: .userInitiated) {
-            output = await work()
-            semaphore.signal()
+        syncWorkQueue.async {
+            Task.detached(priority: .userInitiated) {
+                output = await work()
+                semaphore.signal()
+            }
         }
         semaphore.wait()
         return output
     }
+
+    fileprivate func runSyncBounded<T>(
+        timeoutSeconds: TimeInterval,
+        fallback: T,
+        _ work: @escaping () async -> T
+    ) -> T {
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = SmbLockedBox<T>()
+        syncWorkQueue.async {
+            Task.detached(priority: .userInitiated) {
+                let res = await work()
+                box.set(res)
+                semaphore.signal()
+            }
+        }
+        let waitResult = semaphore.wait(timeout: .now() + max(0.1, timeoutSeconds))
+        if waitResult == .timedOut {
+            return fallback
+        }
+        return box.get() ?? fallback
+    }
     #endif
+
+    struct SmbCredentialsSpec: Equatable {
+        let user: String
+        let domain: String
+        let password: String
+    }
+
+    /// Normalizes SMB credentials supporting both explicit `domain:` and `"DOMAIN\\user"` forms,
+    /// leaving `domain` empty (`""`) when blank so standard user authentication continues cleanly.
+    static func normalizeSmbCredentials(
+        username: String,
+        password: String,
+        domain: String
+    ) -> SmbCredentialsSpec {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedUser.isEmpty {
+            return SmbCredentialsSpec(user: "guest", domain: "", password: password)
+        }
+        if let slashIdx = trimmedUser.firstIndex(of: "\\") {
+            let inlineDomain = String(trimmedUser[..<slashIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let inlineUser = String(trimmedUser[trimmedUser.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveUser = inlineUser.isEmpty ? "guest" : inlineUser
+            let effectiveDomain = effectiveUser == "guest" ? "" : (inlineDomain.isEmpty ? trimmedDomain : inlineDomain)
+            return SmbCredentialsSpec(user: effectiveUser, domain: effectiveDomain, password: password)
+        }
+        return SmbCredentialsSpec(user: trimmedUser, domain: trimmedDomain, password: password)
+    }
+
+    static func withBoundedTimeout<T>(
+        seconds: TimeInterval,
+        fallback: T,
+        operation: @escaping () async -> T
+    ) async -> T {
+        let clampedNs = UInt64(max(0.05, seconds) * 1_000_000_000)
+        return await withTaskGroup(of: T?.self) { group in
+            group.addTask {
+                await operation()
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: clampedNs)
+                return nil
+            }
+            while let next = await group.next() {
+                if let value = next {
+                    group.cancelAll()
+                    return value
+                } else {
+                    group.cancelAll()
+                    return fallback
+                }
+            }
+            return fallback
+        }
+    }
+
+    struct SmbAtomicFileOps {
+        let fileExists: (String) async throws -> Bool
+        let readData: (String, UInt64) async throws -> Data
+        let writeData: (Data, String) async throws -> Void
+        let moveItem: (String, String) async throws -> Void
+        let removeItem: (String) async throws -> Void
+    }
+
+    static func readTextFileWithOps(
+        ops: SmbAtomicFileOps,
+        cleanPath: String,
+        maxBytes: Int,
+        allowBackupFallback: Bool = true
+    ) async -> SmbTextReadResult {
+        let primary = await readSingleTextFileWithOps(ops: ops, cleanPath: cleanPath, maxBytes: maxBytes)
+        if primary is SmbTextReadResult.NotFound,
+           allowBackupFallback,
+           !cleanPath.isEmpty,
+           !cleanPath.hasSuffix(".prev") {
+            return await readSingleTextFileWithOps(ops: ops, cleanPath: "\(cleanPath).prev", maxBytes: maxBytes)
+        }
+        return primary
+    }
+
+    private static func readSingleTextFileWithOps(
+        ops: SmbAtomicFileOps,
+        cleanPath: String,
+        maxBytes: Int
+    ) async -> SmbTextReadResult {
+        guard !cleanPath.isEmpty else {
+            return AppleResultFactories.shared.smbTextNotFound()
+        }
+        guard maxBytes > 0 else {
+            return AppleResultFactories.shared.smbTextReadError()
+        }
+        let effectiveMax = min(maxBytes, maxAtomicTextBytes)
+        do {
+            let limit = UInt64(effectiveMax) + 1
+            let buf = try await ops.readData(cleanPath, limit)
+            guard buf.count <= effectiveMax, let text = String(data: buf, encoding: .utf8) else {
+                return AppleResultFactories.shared.smbTextReadError()
+            }
+            return AppleResultFactories.shared.smbTextFound(text: text)
+        } catch {
+            if isNotFoundError(error) {
+                return AppleResultFactories.shared.smbTextNotFound()
+            }
+            return AppleResultFactories.shared.smbTextReadError()
+        }
+    }
+
+    /// Two-phase generation swap (`cleanPath` -> `.prev`, `tempPath` -> `cleanPath`) so a failed or
+    /// interrupted move never leaves both the primary and backup absent, rolling back `.prev` on failure.
+    static func writeTextAtomicWithOps(
+        ops: SmbAtomicFileOps,
+        cleanPath: String,
+        content: String
+    ) async -> Bool {
+        guard !cleanPath.isEmpty else { return false }
+        let payload = Data(content.utf8)
+        guard payload.count <= maxAtomicTextBytes else { return false }
+        let tempPath = "\(cleanPath).tmp.\(UUID().uuidString.prefix(8))"
+        let prevPath = "\(cleanPath).prev"
+        var movedPrimaryToPrev = false
+        do {
+            try await ops.writeData(payload, tempPath)
+            let primaryExists = try await ops.fileExists(cleanPath)
+            if primaryExists {
+                do {
+                    try await ops.removeItem(prevPath)
+                } catch {
+                    if !isNotFoundError(error) {
+                        throw error
+                    }
+                }
+                try await ops.moveItem(cleanPath, prevPath)
+                movedPrimaryToPrev = true
+            }
+            try await ops.moveItem(tempPath, cleanPath)
+            try? await ops.removeItem(prevPath)
+            return true
+        } catch {
+            if movedPrimaryToPrev {
+                try? await ops.moveItem(prevPath, cleanPath)
+            }
+            try? await ops.removeItem(tempPath)
+            return false
+        }
+    }
 
     private static func cleanShare(_ raw: String) -> String {
         raw.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
@@ -330,7 +680,7 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
             .joined(separator: "/")
     }
 
-    private static func cleanRelativePath(_ raw: String) -> String {
+    static func cleanRelativePath(_ raw: String) -> String {
         cleanSubdir(raw)
     }
 
@@ -343,10 +693,13 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
         return msg.contains("no such file") || msg.contains("object_name_not_found") || msg.contains("not found")
     }
 
-    private static func mapSmbError(_ error: Error) -> (code: String, detail: String) {
+    private static func mapSmbError(_ error: Error, encryptionRequired: Bool) -> (code: String, detail: String) {
         let ns = error as NSError
         let msg = error.localizedDescription
         let lower = msg.lowercased()
+        if encryptionRequired && (lower.contains("encrypt") || lower.contains("smb3") || lower.contains("seal")) {
+            return ("SMB_ERR_ENCRYPTION_REQUIRED", msg)
+        }
         if lower.contains("access") || lower.contains("denied") || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(EACCES)) {
             return ("SMB_ERR_ACCESS_DENIED", msg)
         }
@@ -372,24 +725,504 @@ final class AppleSmbClient: NSObject, AppleSmbDelegate {
 #if canImport(AMSMB2)
 private final class AppleSmbIndexSession: NSObject, SmbIndexSession {
     private let owner: AppleSmbClient
-    private let client: SMB2Manager
+    private let ops: AppleSmbClient.SmbAtomicFileOps
+    private let operations = NSLock()
 
-    init(owner: AppleSmbClient, client: SMB2Manager) {
+    init(owner: AppleSmbClient, ops: AppleSmbClient.SmbAtomicFileOps) {
         self.owner = owner
-        self.client = client
+        self.ops = ops
         super.init()
     }
 
     func readTextFileResult(cleanPath: String, maxBytes: Int32) -> SmbTextReadResult {
-        owner.runSync {
-            await self.owner.readTextFileInternal(client: self.client, cleanPath: cleanPath, maxBytes: Int(maxBytes))
+        operations.lock()
+        defer { operations.unlock() }
+        return owner.runSync {
+            await AppleSmbClient.readTextFileWithOps(ops: self.ops, cleanPath: cleanPath, maxBytes: Int(maxBytes))
         }
     }
 
     func writeTextFileAtomic(cleanPath: String, content: String) -> Bool {
-        owner.runSync {
-            await self.owner.writeTextAtomicInternal(client: self.client, cleanPath: cleanPath, content: content)
+        operations.lock()
+        defer { operations.unlock() }
+        return owner.runSync {
+            await AppleSmbClient.writeTextAtomicWithOps(ops: self.ops, cleanPath: cleanPath, content: content)
         }
     }
 }
 #endif
+
+private final class SmbLockedBox<T> {
+    private let lock = NSLock()
+    private var value: T?
+
+    func set(_ newValue: T) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+/// Bounded in-flight staging buffer enforcing flush threshold & hard memory ceiling for SMB proxy streaming.
+struct SmbProxyChunkBuffer {
+    let flushThresholdBytes: Int
+    let maxBufferBytes: Int
+    private(set) var buffer: Data
+
+    init(
+        flushThresholdBytes: Int = 256 * 1024,
+        maxBufferBytes: Int = 1024 * 1024
+    ) {
+        let safeMax = max(1, maxBufferBytes)
+        let safeFlush = max(1, min(flushThresholdBytes, safeMax))
+        self.flushThresholdBytes = safeFlush
+        self.maxBufferBytes = safeMax
+        self.buffer = Data()
+        self.buffer.reserveCapacity(safeMax)
+    }
+
+    mutating func append(_ chunk: Data, flush: (Data) async throws -> Void) async throws {
+        guard !chunk.isEmpty else { return }
+        var offset = chunk.startIndex
+        while offset < chunk.endIndex {
+            let room = maxBufferBytes - buffer.count
+            if room <= 0 {
+                let toSend = buffer
+                buffer.removeAll(keepingCapacity: true)
+                try await flush(toSend)
+                continue
+            }
+            let end = min(chunk.endIndex, chunk.index(offset, offsetBy: room))
+            buffer.append(chunk[offset..<end])
+            offset = end
+            if buffer.count >= flushThresholdBytes {
+                let toSend = buffer
+                buffer.removeAll(keepingCapacity: true)
+                try await flush(toSend)
+            }
+        }
+    }
+
+    mutating func drain(flush: (Data) async throws -> Void) async throws {
+        guard !buffer.isEmpty else { return }
+        let toSend = buffer
+        buffer.removeAll(keepingCapacity: true)
+        try await flush(toSend)
+    }
+}
+
+#if canImport(AMSMB2)
+/// Loopback-only HTTP/1.1 Range-streaming proxy serving SMB files chunk-by-chunk via AMSMB2
+/// with bounded route table, concurrent stream cap, and bounded staging backpressure.
+private final class SmbLoopbackStreamProxy {
+    static let maxRegisteredRoutes = 16
+    static let maxConcurrentStreams = 6
+
+    private weak var smbClient: AppleSmbClient?
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "com.dialbird.smb.proxy")
+    private var port: UInt16 = 0
+    private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    private var targets: [String: (config: SmbDvrConfig, cleanPath: String)] = [:]
+    private var targetOrder: [String] = []
+    private var activeStreams: Int = 0
+    private let lock = NSLock()
+
+    init(smbClient: AppleSmbClient) {
+        self.smbClient = smbClient
+    }
+
+    func start() {
+        guard listener == nil else { return }
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        guard let nwListener = try? NWListener(using: params) else { return }
+        nwListener.stateUpdateHandler = { [weak self] state in
+            if case .ready = state, let actual = nwListener.port?.rawValue {
+                self?.lock.lock()
+                self?.port = actual
+                self?.lock.unlock()
+            }
+        }
+        nwListener.newConnectionHandler = { [weak self] conn in
+            self?.handleConnection(conn)
+        }
+        listener = nwListener
+        nwListener.start(queue: queue)
+    }
+
+    func registerStreamUrl(config: SmbDvrConfig, cleanRelativePath: String) -> String? {
+        for _ in 0..<20 {
+            lock.lock()
+            let p = port
+            lock.unlock()
+            if p != 0 { break }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        lock.lock()
+        let p = port
+        guard p != 0 else {
+            lock.unlock()
+            return nil
+        }
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let key = "\(token)/\(id)"
+        while targetOrder.count >= Self.maxRegisteredRoutes {
+            let eldest = targetOrder.removeFirst()
+            targets.removeValue(forKey: eldest)
+        }
+        targets[key] = (config, cleanRelativePath)
+        targetOrder.append(key)
+        lock.unlock()
+        let ext = (cleanRelativePath as NSString).pathExtension.lowercased()
+        let safeExt = ext.isEmpty || ext.contains("/") ? "ts" : ext
+        return "http://127.0.0.1:\(p)/\(key)/stream.\(safeExt)"
+    }
+
+    func revokeStreamUrl(_ urlString: String) {
+        guard let url = URL(string: urlString) else { return }
+        let comps = url.path.split(separator: "/").map(String.init)
+        guard comps.count >= 2 else { return }
+        let key = "\(comps[0])/\(comps[1])"
+        lock.lock()
+        targets.removeValue(forKey: key)
+        targetOrder.removeAll { $0 == key }
+        lock.unlock()
+    }
+
+    private func tryAcquireStreamSlot() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeStreams < Self.maxConcurrentStreams else { return false }
+        activeStreams += 1
+        return true
+    }
+
+    private func releaseStreamSlot() {
+        lock.lock()
+        activeStreams = max(0, activeStreams - 1)
+        lock.unlock()
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        let taskBox = SmbLockedBox<Task<Void, Never>>()
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .cancelled, .failed:
+                taskBox.get()?.cancel()
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, _, _ in
+            guard let self, let data, let raw = String(data: data, encoding: .utf8) else {
+                conn.cancel()
+                return
+            }
+            let lines = raw.components(separatedBy: "\r\n")
+            guard let requestLine = lines.first?.split(separator: " "), requestLine.count >= 2 else {
+                conn.cancel()
+                return
+            }
+            let method = String(requestLine[0]).uppercased()
+            let reqPath = String(requestLine[1]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let comps = reqPath.split(separator: "/").map(String.init)
+            let key = comps.count >= 2 ? "\(comps[0])/\(comps[1])" : reqPath
+            self.lock.lock()
+            let entry = self.targets[key]
+            self.lock.unlock()
+
+            guard let entry, (method == "GET" || method == "HEAD") else {
+                let status = entry == nil ? "404 Not Found" : "405 Method Not Allowed"
+                conn.send(content: Data("HTTP/1.1 \(status)\r\nConnection: close\r\n\r\n".utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+            guard self.tryAcquireStreamSlot() else {
+                let busy = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(busy.utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                return
+            }
+            let rangeHeader = lines.first(where: { $0.lowercased().hasPrefix("range:") })?
+                .split(separator: ":", maxSplits: 1)
+                .last?
+                .trimmingCharacters(in: .whitespaces)
+            let streamTask = Task.detached(priority: .userInitiated) {
+                defer { self.releaseStreamSlot() }
+                await self.streamFromSmb(
+                    conn: conn,
+                    method: method,
+                    config: entry.config,
+                    cleanPath: entry.cleanPath,
+                    rangeHeader: rangeHeader
+                )
+            }
+            taskBox.set(streamTask)
+        }
+    }
+
+    private func streamFromSmb(
+        conn: NWConnection,
+        method: String,
+        config: SmbDvrConfig,
+        cleanPath: String,
+        rangeHeader: String?
+    ) async {
+        guard let smbClient else {
+            conn.cancel()
+            return
+        }
+        do {
+            let (client, share) = try smbClient.makeClient(config: config, timeoutSeconds: 15.0)
+            try await client.connectShare(name: share, encrypted: !config.allowUnencryptedSmb2Fallback)
+            let attrs = try await client.attributesOfItem(atPath: cleanPath)
+            let fileSize = UInt64(max(0, (attrs[.fileSizeKey] as? NSNumber)?.int64Value ?? 0))
+
+            var startOffset: UInt64 = 0
+            var endInclusive: UInt64 = fileSize > 0 ? (fileSize - 1) : 0
+            var isPartial = false
+
+            if let rangeHeader, let parsed = ApplePlexSmbPathHelper.parseHttpByteRange(rangeHeader, fileSize: fileSize) {
+                if parsed.start >= fileSize && fileSize > 0 {
+                    let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(fileSize)\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+                startOffset = parsed.start
+                endInclusive = parsed.endInclusive
+                isPartial = true
+            }
+
+            let contentLength: UInt64 = fileSize == 0 ? 0 : (endInclusive - startOffset + 1)
+            let contentType = ApplePlexSmbPathHelper.contentType(forPath: cleanPath)
+            var hdr = isPartial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
+            hdr += "Content-Type: \(contentType)\r\n"
+            hdr += "Accept-Ranges: bytes\r\n"
+            hdr += "Content-Length: \(contentLength)\r\n"
+            if isPartial && fileSize > 0 {
+                hdr += "Content-Range: bytes \(startOffset)-\(endInclusive)/\(fileSize)\r\n"
+            }
+            hdr += "Connection: close\r\n\r\n"
+
+            try await Self.sendAsync(conn: conn, data: Data(hdr.utf8))
+            if method == "HEAD" || contentLength == 0 {
+                conn.cancel()
+                return
+            }
+
+            // Bounded 1 MiB sequential SMB read windows + staging buffer prevent unbounded client pipelining.
+            var staging = SmbProxyChunkBuffer(flushThresholdBytes: 256 * 1024, maxBufferBytes: 1024 * 1024)
+            var cursor = startOffset
+            let rangeEnd = endInclusive + 1
+            while cursor < rangeEnd {
+                if Task.isCancelled || conn.state == .cancelled { break }
+                let windowEnd = min(rangeEnd, cursor + AppleSmbClient.smbReadWindowBytes)
+                for try await chunk in client.contents(atPath: cleanPath, range: cursor..<windowEnd) {
+                    if Task.isCancelled || conn.state == .cancelled { break }
+                    if !chunk.isEmpty {
+                        try await staging.append(chunk) { toSend in
+                            try await Self.sendAsync(conn: conn, data: toSend)
+                        }
+                    }
+                }
+                cursor = windowEnd
+            }
+            if !Task.isCancelled && conn.state != .cancelled {
+                try await staging.drain { toSend in
+                    try await Self.sendAsync(conn: conn, data: toSend)
+                }
+            }
+            conn.cancel()
+        } catch {
+            let errHdr = "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
+            conn.send(content: Data(errHdr.utf8), completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+        }
+    }
+
+    private static func sendAsync(conn: NWConnection, data: Data) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: data, completion: .contentProcessed { err in
+                if let err {
+                    cont.resume(throwing: err)
+                } else {
+                    cont.resume()
+                }
+            })
+        }
+    }
+}
+#endif
+
+/// Pure path parser and SMB config resolver for Plex `plexsmb://shareName/relative/path` URIs.
+enum ApplePlexSmbPathHelper {
+    struct ParsedPlexSmbUri: Equatable {
+        let share: String
+        let relativePath: String
+        let hostOverride: String?
+
+        init(share: String, relativePath: String, hostOverride: String? = nil) {
+            self.share = share
+            self.relativePath = relativePath
+            self.hostOverride = hostOverride
+        }
+    }
+
+    /// Parses `plexsmb://shareName/relative/path`, rejecting empty shares, null bytes, or `..` path traversal.
+    static func parse(plexSmbUri: String) -> ParsedPlexSmbUri? {
+        let trimmed = plexSmbUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("plexsmb://") else { return nil }
+        let remainder = String(trimmed.dropFirst("plexsmb://".count))
+            .replacingOccurrences(of: "\\", with: "/")
+        let rawSegments = remainder.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard let rawShare = rawSegments.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawShare.isEmpty,
+              rawShare != ".",
+              rawShare != ".." else {
+            return nil
+        }
+        let pathSegments = Array(rawSegments.dropFirst()).filter { !$0.isEmpty }
+        guard !pathSegments.isEmpty else { return nil }
+        if pathSegments.contains(where: { $0 == "." || $0 == ".." }) {
+            return nil
+        }
+        let relPath = pathSegments.joined(separator: "/")
+        guard !relPath.isEmpty else { return nil }
+        return ParsedPlexSmbUri(share: rawShare, relativePath: relPath, hostOverride: nil)
+    }
+
+    /// Parses either `plexsmb://shareName/relPath` or `smb://host/shareName/relPath`.
+    static func parseAnySmbUri(_ rawUri: String) -> ParsedPlexSmbUri? {
+        if let plex = parse(plexSmbUri: rawUri) {
+            return plex
+        }
+        let trimmed = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("smb://") else { return nil }
+        let remainder = String(trimmed.dropFirst("smb://".count))
+            .replacingOccurrences(of: "\\", with: "/")
+        let rawSegments = remainder.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard rawSegments.count >= 3 else { return nil }
+        let host = rawSegments[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let share = rawSegments[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, host != ".", host != "..",
+              !share.isEmpty, share != ".", share != ".." else {
+            return nil
+        }
+        let pathSegments = Array(rawSegments.dropFirst(2)).filter { !$0.isEmpty }
+        guard !pathSegments.isEmpty, !pathSegments.contains(where: { $0 == "." || $0 == ".." }) else {
+            return nil
+        }
+        return ParsedPlexSmbUri(share: share, relativePath: pathSegments.joined(separator: "/"), hostOverride: host)
+    }
+
+    /// Resolves a private LAN SMB host from `plexConfig.smbHostOverride` or `activeBaseUrl`
+    /// (decoding Plex `192-168-0-10.<hash>.plex.direct` dashed IPv4 hostnames) and rejects non-LAN hosts.
+    static func resolveLanHost(plexConfig: PlexConfig, activeBaseUrl: String, hostOverride: String? = nil) -> String? {
+        let uriHost = hostOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let override = plexConfig.smbHostOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateHost: String
+        if !uriHost.isEmpty {
+            candidateHost = uriHost
+        } else if !override.isEmpty {
+            candidateHost = override
+        } else if let url = URL(string: activeBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !host.isEmpty {
+            if let plexDirectIp = extractPlexDirectIpv4(fromHost: host) {
+                candidateHost = plexDirectIp
+            } else {
+                candidateHost = host
+            }
+        } else {
+            return nil
+        }
+        guard SmbRecordingStorage.shared.isAllowedLanSmbHost(host: candidateHost) else {
+            return nil
+        }
+        return candidateHost
+    }
+
+    static func extractPlexDirectIpv4(fromHost host: String) -> String? {
+        let lower = host.lowercased()
+        guard lower.hasSuffix(".plex.direct") else { return nil }
+        guard let firstLabel = lower.split(separator: ".").first else { return nil }
+        let octets = firstLabel.split(separator: "-").map(String.init)
+        guard octets.count == 4, octets.allSatisfy({ seg in
+            guard let num = Int(seg), (0...255).contains(num) else { return false }
+            return String(num) == seg
+        }) else {
+            return nil
+        }
+        return octets.joined(separator: ".")
+    }
+
+    static func buildSmbConfig(
+        plexConfig: PlexConfig,
+        shareName: String,
+        activeBaseUrl: String,
+        hostOverride: String? = nil
+    ) -> SmbDvrConfig? {
+        let cleanShare = shareName.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ "))
+        guard !cleanShare.isEmpty,
+              let lanHost = resolveLanHost(plexConfig: plexConfig, activeBaseUrl: activeBaseUrl, hostOverride: hostOverride) else {
+            return nil
+        }
+        return AppleModelBuilders.shared.makeSmbDvrConfig(
+            enabled: true,
+            host: lanHost,
+            share: cleanShare,
+            subdir: "",
+            username: plexConfig.smbUsername,
+            password: plexConfig.smbPassword,
+            domain: plexConfig.smbDomain,
+            allowUnencryptedSmb2Fallback: plexConfig.smbAllowUnencryptedSmb2Fallback
+        )
+    }
+
+    static func parseHttpByteRange(_ header: String, fileSize: UInt64) -> (start: UInt64, endInclusive: UInt64)? {
+        let lower = header.lowercased().trimmingCharacters(in: .whitespaces)
+        guard lower.hasPrefix("bytes=") else { return nil }
+        let spec = lower.dropFirst("bytes=".count).split(separator: ",").first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 2 else { return nil }
+        if parts[0].isEmpty, let suffix = UInt64(parts[1]), suffix > 0 {
+            guard fileSize > 0 else { return nil }
+            let start = fileSize > suffix ? (fileSize - suffix) : 0
+            return (start, fileSize - 1)
+        }
+        guard let start = UInt64(parts[0]) else { return nil }
+        if parts[1].isEmpty {
+            let end = fileSize > 0 ? (fileSize - 1) : start
+            return (start, end)
+        }
+        guard let reqEnd = UInt64(parts[1]), reqEnd >= start else { return nil }
+        let clampedEnd = fileSize > 0 ? min(reqEnd, fileSize - 1) : reqEnd
+        return (start, clampedEnd)
+    }
+
+    static func contentType(forPath path: String) -> String {
+        switch (path as NSString).pathExtension.lowercased() {
+        case "mkv": return "video/x-matroska"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "webm": return "video/webm"
+        case "avi": return "video/x-msvideo"
+        default: return "video/mp2t"
+        }
+    }
+}

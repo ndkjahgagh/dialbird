@@ -1,6 +1,7 @@
 ﻿package com.dialbird.app.data.mapping
 
 import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.GroupPrefEntity
@@ -61,7 +62,7 @@ object CatalogSortPolicy {
         fun tryBuildSortable(ch: ChannelEntity): SortableChannel? {
             val pref = channelPrefs[ch.channelId]
             val customGrp = pref?.customGroup?.trim()?.takeIf { it.isNotEmpty() }
-            if (parent != null && (!parent.allows(ch) || (parent.restricted && customGrp != null && customGrp in parent.groups))) {
+            if (parent != null && !ParentalGate.allowsChannel(ch, parent, customGrp)) {
                 return null
             }
             if (pref?.hidden == true) {

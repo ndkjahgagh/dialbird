@@ -27,6 +27,11 @@ data class MultiViewBudget(
     val allowedLayouts: List<String>,
     val accountBySource: Map<String, String> = emptyMap(),
 ) {
-    fun maxTilesForLayout(layout: String): Int =
-        minOf(maxConcurrentTiles, if (layout == "2-split") 2 else 4)
+    fun maxTilesForLayout(layout: String): Int {
+        val layoutCap = when (layout.trim().uppercase()) {
+            "2-SPLIT", "1+1", "TWO_SIDE_BY_SIDE", "PIP", "PICTURE_IN_PICTURE" -> 2
+            else -> 4
+        }
+        return minOf(maxConcurrentTiles, layoutCap).coerceAtLeast(0)
+    }
 }

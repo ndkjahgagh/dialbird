@@ -1,6 +1,11 @@
 ﻿package com.dialbird.app.recording
 
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.platformElapsedRealtimeMs
 import okhttp3.*
@@ -67,6 +72,11 @@ class LiveCapture(
     private val backupRequestProvider: (() -> ResolvedPlaybackRequest?)? = null,
     private val onBackupFailover: ((Int) -> Unit)? = null,
     private val onAdMarkersUpdated: ((List<AdBreakMarker>) -> Unit)? = null,
+    /**
+     * Once every backup feed is exhausted, keep reconnecting to the active feed (capped exponential backoff)
+     * for up to this long without new media before giving up. `0` restores the old give-up-immediately behaviour.
+     */
+    private val reconnectOutageBudgetMs: Long = DEFAULT_RECONNECT_OUTAGE_BUDGET_MS,
 ) {
     private fun msg(key: CaptureMessageKey, fallback: String, vararg args: Any): String =
         messageResolver?.resolve(key, fallback, *args) ?: fallback
@@ -91,17 +101,27 @@ class LiveCapture(
     private val buffer = ByteArray(STREAM_BUFFER_BYTES)
     private val scte35Scanner = Scte35TsScanner(platformElapsedRealtimeMs())
     private var lastReportedMarkerCount = 0
+    private val triedFeedUrls = HashSet<String>().apply { add(request.url) }
+    private var feedCandidatesExhausted = false
+    private val hlsChildRefreshRetries = mutableMapOf<String, Int>()
 
+    internal var elapsedRealtimeClock: () -> Long = ::platformElapsedRealtimeMs
     private var safOutput: OutputStream? = null
     private var safAttempted = false
     private var safDisabled = false
     private var fallbackNotified = false
     private var totalBytesWritten = 0L
+    private var hasOutageStart = false
+    private var outageStartedAtMs = 0L
+    private var outageBytesMark = -1L
 
     private enum class HlsCaptureOutcome {
         ENDED,
         FAILED_OVER,
+        FAILOVER_EXHAUSTED,
+        ROTATE_PLAYLIST,
         REOPEN_ORIGIN,
+        REFRESH_MASTER_AFTER_CHILD_FAILURE,
     }
 
     private class PersistedTrackState {
@@ -231,17 +251,25 @@ class LiveCapture(
     }
 
     private fun trySwitchToBackupFeed(): Boolean {
-        val nextReq = runCatching { backupRequestProvider?.invoke() }.getOrNull() ?: return false
-        val nextOrigin = nextReq.url.toHttpUrlOrNull() ?: return false
-        // Publish any throttled tail before switching feeds; the old session may be finalized or appended to next.
-        flushPendingPlaylists()
-        activeRequest = nextReq
-        origin = nextOrigin
-        rotatedOnFailover = true
-        scte35Scanner.onDiscontinuity(platformElapsedRealtimeMs())
-        failoverCount++
-        onBackupFailover?.invoke(failoverCount)
-        return true
+        if (feedCandidatesExhausted) return false
+        var attempts = 0
+        while (attempts++ < 64) {
+            val nextReq = runCatching { backupRequestProvider?.invoke() }.getOrNull() ?: break
+            if (!triedFeedUrls.add(nextReq.url)) continue
+            val nextOrigin = nextReq.url.toHttpUrlOrNull() ?: continue
+            // Publish any throttled tail before switching feeds; the old session may be finalized or appended to next.
+            flushPendingPlaylists()
+            activeRequest = nextReq
+            origin = nextOrigin
+            hlsChildRefreshRetries.clear()
+            rotatedOnFailover = true
+            scte35Scanner.onDiscontinuity(platformElapsedRealtimeMs())
+            failoverCount++
+            onBackupFailover?.invoke(failoverCount)
+            return true
+        }
+        feedCandidatesExhausted = true
+        return false
     }
 
     private fun maybePublishAdMarkers(nowElapsedMs: Long) {
@@ -267,7 +295,9 @@ class LiveCapture(
         var failures = 0
         try {
             while (running()) {
-                val openedAt = platformElapsedRealtimeMs()
+                val openedAt = elapsedRealtimeClock()
+                val bytesAtOpen = totalBytesWritten
+                var reopenOnSafFallback = false
                 try {
                     val entry = fetch(origin) { response ->
                         val body = response.body ?: throw CaptureError(msg(CaptureMessageKey.NO_MEDIA, "The channel sent no media."), RecordingDetailCodes.STREAM_ERROR)
@@ -295,11 +325,8 @@ class LiveCapture(
                                     notifyFallback(msg(CaptureMessageKey.EXTERNAL_FALLBACK, "External storage was unavailable; saved to internal storage."))
                                     if (rotateSessionDirIfNeeded("TS")) partIndex = 0
                                     ensureInternalDir()
-                                    val part = File(activeDir, if (partIndex == 0) "stream.ts" else "stream-$partIndex.ts")
-                                    partIndex++
-                                    BufferedOutputStream(part.outputStream(), STREAM_BUFFER_BYTES).use {
-                                        copy(body.byteStream(), it, checkInternalSpace = true)
-                                    }
+                                    // Do not reuse an already-consumed ResponseBody; reopen origin into internal storage.
+                                    reopenOnSafFallback = true
                                 }
                             } else {
                                 if (rotateSessionDirIfNeeded("TS")) partIndex = 0
@@ -314,23 +341,45 @@ class LiveCapture(
                             null
                         }
                     }
+                    if (reopenOnSafFallback) {
+                        failures = 0
+                        continue
+                    }
                     if (entry != null) {
                         when (capturePlaylists(entry)) {
                             HlsCaptureOutcome.FAILED_OVER -> {
                                 failures = 0
                                 continue
                             }
+                            HlsCaptureOutcome.ROTATE_PLAYLIST -> {
+                                flushPendingPlaylists()
+                                failures = 0
+                                continue
+                            }
                             HlsCaptureOutcome.REOPEN_ORIGIN -> {
                                 flushPendingPlaylists()
-                                missedSegments = true
-                                backoff(failures++)
+                            }
+                            HlsCaptureOutcome.REFRESH_MASTER_AFTER_CHILD_FAILURE -> {
+                                flushPendingPlaylists()
                                 continue
+                            }
+                            HlsCaptureOutcome.FAILOVER_EXHAUSTED -> {
+                                missedSegments = true
+                                if (totalBytesWritten == 0L) {
+                                    throw CaptureError(msg(CaptureMessageKey.NO_MEDIA, "The channel sent no media."), RecordingDetailCodes.STREAM_ERROR)
+                                }
+                                break
                             }
                             HlsCaptureOutcome.ENDED -> break
                         }
                     }
                 } catch (failure: IOException) {
-                    if (!running()) break
+                    if (!running()) {
+                        if (!stopped && (failure is StorageSinkException || failure is CaptureError || !transient(failure))) {
+                            throw failure
+                        }
+                        break
+                    }
                     val canFailover = failure !is StorageSinkException &&
                         (failure !is CaptureError ||
                             (failure.detailCode != RecordingDetailCodes.NO_SPACE &&
@@ -342,19 +391,33 @@ class LiveCapture(
                         }
                         throw failure
                     }
-                    if (failures >= 2 && canFailover && trySwitchToBackupFeed()) {
-                        failures = 0
-                        continue
-                    }
+                    if (!canFailover) throw failure
                 }
                 if (!running()) break
                 missedSegments = true
-                if (platformElapsedRealtimeMs() - openedAt >= 10_000) failures = 0
-                if (failures >= 2 && trySwitchToBackupFeed()) {
+                // A slow failed request does not count as a healthy capture.
+                if (totalBytesWritten > bytesAtOpen && elapsedRealtimeClock() - openedAt >= 10_000) {
                     failures = 0
-                    continue
+                }
+                if (failures >= 2) {
+                    if (trySwitchToBackupFeed()) {
+                        failures = 0
+                        continue
+                    }
+                    // No backup left: keep reconnecting to the same feed (new part / appended playlist,
+                    // never truncating earlier media) until the outage budget or the window runs out.
+                    if (!withinOutageBudget()) {
+                        if (totalBytesWritten == 0L) {
+                            throw CaptureError(msg(CaptureMessageKey.NO_MEDIA, "The channel sent no media."), RecordingDetailCodes.STREAM_ERROR)
+                        }
+                        break
+                    }
                 }
                 backoff(failures++)
+            }
+            // The window closed without delivering any media (including < 2 slow attempts before endMs).
+            if (!stopped && totalBytesWritten == 0L) {
+                throw CaptureError(msg(CaptureMessageKey.NO_MEDIA, "The channel sent no media."), RecordingDetailCodes.STREAM_ERROR)
             }
         } finally {
             finalizeActivePlaylists()
@@ -413,8 +476,23 @@ class LiveCapture(
     }
 
     private fun backoff(failures: Int) {
-        val until = platformElapsedRealtimeMs() + (500L shl failures.coerceIn(0, 5))
-        while (running() && platformElapsedRealtimeMs() < until) Thread.sleep(100)
+        val delayMs = minOf(500L shl failures.coerceIn(0, 4), MAX_RECONNECT_BACKOFF_MS)
+        val until = elapsedRealtimeClock() + delayMs
+        while (running() && elapsedRealtimeClock() < until) Thread.sleep(100)
+    }
+
+    /**
+     * True while the current outage (time since media was last written) is shorter than
+     * [reconnectOutageBudgetMs]. Any newly written byte restarts the outage clock.
+     */
+    private fun withinOutageBudget(): Boolean {
+        val now = elapsedRealtimeClock()
+        if (!hasOutageStart || totalBytesWritten != outageBytesMark) {
+            hasOutageStart = true
+            outageStartedAtMs = now
+            outageBytesMark = totalBytesWritten
+        }
+        return running() && now - outageStartedAtMs < reconnectOutageBudgetMs
     }
 
     private inner class Track(
@@ -518,6 +596,16 @@ class LiveCapture(
                         notifyFallback(msg(CaptureMessageKey.FRAGMENTED_HLS_FALLBACK, "Fragmented HLS stream saved to internal storage."))
                     }
                 }
+                val roundedSegSec = HlsPlaylistDurationPolicy.effectiveSegmentDurationSec(segment.durationUs)
+                if (HlsPlaylistDurationPolicy.requiresPlaylistRotationForLargerTarget(state.maxDuration, state.writtenCount, roundedSegSec)) {
+                    // RFC 8216 §6.2.1: never increase #EXT-X-TARGETDURATION after a playlist is published; rotate first.
+                    rotatedOnFailover = true
+                    targetRotationNeeded = true
+                    return
+                }
+                if (state.writtenCount == 0) {
+                    state.maxDuration = maxOf(state.maxDuration, roundedSegSec)
+                }
                 ensureInternalDir()
                 val map = segment.initializationSegment?.let { init ->
                     requireClear(init.encryptionKey)
@@ -545,16 +633,6 @@ class LiveCapture(
                 }
                 state.lastMap = map
                 val seconds = segment.durationUs / 1_000_000.0
-                val roundedSegSec = HlsPlaylistDurationPolicy.effectiveSegmentDurationSec(segment.durationUs)
-                if (HlsPlaylistDurationPolicy.requiresPlaylistRotationForLargerTarget(state.maxDuration, state.writtenCount, roundedSegSec)) {
-                    // RFC 8216 §6.2.1: never increase #EXT-X-TARGETDURATION after a playlist is published; rotate first.
-                    rotatedOnFailover = true
-                    targetRotationNeeded = true
-                    return
-                }
-                if (state.writtenCount == 0) {
-                    state.maxDuration = maxOf(state.maxDuration, roundedSegSec)
-                }
                 state.lines.append(String.format(Locale.US, "#EXTINF:%.6f,\n%s\n", seconds, name))
                 state.count++
                 state.lastCapturedUri = url.toString()
@@ -606,11 +684,13 @@ class LiveCapture(
             for (track in tracks) {
                 try {
                     if (!firstPass && !track.playlist.hasEndTag) track.playlist = media(track.playlist.baseUri)
+                    val previousCount = track.count
                     track.capture()
-                    if (track.sequenceResetDetected || track.stalled || track.targetRotationNeeded) {
+                    if (track.count > previousCount) hlsChildRefreshRetries.remove(track.id)
+                    if (track.targetRotationNeeded) return HlsCaptureOutcome.ROTATE_PLAYLIST
+                    if (track.sequenceResetDetected || track.stalled) {
                         track.sequenceResetDetected = false
                         track.stalled = false
-                        track.targetRotationNeeded = false
                         return HlsCaptureOutcome.REOPEN_ORIGIN
                     }
                 } catch (e: IOException) {
@@ -618,15 +698,24 @@ class LiveCapture(
                     val derivedTrackUrl = track.playlist.baseUri != originStr
                     val protectedOrNoSpace = e is CaptureError &&
                         (e.detailCode == RecordingDetailCodes.NO_SPACE || e.detailCode == RecordingDetailCodes.PROTECTED_STREAM)
+                    if (e is StorageSinkException || protectedOrNoSpace) {
+                        throw e
+                    }
                     if (!transient(e) && !derivedTrackUrl) {
-                        val canFailover = e !is StorageSinkException && !protectedOrNoSpace
-                        if (canFailover && trySwitchToBackupFeed()) {
+                        if (trySwitchToBackupFeed()) {
                             return HlsCaptureOutcome.FAILED_OVER
                         }
                         throw e
                     }
-                    if (!transient(e) && derivedTrackUrl && !protectedOrNoSpace && e !is StorageSinkException) {
-                        return if (trySwitchToBackupFeed()) HlsCaptureOutcome.FAILED_OVER else HlsCaptureOutcome.REOPEN_ORIGIN
+                    if (!transient(e) && derivedTrackUrl) {
+                        if (trySwitchToBackupFeed()) return HlsCaptureOutcome.FAILED_OVER
+                        // A fresh master can renew a signed child URL. Bound refreshes per failing track.
+                        missedSegments = true
+                        val retries = hlsChildRefreshRetries[track.id] ?: 0
+                        if (retries >= 2) return HlsCaptureOutcome.FAILOVER_EXHAUSTED
+                        hlsChildRefreshRetries[track.id] = retries + 1
+                        backoff(retries)
+                        return HlsCaptureOutcome.REFRESH_MASTER_AFTER_CHILD_FAILURE
                     }
                     pendingFailure = true
                 }
@@ -639,7 +728,13 @@ class LiveCapture(
             }
             if (pendingFailure) {
                 if (failures >= 2) {
-                    return if (trySwitchToBackupFeed()) HlsCaptureOutcome.FAILED_OVER else HlsCaptureOutcome.REOPEN_ORIGIN
+                    return when {
+                        trySwitchToBackupFeed() -> HlsCaptureOutcome.FAILED_OVER
+                        // No backup left: re-open the same origin (fresh master / child URLs) and keep
+                        // appending to the existing playlists while the outage budget lasts.
+                        withinOutageBudget() -> HlsCaptureOutcome.REOPEN_ORIGIN
+                        else -> HlsCaptureOutcome.FAILOVER_EXHAUSTED
+                    }
                 }
                 backoff(failures++)
                 continue
@@ -648,7 +743,10 @@ class LiveCapture(
             if (tracks.all { it.playlist.hasEndTag }) {
                 if (System.currentTimeMillis() + 3000L < endMs) {
                     missedSegments = true
-                    return HlsCaptureOutcome.REOPEN_ORIGIN
+                    val poll = (tracks.minOf { it.playlist.targetDurationUs } / 2000L).coerceIn(500L, 5000L)
+                    val until = platformElapsedRealtimeMs() + poll
+                    while (running() && platformElapsedRealtimeMs() < until) Thread.sleep(150)
+                    return if (running()) HlsCaptureOutcome.REOPEN_ORIGIN else HlsCaptureOutcome.ENDED
                 }
                 return HlsCaptureOutcome.ENDED
             }
@@ -928,7 +1026,7 @@ class LiveCapture(
             }
             if (tmp.length() == 0L || (expected >= 0 && tmp.length() != expected) || !running()) throw java.io.EOFException("Incomplete segment")
             val segLen = tmp.length()
-            Files.move(tmp.toPath(), File(activeDir, name).toPath(), StandardCopyOption.ATOMIC_MOVE)
+            moveReplacing(tmp, File(activeDir, name))
             totalBytesWritten += segLen
             onBytesWritten?.invoke(totalBytesWritten)
         } finally { tmp.delete() }
@@ -995,21 +1093,130 @@ class LiveCapture(
         }
     }
 
-    private inline fun writeText(name: String, write: (java.io.Writer) -> Unit) {
-        val tmp = File(activeDir, "playlist.tmp")
-        tmp.bufferedWriter().use { write(it) }
+    private fun moveReplacing(src: File, dest: File) {
+        val srcPath = src.toPath()
+        val destPath = dest.toPath()
         try {
-            Files.move(tmp.toPath(), File(activeDir, name).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(srcPath, destPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            Files.move(tmp.toPath(), File(activeDir, name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+            Files.move(srcPath, destPath, StandardCopyOption.REPLACE_EXISTING)
         }
     }
 
+    private inline fun writeText(name: String, write: (java.io.Writer) -> Unit) {
+        val tmp = File(activeDir, "playlist.tmp")
+        tmp.bufferedWriter().use { write(it) }
+        moveReplacing(tmp, File(activeDir, name))
+    }
+
     companion object {
+        data class DvrFailoverTarget(
+            val channel: ChannelEntity,
+            val source: PlaylistSourceEntity?,
+            val dnsIndex: Int,
+            val isSamePrimarySource: Boolean,
+        )
+
+        fun buildOrderedDvrFailoverTargets(
+            primaryChannel: ChannelEntity,
+            primarySource: PlaylistSourceEntity?,
+            primarySecrets: SourceSecrets,
+            peers: List<Pair<ChannelEntity, PlaylistSourceEntity>>,
+            secretsForSource: (String) -> SourceSecrets,
+            primaryDnsIndex: Int = 0,
+        ): List<DvrFailoverTarget> {
+            val out = ArrayList<DvrFailoverTarget>(4 + peers.size * 2)
+            if (primarySource?.sourceType == SourceType.XTREAM.name) {
+                val primaryDnsCount = StreamUrlResolver.resolveXtreamBaseCandidates(primarySecrets).size.coerceAtLeast(1)
+                for (dnsIdx in 0 until primaryDnsCount) {
+                    if (dnsIdx != primaryDnsIndex) {
+                        out.add(
+                            DvrFailoverTarget(
+                                channel = primaryChannel,
+                                source = primarySource,
+                                dnsIndex = dnsIdx,
+                                isSamePrimarySource = true,
+                            ),
+                        )
+                    }
+                }
+            }
+            for ((peerCh, peerSrc) in peers) {
+                val peerDnsCount = if (peerSrc.sourceType == SourceType.XTREAM.name) {
+                    StreamUrlResolver.resolveXtreamBaseCandidates(secretsForSource(peerSrc.id)).size.coerceAtLeast(1)
+                } else {
+                    1
+                }
+                for (dnsIdx in 0 until peerDnsCount) {
+                    out.add(
+                        DvrFailoverTarget(
+                            channel = peerCh,
+                            source = peerSrc,
+                            dnsIndex = dnsIdx,
+                            isSamePrimarySource = peerSrc.id == primarySource?.id,
+                        ),
+                    )
+                }
+            }
+            return out
+        }
+
+        fun buildOrderedDvrFailoverSpecs(
+            primaryChannel: ChannelEntity,
+            primarySource: PlaylistSourceEntity?,
+            primarySecrets: SourceSecrets,
+            primaryUrl: String,
+            peers: List<Pair<ChannelEntity, PlaylistSourceEntity>>,
+            secretsForSource: (String) -> SourceSecrets,
+            globalDefaultUserAgent: String,
+            allowLoopbackStreams: Boolean = false,
+            primaryDnsIndex: Int = 0,
+        ): List<ResolvedPlaybackRequest> {
+            val targets = buildOrderedDvrFailoverTargets(
+                primaryChannel = primaryChannel,
+                primarySource = primarySource,
+                primarySecrets = primarySecrets,
+                peers = peers,
+                secretsForSource = secretsForSource,
+                primaryDnsIndex = primaryDnsIndex,
+            )
+            val seenUrls = HashSet<String>().apply {
+                if (primaryUrl.isNotBlank()) add(primaryUrl)
+            }
+            val specs = ArrayList<ResolvedPlaybackRequest>(targets.size)
+            for (target in targets) {
+                val targetSecrets = target.source?.let { secretsForSource(it.id) } ?: primarySecrets
+                val req = StreamUrlResolver.resolveLivePlaybackAtDnsIndex(
+                    channel = target.channel,
+                    source = target.source,
+                    secrets = targetSecrets,
+                    globalDefaultUserAgent = globalDefaultUserAgent,
+                    backupDnsIndex = target.dnsIndex,
+                )
+                val normalized = if (allowLoopbackStreams && StreamUrlResolver.isLoopbackHttpUrl(req.url)) {
+                    req.copy(allowPrivateLan = true)
+                } else {
+                    req
+                }
+                if (seenUrls.add(normalized.url)) {
+                    specs.add(normalized)
+                }
+            }
+            return specs
+        }
+
         private val RETRYABLE_HTTP_CODES = setOf(408, 425, 429, 500, 502, 503, 504)
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         private const val CHASE_FLUSH_BYTES = 128 * 1024
         private const val CHASE_FLUSH_INTERVAL_MS = 1_000L
         private const val MAX_SAF_HLS_SEGMENT_BYTES = 16 * 1024 * 1024
+        private const val MAX_RECONNECT_BACKOFF_MS = 5_000L
+        /**
+         * Default outage (no new media) tolerated on the last available feed before a recording gives up.
+         * Unbounded: reconnect attempts (capped backoff) continue until the scheduled end, because [running]
+         * already stops at `endMs` and a router/provider restart longer than any fixed budget must not
+         * silently forfeit the rest of the recording window.
+         */
+        const val DEFAULT_RECONNECT_OUTAGE_BUDGET_MS = Long.MAX_VALUE
     }
 }

@@ -1,6 +1,5 @@
 package com.dialbird.app.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
@@ -32,6 +31,7 @@ import androidx.compose.ui.unit.sp
 import java.text.BreakIterator
 import java.util.Locale
 import com.dialbird.app.NavSection
+import com.dialbird.app.ui.theme.LocalDialbirdSansFontFamily
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.Font
 
@@ -152,7 +152,7 @@ fun LocalVectorBadge(
         Text(
             text = cleanCode,
             color = textColor,
-            fontFamily = rememberPlexSansFontFamily(),
+            fontFamily = LocalDialbirdSansFontFamily.current ?: FontFamily.SansSerif,
             fontSize = badgeFontSize,
             fontWeight = FontWeight.Bold,
             letterSpacing = (-0.25).sp,

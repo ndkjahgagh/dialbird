@@ -51,7 +51,9 @@ data class WebSourceSubmission(
     val dispatcharrUrl: String = "",
     val dispatcharrProfile: String = "",
     val autoConnections: Boolean = false,
-)
+) {
+    override fun toString(): String = "WebSourceSubmission([redacted])"
+}
 
 /** Outcome of mapping a phone-form [WebSourceSubmission] to a source entity + secrets (pure, no I/O). */
 sealed class SourceSubmissionBuild {
@@ -64,7 +66,9 @@ data class WebJellyfinSubmission(
     val serverUrl: String = "",
     val username: String = "",
     val password: String = "",
-)
+) {
+    override fun toString(): String = "WebJellyfinSubmission([redacted])"
+}
 
 @Serializable
 data class WebSmbSubmission(
@@ -76,7 +80,9 @@ data class WebSmbSubmission(
     val password: String = "",
     val domain: String = "",
     val allowUnencryptedSmb2Fallback: Boolean = false,
-)
+) {
+    override fun toString(): String = "WebSmbSubmission([redacted])"
+}
 
 data class PinCheckResult(
     val ok: Boolean,

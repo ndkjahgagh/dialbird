@@ -1,5 +1,6 @@
 package com.dialbird.app.ui
 
+import kotlinx.coroutines.cancel
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import coil3.ImageLoader
@@ -7,8 +8,6 @@ import coil3.PlatformContext
 import coil3.annotation.ExperimentalCoilApi
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
-import coil3.network.NetworkResponse
-import coil3.request.CachePolicy
 import coil3.request.crossfade
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
@@ -21,7 +20,9 @@ import okhttp3.HttpUrl
 import okio.Path.Companion.toOkioPath
 import java.io.File
 
-object JvmArtworkLoaders : PlatformArtworkHost {
+open class JvmPlatformArtworkHost(
+    private val cacheRootDir: File? = null,
+) : PlatformArtworkHost {
     private val cacheLock = Any()
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -34,8 +35,29 @@ object JvmArtworkLoaders : PlatformArtworkHost {
     @Volatile
     private var jellyfinOriginRef: HttpUrl? = null
 
-    private fun baseCacheRoot(): File =
-        File(System.getProperty("java.io.tmpdir", "."), "dialbird_jvm_cache")
+    private fun baseCacheRoot(): File {
+        cacheRootDir?.let { return it }
+        val osName = System.getProperty("os.name").orEmpty().lowercase()
+        val userHome = System.getProperty("user.home").orEmpty()
+        if (osName.contains("win")) {
+            val localAppData = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
+            if (localAppData != null) {
+                return File(localAppData, "Dialbird/cache/artwork")
+            }
+        }
+        if (userHome.isNotBlank()) {
+            return when {
+                osName.contains("mac") -> File(userHome, "Library/Caches/Dialbird/artwork")
+                else -> {
+                    val xdg = System.getenv("XDG_CACHE_HOME")?.takeIf { it.isNotBlank() }
+                    val base = if (xdg != null) File(xdg) else File(userHome, ".cache")
+                    File(base, "dialbird/artwork")
+                }
+            }
+        }
+        val userTag = System.getProperty("user.name").orEmpty().replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "user" }
+        return File(System.getProperty("java.io.tmpdir", "."), "dialbird_jvm_cache_$userTag")
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun defaultImageLoader(): ImageLoader {
@@ -131,7 +153,34 @@ object JvmArtworkLoaders : PlatformArtworkHost {
             }
         }
     }
+
+    fun shutdownJellyfinImageLoader() {
+        synchronized(cacheLock) {
+            val cur = jellyfinLoaderRef
+            jellyfinLoaderRef = null
+            jellyfinOriginRef = null
+            if (cur != null) {
+                runCatching { cur.memoryCache?.clear() }
+                runCatching { cur.shutdown() }
+            }
+        }
+    }
+
+    fun shutdown() {
+        cleanupScope.cancel()
+        shutdownJellyfinImageLoader()
+        synchronized(cacheLock) {
+            val cur = defaultLoaderRef
+            defaultLoaderRef = null
+            if (cur != null) {
+                runCatching { cur.memoryCache?.clear() }
+                runCatching { cur.shutdown() }
+            }
+        }
+    }
 }
+
+object JvmArtworkLoaders : JvmPlatformArtworkHost(cacheRootDir = null)
 
 @Composable
 actual fun rememberPlatformArtworkHost(): PlatformArtworkHost {

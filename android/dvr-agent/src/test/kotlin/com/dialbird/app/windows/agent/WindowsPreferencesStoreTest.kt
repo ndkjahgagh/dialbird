@@ -9,6 +9,30 @@ import java.nio.file.Files
 
 class WindowsPreferencesStoreTest {
     @Test
+    fun disablingMigratedParentalControlsPreservesGeneralPreferencesAcrossReopen() {
+        val dir = Files.createTempDirectory("dialbird-parental-").toFile()
+        try {
+            val paths = WindowsPlatformPaths.detect(dir).ensureDirectories()
+            val shared = WindowsPreferencesStore(paths)
+            shared.edit {
+                putString("verifier", "old-verifier")
+                putStringSet("groups", setOf("Blocked"))
+                putString("lang", "fr")
+            }
+            val dedicated = shared.openParentalStore(paths)
+            assertEquals("old-verifier", dedicated.getString("verifier"))
+            assertEquals(setOf("Blocked"), shared.openParentalStore(paths).getStringSet("groups", emptySet()))
+            assertTrue(!shared.contains("verifier") && !shared.contains("groups"))
+            com.dialbird.app.data.config.ParentalControls(dedicated).disable()
+            val reopened = WindowsPreferencesStore(paths)
+            assertEquals("fr", reopened.getString("lang"))
+            assertTrue(!reopened.openParentalStore(paths).contains("verifier"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun persistsAtomicallyNotifiesListenersAndReloadsAcrossInstances() {
         val tempDir = Files.createTempDirectory("dialbird-prefs-test-").toFile()
         try {
@@ -37,6 +61,12 @@ class WindowsPreferencesStoreTest {
             assertEquals(123456789L, storeB.getLong("last_sync", 0L))
             assertEquals("es", storeB.getString("lang", null))
             assertEquals(setOf("hd", "sports"), storeB.getStringSet("tags", emptySet()))
+
+            // Match both the prior timestamp and file length, as on a coarse filesystem.
+            val previousTimestamp = Files.getLastModifiedTime(paths.prefsFile.toPath())
+            storeB.edit { putString("lang", "pt") }
+            Files.setLastModifiedTime(paths.prefsFile.toPath(), previousTimestamp)
+            assertEquals("pt", storeA.getString("lang", null))
 
             storeB.edit { putString("lang", "fr") }
             val diff = storeA.reloadIfChanged()

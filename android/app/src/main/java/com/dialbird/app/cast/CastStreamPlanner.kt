@@ -10,7 +10,7 @@ import java.util.Locale
 
 @Serializable
 data class CastTargetRef(
-    val type: String, // "live" | "catchup" | "replay" | "vod" | "jellyfin"
+    val type: String, // "live" | "catchup" | "replay" | "vod" | "jellyfin" | "plex"
     val channelId: String = "",
     val sourceId: String = "",
     val replayId: String = "",
@@ -21,6 +21,8 @@ data class CastTargetRef(
     val originTeamKey: String? = null,
     val loadNonce: String = "",
     val contentHash: String = "",
+    // Only serialized in local Cast preferences. A receiver cannot supply the owner of local history.
+    val localOwnerProfileId: String? = null,
 ) {
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("dialbirdCastRef", 1)
@@ -38,12 +40,15 @@ data class CastTargetRef(
     }
 
     companion object {
+        private const val CONTENT_HASH_DOMAIN_SALT = "dialbird-cast-v1"
+
         fun computeContentHash(url: String?): String {
-            val clean = url?.trim().orEmpty()
+            val clean = com.dialbird.app.vod.VodDownloadManager.stripAuthFromUrl(url?.trim().orEmpty())
             if (clean.isEmpty()) return ""
+            val salted = "$CONTENT_HASH_DOMAIN_SALT|$clean"
             return runCatching {
                 java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(clean.toByteArray(Charsets.UTF_8))
+                    .digest(salted.toByteArray(Charsets.UTF_8))
                     .joinToString("") { "%02x".format(it) }
             }.getOrDefault("")
         }
@@ -51,7 +56,7 @@ data class CastTargetRef(
         fun fromJsonObject(obj: JSONObject?): CastTargetRef? {
             if (obj == null || obj.optInt("dialbirdCastRef", 0) != 1) return null
             val type = obj.optString("type", "").trim()
-            if (type !in setOf("live", "catchup", "replay", "vod", "jellyfin")) return null
+            if (type !in setOf("live", "catchup", "replay", "vod", "jellyfin", "plex")) return null
             return CastTargetRef(
                 type = type,
                 channelId = obj.optString("channelId", "").trim(),
@@ -193,7 +198,7 @@ object CastStreamPlanner {
         if (streamAddrs == null || streamAddrs.isEmpty()) {
             return CastPlanResult.Rejected(CastRejectReason.TRANSPORT_BLOCKED)
         }
-        if (streamAddrs.any { StreamUrlResolver.isBlockedSpecialAddress(it) || StreamUrlResolver.isEmbeddedIpv4Address(it) }) {
+        if (streamAddrs.any { StreamUrlResolver.isBlockedSpecialAddress(it) || StreamUrlResolver.isNonNat64EmbeddedIpv4Address(it) }) {
             return CastPlanResult.Rejected(CastRejectReason.TRANSPORT_BLOCKED)
         }
         if (!allowPrivateLan && streamAddrs.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
@@ -206,7 +211,7 @@ object CastStreamPlanner {
                 !artAddrs.isNullOrEmpty() &&
                 artAddrs.none {
                     StreamUrlResolver.isBlockedSpecialAddress(it) ||
-                        StreamUrlResolver.isEmbeddedIpv4Address(it) ||
+                        StreamUrlResolver.isNonNat64EmbeddedIpv4Address(it) ||
                         StreamUrlResolver.isPrivateLanAddress(it)
                 }
             ) {

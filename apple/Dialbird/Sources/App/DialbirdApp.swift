@@ -10,6 +10,8 @@ struct DialbirdApp: App {
         WindowGroup {
             HybridRootView()
                 .environment(model)
+                .environment(\.locale, model.activeLocale)
+                .environment(\.layoutDirection, model.activeLayoutDirection)
                 .onOpenURL { url in
                     model.handleDeepLink(url)
                 }

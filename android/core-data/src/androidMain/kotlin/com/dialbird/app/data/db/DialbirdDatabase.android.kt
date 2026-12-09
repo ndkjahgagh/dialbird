@@ -14,7 +14,7 @@ actual open class DialbirdDatabaseCompanionBase {
     ) {
         DialbirdDatabase.applyPerformancePragmasAndScopedFtsTriggersImpl(
             cacheSizeKb = cacheSizeKb,
-            runPragma = { sql -> db.query(sql).close() },
+            runPragma = { sql -> db.query(sql).use { it.moveToFirst() } },
             hasTable = { name ->
                 db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", arrayOf(name))
                     .use { it.moveToFirst() }
@@ -61,7 +61,6 @@ actual open class DialbirdDatabaseCompanionBase {
                         )
                     }
                 })
-                .fallbackToDestructiveMigrationOnDowngrade(true)
                 .build()
                 .also { instance = it }
         }

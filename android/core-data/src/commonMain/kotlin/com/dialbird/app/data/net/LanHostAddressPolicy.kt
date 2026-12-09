@@ -54,6 +54,7 @@ object LanHostAddressPolicy {
         }
 
         val zoneIdx = trimmed.indexOf('%')
+        if (zoneIdx >= 0 && ':' !in trimmed.substring(0, zoneIdx)) return null
         if (zoneIdx >= 0) trimmed = trimmed.substring(0, zoneIdx)
         while (trimmed.endsWith('.')) trimmed = trimmed.dropLast(1)
         val normalized = trimmed.lowercase()
@@ -89,6 +90,7 @@ object LanHostAddressPolicy {
             host = host.substring(1, host.length - 1)
         }
         val zoneIdx = host.indexOf('%')
+        if (zoneIdx >= 0 && ':' !in host.substring(0, zoneIdx)) return false
         if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
         if (host.isEmpty() || host in BLOCKED_HOSTNAMES) return false
         DialbirdIpUtils.parseFlexibleIpv4Literal(host)?.let { bytes ->
@@ -130,6 +132,7 @@ object LanHostAddressPolicy {
             }
         }
         val zoneIdx = host.indexOf('%')
+        if (zoneIdx >= 0 && ':' !in host.substring(0, zoneIdx)) return null
         val cleanHost = (if (zoneIdx >= 0) host.substring(0, zoneIdx) else host).trimEnd('.')
         if (cleanHost.isEmpty()) return null
         return cleanHost to port
@@ -183,5 +186,69 @@ object LanHostAddressPolicy {
         val authority = base.substringBefore('/')
         if (!hdhomerunIsValidLanHost(authority)) return false
         return "http://$base/discover.json".toParsedHttpUrlOrNull() != null
+    }
+
+    /**
+     * Parses the IPv4/IPv6 bytes encoded in the first label of a `*.plex.direct` hostname
+     * (e.g. `192-168-0-50.<hash>.plex.direct` or `100-64-1-2.<hash>.plex.direct`).
+     * Returns `null` if [rawHost] is not a `*.plex.direct` host with an encoded IP prefix.
+     */
+    fun parsePlexDirectIpBytes(rawHost: String): ByteArray? {
+        var host = rawHost.trim().lowercase()
+        while (host.endsWith('.')) host = host.dropLast(1)
+        if (!host.endsWith(".plex.direct")) return null
+        val firstDot = host.indexOf('.')
+        if (firstDot <= 0) return null
+        val prefix = host.substring(0, firstDot)
+        val dashParts = prefix.split('-')
+        if (dashParts.size == 4 && dashParts.all { part -> part.isNotEmpty() && part.length <= 3 && part.all(Char::isDigit) }) {
+            val bytes = ByteArray(4)
+            for (i in 0 until 4) {
+                val octet = dashParts[i].toIntOrNull() ?: return null
+                if (octet !in 0..255) return null
+                bytes[i] = octet.toByte()
+            }
+            return bytes
+        }
+        if ('-' in prefix) {
+            val v6Candidate = prefix.replace('-', ':')
+            DialbirdIpUtils.parseIpv6Literal(v6Candidate)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Returns `true` when [rawHost] is a `*.plex.direct` hostname encoding a private RFC1918,
+     * ULA, or Tailscale CGNAT (`100.64.0.0/10`) address (and NOT a special/blocked address).
+     */
+    fun isPlexDirectPrivateHost(rawHost: String): Boolean {
+        val bytes = parsePlexDirectIpBytes(rawHost) ?: return false
+        return !DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes) &&
+            DialbirdIpUtils.isPrivateLanAddressBytes(bytes)
+    }
+
+    /**
+     * Returns `true` when [rawUrl] targets one of the explicitly configured Plex server origins
+     * (LAN RFC1918, Tailscale CGNAT / `.ts.net`, `*.plex.direct`, or configured WAN origin) and
+     * passes [isSafeHostString] + blocked-special-IP checks (never opening global SSRF).
+     */
+    fun isAllowedPlexOriginUrl(
+        rawUrl: String,
+        configuredBaseUrls: Collection<String>,
+    ): Boolean {
+        val parsed = rawUrl.trim().toParsedHttpUrlOrNull() ?: return false
+        if (!isSafeHostString(parsed.host)) return false
+        parsePlexDirectIpBytes(parsed.host)?.let { bytes ->
+            if (DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes)) return false
+        }
+        val candHost = parsed.host.trim().trimEnd('.').lowercase()
+        val candPort = parsed.port
+        return configuredBaseUrls.any { rawBase ->
+            val base = rawBase.trim().toParsedHttpUrlOrNull() ?: return@any false
+            val baseHost = base.host.trim().trimEnd('.').lowercase()
+            base.scheme.equals(parsed.scheme, ignoreCase = true) &&
+                baseHost == candHost &&
+                base.port == candPort
+        }
     }
 }

@@ -13,7 +13,7 @@ import com.dialbird.app.player.VodReplayCache
 import com.dialbird.app.recording.RecordingService
 import com.dialbird.app.reminder.ReminderScheduler
 
-class AndroidSourceSyncPlatform(private val app: Application) : SourceSyncPlatform {
+class AndroidSourceSyncPlatform(private val app: Application) : SourceSyncPlatform, SuspendStartupCatalogWriter {
     override fun cancelReminderAlarm(reminderId: String) = ReminderScheduler.cancelReminder(app, reminderId)
 
     override fun clearVodReplayCache() = VodReplayCache.clearAsync(app)
@@ -23,6 +23,9 @@ class AndroidSourceSyncPlatform(private val app: Application) : SourceSyncPlatfo
     }
 
     override fun saveStartupCacheWithStats(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats> =
+        kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) { persistStartupCache(snapshot) }
+
+    override suspend fun persistStartupCache(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats> =
         StartupCatalogCache.saveWithStats(app, snapshot)
 
     override fun schedulePeriodicSync(intervalHours: Int, enabled: Boolean, allowMetered: Boolean?, forceUpdate: Boolean) {

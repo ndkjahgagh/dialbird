@@ -134,19 +134,25 @@ internal actual fun defaultSmbPlatformTransport(): SmbPlatformTransport = object
             ?: SmbSizeResult.Unreachable
     }
 
+    private val maxAtomicTextBytes: Int
+        get() = 2 * 1024 * 1024
+
     override fun readTextFileResult(config: SmbDvrConfig, relativePath: String, maxBytes: Int): SmbTextReadResult {
         if (config.host.isBlank() || config.share.isBlank() || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) {
             return SmbTextReadResult.ReadError
         }
         val cleanPath = SmbRecordingStorage.sanitizeRelativeFilePath(relativePath)
             ?: return SmbTextReadResult.NotFound
-        return AppleSmbBridge.delegate?.readTextFileResult(config, cleanPath, maxBytes)
+        if (maxBytes <= 0) return SmbTextReadResult.ReadError
+        val boundedMaxBytes = minOf(maxBytes, maxAtomicTextBytes)
+        return AppleSmbBridge.delegate?.readTextFileResult(config, cleanPath, boundedMaxBytes)
             ?: SmbTextReadResult.ReadError
     }
 
     override fun writeTextFileAtomic(config: SmbDvrConfig, relativePath: String, content: String): Boolean {
         if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return false
         val cleanPath = SmbRecordingStorage.sanitizeRelativeFilePath(relativePath) ?: return false
+        if (content.encodeToByteArray().size > maxAtomicTextBytes) return false
         return AppleSmbBridge.delegate?.writeTextFileAtomic(config, cleanPath, content) ?: false
     }
 
@@ -158,6 +164,22 @@ internal actual fun defaultSmbPlatformTransport(): SmbPlatformTransport = object
     ): Boolean {
         if (!config.isConfigured || !SmbRecordingStorage.isAllowedLanSmbHost(config.host)) return false
         val cleanLock = SmbRecordingStorage.sanitizeRelativeFilePath(lockRelativePath) ?: return false
-        return AppleSmbBridge.delegate?.withExclusiveIndexLockSession(config, cleanLock, maxAttempts, block) ?: false
+        return AppleSmbBridge.delegate?.withExclusiveIndexLockSession(config, cleanLock, maxAttempts) { rawSession ->
+            val boundedSession = object : SmbIndexSession {
+                override fun readTextFileResult(cleanPath: String, maxBytes: Int): SmbTextReadResult {
+                    if (maxBytes <= 0) return SmbTextReadResult.ReadError
+                    val clean = SmbRecordingStorage.sanitizeRelativeFilePath(cleanPath)
+                        ?: return SmbTextReadResult.NotFound
+                    return rawSession.readTextFileResult(clean, minOf(maxBytes, maxAtomicTextBytes))
+                }
+
+                override fun writeTextFileAtomic(cleanPath: String, content: String): Boolean {
+                    val clean = SmbRecordingStorage.sanitizeRelativeFilePath(cleanPath) ?: return false
+                    if (content.encodeToByteArray().size > maxAtomicTextBytes) return false
+                    return rawSession.writeTextFileAtomic(clean, content)
+                }
+            }
+            block(boundedSession)
+        } ?: false
     }
 }

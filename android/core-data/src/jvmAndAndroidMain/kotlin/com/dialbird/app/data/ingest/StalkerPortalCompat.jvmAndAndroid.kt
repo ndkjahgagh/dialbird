@@ -4,11 +4,6 @@ import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.SportsReplayEntity
-import com.dialbird.app.data.mapping.MappedChannelCandidate
-import com.dialbird.app.vod.VodCatalogItem
-import com.dialbird.app.vod.VodCategory
-import com.dialbird.app.vod.VodCategoryPageResult
-import com.dialbird.app.vod.VodDetailInfo
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -30,36 +25,12 @@ actual open class StalkerPortalBase actual constructor() {
 
     fun connect(): StalkerPortal = runBlocking { selfPortal.connectAsync() }
 
-    fun ensureConnected(): StalkerPortal = runBlocking { selfPortal.ensureConnectedAsync() }
-
-    fun channels(accept: (MappedChannelCandidate, String) -> Unit) = runBlocking {
-        selfPortal.channelsAsync(accept)
-    }
-
     fun guide(sourceId: String, channelIds: Map<String, String>): List<EpgProgramEntity> = runBlocking {
         selfPortal.guideAsync(sourceId, channelIds)
     }
 
     fun sportsReplays(sourceId: String, seal: (String) -> String): List<SportsReplayEntity> = runBlocking {
         selfPortal.sportsReplaysAsync(sourceId, seal)
-    }
-
-    fun vodCategories(): List<VodCategory> = runBlocking {
-        selfPortal.vodCategoriesAsync()
-    }
-
-    fun vodItemsPage(
-        sourceId: String,
-        categoryId: String,
-        categoryName: String,
-        page: Int = 1,
-        searchQuery: String = "",
-    ): VodCategoryPageResult = runBlocking {
-        selfPortal.vodItemsPageAsync(sourceId, categoryId, categoryName, page, searchQuery)
-    }
-
-    fun vodSeriesEpisodes(item: VodCatalogItem): VodDetailInfo = runBlocking {
-        selfPortal.vodSeriesEpisodesAsync(item)
     }
 
     fun tune(command: String, replay: Boolean = false, seriesEpisode: String = ""): ResolvedPlaybackRequest = runBlocking {

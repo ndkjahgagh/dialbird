@@ -110,11 +110,16 @@ class RecordingFaultTest {
             val started = CountDownLatch(1)
             val unavailable = capture(dir, "fault.ts", 30000) { started.countDown(); 503 to byteArrayOf() }
             val worker = thread { unavailable.run() }
-            assertTrue(started.await(3, TimeUnit.SECONDS))
-            unavailable.stop()
-            worker.join(2000)
-            assertFalse(worker.isAlive)
-            assertTrue(dir.listFiles().isNullOrEmpty())
+            try {
+                assertTrue(started.await(3, TimeUnit.SECONDS))
+                unavailable.stop()
+                worker.join(2000)
+                assertFalse(worker.isAlive)
+                assertTrue(dir.listFiles().isNullOrEmpty())
+            } finally {
+                unavailable.stop()
+                worker.join(2000)
+            }
         } finally { dir.deleteRecursively() }
     }
 }

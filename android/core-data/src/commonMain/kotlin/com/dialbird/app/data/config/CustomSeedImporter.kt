@@ -1,0 +1,321 @@
+package com.dialbird.app.data.config
+
+import androidx.room.Transactor
+import androidx.room.useReaderConnection
+import androidx.room.useWriterConnection
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.SyncRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+
+/** The payload contains raw credential snapshots and must stay inside the credential vault. */
+interface CustomSeedRecoveryStore {
+    fun readSeedRecovery(): String?
+    fun writeSeedRecovery(value: String?)
+}
+
+/**
+ * Parses and transactionally applies an optional build-time custom source seed JSON payload.
+ * Normal release/Play Store builds never bundle a seed file, so no seeding occurs.
+ */
+object CustomSeedImporter {
+    const val ASSET_FILE_NAME = "dialbird_custom_seed.json"
+    const val PREF_SEED_APPLIED_ID = "dialbird_custom_seed_applied"
+    const val PREF_SEED_SHA256 = "dialbird_custom_seed_sha256"
+    const val PREF_SEED_RECOVERY_PENDING = "dialbird_custom_seed_recovery_pending"
+    const val PREF_ONBOARDING_COMPLETED = "onboarding_completed"
+
+    private val seedJson = Json { ignoreUnknownKeys = true }
+
+    @Serializable
+    private class Recovery(
+        val token: String,
+        val seedId: String,
+        val digest: String?,
+        val snapshots: Map<String, String?>,
+        val removedSourceIds: List<String>,
+    )
+
+    data class SeedEntry(
+        val entity: PlaylistSourceEntity,
+        val secrets: SourceSecrets,
+    )
+
+    data class CustomSeedPayload(
+        val seedId: String,
+        val replaceExisting: Boolean,
+        val entries: List<SeedEntry>,
+    )
+
+    fun parseSeedJson(rawJson: String): CustomSeedPayload? {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return null
+        val root = runCatching { seedJson.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return null
+        val seedId = (root["seedId"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (seedId.isEmpty()) return null
+        val replaceExisting = (root["replaceExisting"] as? JsonPrimitive)?.booleanOrNull ?: true
+        val arr = root["sources"] as? JsonArray ?: return null
+        val entries = ArrayList<SeedEntry>(arr.size)
+        for ((i, el) in arr.withIndex()) {
+            val obj = el as? JsonObject ?: continue
+            val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (id.isEmpty() || name.isEmpty() || ConfigBackupCodec.isReservedSourceId(id)) continue
+            val sourceType = SourceType.fromString(
+                (obj["sourceType"] as? JsonPrimitive)?.contentOrNull ?: SourceType.M3U_PLAYLIST.name,
+            )
+            val classificationMode = ClassificationMode.fromString(
+                (obj["classificationMode"] as? JsonPrimitive)?.contentOrNull ?: ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+            )
+            val fallbackUrls = parseStringArray(obj["xtreamFallbackBaseUrls"] as? JsonArray)
+            val rawSecrets = SourceSecrets(
+                playlistUrl = (obj["playlistUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                epgUrl = (obj["epgUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                xtreamBaseUrl = (obj["xtreamBaseUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                xtreamBackupBaseUrl = (obj["xtreamBackupBaseUrl"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                xtreamFallbackBaseUrls = fallbackUrls,
+                xtreamUsername = (obj["xtreamUsername"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                xtreamPassword = (obj["xtreamPassword"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+            )
+            val sanitizedSecrets = StreamUrlResolver.sanitizeSecretsForSourceType(sourceType, rawSecrets)
+            val entity = PlaylistSourceEntity(
+                id = id,
+                name = name,
+                sourceType = sourceType.name,
+                classificationMode = classificationMode.name,
+                priority = ((obj["priority"] as? JsonPrimitive)?.intOrNull ?: ((i + 1) * 10)).coerceIn(0, 999),
+                maxConnections = ((obj["maxConnections"] as? JsonPrimitive)?.intOrNull ?: 1).coerceIn(1, 32),
+                includeUnmatchedGroups = (obj["includeUnmatchedGroups"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                includeSportsReplayVod = (obj["includeSportsReplayVod"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                userAgent = (obj["userAgent"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
+                epgOffsetMinutes = ((obj["epgOffsetMinutes"] as? JsonPrimitive)?.intOrNull ?: 0).coerceIn(-720, 720),
+                enabled = (obj["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true,
+                lastSyncEpochSec = 0L,
+            )
+            entries.add(SeedEntry(entity = entity, secrets = sanitizedSecrets))
+        }
+        if (entries.isEmpty()) return null
+        return CustomSeedPayload(
+            seedId = seedId,
+            replaceExisting = replaceExisting,
+            entries = entries,
+        )
+    }
+
+    private fun parseStringArray(arr: JsonArray?): List<String> {
+        if (arr == null || arr.isEmpty()) return emptyList()
+        val out = ArrayList<String>(arr.size)
+        for (el in arr) {
+            val item = (el as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (item.isNotEmpty()) out.add(item)
+        }
+        return out
+    }
+
+    fun applyJsonIfNeeded(
+        rawJson: String,
+        prefs: PreferencesStore,
+        db: DialbirdDatabase,
+        secretStore: SourceSecretProvider,
+        clearStartupCache: () -> Unit = {},
+    ): Boolean {
+        val payload = parseSeedJson(rawJson) ?: return false
+        return applyPayload(
+            payload = payload,
+            prefs = prefs,
+            db = db,
+            secretStore = secretStore,
+            clearStartupCache = clearStartupCache,
+        )
+    }
+
+    suspend fun applyJsonIfNeededSuspend(
+        rawJson: String,
+        prefs: PreferencesStore,
+        db: DialbirdDatabase,
+        secretStore: SourceSecretProvider,
+        clearStartupCache: () -> Unit = {},
+    ): Boolean {
+        val payload = parseSeedJson(rawJson) ?: return false
+        return applyPayloadSuspend(
+            payload = payload,
+            prefs = prefs,
+            db = db,
+            secretStore = secretStore,
+            clearStartupCache = clearStartupCache,
+        )
+    }
+
+    fun applyPayload(
+        payload: CustomSeedPayload,
+        prefs: PreferencesStore,
+        db: DialbirdDatabase,
+        secretStore: SourceSecretProvider,
+        clearStartupCache: () -> Unit = {},
+    ): Boolean = runBlocking(Dispatchers.Default) {
+        applyPayloadSuspend(
+            payload = payload,
+            prefs = prefs,
+            db = db,
+            secretStore = secretStore,
+            clearStartupCache = clearStartupCache,
+        )
+    }
+
+    suspend fun applyPayloadSuspend(
+        payload: CustomSeedPayload,
+        prefs: PreferencesStore,
+        db: DialbirdDatabase,
+        secretStore: SourceSecretProvider,
+        clearStartupCache: () -> Unit = {},
+        digest: String? = null,
+    ): Boolean = SyncRepository.globalSyncMutex.withLock {
+        withContext(NonCancellable) {
+            finishRecovery(prefs, { db }, secretStore, clearStartupCache)
+        }
+        if (prefs.getString(PREF_SEED_APPLIED_ID) == payload.seedId &&
+            (digest == null || prefs.getString(PREF_SEED_SHA256) == digest)
+        ) return@withLock false
+
+        val vault = secretStore as? CustomSeedRecoveryStore
+            ?: error("The credential vault cannot recover an interrupted seed import")
+        val existingSources = if (payload.replaceExisting) {
+            db.playlistSourceDao().getAll()
+        } else {
+            emptyList()
+        }
+        val updates = payload.entries.associate { it.entity.id to it.secrets }
+        val snapshots = secretStore.rawSecretSnapshot(updates.keys)
+        check(snapshots.keys == updates.keys) { "Could not snapshot source credentials for seed recovery" }
+        val recovery = Recovery(
+            token = PlatformCrypto.randomBytes(16).joinToString("") {
+                (it.toInt() and 0xff).toString(16).padStart(2, '0')
+            },
+            seedId = payload.seedId,
+            digest = digest,
+            snapshots = snapshots,
+            removedSourceIds = existingSources.map { it.id }.filter { it !in updates },
+        )
+        withContext(NonCancellable) {
+            vault.writeSeedRecovery(seedJson.encodeToString(recovery))
+            try {
+                check(prefs.edit(commit = true) { putBoolean(PREF_SEED_RECOVERY_PENDING, true) }) {
+                    "Could not record pending seed recovery"
+                }
+            } catch (t: Throwable) {
+                runCatching { vault.writeSeedRecovery(null) }.onFailure { t.addSuppressed(it) }
+                throw t
+            }
+            try {
+                secretStore.setSecretsBatch(updates)
+                db.useWriterConnection<Unit> { connection ->
+                    connection.withTransaction<Unit>(Transactor.SQLiteTransactionType.IMMEDIATE) {
+                        // Keep the marker in the same SQLite transaction as source promotion.
+                        connection.usePrepared(
+                            "CREATE TABLE IF NOT EXISTS dialbird_seed_commit (slot INTEGER PRIMARY KEY, token TEXT NOT NULL)",
+                        ) { it.step() }
+                        for (old in existingSources) {
+                            db.favoriteDao().deleteForSource(old.id)
+                            db.recentChannelDao().deleteForSource(old.id)
+                            db.channelPrefDao().deleteForSource(old.id)
+                            db.reminderDao().deleteForSource(old.id)
+                            db.playbackProgressDao().deleteForSource(old.id)
+                            db.channelDao().deleteBySource(old.id)
+                            db.channelDao().deleteBySource("${old.id}__staging")
+                            if (db.extraEpgSourceDao().getById(old.id) == null) {
+                                db.epgProgramDao().deleteBySource(old.id)
+                            }
+                            db.epgProgramDao().deleteBySource("${old.id}__staging")
+                            db.epgProgramDao().deleteBySource("${old.id}__staging_feed")
+                            db.sportsReplayDao().deleteBySource(old.id)
+                            db.playlistSourceDao().deleteById(old.id)
+                        }
+                        for (entry in payload.entries) {
+                            db.playlistSourceDao().upsert(entry.entity)
+                        }
+                        connection.usePrepared(
+                            "INSERT OR REPLACE INTO dialbird_seed_commit (slot, token) VALUES (1, ?)",
+                        ) { statement ->
+                            statement.bindText(1, recovery.token)
+                            statement.step()
+                        }
+                    }
+                }
+            } catch (failure: Throwable) {
+                // Room rolls its rows back on failure. Consult the commit marker before
+                // addressing the vault so recovery is also correct after a process restart.
+                runCatching { finishRecovery(prefs, { db }, secretStore, clearStartupCache) }
+                    .onFailure { failure.addSuppressed(it) }
+                throw failure
+            }
+            finishRecovery(prefs, { db }, secretStore, clearStartupCache)
+            true
+        }
+    }
+
+    suspend fun recoverPendingImport(
+        prefs: PreferencesStore,
+        dbProvider: () -> DialbirdDatabase,
+        secretStore: SourceSecretProvider,
+        clearStartupCache: () -> Unit = {},
+    ) = SyncRepository.globalSyncMutex.withLock {
+        withContext(NonCancellable) {
+            finishRecovery(prefs, dbProvider, secretStore, clearStartupCache)
+        }
+    }
+
+    private suspend fun finishRecovery(
+        prefs: PreferencesStore,
+        dbProvider: () -> DialbirdDatabase,
+        secretStore: SourceSecretProvider,
+        clearStartupCache: () -> Unit,
+    ) {
+        if (!prefs.getBoolean(PREF_SEED_RECOVERY_PENDING)) return
+        val vault = secretStore as? CustomSeedRecoveryStore
+            ?: error("The credential vault cannot recover an interrupted seed import")
+        val serialized = vault.readSeedRecovery()
+        if (serialized != null) {
+            val recovery = seedJson.decodeFromString<Recovery>(serialized)
+            val db = dbProvider()
+            val committed = db.useReaderConnection { connection ->
+                val hasMarker = connection.usePrepared(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dialbird_seed_commit'",
+                ) { it.step() }
+                hasMarker && connection.usePrepared("SELECT token FROM dialbird_seed_commit WHERE slot = 1") {
+                    it.step() && it.getText(0) == recovery.token
+                }
+            }
+            if (committed) {
+                recovery.removedSourceIds.forEach(secretStore::deleteSecrets)
+                clearStartupCache()
+                runCatching { DialbirdDatabase.runWalMaintenance(db, truncate = true) }
+                check(prefs.edit(commit = true) {
+                    putBoolean(PREF_ONBOARDING_COMPLETED, true)
+                    putString(PREF_SEED_APPLIED_ID, recovery.seedId)
+                    putString(PREF_SEED_SHA256, recovery.digest)
+                }) { "Could not record the applied custom seed revision" }
+            } else {
+                secretStore.restoreRawSecretSnapshot(recovery.snapshots)
+            }
+            vault.writeSeedRecovery(null)
+        }
+        check(prefs.edit(commit = true) { remove(PREF_SEED_RECOVERY_PENDING) }) {
+            "Could not clear the pending seed recovery flag"
+        }
+    }
+}

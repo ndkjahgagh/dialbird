@@ -1,18 +1,52 @@
 package com.dialbird.app.apple
 
+import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.CatchupDiagnosticsState
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
+import com.dialbird.app.UserSyncStatus
 import com.dialbird.app.data.config.DiscoveredCloneTv
+import com.dialbird.app.data.config.DvrPaddingPolicy
 import com.dialbird.app.data.config.JellyfinConfig
+import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexSecretStore
 import com.dialbird.app.data.config.PreferencesEditor
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StartupCacheStats
+import com.dialbird.app.data.config.StartupCatalogCache
+import com.dialbird.app.data.config.StartupCatalogSnapshot
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.TmdbConfig
+import com.dialbird.app.data.config.TmdbSecretStore
+import com.dialbird.app.data.config.UserSyncConfig
+import com.dialbird.app.data.config.UserSyncResult
+import com.dialbird.app.data.config.UserSyncSecretStore
+import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.UserProfileEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.db.VodMetadataCacheEntity
+import com.dialbird.app.data.db.runInWriteTransaction
+import com.dialbird.app.data.ingest.GuideHealthStore
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.SyncRepository
 import com.dialbird.app.data.net.ParsedHttpUrl
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.jellyfin.JellyfinMediaSegment
+import com.dialbird.app.player.DeviceCapabilitySnapshot
+import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
+import com.dialbird.app.player.PlaybackEnginePreference
+import com.dialbird.app.player.SavedSubtitleMode
+import com.dialbird.app.player.SavedTrackDescriptor
+import com.dialbird.app.player.VerifiedStreamStats
+import com.dialbird.app.player.VerifiedStreamStatsFormatter
+import com.dialbird.app.player.VodTrackMatcher
+import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingRemoveResult
@@ -20,37 +54,59 @@ import com.dialbird.app.recording.ScheduledWindowTrim
 import com.dialbird.app.recording.SmbDeleteResult
 import com.dialbird.app.recording.SmbRecordingStorage
 import com.dialbird.app.recording.SmbSharedDvrIndex
+import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.recording.SmbTestResult
 import com.dialbird.app.vm.ToastState
 import com.dialbird.app.vm.core.DvrPlatform
+import com.dialbird.app.vm.core.InMemorySecretStore
 import com.dialbird.app.vm.core.JellyfinPlatform
 import com.dialbird.app.vm.core.JellyfinSecretStore
 import com.dialbird.app.vm.core.KeyTokenStrings
 import com.dialbird.app.vm.core.LanPlatform
 import com.dialbird.app.vm.core.LocaleHost
 import com.dialbird.app.vm.core.PendingNasManifestRemoval
+import com.dialbird.app.vm.core.PlexPlatform
 import com.dialbird.app.vm.core.SmbDvrSecretStore
+import com.dialbird.app.vm.core.SourceSyncPlatform
 import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.vm.core.VodDownloadPlatformHost
+import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodEpisodeItem
+import com.dialbird.app.vod.VodKind
 import kotlinx.atomicfu.locks.SynchronizedObject
 import kotlinx.atomicfu.locks.synchronized
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.Clock
 import kotlinx.datetime.TimeZone
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okio.Path.Companion.toPath
+import platform.Foundation.NSApplicationSupportDirectory
+import platform.Foundation.NSFileManager
 import platform.Foundation.NSLocale
 import platform.Foundation.NSNumber
 import platform.Foundation.NSProcessInfo
+import platform.Foundation.NSSearchPathForDirectoriesInDomains
+import platform.Foundation.NSString
+import platform.Foundation.NSTemporaryDirectory
+import platform.Foundation.NSUTF8StringEncoding
 import platform.Foundation.NSUserDefaults
+import platform.Foundation.NSUserDomainMask
 import platform.Foundation.currentLocale
 import platform.Foundation.localeIdentifier
 import platform.Foundation.numberWithLongLong
+import platform.Foundation.stringWithContentsOfFile
+import platform.Foundation.writeToFile
 
 /** Swift Keychain-backed key/value store bridged to KMP [AppleSecretStore]. */
 interface AppleKeychainStringStore {
@@ -60,15 +116,24 @@ interface AppleKeychainStringStore {
     fun consumeCorruptionFlag(): Boolean
 }
 
+/** Outcome of an Apple DVR scheduling request routed through [AppleDvrDelegate]. */
+sealed class AppleDvrScheduleResult {
+    data class Scheduled(
+        val recording: Recording,
+        val appliedTrims: List<Recording> = emptyList(),
+    ) : AppleDvrScheduleResult()
+    data class Failed(val reason: String) : AppleDvrScheduleResult()
+}
+
 /** Optional Swift-side SMB / LAN DVR delegate for recording operations onto SMB NAS or LAN DVR Companion. */
 interface AppleDvrDelegate {
-    fun scheduleRecording(item: Recording, prePaddingMinutes: Int, postPaddingMinutes: Int): Recording
+    fun scheduleRecording(item: Recording, prePaddingMinutes: Int, postPaddingMinutes: Int): AppleDvrScheduleResult
     fun scheduleAutoDvrRecording(
         item: Recording,
         prePaddingMinutes: Int,
         postPaddingMinutes: Int,
         trims: List<ScheduledWindowTrim>,
-    )
+    ): AppleDvrScheduleResult
     fun stopRecording(recordingId: String)
     fun removeRecording(item: Recording, forceRemoveRowOnly: Boolean): RecordingRemoveResult
     fun resolvePlaybackUris(item: Recording): List<String>
@@ -185,10 +250,10 @@ class AppleUserDefaultsPreferencesStore(
     }
 }
 
-/** Fail-closed Apple Keychain-backed credential store for playlist secrets, SMB DVR, and Jellyfin. */
+/** Fail-closed Apple Keychain-backed credential store for playlist secrets, SMB DVR, Jellyfin, Plex, TMDB, and User Sync. */
 class AppleSecretStore(
     private val keychain: AppleKeychainStringStore,
-) : SourceSecretProvider, SmbDvrSecretStore, JellyfinSecretStore {
+) : SourceSecretProvider, SmbDvrSecretStore, JellyfinSecretStore, PlexSecretStore, TmdbSecretStore, UserSyncSecretStore {
     private val lock = SynchronizedObject()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -198,6 +263,9 @@ class AppleSecretStore(
         private const val PENDING_DEL_PREFIX = "pdel:"
         private const val SMB_KEY = "smb_config"
         private const val JELLYFIN_KEY = "jellyfin_config"
+        private const val PLEX_KEY = "plex_config"
+        private const val TMDB_KEY = "tmdb_config"
+        private const val USER_SYNC_KEY = "user_sync_config"
     }
 
     override fun getSecrets(sourceId: String): SourceSecrets = synchronized(lock) {
@@ -297,6 +365,45 @@ class AppleSecretStore(
     override fun clearJellyfinConfig() = synchronized(lock) {
         keychain.setString(JELLYFIN_KEY, null)
     }
+
+    override fun getPlexConfig(): PlexConfig = synchronized(lock) {
+        val raw = keychain.getString(PLEX_KEY) ?: return@synchronized PlexConfig()
+        runCatching { json.decodeFromString(PlexConfig.serializer(), raw) }.getOrDefault(PlexConfig())
+    }
+
+    override fun setPlexConfig(config: PlexConfig) = synchronized(lock) {
+        keychain.setString(PLEX_KEY, json.encodeToString(PlexConfig.serializer(), config))
+    }
+
+    override fun clearPlexConfig() = synchronized(lock) {
+        keychain.setString(PLEX_KEY, null)
+    }
+
+    override fun getTmdbConfig(): TmdbConfig = synchronized(lock) {
+        val raw = keychain.getString(TMDB_KEY) ?: return@synchronized TmdbConfig()
+        runCatching { json.decodeFromString(TmdbConfig.serializer(), raw) }.getOrDefault(TmdbConfig())
+    }
+
+    override fun setTmdbConfig(config: TmdbConfig) = synchronized(lock) {
+        keychain.setString(TMDB_KEY, json.encodeToString(TmdbConfig.serializer(), config))
+    }
+
+    override fun clearTmdbConfig() = synchronized(lock) {
+        keychain.setString(TMDB_KEY, null)
+    }
+
+    override fun getUserSyncConfig(): UserSyncConfig = synchronized(lock) {
+        val raw = keychain.getString(USER_SYNC_KEY) ?: return@synchronized UserSyncConfig()
+        runCatching { json.decodeFromString(UserSyncConfig.serializer(), raw) }.getOrDefault(UserSyncConfig())
+    }
+
+    override fun setUserSyncConfig(config: UserSyncConfig) = synchronized(lock) {
+        keychain.setString(USER_SYNC_KEY, json.encodeToString(UserSyncConfig.serializer(), config))
+    }
+
+    override fun clearUserSyncConfig() = synchronized(lock) {
+        keychain.setString(USER_SYNC_KEY, null)
+    }
 }
 
 class AppleLocaleHost(
@@ -347,7 +454,9 @@ class AppleDvrPlatform(
         item: Recording,
         prePaddingMinutes: Int,
         postPaddingMinutes: Int,
-    ): Recording = withContext(Dispatchers.IO) {
+    ): Recording = commitCompanionSchedule { db ->
+        val dvrDelegate = delegate
+            ?: throw IllegalStateException("DVR scheduling requires a paired LAN DVR Companion.")
         val now = Clock.System.now().toEpochMilliseconds()
         val effectiveStart = (item.startMs - prePaddingMinutes * 60_000L).coerceAtLeast(now)
         val effectiveEnd = maxOf(item.endMs + postPaddingMinutes * 60_000L, effectiveStart + 60_000L)
@@ -358,8 +467,15 @@ class AppleDvrPlatform(
             postPaddingMinutes = postPaddingMinutes,
             status = Recording.SCHEDULED,
         )
-        val scheduled = delegate?.scheduleRecording(normalized, prePaddingMinutes, postPaddingMinutes) ?: normalized
-        dbProvider()?.recordingDao()?.upsert(scheduled)
+        val scheduled = when (val result = dvrDelegate.scheduleRecording(normalized, prePaddingMinutes, postPaddingMinutes)) {
+            is AppleDvrScheduleResult.Scheduled -> result.recording
+            is AppleDvrScheduleResult.Failed ->
+                throw IllegalStateException(result.reason.ifBlank { "Recording could not be scheduled." })
+        }
+        if (scheduled.status == Recording.FAILED) {
+            throw IllegalStateException(scheduled.detail.ifBlank { "Recording could not be scheduled." })
+        }
+        db.recordingDao().upsert(scheduled)
         scheduled
     }
 
@@ -369,11 +485,9 @@ class AppleDvrPlatform(
         postPaddingMinutes: Int,
         trims: List<ScheduledWindowTrim>,
     ) {
-        withContext(Dispatchers.IO) {
-            val dao = dbProvider()?.recordingDao()
-            for (trim in trims) {
-                dao?.deleteIdle(trim.recordingId)
-            }
+        commitCompanionSchedule { db ->
+            val dvrDelegate = delegate
+                ?: throw IllegalStateException("Auto-DVR scheduling requires a paired LAN DVR Companion.")
             val now = Clock.System.now().toEpochMilliseconds()
             val effectiveStart = (item.startMs - prePaddingMinutes * 60_000L).coerceAtLeast(now)
             val effectiveEnd = maxOf(item.endMs + postPaddingMinutes * 60_000L, effectiveStart + 60_000L)
@@ -384,10 +498,46 @@ class AppleDvrPlatform(
                 postPaddingMinutes = postPaddingMinutes,
                 status = Recording.SCHEDULED,
             )
-            delegate?.scheduleAutoDvrRecording(normalized, prePaddingMinutes, postPaddingMinutes, trims)
-            dao?.upsert(normalized)
+            val (scheduled, appliedTrims) = when (
+                val result = dvrDelegate.scheduleAutoDvrRecording(normalized, prePaddingMinutes, postPaddingMinutes, trims)
+            ) {
+                is AppleDvrScheduleResult.Scheduled -> result.recording to result.appliedTrims
+                is AppleDvrScheduleResult.Failed ->
+                    throw IllegalStateException(result.reason.ifBlank { "Auto-DVR recording could not be scheduled." })
+            }
+            if (scheduled.status == Recording.FAILED) {
+                throw IllegalStateException(scheduled.detail.ifBlank { "Auto-DVR recording could not be scheduled." })
+            }
+            db.runInWriteTransaction {
+                val dao = db.recordingDao()
+                for (applied in appliedTrims) {
+                    val cur = dao.find(applied.id) ?: continue
+                    if (cur.status != Recording.SCHEDULED) continue
+                    val effStart = applied.startMs
+                    val effEnd = applied.endMs
+                    val effPre = DvrPaddingPolicy.clampPre(applied.prePaddingMinutes)
+                    val effPost = DvrPaddingPolicy.clampPost(applied.postPaddingMinutes)
+                    if (effEnd > effStart &&
+                        (effStart != cur.startMs ||
+                            effEnd != cur.endMs ||
+                            effPre != cur.prePaddingMinutes ||
+                            effPost != cur.postPaddingMinutes)
+                    ) {
+                        dao.updateScheduledWindow(cur.id, effStart, effEnd, effPre, effPost)
+                    }
+                }
+                dao.upsert(scheduled)
+            }
         }
     }
+
+    private suspend fun <T> commitCompanionSchedule(block: suspend (DialbirdDatabase) -> T): T =
+        withContext(Dispatchers.IO) {
+            val db = dbProvider() ?: error("Recording storage is unavailable.")
+            // Once submitted, a remote commit must finish reconciliation and local persistence even
+            // if the requesting screen or Auto-DVR scan is cancelled in the meantime.
+            withContext(NonCancellable) { block(db) }
+        }
 
     override fun stopRecordingService(recordingId: String) {
         delegate?.stopRecording(recordingId)
@@ -397,6 +547,11 @@ class AppleDvrPlatform(
         withContext(Dispatchers.IO) {
             val res = if (delegate != null) {
                 delegate.removeRecording(item, forceRemoveRowOnly)
+            } else if (item.originDevice?.contains("Companion") == true && !forceRemoveRowOnly) {
+                RecordingRemoveResult.StorageDeleteFailed(
+                    storage = "Companion",
+                    reason = "LAN DVR Companion is not paired.",
+                )
             } else {
                 val smbRel = item.smbRelativePath?.takeIf { it.isNotBlank() }
                 if (smbRel != null && !forceRemoveRowOnly) {
@@ -464,7 +619,7 @@ class AppleDvrPlatform(
         delegate?.isChasePlayReady(item) ?: false
 
     override fun testSmbConnection(config: SmbDvrConfig): SmbTestResult =
-        delegate?.testSmbConnection(config) ?: SmbRecordingStorage().testConnection(config)
+        delegate?.testSmbConnection(config) ?: SmbRecordingStorage.testConnection(config)
 
     override fun readPendingNasManifestRemovals(): List<PendingNasManifestRemoval> {
         val raw = prefs.getStringSet("pending_nas_manifest_removals", emptySet())
@@ -492,6 +647,58 @@ class AppleJellyfinPlatform(
     override fun elapsedRealtime(): Long = storePlatform.elapsedRealtimeMs()
 }
 
+class ApplePlexPlatform(
+    private val storePlatform: StorePlatformHost,
+    private val deviceModelName: String,
+    private val onClearArtworkCache: () -> Unit = {},
+) : PlexPlatform {
+    override fun clearPlexArtworkAuth() {
+        IptvHttpClient.clearPlexArtworkAuth()
+        onClearArtworkCache()
+    }
+    override fun setPlexArtworkAuth(origin: ParsedHttpUrl, token: String) {
+        IptvHttpClient.setPlexArtworkAuth(origin.toString(), token)
+    }
+    override fun deviceModel(): String? = deviceModelName.trim().ifBlank { NSProcessInfo.processInfo.hostName }
+    override fun elapsedRealtime(): Long = storePlatform.elapsedRealtimeMs()
+    override suspend fun probeSmbShare(
+        config: PlexConfig,
+        host: String,
+        shareName: String,
+        relativePath: String,
+    ): Boolean {
+        val cleanHost = host.trim()
+        val cleanShare = shareName.trim().trim('/', '\\')
+        if (cleanHost.isEmpty() || cleanShare.isEmpty()) return false
+        if (!SmbRecordingStorage.isAllowedLanSmbHost(cleanHost)) return false
+        val smbCfg = SmbDvrConfig(
+            enabled = true,
+            host = cleanHost,
+            share = cleanShare,
+            subdir = "",
+            username = config.smbUsername,
+            password = config.smbPassword,
+            domain = config.smbDomain,
+            allowUnencryptedSmb2Fallback = config.smbAllowUnencryptedSmb2Fallback,
+        )
+        val trimmedRel = relativePath.trim()
+        val probePath = trimmedRel.ifEmpty { ".dialbird_smb_probe" }
+        val res = withContext(Dispatchers.IO) {
+            withTimeoutOrNull(2_500L) {
+                runCatching {
+                    SmbRecordingStorage.recordingSizeResult(smbCfg, probePath)
+                }.getOrDefault(SmbSizeResult.Unreachable)
+            } ?: SmbSizeResult.Unreachable
+        }
+        val leaf = trimmedRel.substringAfterLast('\\').substringAfterLast('/')
+        return if (trimmedRel.isEmpty() || leaf == "probe") {
+            res is SmbSizeResult.Found || res is SmbSizeResult.NotFound
+        } else {
+            res is SmbSizeResult.Found
+        }
+    }
+}
+
 class AppleLanPlatform(
     private val localeHost: LocaleHost,
     private val bridge: AppleLanBridgeDelegate? = null,
@@ -516,7 +723,38 @@ class AppleStorePlatformHost(
     private val keychain: AppleKeychainStringStore? = null,
     private val sportsBundleJsonLoader: () -> String? = { null },
     private val onLocalPlaybackActive: (Boolean) -> Unit = {},
+    storageDirPath: String? = null,
 ) : StorePlatformHost {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val baseDir: String = storageDirPath?.trim()?.takeIf { it.isNotEmpty() }
+        ?: (NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, true).firstOrNull() as? String)
+            ?.let { "$it/Dialbird" }
+        ?: NSTemporaryDirectory().trimEnd('/')
+
+    override fun createSyncRepository(
+        db: DialbirdDatabase,
+        secretProvider: SourceSecretProvider,
+        httpClient: IptvHttpClient,
+    ): SyncRepository = SyncRepository(
+        db = db,
+        secretProvider = secretProvider,
+        httpClient = httpClient,
+        guideHealthStore = GuideHealthStore(storagePath = "$baseDir/${GuideHealthStore.FILE_NAME}".toPath()),
+    )
+
+    private val startupCatalogFile = "$baseDir/cache/${StartupCatalogCache.FILE_NAME}"
+    private val verifiedStatsFile = "$baseDir/verified_stream_stats.json"
+    private val vodTrackPrefsFile = "$baseDir/vod_track_prefs_v1.json"
+
+    private val startupLock = SynchronizedObject()
+    private val verifiedLock = SynchronizedObject()
+    private val verifiedEntries = LinkedHashMap<String, VerifiedStreamStats>()
+    private var verifiedLoaded = false
+
+    private val vodPrefLock = SynchronizedObject()
+    private val vodPrefEntries = LinkedHashMap<String, VodTrackPreferenceEntry>()
+    private var vodPrefLoaded = false
+
     override fun isTvDevice(): Boolean = isTvDeviceFlag
     override fun supportsHandheldPip(): Boolean = supportsPip && !isTvDeviceFlag
     override fun appVersionName(): String = appVersion
@@ -538,6 +776,231 @@ class AppleStorePlatformHost(
             else putString("saved_state_list_$key", value.joinToString("\u0001"))
         }
     }
+
+    override fun hydrateStrictHttpsPref(): Boolean = StreamUrlResolver.hydrateStrictHttpsPref(prefs)
+
+    override fun syncStrictHttpsPref(enabled: Boolean) {
+        StreamUrlResolver.setStrictHttpsCredentialsEnabled(enabled)
+    }
+
+    override fun loadStartupCatalog(enabled: Boolean, parentalEnabled: Boolean): Pair<StartupCatalogSnapshot?, StartupCacheStats> =
+        synchronized(startupLock) {
+            if (parentalEnabled) {
+                deleteFile(startupCatalogFile)
+                return@synchronized null to StartupCacheStats()
+            }
+            val raw = readUtf8File(startupCatalogFile) ?: return@synchronized null to StartupCacheStats()
+            val len = raw.encodeToByteArray().size.toLong()
+            if (len !in 2L..MAX_STARTUP_CACHE_BYTES) {
+                deleteFile(startupCatalogFile)
+                return@synchronized null to StartupCacheStats()
+            }
+            val snap = StartupCatalogCache.decode(raw)
+            if (snap == null) {
+                deleteFile(startupCatalogFile)
+                return@synchronized null to StartupCacheStats()
+            }
+            val stats = StartupCacheStats(
+                exists = true,
+                sizeBytes = len,
+                channelCount = snap.channels.size,
+                epgChannelCount = snap.guideSummaries.size,
+                savedAtEpochSec = snap.savedAtEpochSec,
+            )
+            (if (enabled) snap else null) to stats
+        }
+
+    override fun clearStartupCatalogCache() {
+        synchronized(startupLock) {
+            deleteFile(startupCatalogFile)
+        }
+    }
+
+    fun saveStartupCatalog(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats> =
+        synchronized(startupLock) {
+            val candidates = sequenceOf(
+                snapshot,
+                snapshot.copy(guideSummaries = emptyMap()),
+                snapshot.copy(guideSummaries = emptyMap(), channels = snapshot.channels.take(1_000)),
+                snapshot.copy(guideSummaries = emptyMap(), channels = snapshot.channels.take(400)),
+            )
+            var chosen: StartupCatalogSnapshot? = null
+            var chosenEncoded: String? = null
+            var chosenSize = 0L
+            for (cand in candidates) {
+                val encoded = StartupCatalogCache.encode(cand)
+                val byteLen = encoded.encodeToByteArray().size.toLong()
+                if (byteLen <= MAX_STARTUP_CACHE_BYTES) {
+                    chosen = cand
+                    chosenEncoded = encoded
+                    chosenSize = byteLen
+                    break
+                }
+            }
+            if (chosen == null || chosenEncoded == null) {
+                deleteFile(startupCatalogFile)
+                return@synchronized false to StartupCacheStats()
+            }
+            if (!writeUtf8FileAtomic(startupCatalogFile, chosenEncoded)) {
+                return@synchronized false to StartupCacheStats()
+            }
+            val savedStats = StartupCacheStats(
+                exists = true,
+                sizeBytes = chosenSize,
+                channelCount = chosen.channels.size,
+                epgChannelCount = chosen.guideSummaries.size,
+                savedAtEpochSec = chosen.savedAtEpochSec,
+            )
+            true to savedStats
+        }
+
+    override fun readVerifiedStreamStats(): Map<String, VerifiedStreamStats> = synchronized(verifiedLock) {
+        val nowMs = currentTimeMs()
+        ensureVerifiedLoadedLocked(nowMs)
+        snapshotVerifiedLocked(nowMs)
+    }
+
+    override fun recordVerifiedStreamStats(
+        channelId: String,
+        title: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        hdrFormat: String,
+    ): Boolean {
+        if (channelId.isBlank() || width <= 0 || height <= 0) return false
+        val cleanHdr = VerifiedStreamStatsFormatter.normalizeHdrLabel(hdrFormat)
+        val titleHash = title.hashCode()
+        val safeFps = fps.coerceAtLeast(0)
+        val nowMs = currentTimeMs()
+        return synchronized(verifiedLock) {
+            ensureVerifiedLoadedLocked(nowMs)
+            val cur = verifiedEntries[channelId]
+            val unchanged = cur != null &&
+                cur.width == width &&
+                cur.height == height &&
+                cur.fps == safeFps &&
+                cur.hdrFormat == cleanHdr &&
+                cur.titleHash == titleHash &&
+                (nowMs - cur.observedAtMs) < 6L * 60L * 60L * 1000L
+            if (unchanged) return@synchronized false
+            verifiedEntries.remove(channelId)
+            verifiedEntries[channelId] = VerifiedStreamStats(
+                width = width,
+                height = height,
+                fps = safeFps,
+                hdrFormat = cleanHdr,
+                titleHash = titleHash,
+                observedAtMs = nowMs,
+            )
+            while (verifiedEntries.size > MAX_LRU_ENTRIES) {
+                val eldest = verifiedEntries.keys.firstOrNull() ?: break
+                verifiedEntries.remove(eldest)
+            }
+            persistVerifiedLocked()
+            true
+        }
+    }
+
+    override fun snapshotVerifiedStreamStats(): Map<String, VerifiedStreamStats> = synchronized(verifiedLock) {
+        val nowMs = currentTimeMs()
+        ensureVerifiedLoadedLocked(nowMs)
+        snapshotVerifiedLocked(nowMs)
+    }
+
+    override fun formatVerifiedBadge(stats: VerifiedStreamStats): String =
+        VerifiedStreamStatsFormatter.formatBadge(stats)
+
+    override fun getVodTrackPref(scopeKey: String): VodTrackPreferenceEntry? {
+        if (scopeKey.isBlank()) return null
+        val nowMs = currentTimeMs()
+        return synchronized(vodPrefLock) {
+            ensureVodPrefsLoadedLocked(nowMs)
+            val existing = vodPrefEntries.remove(scopeKey) ?: return@synchronized null
+            vodPrefEntries[scopeKey] = existing
+            existing
+        }
+    }
+
+    override fun saveVodAudioPref(scopeKey: String, option: MediaTrackOption) {
+        if (scopeKey.isBlank()) return
+        val nowMs = currentTimeMs()
+        val descriptor = SavedTrackDescriptor(
+            language = VodTrackMatcher.normalizeLanguageCode(option.language),
+            label = option.rawLabel.ifBlank { option.label }.trim(),
+            channelCount = option.channelCount.coerceAtLeast(0),
+            mimeType = option.mimeType.trim(),
+        )
+        synchronized(vodPrefLock) {
+            ensureVodPrefsLoadedLocked(nowMs)
+            val prev = vodPrefEntries.remove(scopeKey)
+            vodPrefEntries[scopeKey] = (prev ?: VodTrackPreferenceEntry(scopeKey = scopeKey)).copy(
+                audio = descriptor,
+                updatedAtMs = nowMs,
+            )
+            while (vodPrefEntries.size > MAX_LRU_ENTRIES) {
+                val eldest = vodPrefEntries.keys.firstOrNull() ?: break
+                vodPrefEntries.remove(eldest)
+            }
+            persistVodPrefsLocked()
+        }
+    }
+
+    override fun saveVodSubtitlePref(scopeKey: String, option: MediaTrackOption?) {
+        if (scopeKey.isBlank()) return
+        val nowMs = currentTimeMs()
+        synchronized(vodPrefLock) {
+            ensureVodPrefsLoadedLocked(nowMs)
+            val prev = vodPrefEntries.remove(scopeKey)
+            val base = prev ?: VodTrackPreferenceEntry(scopeKey = scopeKey)
+            vodPrefEntries[scopeKey] = if (option == null) {
+                base.copy(
+                    subtitleMode = SavedSubtitleMode.OFF,
+                    subtitle = null,
+                    updatedAtMs = nowMs,
+                )
+            } else {
+                base.copy(
+                    subtitleMode = SavedSubtitleMode.SELECTED,
+                    subtitle = SavedTrackDescriptor(
+                        language = VodTrackMatcher.normalizeLanguageCode(option.language),
+                        label = option.rawLabel.ifBlank { option.label }.trim(),
+                        channelCount = 0,
+                        mimeType = option.mimeType.trim(),
+                    ),
+                    updatedAtMs = nowMs,
+                )
+            }
+            while (vodPrefEntries.size > MAX_LRU_ENTRIES) {
+                val eldest = vodPrefEntries.keys.firstOrNull() ?: break
+                vodPrefEntries.remove(eldest)
+            }
+            persistVodPrefsLocked()
+        }
+    }
+
+    override fun deviceCapabilities(): DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(
+        videoCodecs = setOf("h264", "hevc", "vp9", "av1"),
+        supportsDolbyVisionDisplay = true,
+        passthroughAudioCodecs = setOf("ac3", "eac3"),
+    )
+
+    override fun redactDiagnosticText(raw: String): String {
+        var out = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(raw.trim())
+        out = SENSITIVE_HEADERS_RE.replace(out, "[redacted]")
+        out = SENSITIVE_DETAILS_RE.replace(out, "[redacted]")
+        for (rawSecret in StreamUrlResolver.activeConfiguredSecrets()) {
+            val secret = rawSecret.trim()
+            if (secret.length < 3) continue
+            out = if (secret.length < 5) {
+                Regex("(?<![A-Za-z0-9])${Regex.escape(secret)}(?![A-Za-z0-9])").replace(out, "[redacted]")
+            } else {
+                out.replace(secret, "[redacted]")
+            }
+        }
+        return out
+    }
+
     override fun onLocalPlaybackActiveChanged(active: Boolean) = onLocalPlaybackActive(active)
     override fun loadSportsConfigBundle(): com.dialbird.app.sports.SportsConfigBundle =
         createSportsConfigLoader(prefs).loadBundledConfig()
@@ -547,6 +1010,188 @@ class AppleStorePlatformHost(
             rawConfigProvider = sportsBundleJsonLoader,
             prefs = prefs,
         )
+
+    private fun ensureVerifiedLoadedLocked(nowMs: Long) {
+        if (verifiedLoaded) return
+        verifiedLoaded = true
+        val raw = readUtf8File(verifiedStatsFile) ?: return
+        if (raw.encodeToByteArray().size.toLong() !in 1L..MAX_VERIFIED_DISK_BYTES) return
+        val decoded = runCatching {
+            json.decodeFromString<Map<String, VerifiedStreamStats>>(raw)
+        }.getOrNull() ?: return
+        verifiedEntries.clear()
+        for ((k, v) in decoded) {
+            if (v.width > 0 && v.height > 0 && nowMs - v.observedAtMs <= MAX_VERIFIED_AGE_MS) {
+                verifiedEntries[k] = v
+                if (verifiedEntries.size >= MAX_LRU_ENTRIES) break
+            }
+        }
+    }
+
+    private fun snapshotVerifiedLocked(nowMs: Long): Map<String, VerifiedStreamStats> {
+        val it = verifiedEntries.entries.iterator()
+        var evicted = false
+        while (it.hasNext()) {
+            val e = it.next()
+            if (nowMs - e.value.observedAtMs > MAX_VERIFIED_AGE_MS) {
+                it.remove()
+                evicted = true
+            }
+        }
+        if (evicted) persistVerifiedLocked()
+        return LinkedHashMap(verifiedEntries)
+    }
+
+    private fun persistVerifiedLocked() {
+        var encoded = json.encodeToString(verifiedEntries.toMap())
+        while (encoded.encodeToByteArray().size.toLong() > MAX_VERIFIED_DISK_BYTES && verifiedEntries.isNotEmpty()) {
+            val eldest = verifiedEntries.keys.firstOrNull() ?: break
+            verifiedEntries.remove(eldest)
+            encoded = json.encodeToString(verifiedEntries.toMap())
+        }
+        if (encoded.encodeToByteArray().size.toLong() <= MAX_VERIFIED_DISK_BYTES) {
+            writeUtf8FileAtomic(verifiedStatsFile, encoded)
+        }
+    }
+
+    private fun ensureVodPrefsLoadedLocked(nowMs: Long) {
+        if (vodPrefLoaded) return
+        vodPrefLoaded = true
+        val raw = readUtf8File(vodTrackPrefsFile) ?: return
+        if (raw.encodeToByteArray().size.toLong() !in 1L..MAX_VOD_PREFS_DISK_BYTES) return
+        val decoded = runCatching {
+            json.decodeFromString<List<VodTrackPreferenceEntry>>(raw)
+        }.getOrNull() ?: return
+        vodPrefEntries.clear()
+        for (item in decoded) {
+            if (item.scopeKey.isNotBlank() && (nowMs - item.updatedAtMs) <= MAX_VOD_PREFS_AGE_MS) {
+                vodPrefEntries[item.scopeKey] = item
+                if (vodPrefEntries.size >= MAX_LRU_ENTRIES) break
+            }
+        }
+    }
+
+    private fun persistVodPrefsLocked() {
+        var encoded = json.encodeToString(vodPrefEntries.values.toList())
+        while (encoded.encodeToByteArray().size.toLong() > MAX_VOD_PREFS_DISK_BYTES && vodPrefEntries.isNotEmpty()) {
+            val eldest = vodPrefEntries.keys.firstOrNull() ?: break
+            vodPrefEntries.remove(eldest)
+            encoded = json.encodeToString(vodPrefEntries.values.toList())
+        }
+        if (encoded.encodeToByteArray().size.toLong() <= MAX_VOD_PREFS_DISK_BYTES) {
+            writeUtf8FileAtomic(vodTrackPrefsFile, encoded)
+        }
+    }
+
+    @OptIn(ExperimentalForeignApi::class)
+    private fun readUtf8File(path: String): String? = runCatching {
+        val fm = NSFileManager.defaultManager
+        if (!fm.fileExistsAtPath(path)) return@runCatching null
+        NSString.stringWithContentsOfFile(path, encoding = NSUTF8StringEncoding, error = null)
+    }.getOrNull()
+
+    @OptIn(ExperimentalForeignApi::class)
+    private fun writeUtf8FileAtomic(path: String, content: String): Boolean = runCatching {
+        val dir = path.substringBeforeLast('/', "")
+        if (dir.isNotEmpty()) {
+            NSFileManager.defaultManager.createDirectoryAtPath(
+                path = dir,
+                withIntermediateDirectories = true,
+                attributes = null,
+                error = null,
+            )
+        }
+        @Suppress("CAST_NEVER_SUCCEEDS")
+        (content as NSString).writeToFile(
+            path = path,
+            atomically = true,
+            encoding = NSUTF8StringEncoding,
+            error = null,
+        )
+    }.getOrDefault(false)
+
+    @OptIn(ExperimentalForeignApi::class)
+    private fun deleteFile(path: String) {
+        runCatching {
+            val fm = NSFileManager.defaultManager
+            if (fm.fileExistsAtPath(path)) {
+                fm.removeItemAtPath(path, error = null)
+            }
+        }
+    }
+
+    private companion object {
+        const val MAX_STARTUP_CACHE_BYTES = 4L * 1024L * 1024L
+        const val MAX_LRU_ENTRIES = 500
+        const val MAX_VERIFIED_DISK_BYTES = 128L * 1024L
+        const val MAX_VERIFIED_AGE_MS = 30L * 24L * 60L * 60L * 1000L
+        const val MAX_VOD_PREFS_DISK_BYTES = 256L * 1024L
+        const val MAX_VOD_PREFS_AGE_MS = 365L * 24L * 60L * 60L * 1000L
+
+        val SENSITIVE_HEADERS_RE = Regex(
+            """(?:^|\b)(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))\s*(?::|=)\s*[^\r\n]+""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE),
+        )
+        val SENSITIVE_DETAILS_RE = Regex(
+            """\b(?:bearer|basic)\s+\S+|""" +
+                """["']?(?:user(?:name)?|pass(?:word|phrase)?|pwd|token|auth(?:orization)?|api[_-]?key|secret|cookie|mac|exportheadervalue)["']?\s*(?::|=)\s*(?:"[^"\r\n]+"|'[^'\r\n]+'|\S+)|""" +
+                """\b(?:[0-9a-f]{2}(?::|-)){5}[0-9a-f]{2}\b|""" +
+                """\blocalhost(?::\d{1,5})?(?:/\S*)?\b""",
+            RegexOption.IGNORE_CASE,
+        )
+    }
+}
+
+private class AppleSourceSyncPlatform(
+    private val storePlatform: AppleStorePlatformHost,
+    private val playbackActiveProvider: () -> Boolean,
+    private val runningRecordingsProvider: () -> Boolean,
+) : SourceSyncPlatform {
+    override fun cancelReminderAlarm(reminderId: String) = Unit
+    override fun clearVodReplayCache() = Unit
+    override fun clearStartupCache() = storePlatform.clearStartupCatalogCache()
+    override fun saveStartupCacheWithStats(snapshot: StartupCatalogSnapshot): Pair<Boolean, StartupCacheStats> =
+        storePlatform.saveStartupCatalog(snapshot)
+    override fun schedulePeriodicSync(
+        intervalHours: Int,
+        enabled: Boolean,
+        allowMetered: Boolean?,
+        forceUpdate: Boolean,
+    ) = Unit
+    override fun hasInternetCapability(): Boolean = true
+    override fun isActiveNetworkMetered(): Boolean = false
+    override fun isPlaybackActiveOrRecent(): Boolean = playbackActiveProvider()
+    override fun hasRunningRecordings(): Boolean = runningRecordingsProvider()
+}
+
+class AppleVodDownloadPlatformHost(
+    downloadsDirPath: String?,
+) : VodDownloadPlatformHost {
+    private val normalizedDir: String? = downloadsDirPath?.trim()?.takeIf { it.isNotEmpty() }
+
+    @OptIn(ExperimentalForeignApi::class)
+    override fun downloadsDirPath(): String? {
+        val dir = normalizedDir ?: return null
+        val fm = NSFileManager.defaultManager
+        if (!fm.fileExistsAtPath(dir)) {
+            fm.createDirectoryAtPath(
+                dir,
+                withIntermediateDirectories = true,
+                attributes = null,
+                error = null,
+            )
+        }
+        return dir
+    }
+
+    @OptIn(ExperimentalForeignApi::class)
+    override fun deleteLocalFile(path: String): Boolean {
+        val clean = path.trim()
+        if (clean.isEmpty()) return false
+        val fm = NSFileManager.defaultManager
+        if (!fm.fileExistsAtPath(clean)) return true
+        return fm.removeItemAtPath(clean, error = null)
+    }
 }
 
 /**
@@ -567,15 +1212,29 @@ class DialbirdAppleContainer(
     sportsBundleJsonLoader: () -> String? = { null },
     onLocaleChanged: (String) -> Unit = {},
     onClearJellyfinArtworkCache: () -> Unit = {},
+    onClearPlexArtworkCache: () -> Unit = {},
     onLocalPlaybackActive: (Boolean) -> Unit = {},
+    platformDownloadsDir: String? = null,
+    vodDownloadPlatformHost: VodDownloadPlatformHost? = null,
 ) {
     val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val prefs: PreferencesStore = AppleUserDefaultsPreferencesStore(suiteName = preferencesSuiteName)
-    val secretStore: SourceSecretProvider =
-        if (keychainStore != null) AppleSecretStore(keychainStore) else com.dialbird.app.vm.core.InMemorySecretStore()
+    private val appleSecretStore: AppleSecretStore? = keychainStore?.let(::AppleSecretStore)
+    private val fallbackSecretStore: InMemorySecretStore? = if (appleSecretStore == null) InMemorySecretStore() else null
+    val secretStore: SourceSecretProvider = appleSecretStore ?: fallbackSecretStore!!
+    private val smbSecretStore: SmbDvrSecretStore = appleSecretStore ?: fallbackSecretStore!!
+    private val jellyfinSecretStore: JellyfinSecretStore = appleSecretStore ?: fallbackSecretStore!!
+    private val plexSecretStore: PlexSecretStore = appleSecretStore ?: fallbackSecretStore!!
+    private val tmdbSecretStore: TmdbSecretStore = appleSecretStore ?: fallbackSecretStore!!
+    private val userSyncSecretStore: UserSyncSecretStore = appleSecretStore ?: fallbackSecretStore!!
+    private val resolvedVodDownloadHost: VodDownloadPlatformHost = vodDownloadPlatformHost
+        ?: AppleVodDownloadPlatformHost(
+            downloadsDirPath = platformDownloadsDir?.takeIf { it.isNotBlank() }
+                ?: dbPath.substringBeforeLast('/', "").takeIf { it.isNotBlank() }?.let { "$it/vod_downloads" },
+        )
     val db: DialbirdDatabase = DialbirdDatabase.buildAppleDatabase(dbPath = dbPath)
     val localeHost: LocaleHost = AppleLocaleHost(prefs = prefs, onLocaleChanged = onLocaleChanged)
-    val storePlatform: StorePlatformHost = AppleStorePlatformHost(
+    private val appleStorePlatform = AppleStorePlatformHost(
         prefs = prefs,
         isTvDeviceFlag = isTvDevice,
         appVersion = appVersion,
@@ -583,13 +1242,18 @@ class DialbirdAppleContainer(
         keychain = keychainStore,
         sportsBundleJsonLoader = sportsBundleJsonLoader,
         onLocalPlaybackActive = onLocalPlaybackActive,
+        storageDirPath = dbPath.substringBeforeLast('/', "").ifBlank { null },
     )
+    val storePlatform: StorePlatformHost = appleStorePlatform
     val store: DialbirdStore = DialbirdStore(
         parentScope = scope,
         prefs = prefs,
         secretStore = secretStore,
-        smbSecretStore = (secretStore as? SmbDvrSecretStore) ?: com.dialbird.app.vm.core.InMemorySecretStore(),
-        jellyfinSecretStore = (secretStore as? JellyfinSecretStore) ?: com.dialbird.app.vm.core.InMemorySecretStore(),
+        smbSecretStore = smbSecretStore,
+        jellyfinSecretStore = jellyfinSecretStore,
+        tmdbSecretStore = tmdbSecretStore,
+        userSyncSecretStore = userSyncSecretStore,
+        vodDownloadPlatform = resolvedVodDownloadHost,
         dbProvider = { db },
         playbackEngine = playbackEngine,
         storePlatform = storePlatform,
@@ -598,12 +1262,23 @@ class DialbirdAppleContainer(
             prefs = prefs,
             delegate = dvrDelegate,
             dbProvider = { db },
-            smbSecretStore = (secretStore as? SmbDvrSecretStore) ?: com.dialbird.app.vm.core.InMemorySecretStore(),
+            smbSecretStore = smbSecretStore,
+        ),
+        sourceSyncPlatform = AppleSourceSyncPlatform(
+            storePlatform = appleStorePlatform,
+            playbackActiveProvider = { playbackEngine.hasActivePlayback() },
+            runningRecordingsProvider = { store.uiState.value.recordings.any { it.status == Recording.ACTIVE } },
         ),
         jellyfinPlatform = AppleJellyfinPlatform(
             storePlatform = storePlatform,
             deviceModelName = deviceModelName,
             onClearArtworkCache = onClearJellyfinArtworkCache,
+        ),
+        plexSecretStore = plexSecretStore,
+        plexPlatform = ApplePlexPlatform(
+            storePlatform = storePlatform,
+            deviceModelName = deviceModelName,
+            onClearArtworkCache = onClearPlexArtworkCache,
         ),
         lanPlatform = AppleLanPlatform(localeHost = localeHost, bridge = lanBridgeDelegate),
         strings = strings,
@@ -615,6 +1290,162 @@ class DialbirdAppleContainer(
     val uiState: StateFlow<MainUiState> get() = store.uiState
     val toastState: StateFlow<ToastState?> get() = store.toastState
     val syncStatusText: StateFlow<String> get() = store.syncStatusText
+
+    fun activePlexFallbackUrl(): String? =
+        (store.activeTarget as? ActivePlaybackTarget.PlexItemTarget)?.plan?.fallbackUrl?.takeIf { it.isNotBlank() }
+
+    fun currentPlexConfig(): PlexConfig = plexSecretStore.getPlexConfig()
+
+    // Profiles & Kids Mode
+    val activeProfile: UserProfileEntity get() = store.uiState.value.activeProfile
+    val profiles: List<UserProfileEntity> get() = store.uiState.value.profiles
+    val showProfilePicker: Boolean get() = store.uiState.value.showProfilePicker
+    val isKidsModeRestricted: Boolean get() = store.uiState.value.isKidsModeRestricted
+
+    fun openProfilePicker() = store.openProfilePicker()
+    fun dismissProfilePicker() = store.dismissProfilePicker()
+
+    @Throws(Exception::class)
+    suspend fun switchProfile(profileId: String, pinInput: String? = null): Boolean =
+        store.switchProfile(profileId, pinInput)
+
+    @Throws(Exception::class)
+    suspend fun createProfile(
+        name: String,
+        avatarColor: String = "#38BDF8",
+        isKidsProfile: Boolean = false,
+        allowedGroupsJson: String? = null,
+        countryFilterJson: String? = null,
+        pin: String? = null,
+    ): UserProfileEntity = store.createProfile(
+        name = name,
+        avatarColor = avatarColor,
+        isKidsProfile = isKidsProfile,
+        allowedGroupsJson = allowedGroupsJson,
+        countryFilterJson = countryFilterJson,
+        pin = pin,
+    )
+
+    @Throws(Exception::class)
+    suspend fun updateProfile(
+        profileId: String,
+        name: String? = null,
+        avatarColor: String? = null,
+        isKidsProfile: Boolean? = null,
+        allowedGroupsJson: String? = null,
+        countryFilterJson: String? = null,
+        pin: String? = null,
+        clearPin: Boolean = false,
+        clearAllowedGroups: Boolean = false,
+        clearCountryFilter: Boolean = false,
+    ): UserProfileEntity? = store.updateProfile(
+        profileId = profileId,
+        name = name,
+        avatarColor = avatarColor,
+        isKidsProfile = isKidsProfile,
+        allowedGroupsJson = allowedGroupsJson,
+        countryFilterJson = countryFilterJson,
+        pin = pin,
+        clearPin = clearPin,
+        clearAllowedGroups = clearAllowedGroups,
+        clearCountryFilter = clearCountryFilter,
+    )
+
+    @Throws(Exception::class)
+    suspend fun deleteProfile(profileId: String): Boolean = store.deleteProfile(profileId)
+    @Throws(Exception::class)
+    suspend fun unlockKidsSettings(pinInput: String?): Boolean = store.unlockKidsSettings(pinInput)
+    fun lockKidsSettings() = store.lockKidsSettings()
+
+    // Manual Catch-Up & Diagnostics
+    val catchupDiagnostics: CatchupDiagnosticsState get() = store.uiState.value.catchupDiagnostics
+    fun playManualCatchup(channel: ChannelEntity, startEpochSec: Long, durationMinutes: Int = 120) =
+        store.playManualCatchup(channel, startEpochSec, durationMinutes)
+    fun runCatchupDiagnostics(channel: ChannelEntity) = store.runCatchupDiagnostics(channel)
+    fun dismissCatchupDiagnostics() = store.dismissCatchupDiagnostics()
+
+    // Audio Boost & Dual Engine Preference
+    val audioGainPercent: Int get() = store.uiState.value.audioGainPercent
+    val playbackEnginePreference: PlaybackEnginePreference get() = store.uiState.value.playbackEnginePreference
+    val activeEngineBackend: String get() = store.uiState.value.singlePlayer.activeEngineBackend
+
+    fun setAudioGainPercent(percent: Int, channelId: String? = null) =
+        store.setAudioGainPercent(percent, channelId)
+    fun setPlaybackEnginePreference(pref: PlaybackEnginePreference, channelId: String? = null) =
+        store.setPlaybackEnginePreference(pref, channelId)
+
+    // Jellyfin MediaSegments
+    val activeMediaSegments: List<JellyfinMediaSegment> get() = store.uiState.value.singlePlayer.activeMediaSegments
+    fun activeSkipSegment(positionMs: Long): JellyfinMediaSegment? = store.activeSkipSegment(positionMs)
+    fun skipActiveMediaSegment() = store.skipActiveMediaSegment()
+
+    // Offline VOD Downloads
+    val vodDownloads: List<VodDownloadEntity> get() = store.uiState.value.vodDownloads
+    fun enqueueIptvVodDownload(item: VodCatalogItem, episode: VodEpisodeItem? = null): String =
+        store.enqueueIptvVodDownload(item, episode)
+    fun enqueueJellyfinDownload(item: JellyfinItem) = store.enqueueJellyfinDownload(item)
+    fun enqueueVodDownload(
+        sourceId: String,
+        itemKind: String,
+        itemId: String,
+        title: String,
+        streamRef: String,
+        subtitle: String = "",
+        posterUrl: String = "",
+        seriesId: String? = null,
+        seasonNumber: Int = 0,
+        episodeNumber: Int = 0,
+        containerExt: String = "mp4",
+    ): String = store.enqueueVodDownload(
+        sourceId = sourceId,
+        itemKind = itemKind,
+        itemId = itemId,
+        title = title,
+        streamRef = streamRef,
+        subtitle = subtitle,
+        posterUrl = posterUrl,
+        seriesId = seriesId,
+        seasonNumber = seasonNumber,
+        episodeNumber = episodeNumber,
+        containerExt = containerExt,
+    )
+    fun pauseVodDownload(downloadId: String) = store.pauseVodDownload(downloadId)
+    fun resumeVodDownload(downloadId: String) = store.resumeVodDownload(downloadId)
+    fun deleteVodDownload(downloadId: String) = store.deleteVodDownload(downloadId)
+    fun playOfflineDownload(downloadId: String) = store.playOfflineDownload(downloadId)
+
+    // Opt-In TMDB Enrichment & Cast Filter
+    val tmdbConfigured: Boolean get() = store.uiState.value.tmdbConfigured
+    val tmdbMetadataByKey: Map<String, VodMetadataCacheEntity> get() = store.uiState.value.tmdbMetadataByKey
+    val personFilterQuery: String get() = store.uiState.value.personFilterQuery
+
+    fun setTmdbReadToken(token: String) = store.setTmdbReadToken(token)
+    fun enrichVodMetadata(kind: VodKind, title: String, year: String = "") =
+        store.enrichVodMetadata(kind, title, year)
+    @Throws(Exception::class)
+    suspend fun enrichVodMetadataNow(kind: VodKind, title: String, year: String = ""): VodMetadataCacheEntity? =
+        store.enrichVodMetadataNow(kind, title, year)
+    fun filterVodByPerson(personName: String) = store.filterVodByPerson(personName)
+    fun filteredIptvVodItems(): List<VodCatalogItem> = store.filteredIptvVodItems()
+    fun filteredJellyfinBrowseItems(): List<JellyfinItem> = store.filteredJellyfinBrowseItems()
+
+    // Self-Hosted Encrypted User Sync
+    val userSyncConfig: UserSyncConfig get() = store.uiState.value.userSyncConfig
+    val userSyncStatus: UserSyncStatus get() = store.uiState.value.userSyncStatus
+
+    @Throws(Exception::class)
+    suspend fun saveUserSyncConfig(
+        config: UserSyncConfig,
+        passwordOrToken: String? = null,
+        passphrase: String? = null,
+    ): Boolean = store.saveUserSyncConfig(config, passwordOrToken, passphrase)
+    fun clearUserSyncConfig() = store.clearUserSyncConfig()
+    fun testUserSyncConnection() = store.testUserSyncConnection()
+    @Throws(Exception::class)
+    suspend fun testUserSyncConnectionNow(): Boolean = store.testUserSyncConnectionNow()
+    fun syncNowWithUserRemote() = store.syncNowWithUserRemote()
+    @Throws(Exception::class)
+    suspend fun syncNowWithUserRemoteAsync(): UserSyncResult = store.syncNowWithUserRemoteAsync()
 
     fun onForeground() = store.onForegroundStart()
     fun onBackground(keepLiveAudioAlive: Boolean = false) = store.onBackgroundStop(keepLiveAudioAlive = keepLiveAudioAlive)

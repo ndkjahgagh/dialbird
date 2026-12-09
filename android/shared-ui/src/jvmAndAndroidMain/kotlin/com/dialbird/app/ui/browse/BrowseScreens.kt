@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,12 +39,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -71,6 +75,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.player.VerifiedStreamStatsFormatter
@@ -111,7 +116,6 @@ import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.dialbirdSwitchColors
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
-import com.dialbird.app.ui.theme.rememberEpgNowBucketSec
 import java.util.TimeZone
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
@@ -146,7 +150,7 @@ fun FavoritesScreen(
     val reorderFocusRequester = remember { FocusRequester() }
     var contextChannel by remember { mutableStateOf<ChannelEntity?>(null) }
     val listState = rememberLazyListState()
-    androidx.compose.runtime.LaunchedEffect(state.parent.restricted, state.visibleChannels) {
+    androidx.compose.runtime.LaunchedEffect(state.isMutationRestricted, state.visibleChannels) {
         val cId = contextChannel?.channelId ?: return@LaunchedEffect
         if (state.visibleChannels.none { it.channelId == cId }) contextChannel = null
     }
@@ -403,7 +407,7 @@ fun FavoritesScreen(
     contextChannel?.let { ch ->
         val chPref = state.channelPrefs[ch.channelId]
         val castChannel = LocalCastChannel.current
-        val restricted = state.parent.restricted
+        val restricted = state.isMutationRestricted
         ChannelContextMenuDialog(
             channel = ch,
             isFavorite = ch.channelId in state.favoriteChannelIds,
@@ -428,8 +432,8 @@ fun FavoritesScreen(
             onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
             backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
             onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) }),
-            onCastChannel = if (!state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
-            onOpenExternal = if (restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
+            onCastChannel = if (!restricted && !state.effectiveParentRules.restricted && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
+            onOpenExternal = if (restricted || state.effectiveParentRules.restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
             onDismiss = { contextChannel = null },
         )
     }
@@ -455,39 +459,45 @@ fun AllChannelsScreen(
     var recordingEpgHit by remember { mutableStateOf<Pair<ChannelEntity, EpgProgramEntity>?>(null) }
     var searchEditTrigger by remember { mutableIntStateOf(0) }
     val groupsBtnFocus = remember { FocusRequester() }
-    androidx.compose.runtime.LaunchedEffect(state.parent.restricted, state.visibleChannels) {
-        if (state.parent.restricted) {
+    androidx.compose.runtime.LaunchedEffect(state.isMutationRestricted, state.visibleChannels) {
+        if (state.isMutationRestricted) {
             showGroupsDialog = false
             reorderGroupName = null
         }
         val cId = contextChannel?.channelId
         val dId = selectedEpgHit?.first?.channelId
+        val rId = recordingEpgHit?.first?.channelId
         if (cId != null && state.visibleChannels.none { it.channelId == cId }) contextChannel = null
         if (dId != null && state.visibleChannels.none { it.channelId == dId }) selectedEpgHit = null
+        if (rId != null && state.visibleChannels.none { it.channelId == rId }) recordingEpgHit = null
     }
 
     val baseChannels = remember(state.visibleChannels, state.unhealthyChannelIds, state.showUnhealthyFeeds) {
         if (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty()) state.visibleChannels
         else state.visibleChannels.filterNot { it.channelId in state.unhealthyChannelIds }
     }
-    val filtered = remember(
+    val filtered by produceState(
+        initialValue = if (state.directorySearchQuery.isBlank() && !state.directoryFavoritesOnly) baseChannels else emptyList(),
         baseChannels,
         state.directorySearchQuery,
         state.ftsSearchChannelIds,
         state.favoriteChannelIds,
         state.directoryFavoritesOnly,
     ) {
-        val ftsSet = state.ftsSearchChannelIds
         val q = state.directorySearchQuery.trim()
-        if (q.isNotEmpty() && ftsSet != null) {
-            baseChannels.filter { ch ->
-                (!state.directoryFavoritesOnly || ch.channelId in state.favoriteChannelIds) &&
-                    ch.channelId in ftsSet
-            }
-        } else {
-            ChannelDirectoryPolicy.filterChannels(
-                channels = baseChannels,
+        val ftsSet = state.ftsSearchChannelIds
+        if (q.isEmpty() && !state.directoryFavoritesOnly) {
+            value = baseChannels
+            return@produceState
+        }
+        if (q.isNotEmpty()) {
+            delay(90L)
+        }
+        value = withContext(Dispatchers.Default) {
+            filterDirectoryChannels(
+                baseChannels = baseChannels,
                 query = state.directorySearchQuery,
+                ftsSearchChannelIds = ftsSet,
                 favoriteIds = state.favoriteChannelIds,
                 favoritesOnly = state.directoryFavoritesOnly,
             )
@@ -526,7 +536,7 @@ fun AllChannelsScreen(
         enabled = state.isTvDevice,
     )
     RestoreFocusOnOverlayDismiss(
-        overlayOpen = contextChannel != null || selectedEpgHit != null,
+        overlayOpen = contextChannel != null || selectedEpgHit != null || recordingEpgHit != null,
         restoreTarget = if (targetChannelId != null) targetFocusRequester else filterPillFocusRequester,
         enabled = state.isTvDevice,
     )
@@ -585,7 +595,7 @@ fun AllChannelsScreen(
                     focusRequester = filterPillFocusRequester,
                     onClick = { viewModel.setDirectoryFavoritesOnly(!state.directoryFavoritesOnly) },
                 )
-                if (!state.parent.restricted) {
+                if (!state.isMutationRestricted) {
                     DialbirdActionPill(
                         label = if (state.hiddenGroups.isEmpty()) stringResource(Res.string.browse_groups) else stringResource(Res.string.browse_groups_hidden_count, state.hiddenGroups.size),
                         selected = showGroupsDialog,
@@ -621,7 +631,7 @@ fun AllChannelsScreen(
                     modifier = Modifier.focusRestorer(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(state.epgSearchResults, key = { "${it.channel.channelId}_${it.program.startEpochSec}" }, contentType = { "epg_search_hit" }) { hit ->
+                    itemsIndexed(state.epgSearchResults, key = { idx, it -> "${it.channel.channelId}_${it.program.startEpochSec}_$idx" }, contentType = { _, _ -> "epg_search_hit" }) { _, hit ->
                         val curNowSec = nowSecState.value
                         val isPastCatchup = hit.program.endEpochSec <= curNowSec &&
                             StreamUrlResolver.isCatchupAvailable(hit.channel, hit.program, curNowSec)
@@ -687,6 +697,22 @@ fun AllChannelsScreen(
                 }
             } else if (filtered.isEmpty() && state.epgSearchResults.isEmpty()) {
                 val hasFilter = state.directorySearchQuery.isNotBlank() || state.directoryFavoritesOnly
+                val failingSources = state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
+                val hasZeroChannelErrors = !hasFilter && !state.isSyncing && state.hiddenGroups.isEmpty() && failingSources.isNotEmpty()
+                val baseBody = stringResource(
+                    when {
+                        hasFilter -> Res.string.browse_try_different_search
+                        state.sources.isEmpty() -> Res.string.browse_connect_source_body
+                        state.isSyncing -> Res.string.browse_channel_list_syncing
+                        state.hiddenGroups.isNotEmpty() -> Res.string.browse_choose_groups_body
+                        else -> Res.string.browse_check_source_sync
+                    }
+                )
+                val infoBody = if (hasZeroChannelErrors) {
+                    failingSources.joinToString("\n") { "${it.name}: ${it.lastSyncError}" }
+                } else {
+                    baseBody
+                }
                 DialbirdInfoCard(
                     title = stringResource(
                         when {
@@ -697,19 +723,11 @@ fun AllChannelsScreen(
                             else -> Res.string.guide_no_channels_title
                         }
                     ),
-                    body = stringResource(
-                        when {
-                            hasFilter -> Res.string.browse_try_different_search
-                            state.sources.isEmpty() -> Res.string.browse_connect_source_body
-                            state.isSyncing -> Res.string.browse_channel_list_syncing
-                            state.hiddenGroups.isNotEmpty() -> Res.string.browse_choose_groups_body
-                            else -> Res.string.browse_check_source_sync
-                        }
-                    ),
+                    body = infoBody,
                     actionLabel = when {
                         hasFilter -> stringResource(Res.string.browse_clear_filters)
                         state.isSyncing -> null
-                        state.hiddenGroups.isNotEmpty() && !state.parent.restricted -> stringResource(Res.string.browse_choose_groups)
+                        state.hiddenGroups.isNotEmpty() && !state.isMutationRestricted -> stringResource(Res.string.browse_choose_groups)
                         else -> stringResource(Res.string.common_open_settings)
                     },
                     onAction = {
@@ -718,7 +736,7 @@ fun AllChannelsScreen(
                                 viewModel.setDirectorySearchQuery("")
                                 viewModel.setDirectoryFavoritesOnly(false)
                             }
-                            state.hiddenGroups.isNotEmpty() && !state.parent.restricted -> showGroupsDialog = true
+                            state.hiddenGroups.isNotEmpty() && !state.isMutationRestricted -> showGroupsDialog = true
                             else -> viewModel.selectSection(NavSection.SETTINGS)
                         }
                     },
@@ -827,7 +845,7 @@ fun AllChannelsScreen(
     contextChannel?.let { ch ->
         val chPref = state.channelPrefs[ch.channelId]
         val castChannel = LocalCastChannel.current
-        val restricted = state.parent.restricted
+        val restricted = state.isMutationRestricted
         ChannelContextMenuDialog(
             channel = ch,
             isFavorite = ch.channelId in state.favoriteChannelIds,
@@ -852,19 +870,17 @@ fun AllChannelsScreen(
             onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
             backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
             onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) }),
-            onCastChannel = if (!state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
-            onOpenExternal = if (restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
+            onCastChannel = if (!restricted && !state.effectiveParentRules.restricted && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
+            onOpenExternal = if (restricted || state.effectiveParentRules.restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
             onDismiss = { contextChannel = null },
         )
     }
 
-    if (showGroupsDialog && !state.parent.restricted) {
+    if (showGroupsDialog && !state.isMutationRestricted) {
         val allGroupNames = remember(state.allEnabledChannels, state.buckets, state.groupPrefs, state.channelPrefs) {
             val allRawBuckets = state.allEnabledChannels
                 .filter { it.visibility == "visible" }
-                .map { ch ->
-                    state.channelPrefs[ch.channelId]?.customGroup?.trim()?.takeIf { it.isNotEmpty() } ?: ch.bucket
-                }
+                .map { ch -> effectiveChannelGroup(ch, state.channelPrefs) }
                 .filter { it.isNotBlank() }
                 .distinct()
             val visibleInOrder = state.buckets.filter { it in allRawBuckets }
@@ -930,8 +946,8 @@ fun AllChannelsScreen(
             var dialogReorderTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
             val dialogReorderFocus = remember { FocusRequester() }
             if (activeReorderGroup != null) {
-                val groupChannels = remember(state.visibleChannels, activeReorderGroup) {
-                    state.visibleChannels.filter { it.bucket == activeReorderGroup }
+                val groupChannels = remember(state.visibleChannels, state.channelPrefs, activeReorderGroup) {
+                    state.visibleChannels.filter { effectiveChannelGroup(it, state.channelPrefs) == activeReorderGroup }
                 }
                 androidx.compose.runtime.LaunchedEffect(groupChannels, dialogReorderTarget) {
                     if (dialogReorderTarget != null) {
@@ -1010,8 +1026,8 @@ fun AllChannelsScreen(
                         dialogReorderTarget = null
                     }
                 }
-                val groupCounts = remember(state.visibleChannels) {
-                    state.visibleChannels.groupingBy { it.bucket }.eachCount()
+                val groupCounts = remember(state.visibleChannels, state.channelPrefs) {
+                    state.visibleChannels.groupingBy { effectiveChannelGroup(it, state.channelPrefs) }.eachCount()
                 }
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
@@ -1096,3 +1112,57 @@ fun AllChannelsScreen(
 
 private val BrowseDialogRowShape = RoundedCornerShape(8.dp)
 private val BrowseSwitchRingShape = RoundedCornerShape(18.dp)
+
+internal fun effectiveChannelGroup(
+    channel: ChannelEntity,
+    channelPrefs: Map<String, ChannelPrefEntity>,
+): String = channelPrefs[channel.channelId]?.customGroup?.trim()?.takeIf { it.isNotEmpty() } ?: channel.bucket
+
+internal fun filterDirectoryChannels(
+    baseChannels: List<ChannelEntity>,
+    query: String,
+    ftsSearchChannelIds: Set<String>?,
+    favoriteIds: Set<String>,
+    favoritesOnly: Boolean,
+): List<ChannelEntity> {
+    val q = query.trim()
+    return when {
+        q.isNotEmpty() && ftsSearchChannelIds != null -> {
+            baseChannels.filter { ch ->
+                (!favoritesOnly || ch.channelId in favoriteIds) &&
+                    ch.channelId in ftsSearchChannelIds
+            }
+        }
+        q.isNotEmpty() -> {
+            val splitRe = Regex("[\\s_./:-]+")
+            val rawTokens = q.split(splitRe).map { it.trim() }.filter { it.isNotEmpty() }
+            val normTokens = rawTokens.map {
+                com.dialbird.app.data.mapping.SmartChannelMapper.normalizeProviderText(it).uppercase()
+            }
+            baseChannels.filter { ch ->
+                if (favoritesOnly && ch.channelId !in favoriteIds) return@filter false
+                if (ch.channelNumber?.toString() == q) return@filter true
+                rawTokens.indices.all { idx ->
+                    val rawTok = rawTokens[idx]
+                    val normTok = normTokens.getOrElse(idx) { "" }
+                    ch.title.contains(rawTok, ignoreCase = true) ||
+                        ch.tvgName.contains(rawTok, ignoreCase = true) ||
+                        ch.callSign.contains(rawTok, ignoreCase = true) ||
+                        ch.network.contains(rawTok, ignoreCase = true) ||
+                        ch.bucket.contains(rawTok, ignoreCase = true) ||
+                        ch.rawGroup.contains(rawTok, ignoreCase = true) ||
+                        ch.channelNumber?.toString()?.contains(rawTok, ignoreCase = true) == true ||
+                        (normTok.isNotEmpty() && ch.normBlob.contains(normTok, ignoreCase = true))
+                }
+            }
+        }
+        else -> {
+            ChannelDirectoryPolicy.filterChannels(
+                channels = baseChannels,
+                query = query,
+                favoriteIds = favoriteIds,
+                favoritesOnly = favoritesOnly,
+            )
+        }
+    }
+}

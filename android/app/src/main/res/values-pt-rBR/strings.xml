@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <plurals name="channels"><item quantity="one">%1$d canal</item><item quantity="other">%1$d canais</item></plurals>
-    <plurals name="sources"><item quantity="one">%1$d fonte</item><item quantity="other">%1$d fontes</item></plurals>
-    <plurals name="favorites"><item quantity="one">%1$d favorito</item><item quantity="other">%1$d favoritos</item></plurals>
-    <plurals name="common_synced_channels"><item quantity="one">%1$d canal sincronizado</item><item quantity="other">%1$d canais sincronizados</item></plurals>
-    <plurals name="common_synced_live_channels"><item quantity="one">%1$d canal ao vivo sincronizado</item><item quantity="other">%1$d canais ao vivo sincronizados</item></plurals>
-    <plurals name="source_read_entries_none_shown"><item quantity="one">%1$d entrada ao vivo lida. Nenhuma pôde ser exibida.</item><item quantity="other">%1$d entradas ao vivo lidas. Nenhuma pôde ser exibida.</item></plurals>
-    <plurals name="source_insecure_live_entries"><item quantity="one">A reprodução exige HTTPS para %1$d endereço de canal com credenciais. Peça URLs de stream seguras ao seu provedor.</item><item quantity="other">A reprodução exige HTTPS para %1$d endereços de canal com credenciais. Peça URLs de stream seguras ao seu provedor.</item></plurals>
-    <plurals name="multiview_limited_tiles_notice"><item quantity="one">Limitado a %1$d quadro pelas conexões da conta</item><item quantity="other">Limitado a %1$d quadros pelas conexões da conta</item></plurals>
-    <plurals name="multiview_layout_supports_tiles"><item quantity="one">Este layout suporta %1$d quadro</item><item quantity="other">Este layout suporta %1$d quadros</item></plurals>
-    <plurals name="parental_try_again_seconds"><item quantity="one">Tente novamente em %1$d segundo.</item><item quantity="other">Tente novamente em %1$d segundos.</item></plurals>
-    <plurals name="settings_backup_restored_sanitized"><item quantity="one">%1$d fonte restaurada (sanitizada — reinsira as credenciais em Configurações para sincronizar).</item><item quantity="other">%1$d fontes restauradas (sanitizadas — reinsira as credenciais em Configurações para sincronizar).</item></plurals>
+    <plurals name="channels"><item quantity="one">%1$d canal</item><item quantity="many">%1$d de canais</item><item quantity="other">%1$d canais</item></plurals>
+    <plurals name="sources"><item quantity="one">%1$d fonte</item><item quantity="many">%1$d de fontes</item><item quantity="other">%1$d fontes</item></plurals>
+    <plurals name="favorites"><item quantity="one">%1$d favorito</item><item quantity="many">%1$d de favoritos</item><item quantity="other">%1$d favoritos</item></plurals>
+    <plurals name="common_synced_channels"><item quantity="one">%1$d canal sincronizado</item><item quantity="many">%1$d de canais sincronizados</item><item quantity="other">%1$d canais sincronizados</item></plurals>
+    <plurals name="common_synced_live_channels"><item quantity="one">%1$d canal ao vivo sincronizado</item><item quantity="many">%1$d de canais ao vivo sincronizados</item><item quantity="other">%1$d canais ao vivo sincronizados</item></plurals>
+    <plurals name="source_read_entries_none_shown"><item quantity="one">%1$d entrada ao vivo lida. Nenhuma pôde ser exibida.</item><item quantity="many">%1$d de entradas ao vivo lidas. Nenhuma pôde ser exibida.</item><item quantity="other">%1$d entradas ao vivo lidas. Nenhuma pôde ser exibida.</item></plurals>
+    <plurals name="source_insecure_live_entries"><item quantity="one">A reprodução exige HTTPS para %1$d endereço de canal com credenciais. Peça URLs de stream seguras ao seu provedor.</item><item quantity="many">A reprodução exige HTTPS para %1$d endereços de canal com credenciais. Peça URLs de stream seguras ao seu provedor.</item><item quantity="other">A reprodução exige HTTPS para %1$d endereços de canal com credenciais. Peça URLs de stream seguras ao seu provedor.</item></plurals>
+    <plurals name="multiview_limited_tiles_notice"><item quantity="one">Limitado a %1$d quadro pelas conexões da conta</item><item quantity="many">Limitado a %1$d quadros pelas conexões da conta</item><item quantity="other">Limitado a %1$d quadros pelas conexões da conta</item></plurals>
+    <plurals name="multiview_layout_supports_tiles"><item quantity="one">Este layout suporta %1$d quadro</item><item quantity="many">Este layout suporta %1$d quadros</item><item quantity="other">Este layout suporta %1$d quadros</item></plurals>
+    <plurals name="parental_try_again_seconds"><item quantity="one">Tente novamente em %1$d segundo.</item><item quantity="many">Tente novamente em %1$d segundos.</item><item quantity="other">Tente novamente em %1$d segundos.</item></plurals>
+    <plurals name="settings_backup_restored_sanitized"><item quantity="one">%1$d fonte restaurada (sanitizada — reinsira as credenciais em Configurações para sincronizar).</item><item quantity="many">%1$d de fontes restauradas (sanitizadas — reinsira as credenciais em Configurações para sincronizar).</item><item quantity="other">%1$d fontes restauradas (sanitizadas — reinsira as credenciais em Configurações para sincronizar).</item></plurals>
     <string name="common_close">Fechar</string>
     <string name="common_cancel">Cancelar</string>
     <string name="common_continue">Continuar</string>
@@ -144,6 +144,9 @@
     <string name="notif_reminder_channel_desc">Lembretes de próximos jogos esportivos e do Guia de TV.</string>
     <string name="notif_reminder_starting_soon">Começando em breve em %1$s</string>
     <string name="notif_reminder_watch_now">Assistir agora</string>
+    <string name="notif_vod_download_channel_name">Downloads offline</string>
+    <string name="notif_vod_download_title">Baixando %1$s</string>
+    <string name="notif_vod_download_body">Downloads ativos: %1$d</string>
     <string name="err_dvr_persist_folder">Não foi possível manter a permissão de gravação na pasta selecionada.</string>
     <string name="err_voice_search_unavailable">A busca por voz não está disponível neste dispositivo.</string>
     <string name="err_folder_picker_unavailable">O seletor de pastas não está disponível neste dispositivo.</string>
@@ -339,8 +342,8 @@
     <string name="tv_clone_err_empty">Resposta vazia da TV de origem.</string>
     <string name="tv_clone_err_network">Não foi possível conectar à TV de origem na rede local.</string>
     <string name="tv_clone_err_failed">Falha ao clonar a TV.</string>
-    <plurals name="recordings_nas_sync_merged_plural"><item quantity="one">%1$d gravação compartilhada sincronizada do NAS.</item><item quantity="other">%1$d gravações compartilhadas sincronizadas do NAS.</item></plurals>
-    <plurals name="source_groups_filter_saved_plural"><item quantity="one">%1$d grupo selecionado salvo. Ressincronizando…</item><item quantity="other">%1$d grupos selecionados salvos. Ressincronizando…</item></plurals>
+    <plurals name="recordings_nas_sync_merged_plural"><item quantity="one">%1$d gravação compartilhada sincronizada do NAS.</item><item quantity="many">%1$d de gravações compartilhadas sincronizadas do NAS.</item><item quantity="other">%1$d gravações compartilhadas sincronizadas do NAS.</item></plurals>
+    <plurals name="source_groups_filter_saved_plural"><item quantity="one">%1$d grupo selecionado salvo. Ressincronizando…</item><item quantity="many">%1$d de grupos selecionados salvos. Ressincronizando…</item><item quantity="other">%1$d grupos selecionados salvos. Ressincronizando…</item></plurals>
     <string name="settings_startup_cache_cleared">Cache de canais de início limpo.</string>
     <string name="settings_bg_sync_epg_running">Atualizando guia EPG…</string>
     <string name="settings_bg_sync_epg_done">Guia EPG atualizado.</string>
@@ -428,4 +431,40 @@
     <string name="dispatcharr_dvr_err_action_failed">Não foi possível atualizar a gravação do Dispatcharr.</string>
     <string name="player_details_copied">Detalhes copiados (URLs e credenciais omitidas)</string>
     <string name="sports_multiview_full">A multivisualização está cheia. Remova um canal.</string>
+    <string name="modules_at_least_one_required">Mantenha pelo menos um recurso do Dialbird ativado</string>
+    <string name="plex_connected_toast">Conectado ao Plex: %1$s</string>
+    <string name="plex_disconnected_toast">Desconectado do Plex</string>
+    <string name="plex_endpoint_unreachable">Nenhum servidor Plex acessível</string>
+    <string name="plex_err_auth_failed">Falha ao entrar no Plex</string>
+    <string name="plex_err_direct_stream_rejected">Direct Stream forçado bloqueado: o servidor tentou transcodificar vídeo (%1$s)</string>
+    <string name="plex_err_home_switch_failed">Não foi possível alternar o usuário do Plex Home</string>
+    <string name="plex_err_no_server_found">Nenhum servidor Plex Media Server encontrado nesta conta</string>
+    <string name="plex_err_pin_expired">O PIN do Plex expirou. Solicite um novo código.</string>
+    <string name="plex_err_playback_failed">Não foi possível iniciar a reprodução do Plex</string>
+    <string name="plex_label">Plex</string>
+    <string name="plex_not_connected">O Plex não está conectado</string>
+    <string name="err_database_integrity_warning">Aviso de integridade do banco de dados: %1$s</string>
+    <string name="err_dvr_module_disabled">O módulo DVR está desativado</string>
+    <string name="err_module_disabled">O módulo %1$s está desativado</string>
+    <string name="err_offline_dir_unavailable">O diretório de downloads offline está indisponível</string>
+    <string name="err_offline_download_not_ready">O download offline não está pronto</string>
+    <string name="err_offline_download_unavailable_profile">O download offline está indisponível para este perfil</string>
+    <string name="err_vod_downloads_parental">O controle parental restringe downloads de VOD</string>
+    <string name="err_vod_playback_parental">O controle parental restringe a reprodução de VOD</string>
+    <string name="profile_err_incorrect_pin">PIN do perfil incorreto</string>
+    <string name="profile_err_kids_exit_pin">PIN parental ou de administrador necessário para sair do Modo Infantil</string>
+    <string name="profile_err_unlock_manage">Desbloqueie o Modo Infantil ou o controle parental para gerenciar perfis</string>
+    <string name="vod_download_completed">Baixado: %1$s</string>
+    <string name="vod_download_failed">Falha no download</string>
+    <string name="plex_download_unlock">Desbloqueie o Plex Home para baixar</string>
+    <string name="plex_download_token_missing">O token do usuário do Plex Home está indisponível</string>
+    <string name="user_sync_passphrase_short">Use pelo menos 8 caracteres na senha de sincronização</string>
+    <string name="user_sync_saved">Configurações de sincronização criptografada salvas</string>
+    <string name="user_sync_updated">Configurações de sincronização atualizadas</string>
+    <string name="user_sync_unconfigured">A sincronização precisa ser configurada</string>
+    <string name="user_sync_reachable">Servidor de sincronização acessível</string>
+    <string name="user_sync_unreachable">Servidor de sincronização inacessível</string>
+    <string name="user_sync_counts">Perfis sincronizados: %1$d. Favoritos sincronizados: %2$d.</string>
+    <string name="tmdb_key_saved">Chave da API do TMDB salva</string>
+    <string name="tmdb_key_cleared">Chave da API do TMDB removida</string>
 </resources>

@@ -29,21 +29,31 @@
 -keep class com.dialbird.app.cast.DialbirdCastOptionsProvider { *; }
 -keep class * implements com.google.android.gms.cast.framework.OptionsProvider { *; }
 
-# Media3 ExoPlayer & Jellyfin FFmpeg JNI / reflection entry points.
+# Media3 ExoPlayer & in-tree Apache-2.0 Media3 FFmpeg JNI / reflection entry points.
 # media3-exoplayer ships consumer rules for the reflective extension-renderer constructors
-# (FfmpegAudioRenderer etc.) and the Jellyfin FFmpeg AAR ships rules for its JNI callback
-# (FfmpegAudioDecoder.growOutputBuffer). The app additionally probes
-# Class.forName("androidx.media3.decoder.ffmpeg.FfmpegLibrary") (IptvPlayerPool) and the JNI
-# library binds Java_androidx_media3_decoder_ffmpeg_* symbols, so that small package is kept
-# intact (the Jellyfin AAR uses the androidx.media3.decoder.ffmpeg package, not org.jellyfin.*).
-# The former blanket keeps on androidx.media3.decoder.** and androidx.media3.exoplayer.audio.**
-# were unnecessary: the app references those classes directly, without reflection.
+# (FfmpegAudioRenderer etc.), and our in-tree FfmpegAudioDecoder (linked dynamically against
+# LGPL-3.0 FFmpeg 9.0.1 shared libraries from libmpv-android-lgpl) uses JNI callback
+# FfmpegAudioDecoder.growOutputBuffer. The app also references FfmpegLibrary reflectively/directly
+# and the JNI library binds Java_androidx_media3_decoder_ffmpeg_* symbols, so that package is kept.
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -keep,includedescriptorclasses class androidx.media3.decoder.SimpleDecoderOutputBuffer { *; }
 -dontwarn androidx.media3.**
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
+
+# LGPL libmpv (dev.jdtech.mpv.MPVLib) JNI, inner classes & native callbacks
+-keep class dev.jdtech.mpv.MPVLib { *; }
+-keep class dev.jdtech.mpv.MPVLib$* { *; }
+-dontwarn dev.jdtech.mpv.**
+
+# ExoplayerHdrUtils / libdovi Rust JNI bridge (Dolby Vision Profile 7 -> 8.1)
+-keep class com.suyashbelekar.exoplayerhdrutils.** { *; }
+-dontwarn com.suyashbelekar.exoplayerhdrutils.**
+
+# libass-android (ass-media + ass-kt) JNI & native subtitle renderer
+-keep class io.github.peerless2012.ass.** { *; }
+-dontwarn io.github.peerless2012.ass.**
 
 # OkHttp / Tink / Security Crypto
 -dontwarn com.google.errorprone.annotations.**

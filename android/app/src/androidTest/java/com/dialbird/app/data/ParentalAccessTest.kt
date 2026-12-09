@@ -76,20 +76,21 @@ class ParentalAccessTest {
         val open = locked.copy(channelId = "public-$source", bucket = "Public group", canonicalKey = "open-$source")
         val recording = Recording(channelId = locked.channelId, sourceId = source, channelTitle = locked.title, title = "Private game",
             feedKey = locked.canonicalKey, groupKey = "Former group", startMs = 1L, endMs = 2L)
-        db.channelDao().insertBatch(listOf(locked, open))
-        db.playlistSourceDao().upsert(PlaylistSourceEntity(source, "Parent test", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
-        val scenario = ActivityScenario.launch(MainActivity::class.java)
-        lateinit var vm: MainViewModel
+        var scenario: ActivityScenario<MainActivity>? = null
         try {
-            scenario.onActivity { vm = ViewModelProvider(it)[MainViewModel::class.java] }
+            db.channelDao().insertBatch(listOf(locked, open))
+            db.playlistSourceDao().upsert(PlaylistSourceEntity(source, "Parent test", "M3U_PLAYLIST", "CURATED_PASSTHROUGH", 0))
+            val launched = ActivityScenario.launch(MainActivity::class.java).also { scenario = it }
+            lateinit var vm: MainViewModel
+            launched.onActivity { vm = ViewModelProvider(it)[MainViewModel::class.java] }
             withTimeout(15_000) { vm.uiState.first { s -> s.allEnabledChannels.any { it.channelId == locked.channelId } } }
             withContext(Dispatchers.Main) {
                 assertNull(vm.submitParentPin("7901", true))
                 vm.changeParentRules(vm.uiState.value.parent.copy(groups = setOf(locked.bucket), lockReplays = true))
                 assertTrue(vm.canAccessRecording(recording))
             }
-            scenario.moveToState(Lifecycle.State.CREATED)
-            scenario.moveToState(Lifecycle.State.RESUMED)
+            launched.moveToState(Lifecycle.State.CREATED)
+            launched.moveToState(Lifecycle.State.RESUMED)
             withTimeout(12_000) { vm.uiState.first { it.parent.restricted && it.allEnabledChannels.any { ch -> ch.channelId == open.channelId } } }
             assertFalse(vm.uiState.value.allEnabledChannels.any { it.channelId == locked.channelId })
             assertTrue(vm.uiState.value.sportsReplays.isEmpty())
@@ -101,10 +102,10 @@ class ParentalAccessTest {
             withTimeout(10_000) { vm.uiState.first { s -> s.allEnabledChannels.any { it.channelId == locked.channelId } } }
             assertTrue(vm.canAccessRecording(recording))
         } finally {
-            controls.disable()
-            db.channelDao().deleteBySource(source)
-            db.playlistSourceDao().deleteById(source)
-            scenario.close()
+            runCatching { controls.disable() }
+            runCatching { db.channelDao().deleteBySource(source) }
+            runCatching { db.playlistSourceDao().deleteById(source) }
+            runCatching { scenario?.close() }
         }
     }
 }

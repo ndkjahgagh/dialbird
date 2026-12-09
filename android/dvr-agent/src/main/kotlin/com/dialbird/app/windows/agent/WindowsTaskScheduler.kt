@@ -2,12 +2,11 @@ package com.dialbird.app.windows.agent
 
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import java.io.File
-import java.nio.charset.StandardCharsets
+import java.nio.charset.Charset
 import java.time.Instant
-import java.time.LocalDateTime
-import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.TimeUnit
+import java.util.Locale
 
 /**
  * Per-user Windows Task Scheduler integration (`schtasks /Create /XML ... /F`).
@@ -21,19 +20,29 @@ class WindowsTaskScheduler(
     private val paths: WindowsPlatformPaths,
     private val taskFolder: String = "\\Dialbird",
     private val agentExeOverride: File? = null,
-) {
+    private val commandRunner: ((List<String>) -> Result<String>)? = null,
+    private val processTimeoutSeconds: Long = DesktopSchedulerProcessRunner.DEFAULT_TIMEOUT_SECONDS,
+    private val maxOutputBytes: Int = DesktopSchedulerProcessRunner.DEFAULT_MAX_OUTPUT_BYTES,
+) : DesktopDvrScheduler {
     data class ResolvedAgentCommand(
         val command: String,
         val baseArguments: List<String>,
         val usesMsixAlias: Boolean,
     )
 
-    fun recordingTaskName(recordingId: String, prefix: String = "DVR_"): String {
-        val safeId = recordingId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        return "${taskFolder.trimEnd('\\')}\\$prefix$safeId"
+    override fun recordingTaskName(recordingId: String, prefix: String): String {
+        require(isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        require(VALID_PREFIX_RE.matches(prefix)) { "Invalid task prefix: $prefix" }
+        val normalizedPrefix = prefix.trimEnd('_', '-').lowercase(Locale.ROOT)
+        require(normalizedPrefix !in RESERVED_RECORDING_IDS) { "Reserved task prefix: $prefix" }
+        val name = "${taskFolder.trimEnd('\\')}\\$prefix$recordingId"
+        require(!name.equals(logonRecoveryTaskName(), ignoreCase = true)) {
+            "Recording task name cannot collide with recovery task: $name"
+        }
+        return name
     }
 
-    fun logonRecoveryTaskName(): String = "${taskFolder.trimEnd('\\')}\\DVR_LogonRecovery"
+    override fun logonRecoveryTaskName(): String = "${taskFolder.trimEnd('\\')}\\DVR_LogonRecovery"
 
     fun resolveAgentCommand(allowJvmFallback: Boolean = true): ResolvedAgentCommand {
         val explicitProp = System.getProperty(PROP_AGENT_EXE_OVERRIDE)?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
@@ -50,15 +59,9 @@ class WindowsTaskScheduler(
             val localAppData = System.getenv("LOCALAPPDATA")?.trim()?.takeIf { it.isNotEmpty() }
                 ?: File(System.getProperty("user.home"), "AppData\\Local").absolutePath
             val aliasExe = File(localAppData, "Microsoft\\WindowsApps\\$AGENT_EXE_NAME")
-            val comspec = System.getenv("ComSpec")?.takeIf { it.isNotBlank() } ?: "cmd.exe"
             return ResolvedAgentCommand(
-                command = comspec,
-                baseArguments = listOf(
-                    "/C",
-                    quoteArg(aliasExe.absolutePath),
-                    "--data-dir",
-                    quoteArg(paths.rootDir.absolutePath),
-                ),
+                command = aliasExe.absolutePath,
+                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
                 usesMsixAlias = true,
             )
         }
@@ -80,22 +83,11 @@ class WindowsTaskScheduler(
 
         // Dev / Gradle test fallback: reuse current JDK + classpath via a short @argsfile so Task
         // Scheduler invokes headless DvrAgentMainKt with zero length issues.
-        paths.ensureDirectories()
         val javaHome = System.getProperty("java.home")
         val javaw = File(javaHome, "bin\\javaw.exe").takeIf { it.isFile }
         val java = File(javaHome, "bin\\java.exe")
         val javaExe = (javaw ?: java).absolutePath
-        val argsFile = File(paths.dvrLogsDir, "dvr-agent-jvm.args")
-        val cp = System.getProperty("java.class.path").orEmpty()
-        val escapedCp = cp.replace("\\", "\\\\").replace("\"", "\\\"")
-        val argsContent = buildString {
-            appendLine("-Ddialbird.dataDir=${paths.rootDir.absolutePath.replace("\\", "\\\\")}")
-            appendLine("-Dfile.encoding=UTF-8")
-            appendLine("-cp")
-            appendLine("\"$escapedCp\"")
-            appendLine("com.dialbird.app.windows.agent.DvrAgentMainKt")
-        }
-        argsFile.writeText(argsContent, StandardCharsets.UTF_8)
+        val argsFile = DesktopSchedulerProcessRunner.writeJvmAgentArgsFile(paths)
         return ResolvedAgentCommand(
             command = javaExe,
             baseArguments = listOf(
@@ -107,24 +99,39 @@ class WindowsTaskScheduler(
         )
     }
 
-    fun scheduleRecordingTask(
+    internal fun buildRecordingArguments(
+        resolved: ResolvedAgentCommand,
         recordingId: String,
-        startEpochMs: Long,
-        taskName: String = recordingTaskName(recordingId),
-        wakeToRun: Boolean = true,
-        allowLoopback: Boolean = false,
-    ): Result<String> {
-        val resolved = resolveAgentCommand()
+        allowLoopback: Boolean,
+    ): String {
+        require(isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
         val cmdArgs = buildList {
             addAll(resolved.baseArguments)
             add("--record")
             add(recordingId)
             if (allowLoopback) add("--allow-loopback")
         }
-        val boundaryTime = LocalDateTime.ofInstant(
-            Instant.ofEpochMilli(maxOf(startEpochMs, System.currentTimeMillis() + 1_000L)),
-            ZoneId.systemDefault(),
-        ).format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"))
+        return cmdArgs.joinToString(" ") { quoteIfNeeded(it) }
+    }
+
+    override fun scheduleRecordingTask(
+        recordingId: String,
+        startEpochMs: Long,
+        taskName: String,
+        wakeToRun: Boolean,
+        allowLoopback: Boolean,
+    ): Result<String> {
+        require(isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        validateTaskName(taskName)
+        require(!taskName.equals(logonRecoveryTaskName(), ignoreCase = true)) {
+            "Recording task name cannot collide with recovery task: $taskName"
+        }
+        val resolved = resolveAgentCommand()
+        val arguments = buildRecordingArguments(resolved, recordingId, allowLoopback)
+        val boundaryTime = Instant.ofEpochMilli(
+            maxOf(startEpochMs, System.currentTimeMillis() + 1_000L),
+        ).atOffset(ZoneOffset.UTC)
+            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'"))
 
         val triggerXml = """
             <TimeTrigger>
@@ -136,14 +143,12 @@ class WindowsTaskScheduler(
             taskName = taskName,
             triggerXml = triggerXml,
             command = resolved.command,
-            arguments = cmdArgs.joinToString(" ") { arg ->
-                if (resolved.usesMsixAlias && arg == "/C") arg else quoteIfNeeded(arg)
-            },
+            arguments = arguments,
             wakeToRun = wakeToRun,
         ).map { taskName }
     }
 
-    fun registerLogonRecoveryTask(): Result<String> {
+    override fun registerLogonRecoveryTask(): Result<String> {
         val resolved = resolveAgentCommand()
         val cmdArgs = resolved.baseArguments + "--recover"
         val triggerXml = """
@@ -156,33 +161,70 @@ class WindowsTaskScheduler(
             taskName = name,
             triggerXml = triggerXml,
             command = resolved.command,
-            arguments = cmdArgs.joinToString(" ") { arg ->
-                if (resolved.usesMsixAlias && arg == "/C") arg else quoteIfNeeded(arg)
-            },
+            arguments = cmdArgs.joinToString(" ") { quoteIfNeeded(it) },
             wakeToRun = false,
         ).map { name }
     }
 
-    fun runTaskNow(taskName: String): Result<Unit> = runSchtasks("schtasks", "/Run", "/TN", taskName).map { Unit }
+    override fun runTaskNow(taskName: String): Result<Unit> {
+        validateTaskName(taskName)
+        return runSchtasks("schtasks", "/Run", "/TN", taskName).map { Unit }
+    }
 
-    fun queryTaskExists(taskName: String): Boolean =
-        runSchtasks("schtasks", "/Query", "/TN", taskName).isSuccess
+    override fun queryTaskExists(taskName: String): Boolean {
+        validateTaskName(taskName)
+        return runSchtasks("schtasks", "/Query", "/TN", taskName).isSuccess
+    }
 
-    fun deleteTask(taskName: String): Boolean =
-        runSchtasks("schtasks", "/Delete", "/TN", taskName, "/F").isSuccess
+    override fun deleteTask(taskName: String): Boolean {
+        validateTaskName(taskName)
+        val res = runSchtasks("schtasks", "/Delete", "/TN", taskName, "/F")
+        if (res.isSuccess) return true
+        val msg = res.exceptionOrNull()?.message.orEmpty()
+        if (isTaskNotFoundMessage(msg)) return true
+        // Locale-agnostic check: if Task Scheduler responds cleanly to a listing query and the
+        // target task is absent from /Query /TN, the delete failed because the task does not exist.
+        val queryListRes = runSchtasks("schtasks", "/Query", "/FO", "CSV", "/NH")
+        return queryListRes.isSuccess && !queryTaskExists(taskName)
+    }
 
-    fun deleteRecordingTask(recordingId: String): Boolean =
+    override fun deleteRecordingTask(recordingId: String): Boolean =
         deleteTask(recordingTaskName(recordingId))
 
-    private fun createXmlTask(
-        taskName: String,
+    override fun isRecordingActiveOrLocked(recordingId: String): Boolean =
+        WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId)
+
+    override fun listScheduledRecordingIds(): Set<String> {
+        val res = runSchtasks("schtasks", "/Query", "/FO", "CSV", "/NH")
+        if (res.isFailure) return emptySet()
+        val prefix = "${taskFolder.trimEnd('\\')}\\DVR_"
+        val recovery = logonRecoveryTaskName()
+        val ids = LinkedHashSet<String>()
+        for (line in res.getOrDefault("").lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            val firstCol = if (trimmed.startsWith('"')) {
+                val endQuote = trimmed.indexOf('"', 1)
+                if (endQuote > 1) trimmed.substring(1, endQuote) else continue
+            } else {
+                trimmed.substringBefore(',').trim()
+            }
+            if (firstCol.equals(recovery, ignoreCase = true)) continue
+            if (!firstCol.startsWith(prefix, ignoreCase = true)) continue
+            val candidateId = firstCol.substring(prefix.length)
+            if (!candidateId.startsWith("Test_", ignoreCase = true) && isValidRecordingId(candidateId)) {
+                ids.add(candidateId)
+            }
+        }
+        return ids
+    }
+
+    internal fun buildTaskXml(
         triggerXml: String,
         command: String,
         arguments: String,
         wakeToRun: Boolean,
-    ): Result<Unit> {
-        paths.ensureDirectories()
-        val xml = """<?xml version="1.0" encoding="UTF-16"?>
+    ): String = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Dialbird Scheduled DVR Task</Description>
@@ -223,6 +265,22 @@ class WindowsTaskScheduler(
   </Actions>
 </Task>
 """.trimIndent()
+
+    private fun createXmlTask(
+        taskName: String,
+        triggerXml: String,
+        command: String,
+        arguments: String,
+        wakeToRun: Boolean,
+    ): Result<Unit> {
+        validateTaskName(taskName)
+        paths.ensureDirectories()
+        val xml = buildTaskXml(
+            triggerXml = triggerXml,
+            command = command,
+            arguments = arguments,
+            wakeToRun = wakeToRun,
+        )
         val xmlFile = File(paths.dvrLogsDir, "task-${System.nanoTime()}.xml")
         return try {
             val utf16Bytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + xml.toByteArray(Charsets.UTF_16LE)
@@ -233,25 +291,115 @@ class WindowsTaskScheduler(
         }
     }
 
-    private fun runSchtasks(vararg cmd: String): Result<String> = runCatching {
-        val process = ProcessBuilder(cmd.toList())
-            .redirectErrorStream(true)
-            .start()
-        val output = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        if (!process.waitFor(20, TimeUnit.SECONDS)) {
-            process.destroyForcibly()
-            error("schtasks timed out: ${cmd.joinToString(" ")}")
+    private fun runSchtasks(vararg cmd: String): Result<String> {
+        commandRunner?.let { runner ->
+            return runner(cmd.toList())
         }
-        val code = process.exitValue()
-        if (code != 0) {
-            error("schtasks failed ($code): $output")
-        }
-        output
+        return executeBoundedProcess(
+            cmd = cmd.toList(),
+            timeoutSeconds = processTimeoutSeconds,
+            maxOutputBytes = maxOutputBytes,
+        )
     }
+
+    internal fun executeBoundedProcess(
+        cmd: List<String>,
+        timeoutSeconds: Long = processTimeoutSeconds,
+        maxOutputBytes: Int = this.maxOutputBytes,
+    ): Result<String> = DesktopSchedulerProcessRunner.run(
+        cmd = cmd,
+        toolLabel = "schtasks",
+        timeoutSeconds = timeoutSeconds,
+        maxOutputBytes = maxOutputBytes,
+        charset = resolveSchtasksCharset(),
+    )
 
     companion object {
         const val AGENT_EXE_NAME = "dialbird-dvr-agent.exe"
         const val PROP_AGENT_EXE_OVERRIDE = "dialbird.dvrAgent.exe"
+
+        private val VALID_RECORDING_ID_RE = Regex("^[A-Za-z0-9_-]{1,64}$")
+        private val VALID_PREFIX_RE = Regex("^[A-Za-z0-9_-]{1,32}$")
+        private val VALID_TASK_NAME_RE = Regex("""^\\[A-Za-z0-9_\\-]{1,128}$""")
+        private val RESERVED_RECORDING_IDS = setOf(
+            "daemon",
+            "daemon-instance",
+            "daemon_instance",
+            "dvr-agent-daemon",
+            "dvr_agent_daemon",
+            "recovery",
+            "logonrecovery",
+            "logon-recovery",
+            "logon_recovery",
+            "dvr-recovery",
+            "dvr_recovery",
+            "dvr-logonrecovery",
+            "dvr_logonrecovery",
+            "dialbirddvrrecovery",
+            "dialbird-dvr-recovery",
+            "dialbird_dvr_recovery",
+            "dialbird-recovery",
+            "dialbird_recovery",
+        )
+
+        private val NOT_FOUND_PATTERNS = listOf(
+            "0x80070002",
+            "0x80070003",
+            "cannot find",
+            "does not exist",
+            "cannot be found",
+            "not found",
+            // Localized Windows ERROR_FILE_NOT_FOUND / schtasks messages (DE/FR/ES/PT/IT/NL/PL/RU/JA/ZH/KO)
+            "angegebene datei nicht finden",
+            "nicht vorhanden",
+            "fichier spécifié",
+            "introuvable",
+            "n'existe pas",
+            "no puede encontrar",
+            "no existe",
+            "não pode encontrar",
+            "não existe",
+            "impossibile trovare",
+            "non esiste",
+            "kan het opgegeven bestand niet vinden",
+            "bestaat niet",
+            "nie można odnaleźć",
+            "не удается найти",
+            "指定されたファイルが見つかりません",
+            "找不到指定的文件",
+            "找不到指定的檔案",
+            "지정된 파일을 찾을 수 없습니다",
+        )
+
+        private fun resolveSchtasksCharset(): Charset {
+            for (prop in listOf("sun.stdout.encoding", "native.encoding")) {
+                val cs = runCatching {
+                    System.getProperty(prop)?.trim()?.takeIf { it.isNotEmpty() }?.let(Charset::forName)
+                }.getOrNull()
+                if (cs != null) return cs
+            }
+            return Charset.defaultCharset()
+        }
+
+        internal fun isTaskNotFoundMessage(rawMessage: String): Boolean {
+            val msg = rawMessage.lowercase(Locale.ROOT)
+            return NOT_FOUND_PATTERNS.any { it in msg }
+        }
+
+        fun isValidRecordingId(recordingId: String): Boolean =
+            VALID_RECORDING_ID_RE.matches(recordingId) &&
+                !recordingId.startsWith("-") &&
+                recordingId.lowercase(Locale.ROOT) !in RESERVED_RECORDING_IDS
+
+        private fun validateTaskName(taskName: String) {
+            require(
+                VALID_TASK_NAME_RE.matches(taskName) &&
+                    !taskName.contains("..") &&
+                    !taskName.contains("\\\\"),
+            ) {
+                "Invalid task name: $taskName"
+            }
+        }
 
         private fun xmlEscape(text: String): String = text
             .replace("&", "&amp;")
@@ -260,14 +408,32 @@ class WindowsTaskScheduler(
             .replace("\"", "&quot;")
             .replace("'", "&apos;")
 
-        private fun quoteArg(arg: String): String =
-            if (arg.startsWith("\"") && arg.endsWith("\"")) arg else "\"$arg\""
-
-        private fun quoteIfNeeded(arg: String): String =
-            if (arg.isEmpty() || arg.any { it.isWhitespace() || it == '"' } && !(arg.startsWith("\"") && arg.endsWith("\""))) {
-                "\"${arg.replace("\"", "\\\"")}\""
-            } else {
-                arg
+        internal fun quoteIfNeeded(arg: String): String {
+            if (arg.isEmpty()) return "\"\""
+            val needsQuotes = arg.any { it.isWhitespace() || it == '"' || it == '&' || it == '|' || it == '<' || it == '>' || it == '^' }
+            if (!needsQuotes) return arg
+            // In Windows CommandLineToArgvW, double trailing backslashes before the closing quote.
+            val sb = StringBuilder(arg.length + 4)
+            sb.append('"')
+            var backslashes = 0
+            for (ch in arg) {
+                when (ch) {
+                    '\\' -> backslashes++
+                    '"' -> {
+                        repeat(backslashes * 2 + 1) { sb.append('\\') }
+                        sb.append('"')
+                        backslashes = 0
+                    }
+                    else -> {
+                        repeat(backslashes) { sb.append('\\') }
+                        sb.append(ch)
+                        backslashes = 0
+                    }
+                }
             }
+            repeat(backslashes * 2) { sb.append('\\') }
+            sb.append('"')
+            return sb.toString()
+        }
     }
 }

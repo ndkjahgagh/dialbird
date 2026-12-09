@@ -1,6 +1,7 @@
 ﻿package com.dialbird.app.recording
 
 import com.dialbird.app.data.config.DvrPaddingPolicy
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -172,10 +173,10 @@ object AutoDvrRuleEvaluator {
             for (term in searchTerms.take(6)) {
                 val clean = term.trim()
                 if (clean.length < 2) continue
-                val tokens = clean.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.length >= 2 }
-                val ftsHits = if (tokens.isNotEmpty() && tokens.size == clean.trim().split(Regex("""\s+""")).size) {
+                val tokens = clean.split(NON_ALNUM_SPLIT_RE).filter { it.length >= 2 }
+                val ftsHits = if (tokens.isNotEmpty() && tokens.size == clean.trim().split(WHITESPACE_SPLIT_RE).size) {
                     val ftsExpr = tokens.joinToString(" AND ") { "${it.lowercase()}*" }
-                    runCatching { epgDao.searchProgramsForAutoDvrFts(ftsExpr, windowStartSec, windowEndSec, limit = 200) }
+                    runSuspendCatching { epgDao.searchProgramsForAutoDvrFts(ftsExpr, windowStartSec, windowEndSec, limit = 200) }
                         .getOrNull()
                 } else {
                     null
@@ -216,6 +217,9 @@ object AutoDvrRuleEvaluator {
         )
         return matchedPrograms to winners
     }
+
+    private val NON_ALNUM_SPLIT_RE = Regex("""[^\p{L}\p{N}]+""")
+    private val WHITESPACE_SPLIT_RE = Regex("""\s+""")
 
     fun buildTeamWordBoundaryRegex(term: String): Regex? {
         val clean = term.trim()

@@ -111,8 +111,8 @@ class IptvVodRepository(
         val ua = effectiveUserAgent(source, globalDefaultUserAgent)
         val result: List<VodCategory> = when (sType) {
             SourceType.XTREAM -> {
-                tryWithXtreamBackup(secrets) { useBackup ->
-                    xtreamClient.fetchVodCategoriesAsync(secrets, ua, kind, useBackupDns = useBackup)
+                tryWithXtreamBackup(secrets) { dnsIndex ->
+                    xtreamClient.fetchVodCategoriesAtDnsIndexAsync(secrets, ua, kind, backupDnsIndex = dnsIndex)
                 }
             }
             SourceType.STALKER -> {
@@ -149,15 +149,15 @@ class IptvVodRepository(
                     synchronized(lock) { itemsCache[rawCacheKey] }
                 } else {
                     null
-                } ?: tryWithXtreamBackup(secrets) { useBackup ->
-                    xtreamClient.fetchVodItemsByCategoryAsync(
+                } ?: tryWithXtreamBackup(secrets) { dnsIndex ->
+                    xtreamClient.fetchVodItemsByCategoryAtDnsIndexAsync(
                         sourceId = source.id,
                         secrets = secrets,
                         userAgent = ua,
                         kind = kind,
                         categoryId = categoryId,
                         categoryName = categoryName,
-                        useBackupDns = useBackup,
+                        backupDnsIndex = dnsIndex,
                     )
                 }.also { fetched ->
                     synchronized(lock) { itemsCache[rawCacheKey] = fetched }
@@ -220,11 +220,11 @@ class IptvVodRepository(
         val ua = effectiveUserAgent(source, globalDefaultUserAgent)
         val detail = when (SourceType.fromString(source.sourceType)) {
             SourceType.XTREAM -> {
-                tryWithXtreamBackup(secrets) { useBackup ->
+                tryWithXtreamBackup(secrets) { dnsIndex ->
                     if (item.kind == VodKind.SERIES) {
-                        xtreamClient.fetchSeriesInfoAsync(item, secrets, ua, useBackupDns = useBackup)
+                        xtreamClient.fetchSeriesInfoAtDnsIndexAsync(item, secrets, ua, backupDnsIndex = dnsIndex)
                     } else {
-                        xtreamClient.fetchMovieInfoAsync(item, secrets, ua, useBackupDns = useBackup)
+                        xtreamClient.fetchMovieInfoAtDnsIndexAsync(item, secrets, ua, backupDnsIndex = dnsIndex)
                     }
                 }
             }
@@ -257,6 +257,22 @@ class IptvVodRepository(
         episode: VodEpisodeItem? = null,
         globalDefaultUserAgent: String,
         useBackupDns: Boolean = false,
+    ): ResolvedPlaybackRequest = resolvePlaybackAtDnsIndex(
+        source = source,
+        secrets = secrets,
+        item = item,
+        episode = episode,
+        globalDefaultUserAgent = globalDefaultUserAgent,
+        backupDnsIndex = if (useBackupDns) 1 else 0,
+    )
+
+    fun resolvePlaybackAtDnsIndex(
+        source: PlaylistSourceEntity,
+        secrets: SourceSecrets,
+        item: VodCatalogItem,
+        episode: VodEpisodeItem? = null,
+        globalDefaultUserAgent: String,
+        backupDnsIndex: Int = 0,
     ): ResolvedPlaybackRequest {
         val itemUa = episode?.streamUserAgent?.ifBlank { item.streamUserAgent } ?: item.streamUserAgent
         val ua = StreamUrlResolver.sanitizeHeaderValue(
@@ -283,7 +299,7 @@ class IptvVodRepository(
         }
 
         val ref = episode?.streamRef?.ifBlank { item.streamRef } ?: item.streamRef
-        val url = StreamUrlResolver.resolveStreamRef(ref, secrets, useBackupDns)
+        val url = StreamUrlResolver.resolveStreamRefAtDnsIndex(ref, secrets, backupDnsIndex)
         val headers = LinkedHashMap<String, String>()
         val referer = StreamUrlResolver.sanitizeHeaderValue(
             episode?.streamReferer?.ifBlank { item.streamReferer } ?: item.streamReferer,
@@ -347,14 +363,18 @@ class IptvVodRepository(
         return parsed
     }
 
-    private suspend fun <T> tryWithXtreamBackup(secrets: SourceSecrets, block: suspend (useBackupDns: Boolean) -> T): T {
-        return try {
-            block(false)
-        } catch (primaryErr: Exception) {
-            if (primaryErr is CancellationException) throw primaryErr
-            if (secrets.xtreamBackupBaseUrl.isBlank()) throw primaryErr
-            block(true)
+    private suspend fun <T> tryWithXtreamBackup(secrets: SourceSecrets, block: suspend (backupDnsIndex: Int) -> T): T {
+        val count = maxOf(1, StreamUrlResolver.resolveXtreamBaseCandidates(secrets).size)
+        var lastError: Exception? = null
+        for (idx in 0 until count) {
+            try {
+                return block(idx)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                lastError = e
+            }
         }
+        throw lastError!!
     }
 
     private fun effectiveUserAgent(source: PlaylistSourceEntity, globalDefault: String): String =

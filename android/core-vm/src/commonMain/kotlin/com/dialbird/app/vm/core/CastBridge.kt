@@ -5,6 +5,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.PlexPlaybackMode
 import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SourceSecretProvider
@@ -15,6 +16,8 @@ import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.player.PlaybackConstants
+import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.sports.GameFeedOption
 import com.dialbird.app.vm.JellyfinController
 import com.dialbird.app.vm.ToastController
@@ -67,6 +70,8 @@ interface CastStoreOps {
         rules: ParentRules,
         channelPrefs: Map<String, ChannelPrefEntity>,
     ): Boolean
+    fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean
+    fun currentPlexEndpointBaseUrl(): String
     fun findResidentIptvVodMatch(st: MainUiState, itemId: String): Pair<VodCatalogItem, VodEpisodeItem?>?
     fun liveRequest(channel: ChannelEntity): ResolvedPlaybackRequest?
     fun archiveRequest(channel: ChannelEntity, program: EpgProgramEntity): ResolvedPlaybackRequest?
@@ -82,6 +87,7 @@ interface CastStoreOps {
         isTranscoding: Boolean,
         stopped: Boolean,
     )
+    fun bindCastProgressOwner(profileId: String?) {}
     fun recordRecentChannelAsync(channelId: String)
     fun saveWatchProgressInternal(
         itemType: String,
@@ -130,6 +136,22 @@ interface CastStoreOps {
         forceTranscode: Boolean,
         overrideStartPositionMs: Long,
     )
+    fun openPlexPlayback(
+        item: PlexMediaItem,
+        nextEpisode: PlexMediaItem? = null,
+        episodeQueue: List<PlexMediaItem> = emptyList(),
+        startOver: Boolean = false,
+        modeOverride: PlexPlaybackMode? = null,
+        overrideStartPositionMs: Long = PlaybackConstants.TIME_UNSET,
+    )
+    fun reportPlexTimelineTransition(
+        item: PlexMediaItem,
+        sessionIdentifier: String,
+        state: String,
+        positionMs: Long,
+        durationMs: Long,
+        forceOffline: Boolean = false,
+    )
 }
 
 /**
@@ -152,6 +174,7 @@ interface CastBridge {
     fun acknowledgeCastWarning()
     fun confirmCastCredentialWarning()
     fun cancelCastCredentialWarning()
+    fun cancelPendingCastLoad() {}
     fun toggleCastPlayPause()
     fun seekCastRelative(deltaMs: Long)
     fun seekCastTo(positionMs: Long)
@@ -168,6 +191,8 @@ interface CastBridge {
         overridePosMs: Long? = null,
         overrideDurMs: Long? = null,
         includeJellyfin: Boolean = true,
+        plexStopped: Boolean = false,
+        plexPaused: Boolean = false,
     )
     fun persistNonLiveIfActive(includeJellyfin: Boolean = true) {
         if (activeCastTarget != null) {
@@ -177,7 +202,6 @@ interface CastBridge {
     fun clearActiveCastState()
     fun castAccountForTarget(target: ActivePlaybackTarget?): String?
     fun onParentalRulesChanged(rules: ParentRules)
-    fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean
     fun onCastChannelClick(rawChannel: ChannelEntity, allowed: Boolean)
     fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
     fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
@@ -222,11 +246,12 @@ private object NoOpCastBridge : CastBridge {
         overridePosMs: Long?,
         overrideDurMs: Long?,
         includeJellyfin: Boolean,
+        plexStopped: Boolean,
+        plexPaused: Boolean,
     ) = Unit
     override fun clearActiveCastState() = Unit
     override fun castAccountForTarget(target: ActivePlaybackTarget?): String? = null
     override fun onParentalRulesChanged(rules: ParentRules) = Unit
-    override fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean = true
     override fun onCastChannelClick(rawChannel: ChannelEntity, allowed: Boolean) = Unit
     override fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit
     override fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long) = Unit

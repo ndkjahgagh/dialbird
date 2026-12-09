@@ -1,14 +1,14 @@
 # Dialbird
 
-**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR player for Android TV, Google TV, Android tablets, and phones, built with Jetpack Compose, Room, and Media3 ExoPlayer.
+**Dialbird** (`com.dialbird.app`) is a 100% standalone Live TV, EPG, Sports Hub, and DVR player for Android TV, Google TV, Android tablets, phones, and Windows Desktop, built with Kotlin Multiplatform, Jetpack Compose / Compose Multiplatform, Room (`v10`), Media3 ExoPlayer (`1.11.1`), and LGPL `libmpv` (`0.41.0`) + FFmpeg `9.0.1`.
 
-> **Bring Your Own Playlist:** Dialbird is a standalone media player only. It does **not** supply, bundle, host, or link to any TV channels, playlists, or video streams. You connect your own legally authorized sources directly on the device: **M3U / M3U8 + XMLTV**, **Xtream Codes**, **Stalker Portal**, a local **HDHomeRun OTA network tuner**, a self-hosted **[Dispatcharr](docs/DISPATCHARR.md)** server, or your own **Jellyfin** library.
+> **Bring Your Own Playlist:** Dialbird is a standalone media player only. It does **not** supply, bundle, host, or link to any TV channels, playlists, or video streams. You connect your own legally authorized sources directly on the device: **M3U / M3U8 + XMLTV**, **Xtream Codes**, **Stalker Portal**, a local **HDHomeRun OTA network tuner**, a self-hosted **[Dispatcharr](docs/DISPATCHARR.md)** server, or your own **Plex** / **Jellyfin** media libraries.
 
 No companion server or user account is required. Playlist ingestion, XMLTV guide parsing, sports matching, encrypted credential storage, DVR recording, and multi-stream playback all run natively on your device.
 
 ---
 
-## Key Features (`v3.1.0`)
+## Key Features (`v3.4.0`)
 
 - **100% Standalone Play Store App (`com.dialbird.app`)**
   - On-device ingestion of all of these sources:
@@ -27,9 +27,9 @@ No companion server or user account is required. Playlist ingestion, XMLTV guide
     - Xtream live `.ts` → `.m3u8` adaptation, hardware volume routing, and a 1-connection quota handoff.
     - Automatically hidden and never initialized on Android TV, Google TV, or Fire TV.
   - **Privacy & security**: credentials are stored encrypted on the device (`CredentialStore` via Android Keystore AES-256, plus `StreamFieldCipher`). Private-LAN access is scoped per source: provider fetches are public-only unless that source is configured on your LAN. Zero ads, zero analytics SDKs, and no ad-ID permission.
-- **7 Languages & Full Arabic RTL**
-  - Complete native localization in **English**, **Español**, **简体中文**, **हिन्दी**, **العربية** (full RTL layout mirroring + Western `0–9` numerals), **Português (Brasil)**, and **Français**.
-  - Switch instantly from Onboarding Step 0, Settings → Appearance, or Android 13+ per-app language settings (`locales_config.xml`).
+- **Unified 7 Languages & Full Arabic RTL**
+  - Complete native localization in **English (`en`)**, **Español (`es`)**, **Français (`fr`)**, **Português (Brasil) (`pt-BR`)**, **简体中文 (`zh-CN`)**, **हिन्दी (`hi`)**, and **العربية (`ar`)** (full RTL layout mirroring + Western `0–9` numerals).
+  - Switch instantly from Onboarding Step 0, Settings → Appearance, or Android 13+ per-app language settings (`locales_config.xml` & `localeFilters`).
   - Script-aware typography, Unicode channel and guide search, and a 7-language LAN QR setup web UI.
 - **5 Adaptive OLED & Daylight Themes**
   - **Broadcast Dark (OLED)**: a `#000000` true-black canvas with warm off-white anti-halation typography.
@@ -44,7 +44,7 @@ No companion server or user account is required. Playlist ingestion, XMLTV guide
     - Supports both sanitized settings-only and full credentialed cloning.
 - **Live TV, Catch-Up, Sports Replays & On Demand**
   - Built around **Live TV**, **EPG Catch-Up**, and **Sports Game Replays** (`SportsReplayFilter`).
-  - An **On-Demand** tab adds your own **IPTV provider Movies & Series** (Xtream, Stalker and M3U VOD, off by default and loaded lazily) and your own **Jellyfin** server library.
+  - An **On-Demand** tab adds your own **Plex** Media Server (with optional `plex.tv` PIN sign-in), your own **Jellyfin** server library, and your own **IPTV provider Movies & Series** (Xtream, Stalker and M3U VOD, off by default and loaded lazily).
   - Smart channel categorization (`Local TV`, `Regional TV`, Sports, News, Kids, etc.).
   - Per-channel custom rename, custom group assignment, and manual EPG mapping.
   - Explicit **Backup Failover Feed** assignment, used automatically for both live playback failover and mid-recording failover.
@@ -62,7 +62,7 @@ No companion server or user account is required. Playlist ingestion, XMLTV guide
   - **Audio & Captions**:
     - Captions use the system `CaptioningManager` style by default, with optional in-app caption styling and a live caption timing offset.
     - `Auto` / `HDMI Passthrough` / `Software PCM` audio routing, a per-stream audio sync offset, and Stereo Downmix.
-    - Hardware or software codec preference (with Jellyfin FFmpeg fallback) and Tunneled Playback.
+    - Hardware or software codec preference (LGPL `libmpv 0.41.0` + Media3 FFmpeg `9.0.1` audio decoder JNI, zero GPL media/codec components) and Tunneled Playback.
   - **Phones, Tablets & Foldables**:
     - Handheld Picture-in-Picture and foldable tabletop split playback.
     - Opt-in mobile background live audio (a Media3 `MediaSession` with system media controls).
@@ -77,10 +77,8 @@ No companion server or user account is required. Playlist ingestion, XMLTV guide
   - Long-press OK / `MENU` channel actions and a Sleep Timer.
   - Background alarm-backed broadcast reminders (`ReminderScheduler`) with tune-in deep links.
   - **Portable JSON backup/restore** (`ConfigBackupCodec`):
-    - Exports use schema v8 only when a Dispatcharr source is included. Otherwise they use v7, so older app versions can still import them.
-    - Credentialed exports are wrapped in a v6 passphrase-encrypted envelope (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`).
-    - Settings-only exports are sanitized plaintext.
-    - Imports of v1–v7 remain backward-compatible.
+    - Exports use the current backup schema (`v10` supporting profiles, Plex/TMDB/sync settings, and Dispatcharr) with sanitized plaintext or v6 passphrase-encrypted credential envelopes (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`).
+    - Imports of v1–v9 remain backward-compatible.
 
 ---
 
@@ -140,18 +138,21 @@ See [docs/DISPATCHARR.md](docs/DISPATCHARR.md) for setup and troubleshooting.
 
 ## Build & Release Output
 
-Dialbird `v3.1.0` builds as `com.dialbird.app` with `versionCode = 310`, `minSdk = 29`, `targetSdk = 36`, and Room schema v8.
+Dialbird `v3.4.0` builds as `com.dialbird.app` with `versionCode = 340`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v10` (Windows Desktop MSIX `3.4.0.0`).
 - Builds use the checked-in Gradle wrapper (Gradle `8.11.1`, JDK 17).
-- [`android/build-local.ps1`](android/build-local.ps1) builds and verifies the release locally on Windows.
-- GitHub Actions CI ([`.github/workflows/android.yml`](.github/workflows/android.yml)) runs on every push and pull request: unit tests, lint, a debug build, and an instrumented-test compile.
+- [`android/build-local.ps1`](android/build-local.ps1) builds and verifies the release locally on Windows (requires Python 3, JDK 17, Android SDK 36 + build-tools + cmdline-tools, and NDK `30.0.16248370`).
+- GitHub Actions CI ([`.github/workflows/android.yml`](.github/workflows/android.yml)) and GitLab CI ([`.gitlab-ci.yml`](.gitlab-ci.yml)) share [`android/scripts/ci_guards.py`](android/scripts/ci_guards.py) and run credential-leak guards, LGPL/7-locale parity checks, multi-module JVM/Android/Windows Desktop unit tests (`ubuntu-latest` + `windows-latest`), lints, debug APK, R8 release minification, and instrumented-test compile.
+- Windows Desktop MSIX packaging (`windows/scripts/build-msix.ps1`, staging tools under `windows/.tools/`) bundles `DialbirdDesktop.exe`, `dialbird-dvr-agent.exe`, a `jlink` runtime with `jdk.charsets` + `jdk.localedata`, LGPL `libmpv-2.dll`, Decision A4 pure in-process media keys (zero `powershell.exe`/`csc.exe`), and `LGPL-2.1` / `LGPL-3.0` notices (plus OpenJDK `GPL-2.0-with-classpath-exception` runtime notices).
+- Reproducible LGPL FFmpeg `9.0.1` JNI builds (`android/scripts/build-media3-ffmpeg-lgpl.ps1`) target `arm64-v8a`, `armeabi-v7a`, and `x86_64` (`x86` removed) with pinned upstream SHA-256s and 8-marker zero-GPL/nonfree verification across AAR `.so`s.
 
 > **Windows path note:** KSP cannot handle commas in the project path. `build-local.ps1` maps a free `subst` drive automatically. For manual Gradle runs, map one yourself (for example `subst W: "<repo root>"`) and run `gradlew` from `W:\android`.
 
 | Artifact | Path | Purpose |
 | :--- | :--- | :--- |
-| **Play Store App Bundle** | `dist/dialbird-release.aab` (+ `dist/Dialbird-3.1.0.aab`) | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 locales) |
-| **Release APK** | `dist/dialbird-release.apk` (+ `dist/Dialbird-3.1.0.apk`) | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
+| **Play Store App Bundle** | `dist/dialbird-release.aab` (+ `dist/Dialbird-3.4.0.aab`) | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 unified locales) |
+| **Release APK** | `dist/dialbird-release.apk` (+ `dist/Dialbird-3.4.0.apk`) | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
 | **Per-ABI Sideload APKs** | `dist/dialbird-release-arm64-v8a.apk`, `dist/dialbird-release-armeabi-v7a.apk` | Smaller signed single-ABI APKs for sideloading |
+| **Windows Desktop MSIX** | `windows/dist/DialbirdDesktop.msix` | Signed/test MSIX installer bundling `DialbirdDesktop.exe`, `dialbird-dvr-agent.exe`, trimmed JDK 17 runtime, and LGPL `libmpv-2.dll` |
 
 Further documentation:
 - [CHANGELOG.md](CHANGELOG.md): release notes.

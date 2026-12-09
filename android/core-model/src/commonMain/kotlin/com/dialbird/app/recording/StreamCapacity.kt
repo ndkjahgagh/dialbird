@@ -40,8 +40,15 @@ class StreamCapacity {
     }
 
     fun record(owner: Any, quota: ProviderQuota): Boolean {
-        if (leases[owner]?.let { it.account == quota.account && it.pauseViewer == null } == true) return true
-        val viewers = viewersToPause(quota) ?: return false
+        val prev = leases[owner]
+        if (prev != null && prev.account == quota.account && prev.pauseViewer == null) return true
+        // Exclude owner's own prior watch lease so upgrading viewer->recorder doesn't double-count against quota.
+        if (prev != null) leases.remove(owner)
+        val viewers = viewersToPause(quota)
+        if (viewers == null) {
+            if (prev != null) leases[owner] = prev
+            return false
+        }
         viewers.forEach { (key, lease) ->
             leases.remove(key)
             lease.pauseViewer?.invoke()

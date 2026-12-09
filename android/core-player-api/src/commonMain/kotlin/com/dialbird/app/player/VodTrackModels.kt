@@ -141,6 +141,7 @@ object VodTrackMatcher {
             return if (options.any { it.isSelected }) SubtitleApplyDecision.TurnOff else SubtitleApplyDecision.NoAction
         }
         if (pref.isNotEmpty() && options.isNotEmpty()) {
+            if (options.any { it.isSelected && normalizeLanguageCode(it.language) == pref }) return SubtitleApplyDecision.NoAction
             val match = options.firstOrNull { normalizeLanguageCode(it.language) == pref }
                 ?: return SubtitleApplyDecision.NoAction
             return if (match.isSelected) SubtitleApplyDecision.NoAction else SubtitleApplyDecision.Select(match)
@@ -162,7 +163,7 @@ object VodTrackMatcher {
         val pref = normalizeLanguageCode(globalPreferredSubtitleLang)
         if (pref == PREF_LANG_OFF) return options.none { it.isSelected }
         if (pref.isEmpty()) return true
-        return options.firstOrNull { normalizeLanguageCode(it.language) == pref }?.isSelected == true
+        return options.any { it.isSelected && normalizeLanguageCode(it.language) == pref }
     }
 
     private fun bestDescriptorMatch(
@@ -187,9 +188,11 @@ object VodTrackMatcher {
                 continue
             }
             if (targetLabel.isNotEmpty()) {
+                val candidateLabel = optRawLabel.ifEmpty { optFullLabel }
                 when {
                     optRawLabel == targetLabel || optFullLabel == targetLabel -> score += 60
-                    optFullLabel.contains(targetLabel) || targetLabel.contains(optRawLabel.ifEmpty { optFullLabel }) -> score += 30
+                    optFullLabel.contains(targetLabel) ||
+                        (candidateLabel.isNotEmpty() && targetLabel.contains(candidateLabel)) -> score += 30
                 }
             }
             if (saved.channelCount > 0 && opt.channelCount == saved.channelCount) score += 20

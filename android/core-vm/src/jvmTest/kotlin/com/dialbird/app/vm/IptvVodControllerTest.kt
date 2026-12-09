@@ -9,6 +9,8 @@ import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.vod.IptvVodRepository
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
@@ -22,6 +24,7 @@ import com.dialbird.app.vm.core.UiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -31,6 +34,11 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -41,6 +49,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * JVM tests for [IptvVodController]. No test reaches the network: sources are M3U playlists
@@ -101,6 +112,7 @@ class IptvVodControllerTest {
         sources: List<Pair<PlaylistSourceEntity, SourceSecrets>> = listOf(source()),
         iptvVod: IptvVodUiState = IptvVodUiState(),
         activeSection: NavSection = NavSection.TV_GUIDE,
+        httpClient: IptvHttpClient? = null,
     ): Env {
         val ui = FakeUi(
             MainUiState(
@@ -116,37 +128,28 @@ class IptvVodControllerTest {
         val persisted = mutableListOf<Boolean>()
         val repos = mutableListOf<IptvVodRepository>()
         val vod = IptvVodController(
-            parent = CoroutineScope(SupervisorJob() + dispatcher),
+            parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher),
             ui = ui,
             playback = playback,
             secretStore = secrets,
             strings = FakeStrings,
             persistEnabled = { persisted += it },
-            repoFactory = { IptvVodRepository(null).also { repos += it } },
+            repoFactory = { IptvVodRepository(httpClient ?: IptvHttpClient()).also { repos += it } },
             ioDispatcher = dispatcher,
         )
         return Env(ui, playback, secrets, persisted, repos, vod)
     }
 
 
-    /** SyncRequests.run hops to the real Dispatchers.IO, so drain the test scheduler and wait in real time. */
+    /** SyncRequests / OkHttp may hop to background threads, so drain the test scheduler while checking [cond]. */
     private fun TestScope.awaitUntil(cond: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 5_000
+        val deadlineNs = System.nanoTime() + 5_000_000_000L
         while (true) {
             advanceUntilIdle()
             if (cond()) return
-            if (System.currentTimeMillis() > deadline) fail("condition not met within 5 s")
-            Thread.sleep(5)
+            if (System.nanoTime() > deadlineNs) fail("condition not met within 5 s")
+            java.util.concurrent.locks.LockSupport.parkNanos(2_000_000L)
         }
-    }
-
-    /** For negative checks: give any in-flight IO work time to land, then drain the scheduler. */
-    private fun TestScope.settle() {
-        repeat(20) {
-            advanceUntilIdle()
-            Thread.sleep(5)
-        }
-        advanceUntilIdle()
     }
 
     private fun item(id: String = "i1", sourceId: String = "s1", categoryId: String = "c1", categoryName: String = "") =
@@ -202,11 +205,30 @@ class IptvVodControllerTest {
         locked.vod.selectIptvVodSource("s1")
         val unknown = env()
         unknown.vod.selectIptvVodSource("nope")
-        settle()
+        advanceUntilIdle()
         for (e in listOf(disabled, locked, unknown)) {
             assertEquals(IptvVodUiState(), e.ui.value.iptvVod)
             assertTrue(e.repos.isEmpty())
         }
+    }
+
+    @Test fun cancellingQueuedCategoryItemAndDetailRequestsClearsTheirLoadingFlags() = runTest(dispatcher) {
+        val categories = env()
+        categories.vod.selectIptvVodSource("s1")
+        assertTrue(categories.ui.value.iptvVod.isLoadingCategories)
+        categories.vod.onCleared()
+
+        val items = env(iptvVod = IptvVodUiState(selectedSourceId = "s1"))
+        items.vod.selectIptvVodCategory("c1", "Movies")
+        items.vod.openIptvVodDetail(item(categoryName = "Movies"))
+        assertTrue(items.ui.value.iptvVod.isLoadingItems)
+        assertTrue(items.ui.value.iptvVod.isLoadingDetail)
+        items.vod.onCleared()
+        advanceUntilIdle()
+
+        assertFalse(categories.ui.value.iptvVod.isLoadingCategories)
+        assertFalse(items.ui.value.iptvVod.isLoadingItems)
+        assertFalse(items.ui.value.iptvVod.isLoadingDetail)
     }
 
     @Test fun selectSourceLoadsCategoriesAndCachesRepo() = runTest(dispatcher) {
@@ -241,12 +263,46 @@ class IptvVodControllerTest {
     }
 
     @Test fun categoryResultDroppedWhenLockedWhileLoading() = runTest(dispatcher) {
-        val e = env(sources = listOf(source(playlistUrl = "content://x/y.m3u")))
-        e.vod.selectIptvVodSource("s1")
-        e.ui.update { it.copy(parent = ParentRules(enabled = true, lockReplays = true)) }
-        settle()
-        assertTrue(e.ui.value.iptvVod.isLoadingCategories)
-        assertNull(e.ui.value.iptvVod.errorMessage)
+        val started = CountDownLatch(1)
+        val released = CountDownLatch(1)
+        val mockOkHttp = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.40"))
+            },
+        ).newBuilder()
+            .addInterceptor { chain ->
+                started.countDown()
+                released.await(5, TimeUnit.SECONDS)
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"js":{"token":"tok-1"}}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val stalkerSrc = PlaylistSourceEntity(
+            id = "s1",
+            name = "Stalker",
+            sourceType = SourceType.STALKER.name,
+            classificationMode = "RAW_PROVIDER_SMART_FILTER",
+        ) to SourceSecrets(portalUrl = "https://vod.example.invalid/portal.php", portalMac = "00:1A:79:12:34:56")
+        try {
+            val e = env(sources = listOf(stalkerSrc), httpClient = IptvHttpClient(mockOkHttp))
+            e.vod.selectIptvVodSource("s1")
+            advanceUntilIdle()
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            e.ui.update { it.copy(parent = ParentRules(enabled = true, lockReplays = true)) }
+            released.countDown()
+            awaitUntil { !e.ui.value.iptvVod.isLoadingCategories }
+            assertFalse(e.ui.value.iptvVod.isLoadingCategories)
+            assertNull(e.ui.value.iptvVod.errorMessage)
+            assertTrue(e.ui.value.iptvVod.categories.isEmpty())
+        } finally {
+            released.countDown()
+            mockOkHttp.dispatcher.executorService.shutdownNow()
+        }
     }
 
     @Test fun selectKindResetsBrowseStateAndReloads() = runTest(dispatcher) {
@@ -277,13 +333,13 @@ class IptvVodControllerTest {
         val e = env()
         e.vod.selectIptvVodKind(VodKind.SERIES)
         assertEquals("s1", e.ui.value.iptvVod.selectedSourceId)
-        settle()
+        awaitUntil { !e.ui.value.iptvVod.isLoadingCategories }
     }
 
     @Test fun loadCategoriesForceRefreshPublicEntryPoint() = runTest(dispatcher) {
         val e = env()
         e.vod.loadIptvVodCategoriesInternal(source().first, VodKind.MOVIE, forceRefresh = true)
-        settle()
+        awaitUntil { !e.ui.value.iptvVod.isLoadingCategories }
         assertFalse(e.ui.value.iptvVod.isLoadingCategories)
         assertEquals(1, e.repos.size)
     }
@@ -314,7 +370,7 @@ class IptvVodControllerTest {
         blocked.vod.selectIptvVodCategory("c9", "adult")
         val noSource = env()
         noSource.vod.selectIptvVodCategory("c1", "News")
-        settle()
+        advanceUntilIdle()
         assertNull(blocked.ui.value.iptvVod.selectedCategoryId)
         assertNull(noSource.ui.value.iptvVod.selectedCategoryId)
         assertTrue(blocked.repos.isEmpty())
@@ -335,7 +391,7 @@ class IptvVodControllerTest {
     @Test fun searchQueryStoredEvenWithoutCategory() = runTest(dispatcher) {
         val e = env(iptvVod = IptvVodUiState(selectedSourceId = "s1"))
         e.vod.updateIptvVodSearchQuery("abc")
-        settle()
+        advanceUntilIdle()
         assertEquals("abc", e.ui.value.iptvVod.searchQuery)
         assertTrue(e.repos.isEmpty())
     }
@@ -370,32 +426,66 @@ class IptvVodControllerTest {
         noMore.vod.loadMoreIptvVodItems()
         val loading = env(iptvVod = base.copy(hasMorePages = true, isLoadingItems = true))
         loading.vod.loadMoreIptvVodItems()
-        settle()
+        advanceUntilIdle()
         assertTrue(noMore.repos.isEmpty())
         assertTrue(loading.repos.isEmpty())
         assertEquals(1, noMore.ui.value.iptvVod.currentPage)
     }
 
     @Test fun loadMoreFetchesNextPageAndAppends() = runTest(dispatcher) {
-        val existing = item("a", categoryName = "News")
-        val e = env(
-            iptvVod = IptvVodUiState(
-                selectedSourceId = "s1",
-                categories = listOf(VodCategory("c1", "News", VodKind.MOVIE)),
-                selectedCategoryId = "c1",
-                items = listOf(existing),
-                currentPage = 1,
-                hasMorePages = true,
-            ),
-        )
-        e.vod.loadMoreIptvVodItems()
-        assertTrue(e.ui.value.iptvVod.isLoadingItems)
-        awaitUntil { !e.ui.value.iptvVod.isLoadingItems }
-        val vod = e.ui.value.iptvVod
-        assertFalse(vod.isLoadingItems)
-        assertEquals(2, vod.currentPage)
-        assertEquals(listOf(existing), vod.items)
-        assertFalse(vod.hasMorePages)
+        val mockOkHttp = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.40"))
+            },
+        ).newBuilder()
+            .addInterceptor { chain ->
+                val action = chain.request().url.queryParameter("action").orEmpty()
+                val jsonBody = when (action) {
+                    "handshake" -> """{"js":{"token":"tok-1"}}"""
+                    "get_profile" -> """{"js":{"id":"1","blocked":"0"}}"""
+                    "get_ordered_list" -> """{"js":{"data":[{"id":"b","name":"Movie B","cmd":"ffmpeg https://vod.example.invalid/b.mp4"},{"id":"c","name":"Movie C","cmd":"ffmpeg https://vod.example.invalid/c.mp4"}],"total_items":"3","max_page_items":"2"}}"""
+                    else -> """{"js":{}}"""
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(jsonBody.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val stalkerSrc = PlaylistSourceEntity(
+            id = "s1",
+            name = "Stalker",
+            sourceType = SourceType.STALKER.name,
+            classificationMode = "RAW_PROVIDER_SMART_FILTER",
+        ) to SourceSecrets(portalUrl = "https://vod.example.invalid/portal.php", portalMac = "00:1A:79:12:34:56")
+        try {
+            val existing = item("a", categoryName = "News")
+            val e = env(
+                sources = listOf(stalkerSrc),
+                iptvVod = IptvVodUiState(
+                    selectedSourceId = "s1",
+                    categories = listOf(VodCategory("c1", "News", VodKind.MOVIE)),
+                    selectedCategoryId = "c1",
+                    items = listOf(existing),
+                    currentPage = 1,
+                    hasMorePages = true,
+                ),
+                httpClient = IptvHttpClient(mockOkHttp),
+            )
+            e.vod.loadMoreIptvVodItems()
+            assertTrue(e.ui.value.iptvVod.isLoadingItems)
+            awaitUntil { !e.ui.value.iptvVod.isLoadingItems }
+            val vod = e.ui.value.iptvVod
+            assertFalse(vod.isLoadingItems)
+            assertEquals(2, vod.currentPage)
+            assertEquals(listOf("a", "st_vod:s1:b", "st_vod:s1:c"), vod.items.map { it.id })
+            assertFalse(vod.hasMorePages)
+        } finally {
+            mockOkHttp.dispatcher.executorService.shutdownNow()
+        }
     }
 
     // ---- detail ----
@@ -412,6 +502,13 @@ class IptvVodControllerTest {
             iptvVod = IptvVodUiState(categories = listOf(VodCategory("c7", "Sel", VodKind.MOVIE)), selectedCategoryId = "c7"),
         )
         assertEquals("Sel", e.vod.resolveVodCategoryName(item(categoryId = "zz"), fromSelected))
+        val mixedCategories = fromSelected.iptvVod.copy(
+            selectedSourceId = "s1",
+            categories = fromSelected.iptvVod.categories + VodCategory("c1", "Restricted", VodKind.MOVIE),
+            selectedDetail = VodDetailInfo(item(sourceId = "s2", categoryName = "Wrong source")),
+        )
+        assertEquals("Restricted", e.vod.resolveVodCategoryName(item(), MainUiState(iptvVod = mixedCategories)))
+        assertEquals("", e.vod.resolveVodCategoryName(item(sourceId = "s3"), MainUiState(iptvVod = mixedCategories)))
         assertEquals("", e.vod.resolveVodCategoryName(item(categoryId = "zz"), MainUiState()))
     }
 
@@ -432,7 +529,7 @@ class IptvVodControllerTest {
     @Test fun openDetailBlockedByParentalGroup() = runTest(dispatcher) {
         val e = env(parent = ParentRules(enabled = true, groups = setOf("Adult")))
         e.vod.openIptvVodDetail(item(categoryName = "Adult"))
-        settle()
+        advanceUntilIdle()
         assertNull(e.ui.value.iptvVod.selectedDetail)
         assertTrue(e.repos.isEmpty())
     }
@@ -444,21 +541,62 @@ class IptvVodControllerTest {
         e.vod.dismissIptvVodDetail()
         assertNull(e.ui.value.iptvVod.selectedDetail)
         assertFalse(e.ui.value.iptvVod.isLoadingDetail)
-        settle()
+        advanceUntilIdle()
         assertNull(e.ui.value.iptvVod.selectedDetail)
     }
 
     // ---- cross-domain entry points ----
 
     @Test fun cancelJobsForRestrictionDropsPendingLoad() = runTest(dispatcher) {
-        val e = env(sources = listOf(source(playlistUrl = "content://x/y.m3u")))
-        e.vod.selectIptvVodSource("s1")
-        e.vod.cancelJobsForRestriction()
-        settle()
-        assertTrue(e.ui.value.iptvVod.isLoadingCategories)
-        assertNull(e.ui.value.iptvVod.errorMessage)
-        e.vod.clearRepoCacheForRestriction()
-        assertSame(e.repos[0], e.vod.repo)
+        val started = CountDownLatch(1)
+        val released = CountDownLatch(1)
+        val mockOkHttp = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.40"))
+            },
+        ).newBuilder()
+            .eventListener(
+                object : okhttp3.EventListener() {
+                    override fun canceled(call: okhttp3.Call) {
+                        released.countDown()
+                    }
+                },
+            )
+            .addInterceptor { chain ->
+                started.countDown()
+                released.await(5, TimeUnit.SECONDS)
+                if (chain.call().isCanceled()) throw java.io.IOException("Canceled")
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"js":{"token":"tok-1"}}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val stalkerSrc = PlaylistSourceEntity(
+            id = "s1",
+            name = "Stalker",
+            sourceType = SourceType.STALKER.name,
+            classificationMode = "RAW_PROVIDER_SMART_FILTER",
+        ) to SourceSecrets(portalUrl = "https://vod.example.invalid/portal.php", portalMac = "00:1A:79:12:34:56")
+        try {
+            val e = env(sources = listOf(stalkerSrc), httpClient = IptvHttpClient(mockOkHttp))
+            e.vod.selectIptvVodSource("s1")
+            advanceUntilIdle()
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            e.vod.cancelJobsForRestriction()
+            released.countDown()
+            awaitUntil { !e.ui.value.iptvVod.isLoadingCategories }
+            assertFalse(e.ui.value.iptvVod.isLoadingCategories)
+            assertNull(e.ui.value.iptvVod.errorMessage)
+            e.vod.clearRepoCacheForRestriction()
+            assertSame(e.repos[0], e.vod.repo)
+        } finally {
+            released.countDown()
+            mockOkHttp.dispatcher.executorService.shutdownNow()
+        }
     }
 
     @Test fun resetForDisabledClosesOnlyOpenVodPlayerAndDropsRepo() = runTest(dispatcher) {

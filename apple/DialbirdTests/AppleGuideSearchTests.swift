@@ -1,0 +1,98 @@
+import XCTest
+import DialbirdCore
+@testable import Dialbird
+
+final class AppleGuideSearchTests: XCTestCase {
+    func testPublishedProgramHitsRequireCurrentQueryProfileGuideAndChannelSnapshot() {
+        let original = channel(streamRef: "old")
+        let hit = searchResult(channel: original)
+        let first = searchKey(channel: original)
+        let snapshot = AppleGuideProgramSearchSnapshot(key: first, hits: [hit])
+
+        XCTAssertEqual(snapshot.results(for: first).count, 1)
+        XCTAssertTrue(snapshot.results(for: searchKey(query: "weather", channel: original)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(queryRevision: 2, channel: original)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(profileId: "other", channel: original)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(epgRevision: 2, channel: original)).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(channel: channel(streamRef: "new"))).isEmpty)
+        XCTAssertTrue(snapshot.results(for: searchKey(favoriteIds: ["different-channel"], channel: original)).isEmpty)
+    }
+
+    @MainActor
+    func testProgramMatchesUseTheCurrentEligibleChannelInsteadOfTheSearchCopy() throws {
+        let old = channel(streamRef: "old")
+        let current = channel(streamRef: "current")
+        let hit = searchResult(channel: old)
+
+        let rehydrated = LiveGuideView.eligibleProgramResults(
+            [hit], visibleChannels: [current], activeSection: .tvGuide, favoriteChannelIds: [current.channelId],
+            tvGuideFavoritesOnly: true, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
+        )
+        let result = try XCTUnwrap(rehydrated.first)
+        XCTAssertEqual(result.channel.streamRef, "current")
+        XCTAssertEqual(result.program.title, hit.program.title)
+
+        XCTAssertTrue(LiveGuideView.eligibleProgramResults(
+            [hit], visibleChannels: [current], activeSection: .tvGuide, favoriteChannelIds: [],
+            tvGuideFavoritesOnly: true, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
+        ).isEmpty)
+        XCTAssertTrue(LiveGuideView.eligibleProgramResults(
+            [hit], visibleChannels: [channel(sourceId: "replacement", streamRef: "current")],
+            activeSection: .tvGuide, favoriteChannelIds: [], tvGuideFavoritesOnly: false,
+            tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
+        ).isEmpty)
+
+        // NavSection.favorites enforces favorite membership even when tvGuideFavoritesOnly is false.
+        XCTAssertTrue(LiveGuideView.eligibleProgramResults(
+            [hit], visibleChannels: [current], activeSection: .favorites, favoriteChannelIds: [],
+            tvGuideFavoritesOnly: false, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
+        ).isEmpty)
+        XCTAssertEqual(LiveGuideView.eligibleProgramResults(
+            [hit], visibleChannels: [current], activeSection: .favorites, favoriteChannelIds: [current.channelId],
+            tvGuideFavoritesOnly: false, tvGuideReplaysOnly: false, selectedBucket: nil, channelPrefs: [:]
+        ).count, 1)
+    }
+
+    private func searchKey(
+        query: String = "news", queryRevision: UInt64 = 1, profileId: String = "primary", epgRevision: Int64 = 1,
+        favoriteIds: Set<String> = ["channel"],
+        channel: ChannelEntity
+    ) -> AppleGuideProgramSearchKey {
+        AppleGuideProgramSearchKey(
+            query: query,
+            queryRevision: queryRevision,
+            profileId: profileId,
+            rules: ParentRules(
+                enabled: false, unlocked: false, channels: [], groups: [], lockReplays: false,
+                blockAdult: false, maxRating: nil
+            ),
+            epgRevision: epgRevision,
+            filters: AppleGuideChannelFilters(
+                channels: [channel], prefs: [:], favoriteIds: favoriteIds, section: "TV_GUIDE",
+                favoritesOnly: false, replaysOnly: false, bucket: nil
+            )
+        )
+    }
+
+    private func channel(sourceId: String = "source", streamRef: String) -> ChannelEntity {
+        ChannelEntity(
+            channelId: "channel", sourceId: sourceId, streamRef: streamRef, tvgId: "news", tvgIdLower: "news",
+            tvgName: "News", title: "News", rawGroup: "General", bucket: "General", visibility: "visible",
+            channelNumber: nil, logoUrl: "", callSign: "", network: "", canonicalKey: "", secondaryNetworkKey: "",
+            fpsTier: 1, heightPx: 720, hasCatchup: false, catchupType: "", catchupDays: 0, catchupSource: "",
+            streamUserAgent: "", streamReferer: "", normBlob: "", paddedBlob: " ", sortOrder: 0,
+            drmScheme: "", drmLicenseRef: ""
+        )
+    }
+
+    private func searchResult(channel: ChannelEntity) -> EpgSearchResult {
+        EpgSearchResult(
+            channel: channel,
+            program: EpgProgramEntity(
+                id: 1, sourceId: channel.sourceId, tvgIdLower: channel.tvgIdLower, startEpochSec: 10,
+                endEpochSec: 20, title: "News at ten", subtitle: "", description: "", category: "",
+                isLive: true, isNew: false, iconUrl: "", normBlob: "", isSpecificMatchup: false
+            )
+        )
+    }
+}

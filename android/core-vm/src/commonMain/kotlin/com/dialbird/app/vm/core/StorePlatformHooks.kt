@@ -1,6 +1,8 @@
 package com.dialbird.app.vm.core
 
-import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogSnapshot
 import com.dialbird.app.data.db.ChannelEntity
@@ -116,6 +118,10 @@ private object DefaultLocaleHost : LocaleHost
 /**
  * Platform adapter implemented by Android (`AndroidStorePlatformHost`) and defaulted for JVM/Desktop/Apple.
  */
+interface SuspendStartupCatalogReader {
+    suspend fun readStartupCatalog(enabled: Boolean, parentalEnabled: Boolean): Pair<StartupCatalogSnapshot?, StartupCacheStats>
+}
+
 interface StorePlatformHost {
     fun isTvDevice(): Boolean = false
     fun supportsHandheldPip(): Boolean = false
@@ -147,6 +153,8 @@ interface StorePlatformHost {
     fun getVodTrackPref(scopeKey: String): VodTrackPreferenceEntry? = null
     fun saveVodAudioPref(scopeKey: String, option: MediaTrackOption) {}
     fun saveVodSubtitlePref(scopeKey: String, option: MediaTrackOption?) {}
+    fun getVodCaptionOffsetMs(scopeKey: String): Int? = null
+    fun saveVodCaptionOffsetMs(scopeKey: String, offsetMs: Int) {}
 
     fun deviceCapabilities(): DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(
         videoCodecs = setOf("h264", "hevc", "vp9"),
@@ -168,7 +176,8 @@ interface StorePlatformHost {
 
     fun recordSyncFeedbackEvent(completed: Boolean) {}
 
-    fun redactDiagnosticText(raw: String): String = raw
+    fun redactDiagnosticText(raw: String): String =
+        StreamUrlResolver.redactSecretsForLog(PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(raw), SourceSecrets())
 
     fun formatRedactedPlaybackDiagnostics(
         appVersion: String,
@@ -206,6 +215,8 @@ interface StorePlatformHost {
 
     fun createSportsConfigLoader(prefs: com.dialbird.app.data.config.PreferencesStore): SportsConfigLoader =
         SportsConfigLoader(prefs = prefs)
+
+    fun onEnabledAppModulesChanged(modules: EnabledAppModules) {}
 }
 
 class JvmStorePlatformHost : StorePlatformHost

@@ -152,14 +152,14 @@ class Dialbird240PoliciesTest {
     fun allSevenLocaleStringResourcesHaveFullParityFormatSafetyCldrPluralsAndNoUnescapedApostrophes() {
         verifyResourceTreeParity(
             resDir = locateSharedComposeResDir(),
-            minTranslatableStrings = 1219,
-            minPlurals = 24,
+            minTranslatableStrings = 2009,
+            minPlurals = 27,
             requireEscapedApostrophes = false,
         )
         verifyResourceTreeParity(
             resDir = locateAppResDir(),
-            minTranslatableStrings = 1,
-            minPlurals = 1,
+            minTranslatableStrings = 443,
+            minPlurals = 13,
             requireEscapedApostrophes = true,
         )
     }
@@ -316,7 +316,7 @@ class Dialbird240PoliciesTest {
         try {
             assertTrue("pass&word=9" in StreamUrlResolver.activeConfiguredSecrets())
         } finally {
-            StreamUrlResolver.updateActiveConfiguredSecrets(emptyList())
+            StreamUrlResolver.resetConfiguredSecretsForTest()
         }
     }
 
@@ -363,13 +363,7 @@ class Dialbird240PoliciesTest {
             streamRef = "http://cdn.example.com/live/espn/index.m3u8",
         )
         val httpReq = StreamUrlResolver.resolveCatchupPlayback(httpCh, prog, m3uSrc, secrets, nowEpochSec = 1_750_010_000L)
-        assertNotNull(httpReq)
-        assertEquals(
-            "http://cdn.example.com/live/espn/archive-1750000000-3600.m3u8?token={M3U_TOKEN}",
-            httpReq!!.url,
-        )
-        assertFalse(httpReq.url.contains("SECRET_M3U_77"))
-        assertFalse(StreamUrlResolver.isCredentialSafeTransport(httpReq.url))
+        org.junit.Assert.assertNull("Unexpanded credential placeholders cannot be returned to a player", httpReq)
     }
 
     // -------------------------------------------------------------------------
@@ -595,6 +589,10 @@ class Dialbird240PoliciesTest {
     @Test
     fun dialbirdLocalesNormalizeTagAndLocaleFormattersForceWesternDigitsInArabicAndHindi() {
         assertEquals(7, DialbirdLocales.SUPPORTED.size)
+        assertEquals(
+            setOf("en", "es", "fr", "pt-BR", "zh-CN", "hi", "ar"),
+            DialbirdLocales.SUPPORTED.map { it.tag }.toSet(),
+        )
         assertEquals("", DialbirdLocales.normalizeTag(""))
         assertEquals("", DialbirdLocales.normalizeTag("system"))
         assertEquals("", DialbirdLocales.normalizeTag("default"))
@@ -609,6 +607,17 @@ class Dialbird240PoliciesTest {
         assertEquals("pt-BR", DialbirdLocales.normalizeTag("pt_BR"))
         assertEquals("fr", DialbirdLocales.normalizeTag("fr-CA"))
         assertEquals("", DialbirdLocales.normalizeTag("de-DE"))
+        assertEquals("", DialbirdLocales.normalizeTag("ja-JP"))
+        assertEquals("", DialbirdLocales.normalizeTag("ko-KR"))
+        assertEquals("", DialbirdLocales.normalizeTag("it-IT"))
+        assertEquals("", DialbirdLocales.normalizeTag("ru-RU"))
+        assertEquals("", DialbirdLocales.normalizeTag("tr-TR"))
+        assertEquals("", DialbirdLocales.normalizeTag("pl-PL"))
+        assertEquals("", DialbirdLocales.normalizeTag("nl-NL"))
+        assertEquals("", DialbirdLocales.normalizeTag("uk-UA"))
+        assertEquals("", DialbirdLocales.normalizeTag("sv-SE"))
+        assertEquals("", DialbirdLocales.normalizeTag("el-GR"))
+        assertEquals("", DialbirdLocales.normalizeTag("fi-FI"))
 
         assertTrue(DialbirdLocales.isRtlLocale(Locale.forLanguageTag("ar")))
         assertFalse(DialbirdLocales.isRtlLocale(Locale.forLanguageTag("en")))

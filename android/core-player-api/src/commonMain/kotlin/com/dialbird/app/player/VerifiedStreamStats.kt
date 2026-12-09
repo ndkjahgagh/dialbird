@@ -19,7 +19,7 @@ object VerifiedStreamStatsFormatter {
         if (clean.isEmpty() || clean.equals("SDR", ignoreCase = true)) return "SDR"
         val upper = clean.uppercase()
         return when {
-            "DOLBY" in upper || upper == "DV" -> "DV"
+            "DOLBY" in upper || "DOVI" in upper || upper == "DV" -> "DV"
             "HDR10+" in upper -> "HDR10+"
             "HLG" in upper -> "HLG"
             "HDR" in upper -> "HDR"

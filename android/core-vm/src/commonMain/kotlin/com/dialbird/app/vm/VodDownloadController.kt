@@ -1,0 +1,1190 @@
+package com.dialbird.app.vm
+
+import com.dialbird.app.vm.core.VmStringKey
+import com.dialbird.app.vm.core.KeyTokenStrings
+import com.dialbird.app.vm.core.Strings
+import com.dialbird.app.MainUiState
+import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.PlexDownloadMode
+import com.dialbird.app.data.config.PlexRouteTier
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.SourceSecretProvider
+import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.PlexDownloadRuleEntity
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.jellyfin.JellyfinItem
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
+import com.dialbird.app.plex.PlexClient
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexSmartDownloadManager
+import com.dialbird.app.plex.PlexTranscodeDownloader
+import com.dialbird.app.vm.core.DomainController
+import com.dialbird.app.vm.core.PlaybackHost
+import com.dialbird.app.vm.core.SynchronizedVmMap
+import com.dialbird.app.vm.core.UiStateAccess
+import com.dialbird.app.vm.core.VmAtomicLong
+import com.dialbird.app.vm.core.VodDownloadPlatformHost
+import com.dialbird.app.vm.core.vmCurrentTimeMs
+import com.dialbird.app.vm.core.vmIoDispatcher
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import com.dialbird.app.vod.VodCatalogItem
+import com.dialbird.app.vod.VodDownloadManager
+import com.dialbird.app.vod.VodEpisodeItem
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import okio.Path.Companion.toPath
+
+/**
+ * Offline VOD download queue controller backed by [VodDownloadManager], [PlexTranscodeDownloader],
+ * [PlexSmartDownloadManager], and [VodDownloadPlatformHost].
+ * Scopes download rows per active user profile and enforces parental/Kids Mode replay restrictions.
+ */
+class VodDownloadController(
+    parent: CoroutineScope,
+    private val ui: UiStateAccess,
+    private val dbProvider: () -> DialbirdDatabase,
+    private val secretStore: SourceSecretProvider,
+    private val httpClient: IptvHttpClient,
+    private val platform: VodDownloadPlatformHost = VodDownloadPlatformHost.NoOp,
+    private val toasts: ToastController,
+    private val playback: PlaybackHost,
+    private val openOfflineFile: (VodDownloadEntity) -> Unit,
+    private val ioDispatcher: CoroutineDispatcher = vmIoDispatcher,
+    private val mainImmediate: CoroutineDispatcher = Dispatchers.Main.immediate,
+    internal val managerOverride: VodDownloadManager? = null,
+    private val plexClientFactory: () -> PlexClient = { PlexClient(httpClient) },
+    private val plexConfigProvider: (() -> PlexConfig)? = null,
+    private val plexRouteProvider: (() -> Pair<String, PlexRouteTier>?)? = null,
+    private val filterAccessibleDownloads: (List<VodDownloadEntity>, MainUiState) -> List<VodDownloadEntity> = { rows, _ -> rows },
+    private val onRawDownloadsRefreshed: (List<VodDownloadEntity>) -> Unit = {},
+    private val strings: Strings = KeyTokenStrings,
+) : DomainController(parent) {
+    private val db: DialbirdDatabase get() = dbProvider()
+    private val activeJobs = SynchronizedVmMap<String, Job>()
+    private val activeSmartTransferIds = SynchronizedVmMap<String, String>()
+    private val activeSmartEvalTokens = SynchronizedVmMap<Long, Boolean>()
+    private val nextSmartEvalToken = VmAtomicLong(0L)
+    @Volatile private var smartSyncJob: Job? = null
+    private var cachedManagerPair: Pair<String, VodDownloadManager>? = null
+    private var cachedTranscoderPair: Pair<String, PlexTranscodeDownloader>? = null
+    private val plexJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    val vodDownloads: List<VodDownloadEntity> get() = ui.value.vodDownloads
+
+    fun getOrCreateManager(): VodDownloadManager? {
+        if (managerOverride != null) return managerOverride
+        val dirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val existing = cachedManagerPair
+        if (existing != null && existing.first == dirPath) return existing.second
+        val created = VodDownloadManager(
+            dao = db.vodDownloadDao(),
+            downloadsDir = dirPath.toPath(),
+            httpClient = httpClient,
+            secretProvider = secretStore,
+            ioDispatcher = ioDispatcher,
+            isWifiConnected = platform::isWifiConnected,
+            defaultMaxStorageBytes = platform.maxOfflineStorageBytes(),
+        )
+        cachedManagerPair = dirPath to created
+        return created
+    }
+
+    fun getOrCreateTranscodeDownloader(): PlexTranscodeDownloader? {
+        val dirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val existing = cachedTranscoderPair
+        if (existing != null && existing.first == dirPath) return existing.second
+        val created = PlexTranscodeDownloader(
+            dao = db.vodDownloadDao(),
+            downloadsDir = dirPath.toPath(),
+            plexClient = plexClientFactory(),
+            ioDispatcher = ioDispatcher,
+            isWifiConnected = platform::isWifiConnected,
+            defaultMaxStorageBytes = platform.maxOfflineStorageBytes(),
+        )
+        cachedTranscoderPair = dirPath to created
+        return created
+    }
+
+    private fun createSmartDownloadManager(): PlexSmartDownloadManager? {
+        val dirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val manager = getOrCreateManager() ?: return null
+        val transcoder = getOrCreateTranscodeDownloader() ?: return null
+        return PlexSmartDownloadManager(
+            db = db,
+            plexClient = plexClientFactory(),
+            downloadsDir = dirPath.toPath(),
+            isWifiConnected = platform::isWifiConnected,
+            maxStorageBytes = platform.maxOfflineStorageBytes(),
+            vodDownloadManager = manager,
+            transcodeDownloader = transcoder,
+        )
+    }
+
+    fun buildDownloadId(profileId: String, itemKind: String, itemId: String): String =
+        VodDownloadManager.buildLegacyDownloadId(profileId, itemKind, itemId)
+
+    fun buildScopedIptvDownloadId(
+        profileId: String,
+        sourceId: String,
+        itemKind: String,
+        itemId: String,
+    ): String = VodDownloadManager.buildScopedIptvDownloadId(profileId, sourceId, itemKind, itemId)
+
+    fun buildScopedPlexDownloadId(
+        profileId: String,
+        serverMachineId: String,
+        plexUserUuid: String,
+        itemKind: String,
+        ratingKey: String,
+    ): String = VodDownloadManager.buildScopedPlexDownloadId(profileId, serverMachineId, plexUserUuid, itemKind, ratingKey)
+
+    fun enqueueVodDownload(
+        sourceId: String,
+        itemKind: String,
+        itemId: String,
+        title: String,
+        streamRef: String,
+        subtitle: String = "",
+        posterUrl: String = "",
+        seriesId: String? = null,
+        seasonNumber: Int = 0,
+        episodeNumber: Int = 0,
+        containerExt: String = "mp4",
+        resolvedRequest: ResolvedPlaybackRequest? = null,
+        downloadIdOverride: String? = null,
+        contentRating: String = "",
+        ratingKnown: Boolean = false,
+        serverIdentity: String = "",
+        userIdentity: String = "",
+        markersJson: String = "[]",
+    ): String {
+        val st = ui.value
+        if (!OfflineDownloadPolicy.allowsEnqueue(subtitle, contentRating, st)) {
+            toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
+            return ""
+        }
+        val manager = getOrCreateManager() ?: run {
+            toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DIR_UNAVAILABLE))
+            return ""
+        }
+        val profileId = st.activeProfile.id
+        val downloadId = downloadIdOverride?.takeIf { it.isNotBlank() }
+            ?: buildDownloadId(profileId, itemKind, itemId)
+        val encodedMarkersJson = OfflineDownloadMetadataCodec.encode(
+            markersJsonOrEmpty = markersJson,
+            contentRating = contentRating,
+            ratingKnown = ratingKnown,
+            serverIdentity = serverIdentity,
+            userIdentity = userIdentity,
+        )
+        startDownloadJob(downloadId) {
+            val enqueued = withContext(ioDispatcher) {
+                manager.enqueue(
+                    downloadId = downloadId,
+                    profileId = profileId,
+                    sourceId = sourceId,
+                    itemKind = itemKind,
+                    itemId = itemId,
+                    seriesId = seriesId,
+                    seasonNumber = seasonNumber,
+                    episodeNumber = episodeNumber,
+                    title = title,
+                    subtitle = subtitle,
+                    posterUrl = posterUrl,
+                    streamRef = streamRef,
+                    containerExt = containerExt,
+                    markersJson = encodedMarkersJson,
+                )
+            }
+            refreshDownloadsSnapshotForProfile(profileId)
+            notifyActiveDownloads(enqueued.title)
+            val done = manager.download(enqueued.downloadId, resolvedRequest)
+            refreshDownloadsSnapshotForProfile(profileId)
+            if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
+                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
+            } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
+                toasts.showToast(scrubErrorDetail(done.errorDetail))
+            }
+        }
+        return downloadId
+    }
+
+    fun enqueueIptvVodDownload(
+        item: VodCatalogItem,
+        episode: VodEpisodeItem? = null,
+        resolvedRequest: ResolvedPlaybackRequest? = null,
+    ): String {
+        val st = ui.value
+        if (!st.enabledModules.iptvVod) {
+            toasts.showToast(strings.str(VmStringKey.ERR_MODULE_DISABLED, "IPTV VOD"))
+            return ""
+        }
+        if (!OfflineDownloadPolicy.allowsEnqueue(item.categoryName, item.rating, st)) {
+            toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
+            return ""
+        }
+        val itemId = episode?.id ?: item.id
+        val itemKind = if (episode != null) "iptv_episode" else "iptv_movie"
+        val streamRef = episode?.streamRef ?: item.streamRef
+        val ext = episode?.containerExt ?: item.containerExt
+        val title = episode?.let { ep ->
+            val epLabel = "S${ep.seasonNumber}E${ep.episodeNumber}"
+            if (ep.title.isNotBlank() && ep.title != item.title) "${item.title} · $epLabel · ${ep.title}"
+            else "${item.title} · $epLabel"
+        } ?: item.title
+        val subtitle = item.categoryName
+        val scopedId = buildScopedIptvDownloadId(
+            profileId = st.activeProfile.id,
+            sourceId = item.sourceId,
+            itemKind = itemKind,
+            itemId = itemId,
+        )
+        return enqueueVodDownload(
+            sourceId = item.sourceId,
+            itemKind = itemKind,
+            itemId = itemId,
+            title = title,
+            streamRef = streamRef,
+            subtitle = subtitle,
+            posterUrl = item.posterUrl,
+            seriesId = if (episode != null) item.id else null,
+            seasonNumber = episode?.seasonNumber ?: 0,
+            episodeNumber = episode?.episodeNumber ?: 0,
+            containerExt = ext,
+            resolvedRequest = resolvedRequest,
+            downloadIdOverride = scopedId,
+            contentRating = item.rating,
+            ratingKnown = true,
+        )
+    }
+
+    private fun resolveJellyfinItemRating(item: JellyfinItem, state: MainUiState): String {
+        if (item.officialRating.isNotBlank()) return item.officialRating.trim()
+        val seriesId = item.seriesId.trim()
+        if (seriesId.isEmpty()) return ""
+        val candidates = sequenceOf(state.jellyfin.selectedDetailItem).filterNotNull() +
+            state.jellyfin.browseItems.asSequence() +
+            state.jellyfin.resumeItems.asSequence() +
+            state.jellyfin.nextUpItems.asSequence() +
+            state.jellyfin.latestItems.asSequence()
+        return ParentalGate.effectiveItemRating(
+            item.officialRating,
+            candidates.firstOrNull { it.id == seriesId && it.officialRating.isNotBlank() }?.officialRating,
+        )
+    }
+
+    private fun resolvePlexAncestor(item: PlexMediaItem, state: MainUiState, fallbackSeriesKey: String = ""): PlexMediaItem? {
+        val gpKey = item.grandparentRatingKey.trim().ifEmpty { fallbackSeriesKey.trim() }
+        val pKey = item.parentRatingKey.trim()
+        if (gpKey.isEmpty() && pKey.isEmpty()) return null
+        val candidates = sequenceOf(state.plex.detailItem).filterNotNull() +
+            state.plex.detailChildren.asSequence() +
+            state.plex.sectionItems.asSequence() +
+            state.plex.searchResults.asSequence() +
+            state.plex.hubs.asSequence().flatMap { it.items.asSequence() }
+        return candidates.firstOrNull { candidate ->
+            val rk = candidate.ratingKey.trim()
+            rk.isNotEmpty() &&
+                (candidate.contentRating.isNotBlank() || candidate.librarySectionTitle.isNotBlank()) &&
+                (rk == gpKey || rk == pKey)
+        }
+    }
+
+    private fun resolvePlexItemRating(item: PlexMediaItem, state: MainUiState, fallbackSeriesKey: String = ""): String =
+        ParentalGate.effectiveItemRating(
+            item.contentRating,
+            resolvePlexAncestor(item, state, fallbackSeriesKey)?.contentRating,
+        )
+
+    private fun resolvePlexSectionTitle(item: PlexMediaItem, state: MainUiState, fallbackSeriesKey: String = ""): String =
+        item.librarySectionTitle.ifBlank {
+            resolvePlexAncestor(item, state, fallbackSeriesKey)?.librarySectionTitle.orEmpty()
+        }
+
+    fun enqueueJellyfinDownload(
+        item: JellyfinItem,
+        streamUrl: String,
+        authHeaders: Map<String, String> = emptyMap(),
+        allowPrivateLan: Boolean = false,
+        posterUrl: String = "",
+        containerExt: String = "mp4",
+    ): String {
+        val st = ui.value
+        if (!st.enabledModules.jellyfin) {
+            toasts.showToast(strings.str(VmStringKey.ERR_MODULE_DISABLED, "Jellyfin"))
+            return ""
+        }
+        val effectiveRating = resolveJellyfinItemRating(item, st)
+        if (!OfflineDownloadPolicy.allowsEnqueue(item.libraryViewName, effectiveRating, st)) {
+            toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
+            return ""
+        }
+        val itemKind = if (item.seriesId.isNotBlank()) "jellyfin_episode" else "jellyfin_movie"
+        val title = if (item.seriesName.isNotBlank() && item.seasonNumber != null && item.episodeNumber != null) {
+            "${item.seriesName} · S${item.seasonNumber}E${item.episodeNumber} · ${item.name}"
+        } else {
+            item.name
+        }
+        val scopedId = VodDownloadManager.buildScopedJellyfinDownloadId(
+            profileId = st.activeProfile.id,
+            serverUrl = st.jellyfin.serverUrl,
+            userId = st.jellyfin.userId,
+            itemKind = itemKind,
+            itemId = item.id,
+        )
+        val serverIdentity = OfflineDownloadMetadataCodec.canonicalizeServerUrl(st.jellyfin.serverUrl)
+        val userIdentity = st.jellyfin.userId.trim()
+        return enqueueVodDownload(
+            sourceId = "jellyfin",
+            itemKind = itemKind,
+            itemId = item.id,
+            title = title,
+            streamRef = streamUrl,
+            subtitle = item.libraryViewName,
+            posterUrl = posterUrl,
+            seriesId = item.seriesId.takeIf { it.isNotBlank() },
+            seasonNumber = item.seasonNumber ?: 0,
+            episodeNumber = item.episodeNumber ?: 0,
+            containerExt = containerExt,
+            resolvedRequest = ResolvedPlaybackRequest(
+                url = streamUrl,
+                userAgent = com.dialbird.app.data.config.StreamUrlResolver.DEFAULT_USER_AGENT,
+                headers = authHeaders,
+                allowPrivateLan = allowPrivateLan,
+            ),
+            downloadIdOverride = scopedId,
+            contentRating = effectiveRating,
+            ratingKnown = true,
+            serverIdentity = serverIdentity,
+            userIdentity = userIdentity,
+        )
+    }
+
+    fun enqueuePlexDownload(
+        item: PlexMediaItem,
+        mode: PlexDownloadMode,
+        subtitleSidecarsJson: String = "[]",
+        markersJson: String = "[]",
+        resolvedRequest: ResolvedPlaybackRequest? = null,
+        serverMachineId: String = "",
+        plexUserUuid: String = "",
+        plexConfig: PlexConfig? = null,
+        plexBaseUrl: String = "",
+        routeTier: PlexRouteTier = PlexRouteTier.WAN,
+        wifiOnly: Boolean = false,
+        maxStorageBytes: Long = platform.maxOfflineStorageBytes(),
+        markAsManual: Boolean = true,
+    ): String {
+        val st = ui.value
+        if (!st.enabledModules.plex) {
+            toasts.showToast(strings.str(VmStringKey.ERR_MODULE_DISABLED, "Plex"))
+            return ""
+        }
+        if (st.plex.homeSessionLocked) {
+            toasts.showToast(strings.str(VmStringKey.PLEX_DOWNLOAD_UNLOCK))
+            return ""
+        }
+        val effectiveSection = resolvePlexSectionTitle(item, st)
+        val effectiveRating = resolvePlexItemRating(item, st)
+        if (!OfflineDownloadPolicy.allowsEnqueue(effectiveSection, effectiveRating, st)) {
+            toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
+            return ""
+        }
+        val manager = getOrCreateManager() ?: run {
+            toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DIR_UNAVAILABLE))
+            return ""
+        }
+        val profileId = st.activeProfile.id
+        val isEpisode = item.type.equals("episode", ignoreCase = true) || item.grandparentRatingKey.isNotBlank()
+        val itemKind = if (isEpisode) "plex_episode" else "plex_movie"
+        val resolvedMachineId = serverMachineId.ifBlank { st.plex.serverMachineId }
+        val resolvedUserUuid = plexUserUuid.ifBlank { st.plex.activeHomeUserUuid }
+        val downloadId = buildScopedPlexDownloadId(
+            profileId = profileId,
+            serverMachineId = resolvedMachineId,
+            plexUserUuid = resolvedUserUuid,
+            itemKind = itemKind,
+            ratingKey = item.ratingKey,
+        )
+        val title = if (item.grandparentTitle.isNotBlank() && item.parentIndex != null && item.index != null) {
+            "${item.grandparentTitle} · S${item.parentIndex}E${item.index} · ${item.title}"
+        } else {
+            item.title
+        }
+        val containerExt = if (mode == PlexDownloadMode.ORIGINAL) {
+            item.primaryPart?.container?.ifBlank { "mp4" } ?: "mp4"
+        } else {
+            "mp4"
+        }
+        val resolvedMarkersJson = OfflineDownloadMetadataCodec.encode(
+            markersJsonOrEmpty = markersJson,
+            markers = item.markers,
+            contentRating = effectiveRating,
+            ratingKnown = true,
+            serverIdentity = resolvedMachineId,
+            userIdentity = resolvedUserUuid,
+        )
+        val resolvedSidecarsJson = subtitleSidecarsJson.ifBlank { "[]" }
+        val effectiveConfig = plexConfig ?: plexConfigProvider?.invoke()
+        val fallbackRoute = plexRouteProvider?.invoke()
+        val effectiveBaseUrl = plexBaseUrl.ifBlank { fallbackRoute?.first.orEmpty() }
+        if (effectiveConfig != null && effectiveBaseUrl.isNotBlank() && !effectiveConfig.hasConfiguredBaseUrl(effectiveBaseUrl)) {
+            toasts.showToast(strings.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
+            return ""
+        }
+        val effectiveTier = if (plexBaseUrl.isNotBlank()) routeTier else (fallbackRoute?.second ?: routeTier)
+        val useHlsTranscoder = mode != PlexDownloadMode.ORIGINAL &&
+            effectiveConfig != null &&
+            effectiveBaseUrl.isNotBlank() &&
+            (resolvedRequest == null ||
+                "/video/:/transcode/universal/start" in resolvedRequest.url ||
+                resolvedRequest.url.contains(".m3u8", ignoreCase = true))
+
+        val streamRef = resolvedRequest?.url ?: item.primaryPart?.key.orEmpty()
+
+        val dlDirPath = platform.downloadsDirPath()?.trim()?.takeIf { it.isNotEmpty() }?.toPath()
+
+        startDownloadJob(downloadId) {
+            if (dlDirPath != null) {
+                withContext(ioDispatcher) {
+                    if (markAsManual) {
+                        PlexSmartDownloadManager.markManualDownload(dlDirPath, downloadId)
+                    } else if (itemKind == "plex_episode" &&
+                        resolvedMachineId.isNotBlank() &&
+                        item.grandparentRatingKey.isNotBlank()
+                    ) {
+                        PlexSmartDownloadManager.markSmartOwnedEpisodeIfNotManual(
+                            downloadsDir = dlDirPath,
+                            downloadId = downloadId,
+                            rule = PlexDownloadRuleEntity(
+                                profileId = profileId,
+                                serverMachineId = resolvedMachineId,
+                                seriesRatingKey = item.grandparentRatingKey,
+                                seriesTitle = item.grandparentTitle,
+                            ),
+                        )
+                    }
+                }
+            }
+            val done = if (useHlsTranscoder) {
+                val transcoder = getOrCreateTranscodeDownloader() ?: run {
+                    toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DIR_UNAVAILABLE))
+                    return@startDownloadJob
+                }
+                val token = effectiveConfig!!.effectiveTokenForUser(
+                    userUuid = resolvedUserUuid.takeIf { it.isNotBlank() },
+                    strict = effectiveConfig.hasTrackedHomeUsers ||
+                        (resolvedUserUuid.isNotBlank() && !resolvedUserUuid.equals(effectiveConfig.activeHomeUserUuid, ignoreCase = true)),
+                )
+                if (token.isBlank()) {
+                    toasts.showToast(strings.str(VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING))
+                    return@startDownloadJob
+                }
+                val enqueued = withContext(ioDispatcher) {
+                    transcoder.enqueue(
+                        downloadId = downloadId,
+                        profileId = profileId,
+                        item = item,
+                        mode = mode,
+                        baseUrl = effectiveBaseUrl,
+                        token = token,
+                        subtitleSidecarsJson = resolvedSidecarsJson,
+                        markersJson = resolvedMarkersJson,
+                        plexServerMachineId = resolvedMachineId,
+                        plexUserUuid = resolvedUserUuid,
+                    )
+                }
+                refreshDownloadsSnapshotForProfile(profileId)
+                notifyActiveDownloads(enqueued.title)
+                transcoder.downloadTranscoded(
+                    downloadId = enqueued.downloadId,
+                    item = item,
+                    mode = mode,
+                    config = effectiveConfig,
+                    baseUrl = effectiveBaseUrl,
+                    routeTier = effectiveTier,
+                    userUuid = resolvedUserUuid.takeIf { it.isNotBlank() },
+                    wifiOnly = wifiOnly,
+                    maxStorageBytes = maxStorageBytes,
+                )
+            } else {
+                val token = effectiveConfig?.effectiveTokenForUser(
+                    userUuid = resolvedUserUuid.takeIf { it.isNotBlank() },
+                    strict = effectiveConfig.hasTrackedHomeUsers ||
+                        (resolvedUserUuid.isNotBlank() && !resolvedUserUuid.equals(effectiveConfig.activeHomeUserUuid, ignoreCase = true)),
+                ).orEmpty()
+                if (effectiveConfig != null && resolvedRequest == null && token.isBlank()) {
+                    toasts.showToast(strings.str(VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING))
+                    return@startDownloadJob
+                }
+                val enqueued = withContext(ioDispatcher) {
+                    manager.enqueue(
+                        downloadId = downloadId,
+                        profileId = profileId,
+                        sourceId = "plex",
+                        itemKind = itemKind,
+                        itemId = item.ratingKey,
+                        seriesId = item.grandparentRatingKey.takeIf { it.isNotBlank() },
+                        seasonNumber = item.parentIndex ?: 0,
+                        episodeNumber = item.index ?: 0,
+                        title = title,
+                        subtitle = item.librarySectionTitle,
+                        posterUrl = item.thumb,
+                        streamRef = streamRef,
+                        containerExt = containerExt,
+                        downloadMode = mode.name,
+                        subtitleSidecarsJson = resolvedSidecarsJson,
+                        markersJson = resolvedMarkersJson,
+                        plexServerMachineId = resolvedMachineId,
+                        plexUserUuid = resolvedUserUuid,
+                    )
+                }
+                refreshDownloadsSnapshotForProfile(profileId)
+                notifyActiveDownloads(enqueued.title)
+                val posterDownloadUrl = if (effectiveBaseUrl.isNotBlank() && item.thumb.isNotBlank() && token.isNotBlank()) {
+                    PlexClient.buildImageUrl(effectiveBaseUrl, item.thumb, token)
+                } else {
+                    null
+                }
+                val allowPosterLan = resolvedRequest?.allowPrivateLan == true || effectiveTier != PlexRouteTier.WAN
+                manager.download(
+                    downloadId = enqueued.downloadId,
+                    request = resolvedRequest,
+                    wifiOnly = wifiOnly,
+                    maxStorageBytes = maxStorageBytes,
+                    posterDownloadUrl = posterDownloadUrl,
+                    posterHeaders = resolvedRequest?.headers.orEmpty(),
+                    posterAllowPrivateLan = allowPosterLan,
+                )
+            }
+            refreshDownloadsSnapshotForProfile(profileId)
+            if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
+                toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
+            } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
+                toasts.showToast(scrubErrorDetail(done.errorDetail))
+            }
+        }
+        return downloadId
+    }
+
+    private fun canEvaluatePlexSmartRules(state: MainUiState, config: PlexConfig): Boolean {
+        if (!state.enabledModules.plex || state.plex.homeSessionLocked || !config.isConfigured) return false
+        val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
+        return !(effRules.restricted && effRules.lockReplays)
+    }
+
+    fun triggerPlexSmartRulesEvaluationAsync() {
+        smartSyncJob?.cancel()
+        smartSyncJob = scope.launch {
+            val (cfg, route) = withContext(ioDispatcher) {
+                plexConfigProvider?.invoke() to plexRouteProvider?.invoke()
+            }
+            if (cfg == null || route == null) return@launch
+            if (!canEvaluatePlexSmartRules(ui.value, cfg)) return@launch
+            evaluatePlexSmartRules(config = cfg, baseUrl = route.first, routeTier = route.second)
+        }
+    }
+
+    suspend fun evaluatePlexSmartRules(
+        config: PlexConfig,
+        baseUrl: String,
+        routeTier: PlexRouteTier = PlexRouteTier.WAN,
+    ): PlexSmartDownloadManager.SmartSyncResult {
+        if (!config.hasConfiguredBaseUrl(baseUrl) || !canEvaluatePlexSmartRules(ui.value, config)) {
+            return PlexSmartDownloadManager.SmartSyncResult()
+        }
+        val smart = createSmartDownloadManager() ?: return PlexSmartDownloadManager.SmartSyncResult()
+        val evalToken = nextSmartEvalToken.incrementAndGet()
+        activeSmartEvalTokens[evalToken] = true
+        notifyActiveDownloads(null)
+        val result = try {
+            withContext(ioDispatcher) {
+                smart.evaluateAndSync(
+                    config = config,
+                    baseUrl = baseUrl,
+                    routeTier = routeTier,
+                    shouldContinue = { canEvaluatePlexSmartRules(ui.value, config) },
+                    profileTokenResolver = { ruleProfileId, serverMachineId ->
+                        val cur = ui.value
+                        val effRules = ParentalGate.effectiveRules(cur.parent, cur.activeProfile)
+                        val parentAllowed = !(effRules.restricted && effRules.lockReplays)
+                        val profileAllowed = ruleProfileId == cur.activeProfile.id && !cur.plex.homeSessionLocked
+                        val serverAllowed = serverMachineId.isBlank() ||
+                            cur.plex.serverMachineId.isBlank() ||
+                            serverMachineId == cur.plex.serverMachineId
+                        if (!parentAllowed || !profileAllowed || !serverAllowed) {
+                            null
+                        } else {
+                            val userUuid = cur.plex.activeHomeUserUuid.trim()
+                            val token = config.effectiveTokenForUser(
+                                userUuid = userUuid.takeIf { it.isNotEmpty() },
+                                strict = config.hasTrackedHomeUsers || userUuid.isNotEmpty(),
+                            )
+                            if (token.isBlank()) null else (token to userUuid)
+                        }
+                    },
+                    isItemAllowed = { rule, epItem ->
+                        val cur = ui.value
+                        val epSection = resolvePlexSectionTitle(epItem, cur, rule.seriesRatingKey)
+                        val epRating = resolvePlexItemRating(epItem, cur, rule.seriesRatingKey)
+                        cur.activeProfile.id == rule.profileId &&
+                            !cur.plex.homeSessionLocked &&
+                            OfflineDownloadPolicy.allowsEnqueue(epSection, epRating, cur)
+                    },
+                    onTransferStateChanged = { downloadId, activeTitle ->
+                        if (activeTitle != null) {
+                            activeSmartTransferIds[downloadId] = activeTitle
+                            notifyActiveDownloads(activeTitle)
+                            scope.launch {
+                                refreshDownloadsSnapshotForProfile(ui.value.activeProfile.id)
+                            }
+                        } else {
+                            activeSmartTransferIds.remove(downloadId)
+                            notifyActiveDownloads(null)
+                        }
+                    },
+                )
+            }
+        } finally {
+            activeSmartEvalTokens.remove(evalToken)
+            if (activeSmartEvalTokens.size == 0) {
+                activeSmartTransferIds.clear()
+            }
+            notifyActiveDownloads(null)
+        }
+        refreshDownloadsSnapshotForProfile(ui.value.activeProfile.id)
+        return result
+    }
+
+    suspend fun upsertPlexSmartRule(rule: PlexDownloadRuleEntity) {
+        val profileId = rule.profileId.ifBlank { ui.value.activeProfile.id }
+        if (ui.value.isMutationRestricted || profileId != ui.value.activeProfile.id) return
+        val normalized = rule.copy(
+            profileId = profileId,
+            keepNextUnwatchedCount = rule.keepNextUnwatchedCount.coerceIn(1, 50),
+            updatedAtEpochMs = if (rule.updatedAtEpochMs > 0L) rule.updatedAtEpochMs else vmCurrentTimeMs(),
+        )
+        withContext(ioDispatcher) {
+            db.plexDownloadRuleDao().upsert(normalized)
+        }
+        refreshPlexSmartRules(profileId)
+        if (normalized.enabled && ui.value.activeProfile.id == profileId) {
+            triggerPlexSmartRulesEvaluationAsync()
+        }
+    }
+
+    suspend fun deletePlexSmartRule(
+        profileId: String = ui.value.activeProfile.id,
+        serverMachineId: String,
+        seriesRatingKey: String,
+    ) {
+        if (ui.value.isMutationRestricted || profileId != ui.value.activeProfile.id) return
+        withContext(ioDispatcher) {
+            db.plexDownloadRuleDao().deleteByKey(profileId, serverMachineId, seriesRatingKey)
+        }
+        refreshPlexSmartRules(profileId)
+    }
+
+    suspend fun refreshPlexSmartRules(profileId: String = ui.value.activeProfile.id) {
+        val rules = withContext(ioDispatcher) {
+            runSuspendCatching { db.plexDownloadRuleDao().getForProfile(profileId) }.getOrDefault(emptyList())
+        }
+        withContext(mainImmediate) {
+            if (ui.value.activeProfile.id == profileId) {
+                ui.update { cur -> cur.copy(plex = cur.plex.copy(smartRules = rules)) }
+            }
+        }
+    }
+
+    /**
+     * Deletes watched Plex episode downloads covered by an enabled auto-delete rule
+     * ONLY once [plex_offline_progress_outbox] has no pending unsynced entry for that item.
+     */
+    @Throws(Exception::class)
+    suspend fun pruneWatchedPlexDownloadsIfSynced(
+        profileId: String = ui.value.activeProfile.id,
+        watchedRatingKeys: Set<String> = emptySet(),
+        seriesRatingKey: String? = null,
+        serverMachineId: String? = null,
+        plexUserUuid: String? = null,
+    ): Int {
+        val smart = createSmartDownloadManager()
+        val deleted = withContext(ioDispatcher) {
+            if (smart != null) {
+                smart.pruneWatchedAndSynced(
+                    profileId = profileId,
+                    watchedRatingKeys = watchedRatingKeys,
+                    seriesRatingKey = seriesRatingKey,
+                    serverMachineId = serverMachineId,
+                    plexUserUuid = plexUserUuid,
+                )
+            } else {
+                0
+            }
+        }
+        if (deleted > 0) {
+            refreshDownloadsSnapshotForProfile(profileId)
+        }
+        return deleted
+    }
+
+    private suspend fun cancelAndJoinActiveJob(cleanId: String): Boolean {
+        val jobToCancel = activeJobs.remove(cleanId) ?: return false
+        if (jobToCancel !== currentCoroutineContext()[Job]) {
+            jobToCancel.cancelAndJoin()
+        } else {
+            jobToCancel.cancel()
+        }
+        return true
+    }
+
+    fun pauseVodDownload(downloadId: String) {
+        val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrNull() ?: return
+        val initiatingProfile = ui.value.activeProfile.id
+        val cached = ui.value.vodDownloads.firstOrNull { it.downloadId == cleanId }
+        if (cached != null && !OfflineDownloadPolicy.canDeleteOrPause(cached, ui.value)) {
+            toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+            return
+        }
+        val manager = getOrCreateManager()
+        val transcoder = getOrCreateTranscodeDownloader()
+        scope.launch {
+            val mutated = withContext(ioDispatcher) {
+                val existing = db.vodDownloadDao().getById(cleanId) ?: return@withContext false
+                if (existing.profileId != initiatingProfile || !OfflineDownloadPolicy.canDeleteOrPause(existing, ui.value)) {
+                    return@withContext false
+                }
+                val wasManualActive = cancelAndJoinActiveJob(cleanId)
+                val wasSmartActive = activeSmartTransferIds.remove(cleanId) != null ||
+                    (!wasManualActive && smartSyncJob?.isActive == true && existing.sourceId == "plex" &&
+                        (existing.status == VodDownloadEntity.STATUS_DOWNLOADING || existing.status == VodDownloadEntity.STATUS_QUEUED))
+                if (existing.sourceId == "plex" &&
+                    existing.downloadMode != PlexDownloadMode.ORIGINAL.name &&
+                    transcoder != null
+                ) {
+                    transcoder.pause(cleanId)
+                } else {
+                    manager?.pause(cleanId)
+                }
+                if (wasSmartActive) {
+                    smartSyncJob?.let { sj ->
+                        if (sj !== currentCoroutineContext()[Job]) {
+                            sj.cancelAndJoin()
+                        } else {
+                            sj.cancel()
+                        }
+                    }
+                }
+                true
+            }
+            if (!mutated) {
+                toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+                return@launch
+            }
+            refreshDownloadsSnapshotForProfile(ui.value.activeProfile.id)
+            notifyActiveDownloads(null)
+        }
+    }
+
+    fun resumeVodDownload(
+        downloadId: String,
+        resolvedRequest: ResolvedPlaybackRequest? = null,
+    ) {
+        val st = ui.value
+        val effectiveRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
+        if (effectiveRules.restricted && effectiveRules.lockReplays) {
+            toasts.showToast(strings.str(VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL))
+            return
+        }
+        val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrNull() ?: return
+        val cached = st.vodDownloads.firstOrNull { it.downloadId == cleanId }
+        if (cached != null && !OfflineDownloadPolicy.canMutate(cached, st)) {
+            toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+            return
+        }
+        val manager = getOrCreateManager() ?: return
+        val profileId = st.activeProfile.id
+        scope.launch {
+            val existing = withContext(ioDispatcher) { db.vodDownloadDao().getById(cleanId) } ?: return@launch
+            if (existing.profileId != profileId || !OfflineDownloadPolicy.canMutate(existing, ui.value)) {
+                toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+                return@launch
+            }
+            startDownloadJob(cleanId) {
+                if (!OfflineDownloadPolicy.canMutate(existing, ui.value)) return@startDownloadJob
+                notifyActiveDownloads(existing.title)
+                val mode = PlexDownloadMode.fromString(existing.downloadMode)
+                val (cfg, route) = withContext(ioDispatcher) {
+                    plexConfigProvider?.invoke() to plexRouteProvider?.invoke()
+                }
+                if (existing.sourceId == "plex" && cfg != null && route != null && !cfg.hasConfiguredBaseUrl(route.first)) {
+                    toasts.showToast(strings.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
+                    return@startDownloadJob
+                }
+                val isPlexTranscode = existing.sourceId == "plex" &&
+                    mode != PlexDownloadMode.ORIGINAL &&
+                    resolvedRequest == null &&
+                    (existing.streamRef.isBlank() ||
+                        "/video/:/transcode/universal/start" in existing.streamRef ||
+                        existing.streamRef.contains(".m3u8", ignoreCase = true))
+                val done = if (isPlexTranscode) {
+                    val transcoder = getOrCreateTranscodeDownloader()
+                    if (cfg == null || route == null || transcoder == null) {
+                        toasts.showToast(strings.str(VmStringKey.PLEX_ENDPOINT_UNREACHABLE))
+                        return@startDownloadJob
+                    }
+                    val plexClient = plexClientFactory()
+                    val token = cfg!!.effectiveTokenForUser(
+                        userUuid = existing.plexUserUuid.takeIf { it.isNotBlank() },
+                        strict = cfg.hasTrackedHomeUsers || existing.plexUserUuid.isNotBlank(),
+                    )
+                    if (token.isBlank()) {
+                        toasts.showToast(strings.str(VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING))
+                        return@startDownloadJob
+                    }
+                    val fullItem = withContext(ioDispatcher) {
+                        runSuspendCatching {
+                            plexClient.fetchMetadataDetail(
+                                baseUrl = route!!.first,
+                                token = token,
+                                clientIdentifier = cfg.clientIdentifier,
+                                ratingKey = existing.itemId,
+                                forceRefresh = false,
+                            )
+                        }.getOrNull()
+                    } ?: PlexMediaItem(
+                        ratingKey = existing.itemId,
+                        key = "/library/metadata/${existing.itemId}",
+                        type = if (existing.itemKind == "plex_episode") "episode" else "movie",
+                        title = existing.title,
+                        grandparentRatingKey = existing.seriesId.orEmpty(),
+                        parentIndex = existing.seasonNumber.takeIf { it > 0 },
+                        index = existing.episodeNumber.takeIf { it > 0 },
+                    )
+                    val matchedRuleWifiOnly = existing.sourceId == "plex" &&
+                        !existing.seriesId.isNullOrBlank() &&
+                        ui.value.plex.smartRules.any {
+                            it.profileId == profileId &&
+                                it.seriesRatingKey == existing.seriesId &&
+                                it.wifiOnly
+                        }
+                    val effectiveWifiOnly = matchedRuleWifiOnly || existing.errorDetail == VodDownloadManager.ERR_WIFI_REQUIRED
+                    transcoder.downloadTranscoded(
+                        downloadId = cleanId,
+                        item = fullItem,
+                        mode = mode,
+                        config = cfg,
+                        baseUrl = route!!.first,
+                        routeTier = route.second,
+                        userUuid = existing.plexUserUuid.takeIf { it.isNotBlank() },
+                        wifiOnly = effectiveWifiOnly,
+                        maxStorageBytes = platform.maxOfflineStorageBytes(),
+                    )
+                } else {
+                    val matchedRuleWifiOnly = existing.sourceId == "plex" &&
+                        !existing.seriesId.isNullOrBlank() &&
+                        ui.value.plex.smartRules.any {
+                            it.profileId == profileId &&
+                                it.seriesRatingKey == existing.seriesId &&
+                                it.wifiOnly
+                        }
+                    val effectiveWifiOnly = matchedRuleWifiOnly || existing.errorDetail == VodDownloadManager.ERR_WIFI_REQUIRED
+                    manager.resume(cleanId, resolvedRequest, wifiOnly = effectiveWifiOnly)
+                }
+                refreshDownloadsSnapshotForProfile(profileId)
+                if (done.status == VodDownloadEntity.STATUS_COMPLETED) {
+                    toasts.showToast(strings.str(VmStringKey.VOD_DOWNLOAD_COMPLETED, done.title))
+                } else if (done.status == VodDownloadEntity.STATUS_FAILED) {
+                    toasts.showToast(scrubErrorDetail(done.errorDetail))
+                }
+            }
+        }
+    }
+
+    private suspend fun cancelEntryOrFallback(
+        cleanId: String,
+        entry: VodDownloadEntity,
+        manager: VodDownloadManager?,
+        transcoder: PlexTranscodeDownloader?,
+        deleteRecordOnFallbackFailure: Boolean,
+    ) {
+        if (entry.sourceId == "plex" &&
+            entry.downloadMode != PlexDownloadMode.ORIGINAL.name &&
+            transcoder != null
+        ) {
+            transcoder.cancel(cleanId, deleteRecord = true)
+        } else if (manager != null) {
+            manager.cancel(cleanId, deleteRecord = true)
+        } else if (transcoder != null) {
+            transcoder.cancel(cleanId, deleteRecord = true)
+        } else {
+            val deleted = entry.localPath.isBlank() || platform.deleteLocalFile(entry.localPath)
+            if (deleted || deleteRecordOnFallbackFailure) {
+                db.vodDownloadDao().deleteById(cleanId)
+            }
+        }
+    }
+
+    fun deleteVodDownload(downloadId: String) {
+        if (ui.value.isMutationRestricted) {
+            toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
+            return
+        }
+        val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrNull() ?: return
+        val cached = ui.value.vodDownloads.firstOrNull { it.downloadId == cleanId }
+        if (cached != null && !OfflineDownloadPolicy.canDeleteOrPause(cached, ui.value)) {
+            toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+            return
+        }
+        val manager = getOrCreateManager()
+        val transcoder = getOrCreateTranscodeDownloader()
+        val profileId = ui.value.activeProfile.id
+        scope.launch {
+            val mutated = withContext(ioDispatcher) {
+                val entry = db.vodDownloadDao().getById(cleanId) ?: return@withContext false
+                if (entry.profileId != profileId || !OfflineDownloadPolicy.canDeleteOrPause(entry, ui.value)) {
+                    return@withContext false
+                }
+                val wasManualActive = cancelAndJoinActiveJob(cleanId)
+                val wasSmartActive = activeSmartTransferIds.remove(cleanId) != null ||
+                    (!wasManualActive && smartSyncJob?.isActive == true && entry.sourceId == "plex" &&
+                        (entry.status == VodDownloadEntity.STATUS_DOWNLOADING || entry.status == VodDownloadEntity.STATUS_QUEUED))
+                cancelEntryOrFallback(
+                    cleanId = cleanId,
+                    entry = entry,
+                    manager = manager,
+                    transcoder = transcoder,
+                    deleteRecordOnFallbackFailure = false,
+                )
+                if (wasSmartActive) {
+                    smartSyncJob?.let { sj ->
+                        if (sj !== currentCoroutineContext()[Job]) {
+                            sj.cancelAndJoin()
+                        } else {
+                            sj.cancel()
+                        }
+                    }
+                }
+                true
+            }
+            if (!mutated) {
+                toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE))
+                return@launch
+            }
+            refreshDownloadsSnapshotForProfile(profileId)
+            notifyActiveDownloads(null)
+        }
+    }
+
+    /**
+     * Cancels and deletes all offline download files and DB rows belonging to [profileId]
+     * so deleting a profile never orphans multi-GB media files on disk.
+     */
+    suspend fun deleteAllForProfile(profileId: String) {
+        val cleanProfileId = profileId.trim()
+        if (cleanProfileId.isEmpty()) return
+        val manager = getOrCreateManager()
+        val transcoder = getOrCreateTranscodeDownloader()
+        withContext(ioDispatcher) {
+            val entries = db.vodDownloadDao().getForProfile(cleanProfileId)
+            for (entry in entries) {
+                val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(entry.downloadId) }.getOrNull()
+                if (cleanId != null) {
+                    cancelAndJoinActiveJob(cleanId)
+                    cancelEntryOrFallback(
+                        cleanId = cleanId,
+                        entry = entry,
+                        manager = manager,
+                        transcoder = transcoder,
+                        deleteRecordOnFallbackFailure = true,
+                    )
+                } else {
+                    db.vodDownloadDao().deleteById(entry.downloadId)
+                }
+            }
+        }
+        if (ui.value.activeProfile.id == cleanProfileId) {
+            refreshDownloadsSnapshotForProfile(cleanProfileId)
+        }
+        notifyActiveDownloads(null)
+    }
+
+    private fun scrubErrorDetail(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return strings.str(VmStringKey.VOD_DOWNLOAD_FAILED)
+        return PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(trimmed)
+            .take(240)
+            .ifBlank { strings.str(VmStringKey.VOD_DOWNLOAD_FAILED) }
+    }
+
+    fun playOfflineDownload(downloadId: String) {
+        val st = ui.value
+        val effectiveRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
+        if (effectiveRules.restricted && effectiveRules.lockReplays) {
+            toasts.showToast(strings.str(VmStringKey.ERR_VOD_PLAYBACK_PARENTAL))
+            return
+        }
+        val inState = st.vodDownloads.firstOrNull { it.downloadId == downloadId }
+        if (inState != null) {
+            if (!canAccessOfflineDownload(inState, st)) {
+                toasts.showToast(
+                    if (inState.profileId != st.activeProfile.id) strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE)
+                    else strings.str(VmStringKey.ERR_VOD_PLAYBACK_PARENTAL),
+                )
+                return
+            }
+            if (inState.status != VodDownloadEntity.STATUS_COMPLETED || inState.localPath.isBlank()) {
+                toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_NOT_READY))
+                return
+            }
+            openOfflineFile(inState)
+            return
+        }
+        scope.launch {
+            val loaded = withContext(ioDispatcher) { db.vodDownloadDao().getById(downloadId) }
+            withContext(mainImmediate) {
+                val latest = ui.value
+                if (loaded == null) {
+                    toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_NOT_READY))
+                    return@withContext
+                }
+                if (!canAccessOfflineDownload(loaded, latest)) {
+                    toasts.showToast(
+                        if (loaded.profileId != latest.activeProfile.id) strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE)
+                        else strings.str(VmStringKey.ERR_VOD_PLAYBACK_PARENTAL),
+                    )
+                    return@withContext
+                }
+                if (loaded.status != VodDownloadEntity.STATUS_COMPLETED || loaded.localPath.isBlank()) {
+                    toasts.showToast(strings.str(VmStringKey.ERR_OFFLINE_DOWNLOAD_NOT_READY))
+                    return@withContext
+                }
+                openOfflineFile(loaded)
+            }
+        }
+    }
+
+    internal fun activeJobForTest(downloadId: String): Job? =
+        activeJobs[VodDownloadManager.sanitizeIdComponent(downloadId)]
+
+    private fun startDownloadJob(downloadId: String, block: suspend () -> Unit) {
+        val cleanId = runCatching { VodDownloadManager.sanitizeIdComponent(downloadId) }.getOrDefault(downloadId)
+        lateinit var job: Job
+        var priorJob: Job? = null
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                priorJob?.let { prev ->
+                    if (prev !== job) {
+                        withContext(NonCancellable) {
+                            prev.cancelAndJoin()
+                        }
+                    }
+                }
+                ensureActive()
+                block()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                val safeDetail = scrubErrorDetail(t.message)
+                val targetProfileId = withContext(NonCancellable + ioDispatcher) {
+                    val existing = runSuspendCatching { db.vodDownloadDao().getById(cleanId) }.getOrNull()
+                    if (existing != null &&
+                        existing.status != VodDownloadEntity.STATUS_COMPLETED &&
+                        existing.status != VodDownloadEntity.STATUS_CANCELLED &&
+                        existing.status != VodDownloadEntity.STATUS_PAUSED
+                    ) {
+                        runSuspendCatching {
+                            db.vodDownloadDao().updateProgress(
+                                downloadId = cleanId,
+                                bytesDownloaded = existing.bytesDownloaded,
+                                totalBytes = existing.totalBytes,
+                                status = VodDownloadEntity.STATUS_FAILED,
+                                errorDetail = safeDetail,
+                                updatedAtEpochMs = vmCurrentTimeMs(),
+                            )
+                        }
+                    }
+                    existing?.profileId ?: ui.value.activeProfile.id
+                }
+                runSuspendCatching {
+                    withContext(NonCancellable) {
+                        refreshDownloadsSnapshotForProfile(targetProfileId)
+                    }
+                }
+                toasts.showToast(safeDetail)
+            } finally {
+                activeJobs.remove(cleanId, job)
+                notifyActiveDownloads(null)
+            }
+        }
+        priorJob = activeJobs.replace(cleanId, job)
+        priorJob?.cancel()
+        if (!job.start() && job.isCancelled) {
+            activeJobs.remove(cleanId, job)
+        }
+    }
+
+    private suspend fun refreshDownloadsSnapshotForProfile(profileId: String) {
+        val rows = withContext(ioDispatcher) {
+            runSuspendCatching { db.vodDownloadDao().getForProfile(profileId) }.getOrNull()
+        } ?: return
+        withContext(mainImmediate) {
+            if (ui.value.activeProfile.id == profileId) {
+                onRawDownloadsRefreshed(rows)
+                ui.update { cur -> cur.copy(vodDownloads = filterAccessibleDownloads(rows, cur)) }
+            }
+        }
+    }
+
+    fun cancelSmartSyncForServiceTimeout() {
+        smartSyncJob?.cancel()
+        smartSyncJob = null
+        activeSmartTransferIds.clear()
+        notifyActiveDownloads(null)
+    }
+
+    private fun notifyActiveDownloads(activeTitle: String?) {
+        val smartActiveCount = activeSmartTransferIds.size
+        val evalOverhead = if (smartActiveCount == 0 && activeSmartEvalTokens.size > 0) 1 else 0
+        val count = activeJobs.size + smartActiveCount + evalOverhead
+        val effectiveTitle = if (count > 0) {
+            activeTitle ?: activeSmartTransferIds.snapshot().values.firstOrNull()
+        } else {
+            null
+        }
+        platform.onDownloadActiveChanged(count, effectiveTitle)
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        smartSyncJob?.cancel()
+        smartSyncJob = null
+        for (job in activeJobs.snapshot().values) {
+            job.cancel()
+        }
+        activeJobs.clear()
+        activeSmartTransferIds.clear()
+        activeSmartEvalTokens.clear()
+        platform.onDownloadActiveChanged(0, null)
+    }
+
+    companion object {
+        fun canAccessOfflineDownload(entry: VodDownloadEntity, state: MainUiState): Boolean =
+            OfflineDownloadPolicy.canAccess(entry, state)
+    }
+}

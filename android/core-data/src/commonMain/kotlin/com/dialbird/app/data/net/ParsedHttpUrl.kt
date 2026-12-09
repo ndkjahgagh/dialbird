@@ -1,13 +1,9 @@
 package com.dialbird.app.data.net
 
-import io.ktor.http.URLBuilder
-import io.ktor.http.URLProtocol
 import io.ktor.http.Url
 import io.ktor.http.decodeURLPart
 import io.ktor.http.decodeURLQueryComponent
-import io.ktor.http.encodeURLParameter
 import io.ktor.http.encodeURLPathPart
-import io.ktor.http.encodeURLQueryComponent
 
 /**
  * Pure KMP HTTP/HTTPS URL wrapper backed by Ktor [Url] with OkHttp-aligned semantics:
@@ -32,8 +28,8 @@ class ParsedHttpUrl private constructor(
     private val renderedString: String,
 ) {
     val isHttps: Boolean get() = scheme == "https"
-    val username: String get() = encodedUsername.decodeURLPart()
-    val password: String get() = encodedPassword.decodeURLPart()
+    val username: String get() = safeDecodeUrlPart(encodedUsername)
+    val password: String get() = safeDecodeUrlPart(encodedPassword)
     val querySize: Int get() = queryEntries.size
     val queryParameterNames: Set<String>
         get() = queryEntries.mapTo(LinkedHashSet()) { it.first }
@@ -128,6 +124,16 @@ class ParsedHttpUrl private constructor(
             }
             require(clean.isNotEmpty()) { "empty host" }
             val canonicalV6 = DialbirdIpUtils.parseIpv6Literal(clean)?.let(DialbirdIpUtils::canonicalizeIpv6Bytes)
+            require(canonicalV6 != null || (
+                '%' !in clean &&
+                    ':' !in clean &&
+                    '/' !in clean &&
+                    '?' !in clean &&
+                    '#' !in clean &&
+                    '@' !in clean &&
+                    '\\' !in clean &&
+                    clean.none { it.isWhitespace() || it.code < 0x20 }
+                )) { "invalid host" }
             host = canonicalV6 ?: clean.lowercase()
         }
 
@@ -151,11 +157,11 @@ class ParsedHttpUrl private constructor(
         }
 
         fun username(raw: String): Builder = apply {
-            encodedUsername = raw.encodeURLPathPart()
+            encodedUsername = encodeOkHttpUserInfo(raw)
         }
 
         fun password(raw: String): Builder = apply {
-            encodedPassword = raw.encodeURLPathPart()
+            encodedPassword = encodeOkHttpUserInfo(raw)
         }
 
         fun addPathSegment(segment: String): Builder = apply {
@@ -225,7 +231,7 @@ class ParsedHttpUrl private constructor(
         fun build(): ParsedHttpUrl {
             val effectiveSegs = if (encodedPathSegments.isEmpty()) mutableListOf("") else encodedPathSegments
             val encPath = "/" + effectiveSegs.joinToString("/")
-            val decSegs = effectiveSegs.map { it.decodeURLPart() }
+            val decSegs = effectiveSegs.map(::safeDecodeUrlPart)
             val queryStr = rawEncodedQuery
             val rendered = buildString {
                 append(scheme).append("://")
@@ -251,7 +257,7 @@ class ParsedHttpUrl private constructor(
                 encodedPathSegments = effectiveSegs.toList(),
                 encodedQuery = queryStr,
                 queryEntries = queryEntries.toList(),
-                fragment = encodedFragment?.decodeURLPart(),
+                fragment = encodedFragment?.let(::safeDecodeUrlPart),
                 encodedFragment = encodedFragment,
                 renderedString = rendered,
             )
@@ -259,6 +265,9 @@ class ParsedHttpUrl private constructor(
     }
 
     companion object {
+        private fun safeDecodeUrlPart(raw: String): String =
+            runCatching { raw.decodeURLPart() }.getOrDefault(raw)
+
         fun defaultPortFor(scheme: String): Int = if (scheme == "https") 443 else 80
 
         private fun parseQueryEntries(encodedQuery: String): List<Pair<String, String?>> {
@@ -281,7 +290,7 @@ class ParsedHttpUrl private constructor(
             return out
         }
 
-        private fun encodeOkHttpPathSegment(raw: String): String {
+        private fun encodePercentAsciiExcluding(raw: String, disallowed: String): String {
             if (raw.isEmpty()) return ""
             val bytes = raw.encodeToByteArray()
             val hex = "0123456789ABCDEF"
@@ -289,8 +298,7 @@ class ParsedHttpUrl private constructor(
                 for (byte in bytes) {
                     val b = byte.toInt() and 0xFF
                     val ch = b.toChar()
-                    val allowed = b in 0x20..0x7E &&
-                        ch !in " \"<>^`{}|/\\?#%"
+                    val allowed = b in 0x21..0x7E && ch !in disallowed
                     if (allowed) {
                         append(ch)
                     } else {
@@ -301,6 +309,12 @@ class ParsedHttpUrl private constructor(
                 }
             }
         }
+
+        private fun encodeOkHttpPathSegment(raw: String): String =
+            encodePercentAsciiExcluding(raw, " \"<>^`{}|/\\?#%")
+
+        private fun encodeOkHttpUserInfo(raw: String): String =
+            encodePercentAsciiExcluding(raw, " \"':;<=>@[]^`{}|/\\?#%")
 
         private fun encodeOkHttpQueryComponent(raw: String): String {
             if (raw.isEmpty()) return ""
@@ -333,7 +347,10 @@ class ParsedHttpUrl private constructor(
             }
         }
 
-        fun parseOrNull(raw: String): ParsedHttpUrl? {
+        fun parseOrNull(raw: String): ParsedHttpUrl? =
+            runCatching { parseOrNullImpl(raw) }.getOrNull()
+
+        private fun parseOrNullImpl(raw: String): ParsedHttpUrl? {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return null
             val low = trimmed.lowercase()
@@ -383,6 +400,7 @@ class ParsedHttpUrl private constructor(
                 }
                 hostStr = DialbirdIpUtils.canonicalizeIpv6Bytes(v6Bytes)
             } else {
+                if ('%' in hostPort) return null
                 val firstColon = hostPort.indexOf(':')
                 val lastColon = hostPort.lastIndexOf(':')
                 if (firstColon >= 0) {
@@ -409,20 +427,8 @@ class ParsedHttpUrl private constructor(
             val rawPath = if (qIdx >= 0) beforeHash.substring(0, qIdx) else beforeHash
             val rawQuery = if (qIdx >= 0) beforeHash.substring(qIdx + 1) else null
 
-            val builder = Builder(
-                scheme = scheme,
-                encodedUsername = encUser,
-                encodedPassword = encPass,
-                host = hostStr,
-                port = port,
-                encodedPathSegments = mutableListOf(""),
-                queryEntries = mutableListOf(),
-                rawEncodedQuery = rawQuery,
-                encodedFragment = rawFrag,
-            )
-            if (rawQuery != null) builder.query(rawQuery)
             val pathPart = rawPath.removePrefix("/")
-            if (pathPart.isNotEmpty()) {
+            val outSegs = if (pathPart.isNotEmpty()) {
                 val resolvedSegs = mutableListOf<String>()
                 val rawSegs = pathPart.split('/')
                 for (s in rawSegs) {
@@ -435,23 +441,22 @@ class ParsedHttpUrl private constructor(
                     }
                 }
                 if (resolvedSegs.isEmpty()) resolvedSegs.add("")
-                val rebuilt = builder.build().newBuilder()
-                // Replace empty segment cleanly
-                val outSegs = resolvedSegs.map { seg ->
+                resolvedSegs.map { seg ->
                     if (seg.any { it.code < 0x20 || it == ' ' }) seg.encodeURLPathPart() else seg
                 }
-                return buildFromSegments(
-                    scheme = scheme,
-                    host = hostStr,
-                    port = port,
-                    encUser = encUser,
-                    encPass = encPass,
-                    encSegs = outSegs,
-                    rawQuery = rawQuery,
-                    rawFrag = rawFrag,
-                )
+            } else {
+                listOf("")
             }
-            return builder.build()
+            return buildFromSegments(
+                scheme = scheme,
+                host = hostStr,
+                port = port,
+                encUser = encUser,
+                encPass = encPass,
+                encSegs = outSegs,
+                rawQuery = rawQuery,
+                rawFrag = rawFrag,
+            )
         }
 
         private fun String.encodePercentIfNeeded(): String =
@@ -469,7 +474,7 @@ class ParsedHttpUrl private constructor(
         ): ParsedHttpUrl {
             val safeSegs = if (encSegs.isEmpty()) listOf("") else encSegs
             val encPath = "/" + safeSegs.joinToString("/")
-            val decSegs = safeSegs.map { runCatching { it.decodeURLPart() }.getOrDefault(it) }
+            val decSegs = safeSegs.map(::safeDecodeUrlPart)
             val queryEntries = if (rawQuery != null) parseQueryEntries(rawQuery) else emptyList()
             val rendered = buildString {
                 append(scheme).append("://")
@@ -495,7 +500,7 @@ class ParsedHttpUrl private constructor(
                 encodedPathSegments = safeSegs,
                 encodedQuery = rawQuery,
                 queryEntries = queryEntries,
-                fragment = rawFrag?.let { runCatching { it.decodeURLPart() }.getOrDefault(it) },
+                fragment = rawFrag?.let(::safeDecodeUrlPart),
                 encodedFragment = rawFrag,
                 renderedString = rendered,
             )

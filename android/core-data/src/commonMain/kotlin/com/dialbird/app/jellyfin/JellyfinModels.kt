@@ -75,6 +75,25 @@ data class JellyfinExternalSubtitle(
     val isForced: Boolean = false,
 )
 
+enum class JellyfinPlayMethod(val wireValue: String) {
+    DIRECT_PLAY("DirectPlay"),
+    DIRECT_STREAM("DirectStream"),
+    TRANSCODE("Transcode"),
+}
+
+data class JellyfinMediaStream(
+    val index: Int,
+    val type: String,
+    val codec: String = "",
+    val language: String = "",
+    val displayTitle: String = "",
+    val isDefault: Boolean = false,
+    val isForced: Boolean = false,
+    val isExternal: Boolean = false,
+    val channels: Int = 0,
+    val videoRangeType: String = "",
+)
+
 data class JellyfinPlaybackPlan(
     val itemId: String,
     val mediaSourceId: String,
@@ -87,7 +106,21 @@ data class JellyfinPlaybackPlan(
     val bitrateBps: Int = 0,
     val allowPrivateLan: Boolean = false,
     val authHeaderValue: String = "",
-)
+    val supportsDirectStream: Boolean = false,
+    val directStreamUrl: String? = null,
+    val playMethod: JellyfinPlayMethod = JellyfinPlayMethod.DIRECT_PLAY,
+    val selectedAudioStreamIndex: Int? = null,
+    val selectedSubtitleStreamIndex: Int? = null,
+    val mediaStreams: List<JellyfinMediaStream> = emptyList(),
+) {
+    fun effectiveStreamUrl(forceTranscode: Boolean = false): String = when {
+        forceTranscode || playMethod == JellyfinPlayMethod.TRANSCODE ->
+            transcodeHlsUrl ?: directStreamUrl ?: directPlayUrl
+        playMethod == JellyfinPlayMethod.DIRECT_STREAM ->
+            directStreamUrl ?: transcodeHlsUrl ?: directPlayUrl
+        else -> directPlayUrl
+    }
+}
 
 data class JellyfinItemsPage(
     val items: List<JellyfinItem>,
@@ -100,4 +133,55 @@ data class JellyfinHomeFeed(
     val resumeItems: List<JellyfinItem> = emptyList(),
     val nextUpItems: List<JellyfinItem> = emptyList(),
     val latestItems: List<JellyfinItem> = emptyList(),
+)
+
+enum class MediaSegmentType {
+    INTRO,
+    OUTRO,
+    COMMERCIAL,
+    PREVIEW,
+    RECAP,
+    UNKNOWN,
+    ;
+
+    val isSkippable: Boolean
+        get() = this != UNKNOWN
+
+    companion object {
+        fun fromString(raw: String?): MediaSegmentType =
+            when (raw?.trim()?.lowercase()) {
+                "intro", "introduction" -> INTRO
+                "outro", "credits", "credit" -> OUTRO
+                "commercial", "commercials", "ad", "ads" -> COMMERCIAL
+                "preview", "previews", "trailer" -> PREVIEW
+                "recap", "recaps" -> RECAP
+                else -> UNKNOWN
+            }
+    }
+}
+
+data class JellyfinMediaSegment(
+    val id: String,
+    val type: MediaSegmentType,
+    val startMs: Long,
+    val endMs: Long,
+)
+
+@Serializable
+data class JellyfinDiscoveredServer(
+    @SerialName("Address") val address: String = "",
+    @SerialName("Id") val id: String = "",
+    @SerialName("Name") val name: String = "",
+    @SerialName("EndpointAddress") val endpointAddress: String = "",
+)
+
+enum class JellyfinNetworkRoute {
+    LOCAL_LAN,
+    REMOTE_WAN,
+    AUTO,
+}
+
+data class JellyfinBitrateSplit(
+    val localMaxBitrateMbps: Int? = null,
+    val remoteMaxBitrateMbps: Int? = null,
 )

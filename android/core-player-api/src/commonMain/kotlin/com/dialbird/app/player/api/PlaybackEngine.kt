@@ -3,6 +3,7 @@ package com.dialbird.app.player.api
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerEngineConfig
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
@@ -123,7 +124,17 @@ data class PlayerSlotState(
     val jellyfinTranscodeFallbackAttempted: Boolean = false,
     val hdrFormat: String = "SDR",
     val isConnecting: Boolean = false,
-)
+    val audioGainPercent: Int = PlaybackConstants.MIN_AUDIO_GAIN_PERCENT,
+    val activeEngineBackend: String = "",
+    val dolbyVisionProfile: Int = 0,
+    val audioObjectFormat: String = "",
+    val isImaxEnhanced: Boolean = false,
+) {
+    override fun toString(): String = "PlayerSlotState([redacted])"
+
+    val clampedAudioGainPercent: Int
+        get() = PlaybackConstants.clampAudioGainPercent(audioGainPercent)
+}
 
 interface PlaybackEngine {
     val slots: StateFlow<Map<Int, PlayerSlotState>>
@@ -150,6 +161,8 @@ interface PlaybackEngine {
 }
 
 interface PlayerSlotHandle {
+    /** `@Throws` so a Kotlin failure surfaces as a Swift error instead of terminating the Apple app (audit C08). */
+    @Throws(Exception::class)
     suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig)
     fun play()
     fun pause()
@@ -159,6 +172,7 @@ interface PlayerSlotHandle {
     fun setPlaybackSpeed(speed: Float)
     fun setAudioDelayMs(delayMs: Long)
     fun setLoudnessMode(mode: BroadcastLoudnessMode)
+    fun setAudioGainPercent(percent: Int) {}
     fun selectTrack(type: TrackType, trackId: String?)
     fun setVideoDecoderOverride(mode: VideoDecoderMode?)
     fun snapshotDiagnostics(): StreamDiagnosticsSnapshot

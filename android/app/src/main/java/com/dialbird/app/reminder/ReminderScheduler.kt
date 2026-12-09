@@ -1,5 +1,6 @@
 package com.dialbird.app.reminder
 
+import com.dialbird.app.data.config.runSuspendCatching
 import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.NotificationChannel
@@ -136,8 +137,8 @@ object ReminderScheduler {
         val appContext = context.applicationContext
         val dao = DialbirdDatabase.getInstance(appContext).reminderDao()
         val nowSec = System.currentTimeMillis() / 1000L
-        runCatching { dao.pruneExpired(nowSec - MAX_LATE_WINDOW_SEC) }
-        val upcoming = runCatching { dao.getPending() }.getOrDefault(emptyList())
+        runSuspendCatching { dao.pruneExpired(nowSec - MAX_LATE_WINDOW_SEC) }
+        val upcoming = runSuspendCatching { dao.getPending() }.getOrDefault(emptyList())
         for (reminder in upcoming) {
             if (!reminder.fired && reminder.triggerEpochSec >= nowSec - MAX_LATE_WINDOW_SEC) {
                 scheduleReminder(appContext, reminder)
@@ -158,8 +159,13 @@ object ReminderScheduler {
         )
     }
 
-    private fun reminderDataUri(reminderId: String): Uri =
-        Uri.parse("dialbird-reminder:${Uri.encode(reminderId)}")
+    internal fun reminderDataUriString(reminderId: String): String {
+        val encoded = java.net.URLEncoder.encode(reminderId, "UTF-8").replace("+", "%20")
+        return "dialbird-reminder:$encoded"
+    }
+
+    internal fun reminderDataUri(reminderId: String): Uri =
+        Uri.parse(reminderDataUriString(reminderId))
 
     private fun buildAlarmPendingIntent(context: Context, reminder: ReminderEntity): PendingIntent {
         val intent = Intent(context, ReminderAlarmReceiver::class.java)

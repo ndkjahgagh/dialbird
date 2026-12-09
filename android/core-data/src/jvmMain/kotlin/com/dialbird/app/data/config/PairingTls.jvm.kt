@@ -12,6 +12,7 @@ import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 
 private object JvmTlsIdentityCache {
+    val lock = Any()
     val entries = ConcurrentHashMap<String, PlatformTlsIdentity>()
 }
 
@@ -33,7 +34,7 @@ private fun decodeStoredMaterial(material: StoredTlsKeyMaterial): PlatformTlsIde
 internal actual fun loadOrCreateTlsIdentity(
     alias: String,
     rotateKey: Boolean,
-): PlatformTlsIdentity {
+): PlatformTlsIdentity = synchronized(JvmTlsIdentityCache.lock) {
     val persistentStore = PlatformTlsKeyStoreRegistry.currentOrNull()
     if (rotateKey) {
         JvmTlsIdentityCache.entries.remove(alias)
@@ -43,12 +44,12 @@ internal actual fun loadOrCreateTlsIdentity(
     } else {
         JvmTlsIdentityCache.entries[alias]?.let { existing ->
             val valid = runCatching { existing.certificateChain.firstOrNull()?.checkValidity() }.isSuccess
-            if (valid) return existing
+            if (valid) return@synchronized existing
         }
         persistentStore?.load(alias)?.let { stored ->
             decodeStoredMaterial(stored)?.let { decoded ->
                 JvmTlsIdentityCache.entries[alias] = decoded
-                return decoded
+                return@synchronized decoded
             }
         }
     }
@@ -67,7 +68,7 @@ internal actual fun loadOrCreateTlsIdentity(
         bindAddress = null,
         deterministicSerial = !rotateKey,
     )
-    return PlatformTlsIdentity(
+    PlatformTlsIdentity(
         privateKey = kp.private,
         certificateChain = arrayOf(cert),
     ).also { created ->

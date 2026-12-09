@@ -161,7 +161,7 @@ data class UserAgentPreset(
 
 /** Shared User-Agent presets for providers that gate streams by client User-Agent header. */
 object UserAgentPresets {
-    const val DIALBIRD = "Dialbird/2.5 (Android)"
+    const val DIALBIRD = "Dialbird/3.4.0"
     const val TIVIMATE = "TiviMate/4.7.0"
     const val VLC = "VLC/3.0.20"
 
@@ -183,4 +183,113 @@ enum class SourceExpiryStatus {
     ACTIVE,
     EXPIRING_SOON,
     EXPIRED,
+}
+
+@Serializable
+data class EnabledAppModules(
+    val iptvLive: Boolean = true,
+    val sportsHub: Boolean = true,
+    val dvrRecordings: Boolean = true,
+    val iptvVod: Boolean = false,
+    val plex: Boolean = false,
+    val jellyfin: Boolean = false,
+    val pinPlexRail: Boolean = false,
+) {
+    val effectiveSports: Boolean get() = iptvLive && sportsHub
+    val effectiveDvr: Boolean get() = iptvLive && dvrRecordings
+    val hasAnyVod: Boolean get() = plex || jellyfin || iptvVod
+    val isPlexOnly: Boolean get() = plex && !iptvLive && !iptvVod && !jellyfin
+
+    fun ensureValidSelection(): EnabledAppModules =
+        if (!iptvLive && !hasAnyVod) copy(plex = true) else this
+}
+
+@Serializable
+enum class DoviProfile7Mode {
+    CONVERT_TO_8_1,
+    PASS_RAW,
+    FORCE_HDR10,
+    ;
+
+    companion object {
+        fun fromString(raw: String?): DoviProfile7Mode =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: CONVERT_TO_8_1
+    }
+}
+
+@Serializable
+enum class PlexPlaybackMode {
+    AUTO,
+    FORCE_DIRECT_PLAY,
+    FORCE_DIRECT_STREAM,
+    CONTROLLED_TRANSCODE,
+    ;
+
+    companion object {
+        fun fromString(raw: String?): PlexPlaybackMode =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
+@Serializable
+enum class PlexRouteTier {
+    OFFLINE,
+    LAN_SMB,
+    LAN_HTTP,
+    TAILSCALE,
+    WAN,
+    ;
+
+    companion object {
+        fun fromString(raw: String?): PlexRouteTier =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: WAN
+    }
+}
+
+@Serializable
+enum class PlexSubtitlePolicy {
+    CLIENT_SIDE_NEVER_BURN,
+    ALLOW_BURN_IF_FORCED,
+    ;
+
+    companion object {
+        fun fromString(raw: String?): PlexSubtitlePolicy =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: CLIENT_SIDE_NEVER_BURN
+    }
+}
+
+@Serializable
+enum class PlexDownloadMode(
+    val maxResolution: String,
+    val bitrateKbps: Int,
+) {
+    ORIGINAL(maxResolution = "", bitrateKbps = 0),
+    TRANSCODED_1080P_8M(maxResolution = "1920x1080", bitrateKbps = 8_000),
+    TRANSCODED_720P_4M(maxResolution = "1280x720", bitrateKbps = 4_000),
+    TRANSCODED_480P_2M(maxResolution = "854x480", bitrateKbps = 2_000),
+    ;
+
+    companion object {
+        fun fromString(raw: String?): PlexDownloadMode =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: ORIGINAL
+    }
+}
+
+@Serializable
+enum class PlexAudioPassthroughCodec {
+    AC3,
+    EAC3,
+    EAC3_JOC,
+    DTS,
+    DTS_HD,
+    TRUEHD,
+    ;
+
+    companion object {
+        fun fromStringOrNull(raw: String?): PlexAudioPassthroughCodec? =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) }
+
+        fun fromString(raw: String?): PlexAudioPassthroughCodec =
+            fromStringOrNull(raw) ?: AC3
+    }
 }

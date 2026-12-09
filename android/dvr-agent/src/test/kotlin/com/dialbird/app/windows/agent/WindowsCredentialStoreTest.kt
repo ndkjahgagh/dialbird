@@ -3,7 +3,7 @@ package com.dialbird.app.windows.agent
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
-import com.dialbird.app.data.windows.WindowsCredentialStore
+import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.sun.jna.Platform
 import org.junit.Assert.assertEquals
@@ -20,7 +20,7 @@ class WindowsCredentialStoreTest {
         val tempDir = Files.createTempDirectory("dialbird-dpapi-test-").toFile()
         try {
             val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
-            val writer = WindowsCredentialStore(paths)
+            val writer = DesktopCredentialStore(paths.secretsFile)
             val secretPass = "synth-pass-9876"
             writer.setSecrets(
                 "src-1",
@@ -57,7 +57,7 @@ class WindowsCredentialStoreTest {
             assertFalse(rawEnvelope.contains("jf-token-abc"))
 
             // Second independent instance simulating separate process (`dialbird-dvr-agent.exe`).
-            val reader = WindowsCredentialStore(paths)
+            val reader = DesktopCredentialStore(paths.secretsFile)
             assertEquals(secretPass, reader.getSecrets("src-1").xtreamPassword)
             assertEquals("smb-secret-value", reader.getSmbDvrConfig().password)
             assertEquals("jf-token-abc", reader.getJellyfinConfig().accessToken)
@@ -74,7 +74,7 @@ class WindowsCredentialStoreTest {
 
             var rejected = false
             try {
-                WindowsCredentialStore(paths).getSecrets("src-1")
+                DesktopCredentialStore(paths.secretsFile).getSecrets("src-1")
             } catch (_: IllegalStateException) {
                 rejected = true
             }

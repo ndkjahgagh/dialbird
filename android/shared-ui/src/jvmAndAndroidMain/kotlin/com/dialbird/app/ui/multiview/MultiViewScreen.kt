@@ -1,21 +1,20 @@
 package com.dialbird.app.ui.multiview
 
+import com.dialbird.app.i18n.DialbirdStringMappers
+import com.dialbird.app.vm.ProfileController
+import com.dialbird.app.data.config.ParentalGate
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
@@ -25,7 +24,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -45,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -76,13 +76,13 @@ import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
+import com.dialbird.app.MultiViewLayoutPreset
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.MultiViewPresetEntity
-import com.dialbird.app.i18n.DialbirdStringMappers
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.api.SlotPlaybackStatus
-import androidx.compose.foundation.layout.Spacer
+import com.dialbird.app.sports.GameEventItem
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -98,7 +98,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.semantics.heading
+import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.DialbirdSpeakerGlyph
 import com.dialbird.app.ui.PlatformBackHandler
@@ -118,7 +118,6 @@ import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import com.dialbird.app.ui.theme.LocalMotionEnabled
 import com.dialbird.app.ui.theme.DialbirdAccentText
-import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.ClubhouseTextField
 import com.dialbird.app.ui.theme.LocalVideoOverlaySurface
 import com.dialbird.app.ui.theme.DialbirdActionPill
@@ -178,6 +177,7 @@ fun MultiViewScreen(
     var showChannelPicker by remember { mutableStateOf(false) }
     var showPresetsDialog by remember { mutableStateOf(false) }
     var swapTargetTileIndex by remember { mutableStateOf<Int?>(null) }
+    var liveMatchTargetTileIndex by remember { mutableStateOf<Int?>(null) }
     var showControlsHud by remember { mutableStateOf(true) }
     val hudKeepAlive = remember { Channel<Unit>(Channel.CONFLATED) }
     fun bumpHudTimer() { hudKeepAlive.trySend(Unit) }
@@ -188,6 +188,25 @@ fun MultiViewScreen(
     val playbackSlots by viewModel.playbackEngine.slots.collectAsStateMultiplatform()
     val emptyChooseFocus = remember { FocusRequester() }
     var restoreTileFocus by remember { mutableStateOf(false) }
+    val effectiveMaxTiles = remember(budget.maxConcurrentTiles, mv.layout) {
+        mv.effectiveMaxTiles(budget)
+    }
+    val availablePresets = remember(budget) {
+        viewModel.availableMultiViewLayoutPresets(budget)
+    }
+    val liveMatches = remember(
+        state.games,
+        state.myTeams,
+        state.enabledModules,
+        state.allEnabledChannels,
+        state.unhealthyChannelIds,
+        state.effectiveParentRules,
+        state.activeProfile,
+        state.sources,
+        state.channelPrefs,
+    ) {
+        viewModel.liveMatchOptionsForTilePicker()
+    }
     val mvFlags = remember {
         MultiViewBookkeepingState(
             prevHasTiles = mv.tileChannels.isNotEmpty(),
@@ -199,7 +218,7 @@ fun MultiViewScreen(
         if (state.isTvDevice && hasTiles != mvFlags.prevHasTiles) {
             kotlinx.coroutines.delay(40L)
             if (hasTiles) {
-                val renderedCount = minOf(mv.tileChannels.size, budget.maxTilesForLayout(mv.layout), tileFocus.size)
+                val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
                 if (renderedCount > 0) {
                     runCatching { tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)].requestFocus() }
                 }
@@ -212,9 +231,9 @@ fun MultiViewScreen(
     val focusedTileHasError = mv.tileErrors[mv.focusedTileIndex] != null
     LaunchedEffect(mv.focusedTileIndex, focusedTileHasError, state.isTvDevice) {
         if (state.isTvDevice && mv.tileChannels.isNotEmpty() && !toolbarHasFocus &&
-            !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null
+            !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null
         ) {
-            val renderedCount = minOf(mv.tileChannels.size, budget.maxTilesForLayout(mv.layout), tileFocus.size)
+            val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
             if (renderedCount > 0) {
                 withFrameNanos { }
                 runCatching { tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)].requestFocus() }
@@ -224,9 +243,9 @@ fun MultiViewScreen(
     LaunchedEffect(state.activeReminderBanner != null, state.isTvDevice) {
         val hasBanner = state.activeReminderBanner != null
         if (mvFlags.hadReminderBanner && !hasBanner && state.isTvDevice && mv.tileChannels.isNotEmpty() &&
-            !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null
+            !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null
         ) {
-            val renderedCount = minOf(mv.tileChannels.size, budget.maxTilesForLayout(mv.layout), tileFocus.size)
+            val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
             if (renderedCount > 0) {
                 withFrameNanos { }
                 runCatching { tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)].requestFocus() }
@@ -234,22 +253,23 @@ fun MultiViewScreen(
         }
         mvFlags.hadReminderBanner = hasBanner
     }
-    LaunchedEffect(restoreTileFocus, showChannelPicker, showPresetsDialog, swapTargetTileIndex, mv.tileChannels, mv.layout) {
-        if (restoreTileFocus && !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null) {
+    LaunchedEffect(restoreTileFocus, showChannelPicker, showPresetsDialog, swapTargetTileIndex, liveMatchTargetTileIndex, mv.tileChannels, mv.layout) {
+        if (restoreTileFocus && !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null) {
             restoreTileFocus = false
-            val renderedCount = minOf(mv.tileChannels.size, budget.maxTilesForLayout(mv.layout), tileFocus.size)
+            val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
             if (renderedCount > 0 && state.isTvDevice) {
                 withFrameNanos { }
                 val focused = runCatching { tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)].requestFocus() }.isSuccess
-                if (!focused) mvFlags.suppressHudOnNextTileFocus = false
-            } else {
-                mvFlags.suppressHudOnNextTileFocus = false
+                if (focused) {
+                    withFrameNanos { }
+                }
             }
+            mvFlags.suppressHudOnNextTileFocus = false
         }
     }
 
-    LaunchedEffect(showControlsHud, toolbarHasFocus, mv.tileChannels.size, showChannelPicker, showPresetsDialog, swapTargetTileIndex) {
-        if (showControlsHud && !toolbarHasFocus && mv.tileChannels.isNotEmpty() && !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null) {
+    LaunchedEffect(showControlsHud, toolbarHasFocus, mv.tileChannels.size, showChannelPicker, showPresetsDialog, swapTargetTileIndex, liveMatchTargetTileIndex) {
+        if (showControlsHud && !toolbarHasFocus && mv.tileChannels.isNotEmpty() && !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null && liveMatchTargetTileIndex == null) {
             while (true) {
                 val signal = withTimeoutOrNull(5_000L) { hudKeepAlive.receive() }
                 if (signal == null) {
@@ -260,14 +280,31 @@ fun MultiViewScreen(
         }
     }
 
-    // UI-P0-09: Pressing Back while Multi-View HUD is visible closes HUD & restores tile focus instead of exiting Multi-View!
+    // UI-P0-09: Pressing Back dismisses toolbar HUD or clears zoomed tile zero-rebuffer instead of exiting Multi-View.
+    val noMvModalOpen = !showChannelPicker && !showPresetsDialog &&
+        swapTargetTileIndex == null && liveMatchTargetTileIndex == null
     PlatformBackHandler(
-        enabled = showControlsHud && mv.tileChannels.isNotEmpty() &&
-            !showChannelPicker && !showPresetsDialog && swapTargetTileIndex == null,
+        enabled = mv.tileChannels.isNotEmpty() && noMvModalOpen &&
+            (showControlsHud || mv.zoomedTileIndex != null),
     ) {
-        mvFlags.suppressHudOnNextTileFocus = true
-        showControlsHud = false
-        restoreTileFocus = true
+        when {
+            showControlsHud && toolbarHasFocus -> {
+                mvFlags.suppressHudOnNextTileFocus = true
+                showControlsHud = false
+                restoreTileFocus = true
+            }
+            mv.zoomedTileIndex != null -> {
+                viewModel.clearTileZoomZeroRebuffer()
+                mvFlags.suppressHudOnNextTileFocus = true
+                showControlsHud = false
+                restoreTileFocus = true
+            }
+            else -> {
+                mvFlags.suppressHudOnNextTileFocus = true
+                showControlsHud = false
+                restoreTileFocus = true
+            }
+        }
     }
 
     if (!state.hasLoadedCatalog && !budget.isMultiViewSupported) {
@@ -299,23 +336,20 @@ fun MultiViewScreen(
         return
     }
 
-    val visiblePresets = remember(state.multiViewPresets, state.parent, state.allEnabledChannels, state.channelPrefs) {
-        if (!state.parent.restricted) {
-            state.multiViewPresets
-        } else {
-            val allowedIds = state.allEnabledChannels
-                .filter { ch ->
-                    val effGroup = state.channelPrefs[ch.channelId]?.customGroup?.trim()?.takeIf { it.isNotEmpty() } ?: ch.bucket
-                    state.parent.allows(ch) && !state.parent.blocks(ch.channelId, effGroup, ch.canonicalKey)
-                }
-                .mapTo(HashSet()) { it.channelId }
-            state.multiViewPresets.filter { preset ->
-                val ids = runCatching {
-                    kotlinx.serialization.json.Json.decodeFromString<List<String>>(preset.channelIdsJson)
-                }.getOrDefault(emptyList())
-                ids.isNotEmpty() && ids.all { it in allowedIds }
-            }
+    val presetChannels = remember(state.multiViewPresets) {
+        state.multiViewPresets.associateWith { preset ->
+            runCatching { kotlinx.serialization.json.Json.decodeFromString<List<String>>(preset.channelIdsJson) }.getOrDefault(emptyList())
         }
+    }
+    val visiblePresets = remember(presetChannels, state.activeProfile, state.effectiveParentRules, state.allEnabledChannels, state.sources, state.channelPrefs) {
+        val sources = state.sources.associateBy { it.id }
+        val allowedIds = state.allEnabledChannels.filter { ch ->
+            val pref = state.channelPrefs[ch.channelId]
+            pref?.hidden != true && ch.visibility != "hidden" &&
+                ParentalGate.allowsChannel(ch, state.effectiveParentRules, pref?.customGroup) &&
+                ProfileController.allowsChannel(ch, state.activeProfile, pref?.customGroup, sources[ch.sourceId]?.sourceType)
+        }.mapTo(HashSet()) { it.channelId }
+        presetChannels.filterValues { ids -> ids.isNotEmpty() && ids.all { it in allowedIds } }.keys.toList()
     }
 
     Box(
@@ -345,7 +379,7 @@ fun MultiViewScreen(
                     .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (budget.allowedLayouts.size > 1 || visiblePresets.isNotEmpty()) {
+                if (availablePresets.size > 1 || visiblePresets.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -355,7 +389,7 @@ fun MultiViewScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (budget.allowedLayouts.size > 1) {
+                        if (availablePresets.size > 1) {
                             Row(
                                 modifier = Modifier
                                     .selectableGroup()
@@ -365,13 +399,13 @@ fun MultiViewScreen(
                                     .padding(4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                budget.allowedLayouts.forEach { layoutKey ->
+                                availablePresets.forEach { preset ->
                                     DialbirdActionPill(
-                                        label = friendlyMultiViewLayoutLabel(layoutKey),
-                                        selected = mv.layout == layoutKey,
+                                        label = friendlyMultiViewPresetLabel(preset),
+                                        selected = mv.layoutPreset == preset,
                                         selectable = true,
                                         maxLines = 1,
-                                        onClick = { viewModel.setMultiViewLayout(layoutKey) },
+                                        onClick = { viewModel.setMultiViewLayoutPreset(preset) },
                                     )
                                 }
                             }
@@ -396,7 +430,7 @@ fun MultiViewScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        val maxTiles = budget.maxTilesForLayout(mv.layout)
+                        val maxTiles = effectiveMaxTiles
                         DialbirdInfoCard(
                             title = stringResource(Res.string.multiview_watch_together_title),
                             body = pluralStringResource(Res.plurals.multiview_choose_up_to_channels, maxTiles, maxTiles),
@@ -425,24 +459,63 @@ fun MultiViewScreen(
                 BoxWithConstraints(Modifier.fillMaxSize()) {
                     val tvSafeX = if (state.isTvDevice) com.dialbird.app.ui.PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive = false).dp else 0.dp
                     val tvSafeY = if (state.isTvDevice) com.dialbird.app.ui.PlayQualityPolicies.tvOverscanVerticalDp(maxHeight.value, immersive = false).dp else 0.dp
-                    AdaptiveTileLayout(mv.layout, Modifier.fillMaxSize(), fold) {
-                        val capacity = minOf(budget.maxTilesForLayout(mv.layout), tileFocus.size)
+                    val density = LocalDensity.current
+                    val capacity = minOf(effectiveMaxTiles, tileFocus.size)
+                    val primaryIdx = mv.primaryTileIndex.coerceIn(0, (mv.tileChannels.size - 1).coerceAtLeast(0))
+                    val tileCount = minOf(mv.tileChannels.size, capacity)
+                    val containerWidthPx = constraints.maxWidth
+                    val containerHeightPx = constraints.maxHeight
+                    val gapPx = with(density) { 4.dp.roundToPx() }
+                    val predictedRegions = remember(
+                        mv.layout,
+                        containerWidthPx,
+                        containerHeightPx,
+                        tileCount,
+                        gapPx,
+                        primaryIdx,
+                        mv.zoomedTileIndex,
+                    ) {
+                        computeMultiViewTileRegions(
+                            layout = mv.layout,
+                            width = containerWidthPx,
+                            height = containerHeightPx,
+                            count = tileCount,
+                            gap = gapPx,
+                            primaryTileIndex = primaryIdx,
+                            zoomedTileIndex = mv.zoomedTileIndex,
+                        )
+                    }
+                    AdaptiveTileLayout(
+                        layoutKey = mv.layout,
+                        modifier = Modifier.fillMaxSize(),
+                        separating = fold,
+                        primaryTileIndex = mv.primaryTileIndex,
+                        zoomedTileIndex = mv.zoomedTileIndex,
+                    ) {
                         mv.tileChannels.take(capacity).forEachIndexed { i, channel ->
-                            // UI-P2-06: Key isTopRow on (i, mv.layout) without snapshot-state churn.
-                            val isTopRowFlag = remember(i, mv.layout) { BooleanArray(1).apply { this[0] = (i == 0) } }
-                            var touchesLeft by remember(i, mv.layout) { mutableStateOf(false) }
-                            var touchesRight by remember(i, mv.layout) { mutableStateOf(false) }
-                            var touchesBottom by remember(i, mv.layout) { mutableStateOf(false) }
+                            val tileRect = predictedRegions.getOrNull(i)
+                            val isTopRow = tileRect?.let { it.top <= 2 } ?: (i == 0)
+                            val touchesLeft = state.isTvDevice && tileRect != null && tileRect.left <= 2
+                            val touchesRight = state.isTvDevice && tileRect != null && tileRect.right >= containerWidthPx - 2
+                            val touchesBottom = state.isTvDevice && tileRect != null && tileRect.bottom >= containerHeightPx - 2
                             val slotState = playbackSlots[i]
                             val slotDar = slotState?.displayAspectRatio ?: (16f / 9f)
                             val overlayStartInset = if (isRtl) (if (touchesRight) tvSafeX else 0.dp) else (if (touchesLeft) tvSafeX else 0.dp)
                             val overlayEndInset = if (isRtl) (if (touchesLeft) tvSafeX else 0.dp) else (if (touchesRight) tvSafeX else 0.dp)
                             val overlayBottomInset = if (touchesBottom) tvSafeY else 0.dp
+                            val isPipSecondary = mv.layoutPreset == MultiViewLayoutPreset.PIP &&
+                                mv.zoomedTileIndex == null &&
+                                mv.tileChannels.size > 1 &&
+                                i != primaryIdx
+                            val isZoomedOutHidden = mv.zoomedTileIndex != null && mv.zoomedTileIndex != i
                             MultiViewGridTile(
                                 tileIndex = i,
                                 channel = channel,
                                 isFocusedTile = mv.focusedTileIndex == i,
                                 isAudioPlaying = mv.audioPlayingTileIndex == i && i !in mv.tileErrors,
+                                isPipSecondary = isPipSecondary,
+                                isZoomedTile = mv.zoomedTileIndex == i,
+                                isZoomedOutHidden = isZoomedOutHidden,
                                 errorMessage = mv.tileErrors[i],
                                 showPicture = slotState != null && slotState.firstFrameRendered && slotState.status != SlotPlaybackStatus.ERROR && slotState.channelId == channel.channelId,
                                 displayAspectRatio = slotDar,
@@ -458,26 +531,19 @@ fun MultiViewScreen(
                                         showControlsHud = true
                                         bumpHudTimer()
                                     }
-                                    viewModel.focusMultiViewTile(i)
+                                    if (isPipSecondary) {
+                                        viewModel.swapFocusBetweenTilesZeroRebuffer(i)
+                                    } else {
+                                        viewModel.focusMultiViewTile(i)
+                                    }
                                 },
                                 onPromoteFullscreen = { viewModel.promoteMultiViewTileToFullscreen(i) },
                                 onRetry = { viewModel.retryMultiViewTile(i) },
                                 onSwap = { swapTargetTileIndex = i },
                                 modifier = Modifier.fillMaxSize()
-                                    .onGloballyPositioned { coords ->
-                                        val pos = coords.positionInParent()
-                                        isTopRowFlag[0] = i == 0 || pos.y < 1f
-                                        if (state.isTvDevice) {
-                                            val parentSize = coords.parentLayoutCoordinates?.size
-                                            if (parentSize != null && parentSize.width > 0 && parentSize.height > 0) {
-                                                touchesLeft = pos.x < 2f
-                                                touchesRight = (pos.x + coords.size.width) >= (parentSize.width - 2f)
-                                                touchesBottom = (pos.y + coords.size.height) >= (parentSize.height - 2f)
-                                            }
-                                        }
-                                    }
+                                    .let { mod -> if (isPipSecondary) mod.zIndex(2f) else if (mv.zoomedTileIndex == i) mod.zIndex(3f) else mod }
                                     .onKeyEvent { event ->
-                                        if (isTopRowFlag[0] && event.type == KeyEventType.KeyDown && event.isDpadUpKey()) {
+                                        if (isTopRow && event.type == KeyEventType.KeyDown && event.isDpadUpKey()) {
                                             mvFlags.suppressHudOnNextTileFocus = false
                                             showControlsHud = true
                                             focusToolbar = true
@@ -542,7 +608,7 @@ fun MultiViewScreen(
                                         .onFocusChanged { toolbarHasFocus = it.hasFocus }
                                         .onPreviewKeyEvent { event ->
                                             if (event.type == KeyEventType.KeyDown && event.isDpadDownKey()) {
-                                                val renderedCount = minOf(mv.tileChannels.size, budget.maxTilesForLayout(mv.layout), tileFocus.size)
+                                                val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles, tileFocus.size)
                                                 if (renderedCount > 0) {
                                                     runCatching { tileFocus[mv.focusedTileIndex.coerceIn(0, renderedCount - 1)].requestFocus() }
                                                     true
@@ -552,7 +618,7 @@ fun MultiViewScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    if (budget.allowedLayouts.size > 1) {
+                                    if (availablePresets.size > 1) {
                                         Row(
                                             modifier = Modifier
                                                 .selectableGroup()
@@ -562,15 +628,15 @@ fun MultiViewScreen(
                                                 .padding(4.dp),
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
-                                            budget.allowedLayouts.forEach { layoutKey ->
+                                            availablePresets.forEach { preset ->
                                                 DialbirdActionPill(
-                                                    label = friendlyMultiViewLayoutLabel(layoutKey),
-                                                    selected = mv.layout == layoutKey,
+                                                    label = friendlyMultiViewPresetLabel(preset),
+                                                    selected = mv.layoutPreset == preset,
                                                     selectable = true,
                                                     maxLines = 1,
                                                     onClick = {
                                                         bumpHudTimer()
-                                                        viewModel.setMultiViewLayout(layoutKey)
+                                                        viewModel.setMultiViewLayoutPreset(preset)
                                                     },
                                                 )
                                             }
@@ -588,6 +654,44 @@ fun MultiViewScreen(
                                         maxLines = 1,
                                         onClick = { viewModel.promoteMultiViewTileToFullscreen(mv.focusedTileIndex) },
                                     )
+                                    if (mv.tileChannels.size > 1) {
+                                        DialbirdActionPill(
+                                            label = stringResource(Res.string.multiview_zoom_tile),
+                                            selected = mv.zoomedTileIndex == mv.focusedTileIndex,
+                                            accentTint = DialbirdGold,
+                                            maxLines = 1,
+                                            onClick = {
+                                                bumpHudTimer()
+                                                viewModel.focusAndZoomTileZeroRebuffer(mv.focusedTileIndex, toggleZoom = true)
+                                            },
+                                        )
+                                        if (mv.layoutPreset == MultiViewLayoutPreset.PIP || mv.layoutPreset == MultiViewLayoutPreset.FOCUS_1_PLUS_3) {
+                                            DialbirdActionPill(
+                                                label = stringResource(Res.string.multiview_swap),
+                                                accentTint = DialbirdAccentText,
+                                                maxLines = 1,
+                                                onClick = {
+                                                    bumpHudTimer()
+                                                    val renderedCount = minOf(mv.tileChannels.size, effectiveMaxTiles)
+                                                    if (renderedCount > 1) {
+                                                        val nextIdx = (mv.primaryTileIndex + 1) % renderedCount
+                                                        viewModel.swapFocusBetweenTilesZeroRebuffer(nextIdx)
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                    if (liveMatches.isNotEmpty()) {
+                                        DialbirdActionPill(
+                                            label = stringResource(Res.string.multiview_pick_live_match),
+                                            accentTint = DialbirdLiveGreen,
+                                            maxLines = 1,
+                                            onClick = {
+                                                bumpHudTimer()
+                                                liveMatchTargetTileIndex = mv.focusedTileIndex
+                                            },
+                                        )
+                                    }
                                     DialbirdActionPill(stringResource(Res.string.multiview_autofill_sports), maxLines = 1) {
                                         bumpHudTimer()
                                         viewModel.autoFillMultiView()
@@ -603,7 +707,7 @@ fun MultiViewScreen(
                                     DialbirdActionPill(stringResource(Res.string.multiview_replace_channel), maxLines = 1) {
                                         swapTargetTileIndex = mv.focusedTileIndex
                                     }
-                                    if (!state.parent.restricted || visiblePresets.isNotEmpty()) {
+                                    if (!state.isMutationRestricted || visiblePresets.isNotEmpty()) {
                                         DialbirdActionPill(
                                             label = if (visiblePresets.isEmpty()) stringResource(Res.string.multiview_presets) else stringResource(Res.string.multiview_presets_count, visiblePresets.size),
                                             selected = showPresetsDialog,
@@ -616,7 +720,7 @@ fun MultiViewScreen(
                                         )
                                     }
                                     DialbirdActionPill(stringResource(Res.string.multiview_stop), accentTint = DialbirdRose, maxLines = 1, onClick = viewModel::releaseMultiViewPlayers)
-                                    val maxForLayout = budget.maxTilesForLayout(mv.layout)
+                                    val maxForLayout = effectiveMaxTiles
                                     DialbirdMetadataTag(
                                         text = pluralStringResource(Res.plurals.multiview_tiles_of_max, maxForLayout, mv.tileChannels.size, maxForLayout),
                                         tint = DialbirdAccentText,
@@ -673,8 +777,8 @@ fun MultiViewScreen(
         if (showPresetsDialog) {
             MultiViewPresetsDialog(
                 presets = visiblePresets,
-                canSaveCurrent = !state.parent.restricted && mv.tileChannels.isNotEmpty(),
-                canDeletePresets = !state.parent.restricted,
+                canSaveCurrent = !state.isMutationRestricted && mv.tileChannels.isNotEmpty(),
+                canDeletePresets = !state.isMutationRestricted,
                 currentLayoutLabel = friendlyMultiViewLayoutLabel(mv.layout),
                 currentChannelCount = mv.tileChannels.size,
                 onSaveCurrent = { name -> viewModel.saveCurrentMultiViewPreset(name) },
@@ -696,14 +800,14 @@ fun MultiViewScreen(
             MultiViewPickerOverlay(
                 channels = state.visibleChannels,
                 initialChannels = mv.tileChannels,
-                maxSelectable = if (swapIdx != null) 1 else budget.maxTilesForLayout(mv.layout),
+                maxSelectable = if (swapIdx != null) 1 else effectiveMaxTiles,
                 swapTileIndex = swapIdx,
                 onLaunch = { chosen ->
                     restoreTileFocus = true
                     showChannelPicker = false
                     swapTargetTileIndex = null
                     if (swapIdx != null && chosen.isNotEmpty()) {
-                        viewModel.swapMultiViewTile(swapIdx, chosen.first())
+                        viewModel.addOrSwapMultiViewTile(swapIdx, chosen.first())
                     } else {
                         viewModel.assignMultiViewChannels(chosen)
                     }
@@ -712,6 +816,23 @@ fun MultiViewScreen(
                     restoreTileFocus = true
                     showChannelPicker = false
                     swapTargetTileIndex = null
+                },
+            )
+        }
+
+        val liveMatchSlot = liveMatchTargetTileIndex
+        if (liveMatchSlot != null) {
+            LiveMatchPickerDialog(
+                slotIndex = liveMatchSlot,
+                games = liveMatches,
+                onSelectGame = { game ->
+                    restoreTileFocus = true
+                    liveMatchTargetTileIndex = null
+                    viewModel.assignLiveMatchToTile(liveMatchSlot, game)
+                },
+                onDismiss = {
+                    restoreTileFocus = true
+                    liveMatchTargetTileIndex = null
                 },
             )
         }
@@ -725,6 +846,9 @@ private fun MultiViewGridTile(
     channel: ChannelEntity,
     isFocusedTile: Boolean,
     isAudioPlaying: Boolean,
+    isPipSecondary: Boolean = false,
+    isZoomedTile: Boolean = false,
+    isZoomedOutHidden: Boolean = false,
     errorMessage: String?,
     showPicture: Boolean,
     displayAspectRatio: Float = 16f / 9f,
@@ -778,7 +902,7 @@ private fun MultiViewGridTile(
     }
     val interactionSource = remember { MutableInteractionSource() }
     val indication = LocalIndication.current
-    val interactiveMod = if (errorMessage != null) {
+    val interactiveMod = if (errorMessage != null || isZoomedOutHidden) {
         Modifier
     } else {
         Modifier
@@ -799,7 +923,13 @@ private fun MultiViewGridTile(
                 interactionSource = interactionSource,
                 indication = indication,
             ) {
-                if (isFocusedTile) onPromoteFullscreen() else onFocusTile()
+                if (!isTv && showHudInlineFullscreen) {
+                    onFocusTile()
+                } else if (isFocusedTile) {
+                    onPromoteFullscreen()
+                } else {
+                    onFocusTile()
+                }
             }
     }
     val tileDesc = stringResource(Res.string.a11y_multiview_tile, tileIndex + 1, channel.title)
@@ -872,13 +1002,16 @@ private fun MultiViewGridTile(
             } else {
                 Modifier.fillMaxWidth().aspectRatio(safeDar, matchHeightConstraintsFirst = false)
             }
-            PlatformVideoSurface(
-                slotId = tileIndex,
-                aspectMode = VideoAspectMode.FIT,
-                useTextureView = !isTv,
-                modifier = videoMod,
-            )
-            if (!showPicture || errorMessage != null) Box(Modifier.matchParentSize().background(Color.Black))
+            if (!isZoomedOutHidden) {
+                PlatformVideoSurface(
+                    slotId = tileIndex,
+                    aspectMode = VideoAspectMode.FIT,
+                    useTextureView = !isTv || isPipSecondary,
+                    isOverlaySurface = isPipSecondary || isZoomedTile,
+                    modifier = videoMod,
+                )
+            }
+            if (!showPicture || errorMessage != null || isZoomedOutHidden) Box(Modifier.matchParentSize().background(Color.Black))
         }
 
         if (errorMessage != null) {
@@ -991,11 +1124,76 @@ private fun MultiViewGridTile(
 }
 
 @Composable
-private fun friendlyMultiViewLayoutLabel(layoutKey: String): String = when (layoutKey) {
-    "2-split" -> stringResource(Res.string.multiview_layout_2split)
-    "2x2" -> stringResource(Res.string.multiview_layout_2x2)
+private fun friendlyMultiViewPresetLabel(preset: MultiViewLayoutPreset): String = when (preset) {
+    MultiViewLayoutPreset.TWO_SIDE_BY_SIDE -> stringResource(Res.string.multiview_layout_1plus1)
+    MultiViewLayoutPreset.PIP -> stringResource(Res.string.multiview_layout_pip)
+    MultiViewLayoutPreset.GRID_2X2 -> stringResource(Res.string.multiview_layout_2x2)
+    MultiViewLayoutPreset.FOCUS_1_PLUS_3 -> stringResource(Res.string.multiview_layout_1plus3)
+}
+
+@Composable
+private fun friendlyMultiViewLayoutLabel(layoutKey: String): String = when (layoutKey.trim().uppercase()) {
+    "TWO_SIDE_BY_SIDE", "1+1", "2-SPLIT" -> stringResource(Res.string.multiview_layout_1plus1)
+    "PIP", "PICTURE_IN_PICTURE" -> stringResource(Res.string.multiview_layout_pip)
+    "2X2" -> stringResource(Res.string.multiview_layout_2x2)
     "1+3" -> stringResource(Res.string.multiview_layout_1plus3)
     else -> layoutKey
+}
+
+@Composable
+private fun LiveMatchPickerDialog(
+    slotIndex: Int,
+    games: List<GameEventItem>,
+    onSelectGame: (GameEventItem) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val firstFocus = remember { FocusRequester() }
+    AdaptiveDialogScaffold(
+        title = "${stringResource(Res.string.multiview_pick_live_match)} · ${stringResource(Res.string.multiview_tile_number, slotIndex + 1)}",
+        onDismissRequest = onDismiss,
+        maxWidth = 520.dp,
+        initialFocusRequester = firstFocus,
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            itemsIndexed(games, key = { idx, g -> "${g.gameId}_$idx" }) { idx, game ->
+                DialbirdDoubleRingCard(
+                    modifier = Modifier.fillMaxWidth().let {
+                        if (idx == 0) it.focusRequester(firstFocus) else it
+                    },
+                    onClick = { onSelectGame(game) },
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = game.title,
+                            color = DialbirdWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val leagueLabel = DialbirdStringMappers.localizedLeagueLabel(game.league, game.leagueLabel)
+                        val detailLabel = DialbirdStringMappers.localizedEspnStatusDetail(game.statusDetail)
+                        val meta = listOf(leagueLabel, detailLabel).filter { it.isNotBlank() }.joinToString(" · ")
+                        if (meta.isNotBlank()) {
+                            Text(
+                                text = meta,
+                                color = DialbirdTextMuted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1252,7 +1450,14 @@ private fun MultiViewPickerOverlay(
 }
 
 @Composable
-private fun AdaptiveTileLayout(layoutKey: String, modifier: Modifier, separating: PlatformFoldingState?, content: @Composable () -> Unit) {
+private fun AdaptiveTileLayout(
+    layoutKey: String,
+    modifier: Modifier,
+    separating: PlatformFoldingState?,
+    primaryTileIndex: Int = 0,
+    zoomedTileIndex: Int? = null,
+    content: @Composable () -> Unit,
+) {
     var origin by remember { mutableStateOf(IntOffset.Zero) }
     val positionedMod = if (separating != null) {
         modifier.onGloballyPositioned { coordinates ->
@@ -1272,16 +1477,83 @@ private fun AdaptiveTileLayout(layoutKey: String, modifier: Modifier, separating
         val hinge = separating?.let {
             IntRect(it.boundsLeft - origin.x, it.boundsTop - origin.y, it.boundsRight - origin.x, it.boundsBottom - origin.y)
         }
-        val regions = tileRegions(layoutKey, width, height, children.size, 4.dp.roundToPx(),
-            hinge, separating?.isVerticalOrientation == true)
+        val regions = computeMultiViewTileRegions(
+            layout = layoutKey,
+            width = width,
+            height = height,
+            count = children.size,
+            gap = 4.dp.roundToPx(),
+            hinge = hinge,
+            verticalHinge = separating?.isVerticalOrientation == true,
+            primaryTileIndex = primaryTileIndex,
+            zoomedTileIndex = zoomedTileIndex,
+        )
         val placeables = children.zip(regions).map { (child, rect) ->
-            child.measure(Constraints.fixed(rect.width, rect.height))
+            child.measure(Constraints.fixed(rect.width.coerceAtLeast(0), rect.height.coerceAtLeast(0)))
         }
         layout(width, height) {
             // Use physical coordinates (`place`) so RTL never mirrors tiles across a physical hinge (U-M3).
             placeables.forEachIndexed { i, child -> child.place(regions[i].left, regions[i].top) }
         }
     }
+}
+
+private fun computeMultiViewTileRegions(
+    layout: String,
+    width: Int,
+    height: Int,
+    count: Int,
+    gap: Int,
+    hinge: IntRect? = null,
+    verticalHinge: Boolean = false,
+    primaryTileIndex: Int = 0,
+    zoomedTileIndex: Int? = null,
+): List<IntRect> {
+    if (count <= 0) return emptyList()
+    val full = IntRect(0, 0, width, height)
+    if (zoomedTileIndex != null && zoomedTileIndex in 0 until count) {
+        return List(count) { idx -> if (idx == zoomedTileIndex) full else IntRect(0, 0, 0, 0) }
+    }
+    val preset = MultiViewLayoutPreset.fromLayoutId(layout)
+    if (preset == MultiViewLayoutPreset.PIP) {
+        if (count == 1) return listOf(full)
+        val primary = primaryTileIndex.coerceIn(0, count - 1)
+        if (width <= 0 || height <= 0) {
+            return List(count) { idx -> if (idx == primary) full else IntRect(0, 0, 0, 0) }
+        }
+        val maxPipW = (width * 0.45f).roundToInt().coerceAtLeast(1)
+        val minPipW = minOf(120, maxPipW)
+        val pipW = (width * 0.30f).roundToInt().coerceIn(minPipW, maxPipW)
+        val maxPipH = (height * 0.40f).roundToInt().coerceAtLeast(1)
+        val minPipH = minOf(72, maxPipH)
+        val pipH = ((pipW * 9f) / 16f).roundToInt().coerceIn(minPipH, maxPipH)
+        val margin = (gap * 4).coerceAtLeast(16)
+        val pipLeft = (width - pipW - margin).coerceAtLeast(0)
+        val pipTop = (height - pipH - margin).coerceAtLeast(0)
+        val pipRect = IntRect(pipLeft, pipTop, (pipLeft + pipW).coerceAtMost(width), (pipTop + pipH).coerceAtMost(height))
+        return List(count) { idx ->
+            if (idx == primary) full else pipRect
+        }
+    }
+    val mappedLayout = when (preset) {
+        MultiViewLayoutPreset.TWO_SIDE_BY_SIDE -> "2-split"
+        MultiViewLayoutPreset.GRID_2X2 -> "2x2"
+        MultiViewLayoutPreset.FOCUS_1_PLUS_3 -> "1+3"
+        MultiViewLayoutPreset.PIP -> "2-split"
+    }
+    val baseRegions = tileRegions(mappedLayout, width, height, count, gap, hinge, verticalHinge)
+    if (preset == MultiViewLayoutPreset.FOCUS_1_PLUS_3 && count > 1 && primaryTileIndex in 1 until count && baseRegions.size == count) {
+        val out = MutableList(count) { full }
+        out[primaryTileIndex] = baseRegions[0]
+        var nextSlot = 1
+        for (i in 0 until count) {
+            if (i != primaryTileIndex) {
+                out[i] = baseRegions[nextSlot++]
+            }
+        }
+        return out
+    }
+    return baseRegions
 }
 
 /** Coordinates are relative to the tile surface, including when it occupies only part of the window. */

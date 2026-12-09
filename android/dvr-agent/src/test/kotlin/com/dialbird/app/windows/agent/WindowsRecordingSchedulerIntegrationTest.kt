@@ -5,7 +5,7 @@ import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.data.windows.WindowsCredentialStore
+import com.dialbird.app.data.desktop.DesktopCredentialStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.recording.Recording
@@ -22,12 +22,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
-import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
@@ -50,58 +48,61 @@ class WindowsRecordingSchedulerIntegrationTest {
         val recId = "rec_test_${System.currentTimeMillis()}"
         val testTaskName = scheduler.recordingTaskName(recId, prefix = "DVR_Test_")
 
-        // Local synthetic HTTP server emitting valid 188-byte MPEG-TS sync packets (0x47).
-        val tsPacket = ByteArray(188).apply {
-            this[0] = 0x47
-            this[1] = 0x40
-            this[2] = 0x11
-            this[3] = 0x10
-            for (i in 4 until 188) this[i] = (i and 0xFF).toByte()
-        }
         val runningServer = AtomicBoolean(true)
-        val httpServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        val serverPort = httpServer.localPort
-        val serverPool = Executors.newCachedThreadPool()
-        serverPool.execute {
-            while (runningServer.get() && !httpServer.isClosed) {
-                val sock = try {
-                    httpServer.accept()
-                } catch (_: Throwable) {
-                    break
-                }
-                serverPool.execute {
-                    sock.use { client ->
-                        val out = client.getOutputStream()
-                        val hdr = (
-                            "HTTP/1.1 200 OK\r\n" +
-                                "Content-Type: video/mp2t\r\n" +
-                                "Cache-Control: no-cache\r\n" +
-                                "Connection: close\r\n\r\n"
-                            ).toByteArray(Charsets.ISO_8859_1)
-                        out.write(hdr)
-                        out.flush()
-                        val chunk = ByteArray(188 * 20)
-                        for (k in 0 until 20) {
-                            System.arraycopy(tsPacket, 0, chunk, k * 188, 188)
-                        }
-                        runCatching {
-                            while (runningServer.get()) {
-                                out.write(chunk)
-                                out.flush()
-                                Thread.sleep(60L)
+        var httpServer: ServerSocket? = null
+        var serverPool: java.util.concurrent.ExecutorService? = null
+        var companionServer: LanDvrCompanionServer? = null
+        var db: DialbirdDatabase? = null
+        var testFailure: Throwable? = null
+        try {
+            // Local synthetic HTTP server emitting valid 188-byte MPEG-TS sync packets (0x47).
+            val tsPacket = ByteArray(188).apply {
+                this[0] = 0x47
+                this[1] = 0x40
+                this[2] = 0x11
+                this[3] = 0x10
+                for (i in 4 until 188) this[i] = (i and 0xFF).toByte()
+            }
+            val boundServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).also { httpServer = it }
+            val serverPort = boundServer.localPort
+            val pool = Executors.newCachedThreadPool().also { serverPool = it }
+            pool.execute {
+                while (runningServer.get() && !boundServer.isClosed) {
+                    val sock = try {
+                        boundServer.accept()
+                    } catch (_: Throwable) {
+                        break
+                    }
+                    pool.execute {
+                        sock.use { client ->
+                            val out = client.getOutputStream()
+                            val hdr = (
+                                "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: video/mp2t\r\n" +
+                                    "Cache-Control: no-cache\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                ).toByteArray(Charsets.ISO_8859_1)
+                            out.write(hdr)
+                            out.flush()
+                            val chunk = ByteArray(188 * 20)
+                            for (k in 0 until 20) {
+                                System.arraycopy(tsPacket, 0, chunk, k * 188, 188)
+                            }
+                            runCatching {
+                                while (runningServer.get()) {
+                                    out.write(chunk)
+                                    out.flush()
+                                    Thread.sleep(60L)
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-
-        var companionServer: LanDvrCompanionServer? = null
-        val db = DialbirdDatabase.buildJvmDatabase(paths.databaseFile)
-        try {
+            val openedDb = DialbirdDatabase.buildJvmDatabase(paths.databaseFile).also { db = it }
             // Seed Room KMP WAL database + DPAPI credential store while desktop UI is closed.
-            WindowsCredentialStore(paths).setSecrets("src-loop", com.dialbird.app.data.config.SourceSecrets())
-            db.playlistSourceDao().upsert(
+            DesktopCredentialStore(paths.secretsFile).setSecrets("src-loop", com.dialbird.app.data.config.SourceSecrets())
+            openedDb.playlistSourceDao().upsert(
                 PlaylistSourceEntity(
                     id = "src-loop",
                     name = "Loopback Synthetic",
@@ -111,7 +112,7 @@ class WindowsRecordingSchedulerIntegrationTest {
                     enabled = true,
                 ),
             )
-            db.channelDao().insertBatch(
+            openedDb.channelDao().insertBatch(
                 listOf(
                     ChannelEntity(
                         channelId = "ch-loop",
@@ -138,9 +139,10 @@ class WindowsRecordingSchedulerIntegrationTest {
                 detail = "Scheduled by test",
                 detailCode = RecordingDetailCodes.SCHEDULED,
             )
-            db.recordingDao().upsert(rec)
+            openedDb.recordingDao().upsert(rec)
             // Close writer handle before spawning detached agent process (test re-opens below cleanly).
-            db.close()
+            openedDb.close()
+            db = null
 
             // Register and run real per-user Windows Task Scheduler job (`\Dialbird\DVR_Test_<id>`).
             val schedRes = scheduler.scheduleRecordingTask(
@@ -197,6 +199,7 @@ class WindowsRecordingSchedulerIntegrationTest {
                 allowLoopback = true,
                 scheduleWindowsTasks = false,
             )
+            seedCompanionOwner(paths)
             val companionPort = companionServer.start()
             val expectedFp = companionServer.fingerprint
             val pairSecret = companionServer.pairingSecret()
@@ -300,15 +303,23 @@ class WindowsRecordingSchedulerIntegrationTest {
             } finally {
                 verifyDeletedDb.close()
             }
+        } catch (t: Throwable) {
+            testFailure = t
+            throw t
         } finally {
             runCatching { companionServer?.close() }
             runCatching { runningServer.set(false) }
-            runCatching { httpServer.close() }
-            runCatching { serverPool.shutdownNow() }
-            runCatching { db.close() }
-            scheduler.deleteTask(testTaskName)
-            assertFalse("Test Task Scheduler job must be deleted cleanly", scheduler.queryTaskExists(testTaskName))
+            runCatching { httpServer?.close() }
+            runCatching { serverPool?.shutdownNow() }
+            runCatching { db?.close() }
+            val deletedOk = runCatching {
+                scheduler.deleteTask(testTaskName)
+                !scheduler.queryTaskExists(testTaskName)
+            }.getOrDefault(false)
             tempDir.deleteRecursively()
+            if (testFailure == null) {
+                assertTrue("Test Task Scheduler job must be deleted cleanly", deletedOk)
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.dialbird.app.recording
 
+import com.dialbird.app.data.config.runSuspendCatching
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,6 +15,8 @@ import androidx.core.content.ContextCompat
 import com.dialbird.app.R
 import com.dialbird.app.data.config.CredentialStore
 import com.dialbird.app.data.config.DvrPaddingPolicy
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.runInWriteTransaction
 import com.dialbird.app.i18n.AppLocaleContext
@@ -95,9 +98,52 @@ object RecordingScheduler {
     private const val RESUME_CHANNEL = "dialbird_recording_resume"
     private const val MISSED_RESTART = "The device restarted and the recording window ended before capture could resume."
     private const val PREF_PENDING_NAS_REMOVALS = "pending_nas_manifest_removals"
+    private val moduleJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     private val inFlightDeletions = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<RecordingRemoveResult>>()
 
     fun isDeleting(id: String): Boolean = inFlightDeletions.containsKey(id)
+
+    /** Returns true when both IPTV Live and DVR modules are enabled in shared preferences. */
+    fun isDvrModuleEnabled(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+        val decoded by lazy {
+            prefs.getString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, null)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { raw -> runCatching { moduleJson.decodeFromString<EnabledAppModules>(raw) }.getOrNull() }
+        }
+        val iptvLive = if (prefs.contains(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE)) {
+            prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE, true)
+        } else {
+            decoded?.iptvLive ?: true
+        }
+        if (!iptvLive) return false
+        return if (prefs.contains(ModulePreferenceKeys.PREF_MODULE_DVR)) {
+            prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_DVR, true)
+        } else {
+            decoded?.effectiveDvr ?: true
+        }
+    }
+
+    internal fun recordingDataUri(recordingId: String): Uri {
+        val encoded = java.net.URLEncoder.encode(recordingId, "UTF-8").replace("+", "%20")
+        return Uri.parse("dialbird-recording:$encoded")
+    }
+
+    internal fun cancelAlarmForRecording(context: Context, recordingId: String) {
+        val existingAlarm = PendingIntent.getBroadcast(
+            context,
+            0,
+            Intent(context, RecordingAlarmReceiver::class.java)
+                .setAction(START)
+                .setData(recordingDataUri(recordingId)),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
+        )
+        if (existingAlarm != null) {
+            context.getSystemService(AlarmManager::class.java)?.cancel(existingAlarm)
+            existingAlarm.cancel()
+        }
+        context.getSystemService(NotificationManager::class.java)?.cancel(recordingId, RESUME_HINT)
+    }
 
     internal data class PendingNasManifestRemoval(
         val targetId: String,
@@ -119,10 +165,14 @@ object RecordingScheduler {
         }
     }
 
+    @Synchronized
     internal fun recordPendingNasManifestRemoval(context: Context, targetId: String, subdir: String, recordingId: String) {
         val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
         val cur = prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty().toMutableSet()
-        cur.add(PendingNasManifestRemoval(targetId, subdir, recordingId).encode())
+        val entry = PendingNasManifestRemoval(targetId, subdir, recordingId).encode()
+        if (entry in cur) return
+        while (cur.size >= 4096) cur.remove(cur.first())
+        cur.add(entry)
         prefs.edit().putStringSet(PREF_PENDING_NAS_REMOVALS, cur).apply()
     }
 
@@ -132,6 +182,7 @@ object RecordingScheduler {
             .mapNotNull(PendingNasManifestRemoval::decode)
     }
 
+    @Synchronized
     internal fun clearPendingNasManifestRemoval(context: Context, entry: PendingNasManifestRemoval) {
         val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
         val cur = prefs.getStringSet(PREF_PENDING_NAS_REMOVALS, emptySet()).orEmpty().toMutableSet()
@@ -223,10 +274,8 @@ object RecordingScheduler {
 
     private fun waitForForeground(context: Context, item: Recording) {
         val localized = AppLocaleContext.wrap(context)
-        val alarms = context.getSystemService(AlarmManager::class.java)
         // Even a live recording started without exact-alarm access needs eventual finalization.
-        if (hasExactAccess(context)) rearm(context, item.copy(startMs = item.endMs))
-        else alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.endMs, alarm(context, item.id))
+        armFinalizationAlarm(context, item)
         val manager = context.getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled() || (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) !=
@@ -250,7 +299,7 @@ object RecordingScheduler {
             item.id,
             RESUME_HINT,
             NotificationCompat.Builder(localized, RESUME_CHANNEL)
-                .setSmallIcon(android.R.drawable.presence_video_online)
+                .setSmallIcon(R.drawable.ic_stat_dialbird)
                 .setContentTitle(localized.getString(R.string.notif_recording_interrupted_title))
                 .setContentText(localized.getString(R.string.recordings_detail_after_boot))
                 .setContentIntent(open)
@@ -265,12 +314,13 @@ object RecordingScheduler {
         id: String,
         reason: String,
         detailCode: String? = null,
+        allowSmbProbe: Boolean = true,
     ) = withContext(Dispatchers.IO) {
         val dao = DialbirdDatabase.getInstance(context).recordingDao()
         val item = dao.find(id) ?: return@withContext
         if (item.status == Recording.SCHEDULED || item.status == Recording.ACTIVE) {
             item.finalizeOpenHlsPlaylists(context)
-            val status = if (item.hasSavedMedia(context)) Recording.PARTIAL else Recording.FAILED
+            val status = if (item.hasSavedMedia(context, allowSmbProbe = allowSmbProbe)) Recording.PARTIAL else Recording.FAILED
             val resolvedCode = detailCode ?: when {
                 reason == ANDROID_LIMIT -> RecordingDetailCodes.ANDROID_LIMIT
                 status == Recording.PARTIAL -> RecordingDetailCodes.PARTIAL
@@ -286,7 +336,10 @@ object RecordingScheduler {
     private fun alarm(context: Context, id: String) = PendingIntent.getBroadcast(
         context,
         0,
-        Intent(context, RecordingAlarmReceiver::class.java).setAction(START).setData(Uri.parse("dialbird-recording:$id")),
+        Intent(context, RecordingAlarmReceiver::class.java)
+            .setAction(START)
+            .setData(recordingDataUri(id))
+            .putExtra("id", id),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -407,6 +460,7 @@ object RecordingScheduler {
         trims: List<ScheduledWindowTrim>,
         startMode: RecordingStartMode = RecordingStartMode.FOREGROUND,
     ) = withContext(Dispatchers.IO) {
+        check(isDvrModuleEnabled(context)) { "DVR module is disabled." }
         val loc = AppLocaleContext.wrap(context)
         val db = DialbirdDatabase.getInstance(context)
         val dao = db.recordingDao()
@@ -504,11 +558,13 @@ object RecordingScheduler {
             val limitMsg = androidLimitMessage(context)
             finishUnavailable(context, recordToInsert.id, limitMsg, RecordingDetailCodes.ANDROID_LIMIT)
             // Compensate neighbor trims owned by this rejected immediate recording.
-            for (orig in priorTrimSnapshots) {
-                runCatching {
-                    if (dao.updateScheduledWindow(orig.id, orig.startMs, orig.endMs, orig.prePaddingMinutes, orig.postPaddingMinutes) == 1) {
-                        if (orig.startMs > System.currentTimeMillis() && hasExactAccess(context)) {
-                            rearm(context, orig)
+            withContext(NonCancellable) {
+                for (orig in priorTrimSnapshots) {
+                    runSuspendCatching {
+                        if (dao.updateScheduledWindow(orig.id, orig.startMs, orig.endMs, orig.prePaddingMinutes, orig.postPaddingMinutes) == 1) {
+                            if (orig.startMs > System.currentTimeMillis() && hasExactAccess(context)) {
+                                rearm(context, orig)
+                            }
                         }
                     }
                 }
@@ -537,6 +593,10 @@ object RecordingScheduler {
         if (updated != 1) return@withContext false
         val rec = dao.find(id) ?: return@withContext false
         if (rec.status == Recording.SCHEDULED) {
+            if (!isDvrModuleEnabled(context)) {
+                cancelAlarmForRecording(context, rec.id)
+                return@withContext true
+            }
             val now = System.currentTimeMillis()
             if (rec.startMs > now) {
                 if (hasExactAccess(context)) rearm(context, rec)
@@ -629,85 +689,136 @@ object RecordingScheduler {
                                 is SafDeleteResult.Deleted, is SafDeleteResult.NotFound -> Unit
                             }
                         }
-                        if (preDeleteError == null) {
-                            val localDir = current.directory(context)
-                            if (localDir.exists() && !localDir.deleteRecursively()) {
-                                preDeleteError = RecordingRemoveResult.StorageDeleteFailed("INTERNAL", "delete_failed")
-                            }
-                        }
                     }
                     if (preDeleteError != null) {
                         if (priorStatus != Recording.DELETING) {
-                            runCatching { dao.releaseDeleting(current.id, priorStatus) }
+                            withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(current.id, priorStatus) } }
                         }
                         preDeleteError
                     } else if (dao.deleteIdle(current.id) != 1) {
                         if (priorStatus != Recording.DELETING) {
-                            runCatching { dao.releaseDeleting(current.id, priorStatus) }
+                            withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(current.id, priorStatus) } }
                         }
                         RecordingRemoveResult.BlockedActive
                     } else {
-                        val existingAlarm = PendingIntent.getBroadcast(
-                            context,
-                            0,
-                            Intent(context, RecordingAlarmReceiver::class.java)
-                                .setAction(START)
-                                .setData(Uri.parse("dialbird-recording:${current.id}")),
-                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_NO_CREATE,
-                        )
-                        if (existingAlarm != null) {
-                            context.getSystemService(AlarmManager::class.java).cancel(existingAlarm)
-                            existingAlarm.cancel()
+                        // Delete local recording storage only AFTER DB row removal succeeds so local media
+                        // is never wiped if the DB delete fails or races.
+                        claimedDeleting = false
+                        cancelAlarmForRecording(context, current.id)
+                        if (!forceRemoveRowOnly) {
+                            val localDir = current.directory(context)
+                            if (localDir.exists()) {
+                                runCatching { localDir.deleteRecursively() }
+                            }
                         }
-                        context.getSystemService(NotificationManager::class.java).cancel(current.id, RESUME_HINT)
                         RecordingRemoveResult.Removed
                     }
                 }
             }
         } catch (t: Throwable) {
             if (claimedDeleting && priorStatus != Recording.DELETING) {
-                runCatching { dao.releaseDeleting(item.id, priorStatus) }
+                withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(item.id, priorStatus) } }
             }
             deferred.completeExceptionally(t)
-            inFlightDeletions.remove(item.id, deferred)
             throw t
+        } finally {
+            inFlightDeletions.remove(item.id, deferred)
         }
         deferred.complete(outcome)
-        inFlightDeletions.remove(item.id, deferred)
         outcome
+    }
+
+    internal enum class RecordingAlarmAction {
+        REARM_FUTURE,
+        REARM_FINALIZATION,
+        START_DUE,
+        FINISH_UNAVAILABLE,
+    }
+
+    internal fun decideRecordingAlarmAction(
+        status: String,
+        startMs: Long,
+        endMs: Long,
+        isAfterBoot: Boolean,
+        nowMs: Long,
+    ): RecordingAlarmAction = when {
+        status == Recording.SCHEDULED && startMs > nowMs + 2_000L -> RecordingAlarmAction.REARM_FUTURE
+        endMs <= nowMs -> RecordingAlarmAction.FINISH_UNAVAILABLE
+        isAfterBoot -> RecordingAlarmAction.REARM_FINALIZATION
+        else -> RecordingAlarmAction.START_DUE
+    }
+
+    internal fun armFinalizationAlarm(
+        context: Context,
+        item: Recording,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val triggerAt = maxOf(item.endMs, nowMs + 1_000L)
+        val alarms = context.getSystemService(AlarmManager::class.java)
+        if (hasExactAccess(context)) {
+            try {
+                rearm(context, item.copy(startMs = triggerAt))
+                return
+            } catch (_: SecurityException) {
+            } catch (_: IllegalStateException) {
+            }
+        }
+        alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, alarm(context, item.id))
     }
 
     internal fun rearmPublic(context: Context, item: Recording) = rearm(context, item)
 
     private fun rearm(context: Context, item: Recording) {
-        try { arm(context, item) }
-        catch (e: SecurityException) { if (hasExactAccess(context)) throw e }
-        catch (e: IllegalStateException) { if (hasExactAccess(context)) throw e }
+        try {
+            arm(context, item)
+        } catch (e: SecurityException) {
+            if (hasExactAccess(context)) throw e
+            runCatching {
+                context.getSystemService(AlarmManager::class.java)
+                    ?.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.startMs, alarm(context, item.id))
+            }
+        } catch (e: IllegalStateException) {
+            if (hasExactAccess(context)) throw e
+            runCatching {
+                context.getSystemService(AlarmManager::class.java)
+                    ?.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, item.startMs, alarm(context, item.id))
+            }
+        }
     }
 
     /** Restore future alarms and continue interrupted windows without replacing any saved media. */
     suspend fun reconcile(context: Context, systemAction: String? = null) = withContext(Dispatchers.IO) {
+        if (!isDvrModuleEnabled(context)) return@withContext
         val dao = DialbirdDatabase.getInstance(context).recordingDao()
         val now = System.currentTimeMillis()
-        // Recover any orphaned DELETING rows left behind if the process died mid-delete.
-        for (orphan in dao.deleting()) {
-            if (isDeleting(orphan.id)) continue
-            val fallbackStatus = if (orphan.hasSavedMedia(context)) Recording.PARTIAL else Recording.FAILED
-            runCatching { dao.releaseDeleting(orphan.id, fallbackStatus) }
+        // Re-arm future alarms and handle pending items FIRST so boot/system BroadcastReceiver
+        // goAsync() budgets are never exhausted by slow storage/SMB recovery probes.
+        val pendingItems = dao.pending().filter {
+            it.sourceId != Recording.NAS_SHARED_SOURCE_ID && !RecordingService.isRunning(it.id)
         }
-        for (item in dao.pending()) {
-            if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) continue
-            if (RecordingService.isRunning(item.id)) continue
-            when (decideRecoveryAction(systemAction, item.startMs, item.endMs, now, isAfterBoot(item))) {
+        val deferredItems = ArrayList<Pair<Recording, BootOrAlarmRecoveryAction>>()
+        for (item in pendingItems) {
+            val action = decideRecoveryAction(systemAction, item.startMs, item.endMs, now, isAfterBoot(item))
+            if (action == BootOrAlarmRecoveryAction.REARM_FUTURE) {
+                if (hasExactAccess(context)) rearm(context, item)
+            } else {
+                deferredItems.add(item to action)
+            }
+        }
+        for ((item, action) in deferredItems) {
+            when (action) {
                 BootOrAlarmRecoveryAction.EXPIRE -> {
-                    finishUnavailable(context, item.id, expiredReason(context, item), expiredDetailCode(item))
+                    finishUnavailable(
+                        context = context,
+                        id = item.id,
+                        reason = expiredReason(context, item),
+                        detailCode = expiredDetailCode(item),
+                        allowSmbProbe = systemAction == null,
+                    )
                 }
                 BootOrAlarmRecoveryAction.WAIT_FOR_FOREGROUND -> {
                     // An earlier boot-recovery start was denied on this device; keep waiting until app open.
                     waitForForeground(context, item)
-                }
-                BootOrAlarmRecoveryAction.REARM_FUTURE -> {
-                    if (hasExactAccess(context)) rearm(context, item)
                 }
                 BootOrAlarmRecoveryAction.START_SPECIAL_USE -> {
                     if (systemAction == null && isAfterBoot(item)) {
@@ -715,11 +826,30 @@ object RecordingScheduler {
                     }
                     startDue(context, item.id, fromBootRecovery = systemAction != null)
                 }
+                BootOrAlarmRecoveryAction.REARM_FUTURE -> Unit
             }
+        }
+        // Recover any orphaned DELETING rows left behind if the process died mid-delete.
+        // Skip remote SMB TCP probes during boot/system broadcasts so offline NAS never blocks
+        // goAsync() or misclassifies valid NAS recordings as FAILED; foreground reconcile recovers them.
+        val allowSmbProbe = systemAction == null
+        for (orphan in dao.deleting()) {
+            if (isDeleting(orphan.id)) continue
+            if (!allowSmbProbe && !orphan.smbRelativePath.isNullOrBlank()) continue
+            val fallbackStatus = if (orphan.hasSavedMedia(context, allowSmbProbe = allowSmbProbe)) {
+                Recording.PARTIAL
+            } else {
+                Recording.FAILED
+            }
+            withContext(NonCancellable) { runSuspendCatching { dao.releaseDeleting(orphan.id, fallbackStatus) } }
         }
     }
 
     suspend fun startDue(context: Context, id: String, fromBootRecovery: Boolean = false) {
+        if (!isDvrModuleEnabled(context)) {
+            cancelAlarmForRecording(context, id)
+            return
+        }
         val intent = service(context, START, id).apply {
             if (fromBootRecovery) putExtra(EXTRA_BOOT_RECOVERY, true)
         }
@@ -737,29 +867,63 @@ object RecordingScheduler {
 
 class RecordingAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val appContext = context.applicationContext
+        if (!RecordingScheduler.isDvrModuleEnabled(appContext)) {
+            if (intent.action == RecordingScheduler.START) {
+                val cancelId = intent.getStringExtra("id")?.takeIf { it.isNotBlank() }
+                    ?: intent.data?.encodedSchemeSpecificPart?.let(Uri::decode)
+                    ?: intent.data?.schemeSpecificPart
+                cancelId?.let { id ->
+                    RecordingScheduler.cancelAlarmForRecording(appContext, id)
+                }
+            }
+            return
+        }
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 if (intent.action == RecordingScheduler.START) {
-                    val id = intent.data?.schemeSpecificPart ?: return@launch
+                    val id = intent.getStringExtra("id")?.takeIf { it.isNotBlank() }
+                        ?: intent.data?.encodedSchemeSpecificPart?.let(Uri::decode)
+                        ?: intent.data?.schemeSpecificPart
+                        ?: return@launch
+                    if (!RecordingScheduler.isDvrModuleEnabled(context)) {
+                        RecordingScheduler.cancelAlarmForRecording(context, id)
+                        return@launch
+                    }
                     val dao = DialbirdDatabase.getInstance(context).recordingDao()
                     val item = dao.find(id) ?: return@launch
                     if (item.sourceId == Recording.NAS_SHARED_SOURCE_ID) return@launch
                     if (RecordingService.isRunning(id) || item.status !in setOf(Recording.ACTIVE, Recording.SCHEDULED)) return@launch
                     val now = System.currentTimeMillis()
-                    if (item.status == Recording.SCHEDULED && item.startMs > now + 2_000L) {
-                        if (RecordingScheduler.hasExactAccess(context)) {
-                            RecordingScheduler.rearmPublic(context, item)
-                        }
-                    } else if (item.endMs > now) {
-                        if (!RecordingScheduler.isAfterBoot(item)) RecordingScheduler.startDue(context, id)
-                    } else {
-                        RecordingScheduler.finishUnavailable(
-                            context,
-                            id,
-                            RecordingScheduler.expiredReason(context, item),
-                            RecordingScheduler.expiredDetailCode(item),
+                    when (
+                        RecordingScheduler.decideRecordingAlarmAction(
+                            status = item.status,
+                            startMs = item.startMs,
+                            endMs = item.endMs,
+                            isAfterBoot = RecordingScheduler.isAfterBoot(item),
+                            nowMs = now,
                         )
+                    ) {
+                        RecordingScheduler.RecordingAlarmAction.REARM_FUTURE -> {
+                            if (RecordingScheduler.hasExactAccess(context)) {
+                                RecordingScheduler.rearmPublic(context, item)
+                            }
+                        }
+                        RecordingScheduler.RecordingAlarmAction.REARM_FINALIZATION -> {
+                            RecordingScheduler.armFinalizationAlarm(context, item, now)
+                        }
+                        RecordingScheduler.RecordingAlarmAction.START_DUE -> {
+                            RecordingScheduler.startDue(context, id)
+                        }
+                        RecordingScheduler.RecordingAlarmAction.FINISH_UNAVAILABLE -> {
+                            RecordingScheduler.finishUnavailable(
+                                context,
+                                id,
+                                RecordingScheduler.expiredReason(context, item),
+                                RecordingScheduler.expiredDetailCode(item),
+                            )
+                        }
                     }
                 } else RecordingScheduler.reconcile(context, systemAction = intent.action)
             } catch (e: CancellationException) {

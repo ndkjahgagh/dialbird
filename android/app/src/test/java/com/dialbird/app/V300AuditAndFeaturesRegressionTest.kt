@@ -110,8 +110,10 @@ class V300AuditAndFeaturesRegressionTest {
         assertEquals(24, sas.length)
         assertEquals(4, sas.count { it == '-' })
 
-        // P1-SEC-01: unexpanded literal placeholders are detected
-        assertTrue(StreamUrlResolver.PLACEHOLDER_TOKEN in "http://example.com/${StreamUrlResolver.PLACEHOLDER_TOKEN}/1.ts")
+        // P1-SEC-01: unexpanded literal and percent-encoded placeholders are detected
+        assertTrue(StreamUrlResolver.containsCredentialPlaceholder("http://example.com/${StreamUrlResolver.PLACEHOLDER_TOKEN}/1.ts"))
+        assertTrue(StreamUrlResolver.containsCredentialPlaceholder("http://example.com/%7BM3U_TOKEN%7D/1.ts"))
+        assertFalse(StreamUrlResolver.containsCredentialPlaceholder("http://example.com/live/1.ts"))
     }
 
     @Test
@@ -141,11 +143,36 @@ class V300AuditAndFeaturesRegressionTest {
             forwardCapBytes = 32 * 1024 * 1024,
             backCapBytes = 20 * 1024 * 1024,
         )
-        assertTrue(policy.backBufferDurationUs == 10_000_000L)
+        assertEquals(10_000_000L, policy.backBufferDurationUs)
 
-        // P2-PLAY-14: FailoverCircuitBreaker bounded tracking reset works cleanly
-        val breaker = FailoverCircuitBreaker()
-        breaker.resetChannelFailures("http://example.com/live.ts")
+        // P2-PLAY-14: FailoverCircuitBreaker trips GIVE_UP on consecutive failures, clears via resetChannelFailures, and holds on max hops
+        val streakBreaker = FailoverCircuitBreaker(maxHopsPerWindow = 10, maxConsecutiveFailuresPerUrl = 2)
+        val liveUrl = "http://example.com/live.ts?token=abc"
+        var t = 10_000L
+        assertEquals(
+            com.dialbird.app.player.PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF,
+            streakBreaker.classifyPlaybackEndingOrError(streamUrl = liveUrl, nowMs = t++).first,
+        )
+        assertEquals(
+            com.dialbird.app.player.PlaybackEventDisposition.GIVE_UP_CHANNEL_UNAVAILABLE,
+            streakBreaker.classifyPlaybackEndingOrError(streamUrl = liveUrl, nowMs = t++).first,
+        )
+        streakBreaker.resetChannelFailures(liveUrl)
+        assertEquals(
+            com.dialbird.app.player.PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF,
+            streakBreaker.classifyPlaybackEndingOrError(streamUrl = liveUrl, nowMs = t++).first,
+        )
+
+        val hopBreaker = FailoverCircuitBreaker(maxHopsPerWindow = 3, maxConsecutiveFailuresPerUrl = 5)
+        repeat(3) {
+            val (disp, _) = hopBreaker.classifyPlaybackEndingOrError(streamUrl = "http://example.com/hop$it.ts", nowMs = t++)
+            assertEquals(com.dialbird.app.player.PlaybackEventDisposition.FAILOVER_NEXT_FEED_WITH_BACKOFF, disp)
+        }
+        assertEquals(3, hopBreaker.recentHopCount(t))
+        assertEquals(
+            com.dialbird.app.player.PlaybackEventDisposition.CIRCUIT_OPEN_HOLD_CURRENT,
+            hopBreaker.classifyPlaybackEndingOrError(streamUrl = liveUrl, nowMs = t++).first,
+        )
 
         // P2-SMB-07: stale ACTIVE downgrades to PARTIAL unless locally terminal COMPLETE
         val activeStaleId = UUID.randomUUID().toString()
@@ -290,6 +317,19 @@ class V300AuditAndFeaturesRegressionTest {
         )
         val expired = TvHomeChannelPublisher.computeExpiredProviderIds(expiries, nowMs = 5_000L)
         assertEquals(setOf("game:expired1", "game:boundary"), expired)
+
+        val parsedPlex = TvHomeChannelPublisher.parseDeepLinkParts(
+            scheme = TvHomeChannelPublisher.DEEP_LINK_SCHEME,
+            authority = TvHomeChannelPublisher.HOST_PLEX,
+            pathSegments = listOf("mach-1", "555"),
+        )
+        assertEquals(TvHomeChannelPublisher.DeepLinkTarget.Plex("mach-1", "555"), parsedPlex)
+        val parsedSingleSeg = TvHomeChannelPublisher.parseDeepLinkParts(
+            scheme = TvHomeChannelPublisher.DEEP_LINK_SCHEME,
+            authority = TvHomeChannelPublisher.HOST_PLEX,
+            pathSegments = listOf("555"),
+        )
+        assertEquals(TvHomeChannelPublisher.DeepLinkTarget.Plex("", "555"), parsedSingleSeg)
     }
 
     @Test
@@ -735,7 +775,12 @@ class V300AuditAndFeaturesRegressionTest {
                         .execute().close()
                     fail("Expected LAN artwork pivot redirect to $pivotTarget to be blocked")
                 } catch (e: IOException) {
-                    assertTrue(e.message.orEmpty().contains("cross-origin", ignoreCase = true))
+                    val msg = e.message.orEmpty()
+                    assertTrue(
+                        "Unexpected block reason: $msg",
+                        msg.contains("cross-origin", ignoreCase = true) ||
+                            msg.contains("cross-host", ignoreCase = true),
+                    )
                 }
             }
 
@@ -862,13 +907,16 @@ class V300AuditAndFeaturesRegressionTest {
         // shutdownJellyfinImageLoader clears auth cleanly and subsequent setJellyfinArtworkAuth re-binds it
         val origin = "https://jf.example.com".toHttpUrl()
         val auth = JellyfinClient.buildAuthorizationHeader("TV", "dev-2", token = "tok-xyz")
-        IptvHttpClient.setJellyfinArtworkAuth(origin, auth)
-        assertEquals(auth, IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
-        AndroidArtworkLoaders.shutdownJellyfinImageLoader(null)
-        assertNull(IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
-        IptvHttpClient.setJellyfinArtworkAuth(origin, auth)
-        assertEquals(auth, IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
-        IptvHttpClient.clearJellyfinArtworkAuth()
+        try {
+            IptvHttpClient.setJellyfinArtworkAuth(origin, auth)
+            assertEquals(auth, IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
+            AndroidArtworkLoaders.shutdownJellyfinImageLoader(null)
+            assertNull(IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
+            IptvHttpClient.setJellyfinArtworkAuth(origin, auth)
+            assertEquals(auth, IptvHttpClient.resolveJellyfinArtworkAuthHeader(origin))
+        } finally {
+            IptvHttpClient.clearJellyfinArtworkAuth()
+        }
 
         // safeArtworkFailureDetail / classifyArtworkFailure classify errors without leaking raw URLs/hostnames/tokens
         assertEquals(

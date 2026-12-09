@@ -1,0 +1,497 @@
+import Foundation
+import DialbirdCore
+import Network
+import XCTest
+@testable import Dialbird
+
+final class AppleTransportSafetyTests: XCTestCase {
+    func testPinnedRouteAllowsOnlyTheVettedOriginAndAddresses() throws {
+        let policy = try XCTUnwrap(ApplePinnedHttpPolicy(
+            host: "guide.example",
+            port: 443,
+            approvedAddressLiterals: ["192.0.2.5", "2001:db8::5"]
+        ))
+
+        // URL loading can supply the original authority or one approved address.
+        XCTAssertTrue(policy.permits(addressType: 3, address: Data("GUIDE.EXAMPLE".utf8), portNumber: 443))
+        XCTAssertTrue(policy.permits(addressType: 1, address: Data([192, 0, 2, 5]), portNumber: 443))
+        XCTAssertTrue(policy.permits(
+            addressType: 4,
+            address: try XCTUnwrap(IPv6Address("2001:db8::5")).rawValue,
+            portNumber: 443
+        ))
+        // A different resolution or redirect cannot select an address on this route.
+        XCTAssertFalse(policy.permits(addressType: 1, address: Data([192, 0, 2, 6]), portNumber: 443))
+        XCTAssertFalse(policy.permits(addressType: 3, address: Data("other.example".utf8), portNumber: 443))
+        XCTAssertFalse(policy.permits(addressType: 3, address: Data("guide.example".utf8), portNumber: 80))
+        XCTAssertNil(ApplePinnedHttpPolicy(host: "guide.example", port: 443, approvedAddressLiterals: ["other.example"]))
+        XCTAssertNil(ApplePinnedHttpPolicy(host: "guide.example", port: 443, approvedAddressLiterals: []))
+    }
+
+    func testLoopbackRouteConfiguresURLSessionWithoutDirectFailover() throws {
+        let route = try XCTUnwrap(ApplePinnedHttpProvider.shared.createRoute(
+            host: "guide.example",
+            port: 443,
+            approvedAddressLiterals: ["192.0.2.5"]
+        ))
+        defer { route.close() }
+        let configuration = URLSessionConfiguration.ephemeral
+        XCTAssertTrue(route.configure(configuration: configuration))
+        let proxy = try XCTUnwrap(configuration.proxyConfigurations.first)
+        XCTAssertEqual(configuration.proxyConfigurations.count, 1)
+        XCTAssertFalse(proxy.allowFailover)
+    }
+
+    func testURLSessionSendsOriginalAuthorityThroughPinnedRoute() async throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: parameters)
+        let ready = expectation(description: "HTTP fixture is listening")
+        let queue = DispatchQueue(label: "DialbirdTests.pinnedHTTP")
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.fulfill() }
+        }
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            Self.answerHttpFixture(connection, received: Data())
+        }
+        listener.start(queue: queue)
+        defer { listener.cancel() }
+        await fulfillment(of: [ready], timeout: 3)
+        let port = try XCTUnwrap(listener.port?.rawValue)
+        let authority = "dialbird-route-fixture.invalid"
+        let route = try XCTUnwrap(ApplePinnedHttpProvider.shared.createRoute(
+            host: authority, port: Int32(port), approvedAddressLiterals: ["127.0.0.1"]
+        ))
+        defer { route.close() }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 5
+        XCTAssertTrue(route.configure(configuration: configuration))
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(URL(string: "http://\(authority):\(port)/guide"))
+        let (body, response) = try await session.data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let request = try XCTUnwrap(String(data: body, encoding: .utf8))
+        XCTAssertTrue(request.hasPrefix("GET /guide HTTP/1.1\r\n"))
+        XCTAssertTrue(request.lowercased().contains("\r\nhost: \(authority):\(port)\r\n"))
+    }
+
+    private static func answerHttpFixture(_ connection: NWConnection, received: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, end, error in
+            guard error == nil, let data, received.count + data.count <= 8192 else {
+                connection.cancel()
+                return
+            }
+            let request = received + data
+            guard request.range(of: Data("\r\n\r\n".utf8)) != nil else {
+                if end {
+                    connection.cancel()
+                } else {
+                    answerHttpFixture(connection, received: request)
+                }
+                return
+            }
+            var response = Data("HTTP/1.1 200 OK\r\nContent-Length: \(request.count)\r\nConnection: close\r\n\r\n".utf8)
+            response.append(request)
+            connection.send(content: response, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+        }
+    }
+
+    func testSmbIndexLockRequestDoesNotPermitContenderOrDeleteSharing() {
+        let request = AppleSmbExclusiveIndexConnection.lockOpenRequest()
+        XCTAssertEqual(request.requested_oplock_level, 0)
+        XCTAssertEqual(request.impersonation_level, 2)
+        XCTAssertEqual(request.share_access, 0)
+        XCTAssertEqual(request.file_attributes, 0x80)
+        XCTAssertEqual(request.create_disposition, 3) // FILE_OPEN_IF, compatible with SMBJ
+        XCTAssertEqual(request.desired_access, 0xC000_0000) // GENERIC_READ | GENERIC_WRITE
+        XCTAssertEqual(request.create_options, 0x40) // FILE_NON_DIRECTORY_FILE
+        XCTAssertTrue(AppleSmbExclusiveIndexConnection.isLockContention(0xC000_0043))
+        XCTAssertTrue(AppleSmbExclusiveIndexConnection.isLockContention(0xC000_0055))
+        XCTAssertTrue(AppleSmbExclusiveIndexConnection.isLockContention(0xC000_0056))
+        XCTAssertFalse(AppleSmbExclusiveIndexConnection.isLockContention(0xC000_0022)) // ACCESS_DENIED
+
+        XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("2001:db8::10"), "[2001:db8::10]")
+        XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect(" fd12:3456:789a::1 "), "[fd12:3456:789a::1]")
+        XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("[2001:db8::10]"), "[2001:db8::10]")
+        XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("192.168.1.25"), "192.168.1.25")
+        XCTAssertEqual(AppleSmbExclusiveIndexConnection.formatHostForConnect("nas.local"), "nas.local")
+    }
+
+    func testProtectedHlsDetectsExtensionlessGenericBodiesAcrossCallbacks() throws {
+        let finalUrl = try XCTUnwrap(URL(string: "https://cdn.example/redirected/master"))
+        XCTAssertFalse(AppleHlsPrefix.isAdvertised(contentType: "application/octet-stream", finalUrl: finalUrl))
+
+        var sniff = AppleHlsPrefix()
+        XCTAssertEqual(sniff.observe(Data([0xEF, 0xBB])), .needMore)
+        XCTAssertEqual(sniff.observe(Data([0xBF]) + Data("#EXT".utf8)), .needMore)
+        XCTAssertEqual(sniff.observe(Data("M3U\n".utf8)), .playlist)
+
+        let rewritten = AppleOriginBoundAuthProxy.rewriteHlsPlaylist(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/k\"\nchild\n",
+            playlistUrl: finalUrl
+        ) { target in URL(string: "http://127.0.0.1/relay" + target.path) }
+        XCTAssertTrue(rewritten.contains("127.0.0.1/relay/redirected/keys/k"))
+        XCTAssertTrue(rewritten.contains("127.0.0.1/relay/redirected/child"))
+
+        var media = AppleHlsPrefix()
+        XCTAssertEqual(media.observe(Data(repeating: 0x47, count: 1024)), .ordinary)
+        XCTAssertEqual(media.bytes.count, AppleHlsPrefix.maximumPrefixBytes)
+    }
+
+    func testProtectedHlsRejectsOversizeAndIncompleteRange() {
+        XCTAssertFalse(AppleHlsPrefix.canBuffer(
+            expectedLength: Int64(AppleHlsPrefix.maximumPlaylistBytes) + 1,
+            status: 200,
+            contentRange: nil
+        ))
+        XCTAssertFalse(AppleHlsPrefix.canBuffer(expectedLength: 3, status: 206, contentRange: "bytes 0-2/9"))
+        XCTAssertFalse(AppleHlsPrefix.canBuffer(expectedLength: 3, status: 206, contentRange: "bytes 6-8/9"))
+        XCTAssertTrue(AppleHlsPrefix.canBuffer(expectedLength: 9, status: 206, contentRange: "bytes 0-8/9"))
+        var undecidable = AppleHlsPrefix()
+        XCTAssertEqual(undecidable.observe(Data(repeating: 0x20, count: 513)), .ambiguous)
+    }
+
+    func testProtectedGenericHlsSeekReturnsACompleteRewrittenPlaylist() async throws {
+        let (body, response, proxyUrl) = try await requestProtectedNonzeroRange("master")
+        try assertRewrittenFixturePlaylist(body, response: response, proxyUrl: proxyUrl)
+    }
+
+    func testProtectedByteZeroShortProbeAndMidPrefixRangeRewriteUnlabelledHls() async throws {
+        for rangeHeader in ["bytes=0-1", "bytes=0-64"] {
+            let (body, response, proxyUrl) = try await requestProtected("master", rangeHeader: rangeHeader)
+            try assertRewrittenFixturePlaylist(body, response: response, proxyUrl: proxyUrl)
+        }
+
+        let (mediaSlice, mediaResp, _) = try await requestProtected("media", rangeHeader: "bytes=0-1")
+        XCTAssertEqual(mediaResp.statusCode, 206)
+        XCTAssertEqual(mediaResp.value(forHTTPHeaderField: "Content-Range"), "bytes 0-1/\(AppleRangeOriginFixture.media.count)")
+        XCTAssertEqual(mediaSlice, AppleRangeOriginFixture.media.subdata(in: 0..<2))
+
+        let (ambiguousBody, ambiguousResp, _) = try await requestProtected("whitespace-padded", rangeHeader: "bytes=0-64")
+        XCTAssertEqual(ambiguousResp.statusCode, 502)
+        XCTAssertTrue(ambiguousBody.isEmpty)
+    }
+
+    func testProtectedAdvertisedStaticPlaylistRangeReloadsFullRewrittenPlaylist() async throws {
+        for rangeHeader in ["bytes=0-1", "bytes=0-64"] {
+            let (body, response, proxyUrl) = try await requestProtected("static.m3u8", rangeHeader: rangeHeader)
+            try assertRewrittenFixturePlaylist(body, response: response, proxyUrl: proxyUrl)
+        }
+    }
+
+    func testUpstreamIdentityAcceptEncodingAndCompressedResponseFraming() async throws {
+        let url = try XCTUnwrap(URL(string: "https://origin.example/live/stream.ts"))
+        let origin = AppleStreamSecurity.NormalizedOrigin(url: url)
+
+        let unrangedGet = AppleStreamSecurity.buildUpstreamRequest(
+            targetUrl: url,
+            initialOrigin: origin,
+            initialHeaders: ["Accept-Encoding": "gzip, deflate, br"],
+            method: "GET",
+            rangeHeader: nil
+        )
+        XCTAssertEqual(unrangedGet.value(forHTTPHeaderField: "Accept-Encoding"), "identity")
+
+        let headReq = AppleStreamSecurity.buildUpstreamRequest(
+            targetUrl: url,
+            initialOrigin: origin,
+            initialHeaders: [:],
+            method: "HEAD",
+            rangeHeader: nil
+        )
+        XCTAssertEqual(headReq.value(forHTTPHeaderField: "Accept-Encoding"), "identity")
+
+        let gzipResponse = try XCTUnwrap(HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": "video/mp2t",
+                "Content-Encoding": "gzip",
+                "Content-Length": "42",
+                "Content-Range": "bytes 0-41/100",
+                "Accept-Ranges": "bytes"
+            ]
+        ))
+        let strippedHeaders = try XCTUnwrap(
+            String(data: AppleOriginBoundRedirectDelegate.buildHttpResponseHeaderBlock(from: gzipResponse), encoding: .utf8)
+        ).lowercased()
+        XCTAssertTrue(strippedHeaders.contains("content-type: video/mp2t\r\n"))
+        XCTAssertTrue(strippedHeaders.contains("accept-ranges: bytes\r\n"))
+        XCTAssertFalse(strippedHeaders.contains("content-length:"))
+        XCTAssertFalse(strippedHeaders.contains("content-range:"))
+        XCTAssertFalse(strippedHeaders.contains("content-encoding:"))
+
+        let identityResponse = try XCTUnwrap(HTTPURLResponse(
+            url: url,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Type": "video/mp2t",
+                "Content-Encoding": "IDENTITY",
+                "Content-Length": "42",
+                "Content-Range": "bytes 0-41/100"
+            ]
+        ))
+        let preservedHeaders = try XCTUnwrap(
+            String(data: AppleOriginBoundRedirectDelegate.buildHttpResponseHeaderBlock(from: identityResponse), encoding: .utf8)
+        ).lowercased()
+        XCTAssertTrue(preservedHeaders.contains("content-length: 42\r\n"))
+        XCTAssertTrue(preservedHeaders.contains("content-range: bytes 0-41/100\r\n"))
+
+        let (decompressedBody, decompressedResp, _) = try await requestProtected("compressed-media", rangeHeader: nil)
+        XCTAssertEqual(decompressedResp.statusCode, 200)
+        XCTAssertNil(decompressedResp.value(forHTTPHeaderField: "Content-Length"))
+        XCTAssertEqual(decompressedBody, AppleRangeOriginFixture.media)
+    }
+
+    private func assertRewrittenFixturePlaylist(
+        _ body: Data,
+        response: HTTPURLResponse,
+        proxyUrl: URL
+    ) throws {
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(response.value(forHTTPHeaderField: "Content-Type"), "application/vnd.apple.mpegurl")
+        XCTAssertNil(response.value(forHTTPHeaderField: "Content-Range"))
+        XCTAssertEqual(response.value(forHTTPHeaderField: "Content-Length"), String(body.count))
+        let playlist = try XCTUnwrap(String(data: body, encoding: .utf8))
+        XCTAssertTrue(playlist.hasPrefix("#EXTM3U\n"))
+        XCTAssertTrue(playlist.contains("#EXT-X-ENDLIST"))
+        let lines = playlist.components(separatedBy: "\n")
+        let keyLine = try XCTUnwrap(lines.first { $0.hasPrefix("#EXT-X-KEY:") })
+        let key = try XCTUnwrap(keyLine.components(separatedBy: "\"").dropFirst().first)
+        let child = try XCTUnwrap(lines.first { $0.hasPrefix("http://") })
+        for (rewritten, target) in [(key, "keys/key"), (child, "segments/first")] {
+            let url = try XCTUnwrap(URL(string: rewritten))
+            XCTAssertEqual(url.host, proxyUrl.host)
+            XCTAssertEqual(url.port, proxyUrl.port)
+            XCTAssertEqual(url.pathComponents.prefix(4), proxyUrl.pathComponents.prefix(4))
+            let encodedTarget = try XCTUnwrap(url.pathComponents.dropLast().last)
+            XCTAssertEqual(
+                AppleOriginBoundAuthProxy.decodeProxyTarget(encodedTarget)?.absoluteString,
+                "https://d47-origin.invalid/protected/\(target)"
+            )
+        }
+    }
+
+    func testProtectedGenericMediaSeekPreservesOriginalRangeEvenWhenSliceLooksLikeHls() async throws {
+        let media = AppleRangeOriginFixture.media
+        let range = AppleRangeOriginFixture.seek
+        for path in ["media", "media-no-validator"] {
+            let (body, response, _) = try await requestProtectedNonzeroRange(path)
+            XCTAssertEqual(response.statusCode, 206, path)
+            XCTAssertEqual(response.value(forHTTPHeaderField: "Content-Type"), "application/octet-stream")
+            XCTAssertEqual(response.value(forHTTPHeaderField: "Accept-Ranges"), "bytes")
+            XCTAssertEqual(
+                response.value(forHTTPHeaderField: "Content-Range"),
+                "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(media.count)"
+            )
+            XCTAssertEqual(response.value(forHTTPHeaderField: "Content-Length"), String(range.count))
+            XCTAssertEqual(body, media.subdata(in: range))
+        }
+    }
+
+    func testProtectedGenericNonzeroRangeFailsClosedWithoutAUsablePlaylistOrProbe() async throws {
+        let cases = ["probe-error", "probe-at-nonzero-offset", "mislabelled-probe", "partial-reload"]
+        for path in cases {
+            let (body, response, _) = try await requestProtectedNonzeroRange(path)
+            XCTAssertEqual(response.statusCode, 502, path)
+            XCTAssertNil(response.value(forHTTPHeaderField: "Content-Range"), path)
+            XCTAssertTrue(body.isEmpty, path)
+        }
+    }
+
+    func testProtectedGenericNonzeroRangeRejectsConflictingProbeValidator() async throws {
+        let (body, response, _) = try await requestProtectedNonzeroRange("changed-validator")
+
+        XCTAssertEqual(response.statusCode, 502)
+        XCTAssertNil(response.value(forHTTPHeaderField: "Content-Range"))
+        XCTAssertTrue(body.isEmpty)
+    }
+
+    private func requestProtectedNonzeroRange(_ path: String) async throws -> (Data, HTTPURLResponse, URL) {
+        try await requestProtected(path, rangeHeader: AppleRangeOriginFixture.seekHeader)
+    }
+
+    private func requestProtected(_ path: String, rangeHeader: String?) async throws -> (Data, HTTPURLResponse, URL) {
+        let originConfiguration = URLSessionConfiguration.ephemeral
+        originConfiguration.protocolClasses = [AppleRangeOriginFixture.self]
+        let proxy = AppleOriginBoundAuthProxy(configuration: originConfiguration)
+        let target = try XCTUnwrap(URL(string: "https://d47-origin.invalid/protected/\(path)?clip=fixture"))
+        let route = try XCTUnwrap(proxy.registerRoute(
+            targetUrl: target,
+            headers: ["Authorization": AppleRangeOriginFixture.authorization]
+        ))
+        defer { proxy.revokeRoute(route.routeId) }
+
+        let player = URLSession(configuration: .ephemeral)
+        defer { player.invalidateAndCancel() }
+        var request = URLRequest(url: route.proxyUrl, timeoutInterval: 8)
+        if let rangeHeader {
+            request.setValue(rangeHeader, forHTTPHeaderField: "Range")
+        }
+        let (body, response) = try await player.data(for: request)
+        return (body, try XCTUnwrap(response as? HTTPURLResponse), route.proxyUrl)
+    }
+
+    func testProxySendBudgetBoundsBackpressureAndNeverResumesAfterOverflow() {
+        let budget = AppleProxySendBudget(lowWater: 2, highWater: 5, capacity: 8)
+        var events: [String] = []
+        XCTAssertTrue(budget.admit(4) { events.append("suspend") })
+        XCTAssertTrue(budget.admit(2) { events.append("suspend") })
+        budget.complete(3) { events.append("resume") }
+        XCTAssertEqual(events, ["suspend"])
+        budget.complete(1) { events.append("resume") }
+        XCTAssertEqual(events, ["suspend", "resume"])
+
+        XCTAssertTrue(budget.admit(6) { events.append("suspend") })
+        XCTAssertFalse(budget.admit(1) { events.append("suspend") })
+        budget.complete(8) { events.append("resume") }
+        XCTAssertFalse(budget.admit(1) { events.append("suspend") })
+        XCTAssertEqual(events, ["suspend", "resume", "suspend"])
+    }
+
+    func testProxySendCompletionCannotResumeAheadOfPendingSuspension() {
+        let budget = AppleProxySendBudget(lowWater: 0, highWater: 2, capacity: 4)
+        let suspendEntered = DispatchSemaphore(value: 0)
+        let allowSuspend = DispatchSemaphore(value: 0)
+        let suspendFinished = DispatchSemaphore(value: 0)
+        let completionEntered = DispatchSemaphore(value: 0)
+        let completed = DispatchSemaphore(value: 0)
+        let resumed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = budget.admit(2) {
+                suspendEntered.signal()
+                _ = allowSuspend.wait(timeout: .now() + 2)
+            }
+            suspendFinished.signal()
+        }
+        XCTAssertEqual(suspendEntered.wait(timeout: .now() + 2), .success)
+        DispatchQueue.global().async {
+            completionEntered.signal()
+            budget.complete(2, resume: { resumed.signal() })
+            completed.signal()
+        }
+        XCTAssertEqual(completionEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(completed.wait(timeout: .now() + .milliseconds(100)), .timedOut)
+        allowSuspend.signal()
+        XCTAssertEqual(suspendFinished.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(resumed.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(completed.wait(timeout: .now() + 2), .success)
+    }
+
+}
+
+private final class AppleRangeOriginFixture: URLProtocol, @unchecked Sendable {
+    static let authorization = "Bearer fixture"
+    static let seek = 12..<28
+    static let seekHeader = "bytes=\(seek.lowerBound)-\(seek.upperBound - 1)"
+    static let media: Data = {
+        var bytes = Data(repeating: 0x47, count: 2048)
+        let marker = Data("#EXTM3U".utf8)
+        bytes.replaceSubrange(seek.lowerBound..<(seek.lowerBound + marker.count), with: marker)
+        return bytes
+    }()
+    private static let playlist = Data((
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n"
+        + String(repeating: "# playlist padding\n", count: 40)
+        + "#EXT-X-KEY:METHOD=AES-128,URI=\"keys/key\"\n#EXTINF:10,\nsegments/first\n#EXT-X-ENDLIST\n"
+    ).utf8)
+    private static let whitespacePaddedPlaylist = Data((
+        String(repeating: " ", count: 62) + "#EXTM3U\n#EXTINF:10,\nsegments/first\n#EXT-X-ENDLIST\n"
+    ).utf8)
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "d47-origin.invalid"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, url.query == "clip=fixture",
+              request.value(forHTTPHeaderField: "Authorization") == Self.authorization,
+              request.value(forHTTPHeaderField: "Accept-Encoding") == "identity" else {
+            failRequest()
+            return
+        }
+        let resource: Data
+        switch url.path {
+        case "/protected/master", "/protected/static.m3u8", "/protected/probe-error",
+             "/protected/changed-validator", "/protected/probe-at-nonzero-offset", "/protected/partial-reload":
+            resource = Self.playlist
+        case "/protected/whitespace-padded":
+            resource = Self.whitespacePaddedPlaylist
+        case "/protected/media", "/protected/media-no-validator", "/protected/mislabelled-probe",
+             "/protected/compressed-media":
+            resource = Self.media
+        default:
+            failRequest()
+            return
+        }
+
+        let rangeHeader = request.value(forHTTPHeaderField: "Range")
+        let isProbe = rangeHeader == "bytes=0-\(AppleHlsPrefix.maximumPrefixBytes - 1)"
+        let range: Range<Int>
+        if rangeHeader == Self.seekHeader {
+            range = Self.seek
+        } else if let header = rangeHeader {
+            guard url.path != "/protected/probe-error",
+                  header.hasPrefix("bytes=0-"),
+                  let last = Int(header.dropFirst("bytes=0-".count)),
+                  last >= 0, last < AppleHlsPrefix.maximumPrefixBytes else {
+                failRequest()
+                return
+            }
+            let start = url.path == "/protected/probe-at-nonzero-offset" ? 1 : 0
+            range = start..<min(start + last + 1, resource.count)
+        } else {
+            range = 0..<resource.count
+        }
+        let isPartial = rangeHeader != nil
+        let bytes = resource.subdata(in: range)
+        var headers = [
+            "Accept-Ranges": "bytes",
+            "Content-Type": url.path == "/protected/static.m3u8"
+                ? "application/vnd.apple.mpegurl"
+                : "application/octet-stream",
+            "Content-Length": url.path == "/protected/compressed-media" ? "16" : String(bytes.count),
+        ]
+        if url.path == "/protected/compressed-media" {
+            headers["Content-Encoding"] = "x-compressed"
+        }
+        if url.path == "/protected/changed-validator", rangeHeader != Self.seekHeader {
+            headers["ETag"] = "\"d47-changed-fixture\""
+        } else if url.path != "/protected/media-no-validator" {
+            headers["ETag"] = "\"d47-stable-fixture\""
+        }
+        if isPartial {
+            headers["Content-Range"] = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(resource.count)"
+        }
+        if isProbe && url.path == "/protected/mislabelled-probe" {
+            headers["Content-Type"] = "application/vnd.apple.mpegurl"
+        }
+        if !isPartial && url.path == "/protected/partial-reload" {
+            headers["Content-Range"] = "bytes 0-\(resource.count - 2)/\(resource.count)"
+        }
+        guard let response = HTTPURLResponse(
+            url: url, statusCode: isPartial ? 206 : 200, httpVersion: "HTTP/1.1", headerFields: headers
+        ) else {
+            failRequest()
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: bytes)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private func failRequest() {
+        client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+    }
+}

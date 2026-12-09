@@ -1,8 +1,16 @@
 package com.dialbird.app.vm.core
 
+import kotlinx.coroutines.withContext
 import android.app.Application
+import android.app.UiModeManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatDelegate
@@ -10,8 +18,12 @@ import androidx.core.os.LocaleListCompat
 import androidx.lifecycle.SavedStateHandle
 import androidx.media3.common.util.UnstableApi
 import com.dialbird.app.BuildConfig
+import com.dialbird.app.data.config.BackgroundSyncPolicy
 import com.dialbird.app.data.config.CredentialStore
+import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.config.ParentalBiometricKey
+import com.dialbird.app.data.config.PlexConfig
+import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
@@ -23,7 +35,9 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaybackProgressEntity
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.PeriodicSyncWorker
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.sync.PlaybackActivityGate
 import com.dialbird.app.i18n.AppLocaleContext
 import com.dialbird.app.i18n.DialbirdLocales
@@ -41,8 +55,11 @@ import com.dialbird.app.player.VerifiedStreamStats
 import com.dialbird.app.player.VerifiedStreamStatsStore
 import com.dialbird.app.player.VodTrackPreferenceEntry
 import com.dialbird.app.player.VodTrackPreferenceStore
+import com.dialbird.app.plex.PlexMediaItem
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingScheduler
+import com.dialbird.app.recording.SmbRecordingStorage
+import com.dialbird.app.recording.SmbSizeResult
 import com.dialbird.app.reminder.ReminderScheduler
 import com.dialbird.app.sports.GameEventItem
 import com.dialbird.app.sports.SportsConfigBundle
@@ -51,10 +68,14 @@ import com.dialbird.app.tvhome.TvHomeChannelPublisher
 import com.dialbird.app.ui.settings.FeedbackEvents
 import com.dialbird.app.ui.settings.redactFeedbackText
 import com.dialbird.app.vod.IptvVodRepository
+import com.dialbird.app.vod.VodDownloadService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
+import java.io.File
 
 class AndroidPlaybackServiceHook(
     private val app: Application,
@@ -175,12 +196,31 @@ class AndroidLocaleHost(
 class AndroidStorePlatformHost(
     private val app: Application,
     private val savedStateHandle: SavedStateHandle,
-) : StorePlatformHost {
+) : StorePlatformHost, SuspendStartupCatalogReader {
     private val verifiedStreamStatsStore by lazy { VerifiedStreamStatsStore(app) }
     private val vodTrackPrefStore by lazy { VodTrackPreferenceStore(app) }
 
-    override fun isTvDevice(): Boolean = true
-    override fun supportsHandheldPip(): Boolean = false
+    private val cachedIsTvDevice: Boolean by lazy {
+        runCatching {
+            val uiModeTv = app.getSystemService(UiModeManager::class.java)?.currentModeType ==
+                Configuration.UI_MODE_TYPE_TELEVISION
+            val pm = app.packageManager
+            val hasLeanback = pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            @Suppress("DEPRECATION")
+            val hasLegacyTv = pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+            val noTouchscreen = !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+            uiModeTv || hasLeanback || hasLegacyTv || (noTouchscreen && app.resources.configuration.navigation == Configuration.NAVIGATION_DPAD)
+        }.getOrDefault(false)
+    }
+
+    private val cachedSupportsHandheldPip: Boolean by lazy {
+        !isTvDevice() && runCatching {
+            app.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        }.getOrDefault(false)
+    }
+
+    override fun isTvDevice(): Boolean = cachedIsTvDevice
+    override fun supportsHandheldPip(): Boolean = cachedSupportsHandheldPip
     override fun appVersionName(): String = BuildConfig.VERSION_NAME
     override fun elapsedRealtimeMs(): Long = SystemClock.elapsedRealtime()
     override fun currentTimeMs(): Long = System.currentTimeMillis()
@@ -200,6 +240,9 @@ class AndroidStorePlatformHost(
     }
 
     override fun loadStartupCatalog(enabled: Boolean, parentalEnabled: Boolean): Pair<StartupCatalogSnapshot?, StartupCacheStats> =
+        kotlinx.coroutines.runBlocking(Dispatchers.IO) { readStartupCatalog(enabled, parentalEnabled) }
+
+    override suspend fun readStartupCatalog(enabled: Boolean, parentalEnabled: Boolean): Pair<StartupCatalogSnapshot?, StartupCacheStats> =
         StartupCatalogCache.readWithStats(app)
 
     override fun clearStartupCatalogCache() {
@@ -322,6 +365,181 @@ class AndroidStorePlatformHost(
     override fun createVodRepository(httpClient: IptvHttpClient): IptvVodRepository =
         IptvVodRepository(appContext = app, httpClient = httpClient)
 
-    override fun loadSportsConfigBundle(): SportsConfigBundle =
-        SportsConfigLoader(app).loadBundledConfig()
+    override fun loadSportsConfigBundle(): SportsConfigBundle {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return SportsConfigBundle()
+        }
+        return SportsConfigLoader(app).loadBundledConfig()
+    }
+
+    override fun createSportsConfigLoader(prefs: com.dialbird.app.data.config.PreferencesStore): SportsConfigLoader =
+        SportsConfigLoader(
+            rawConfigProvider = {
+                app.assets.open("default_sports_config.json").bufferedReader().use { it.readText() }
+            },
+            prefs = prefs,
+            seedVersion = BuildConfig.VERSION_CODE,
+            onDecodeFailure = { exc ->
+                runCatching { android.util.Log.e("SportsConfigLoader", "Failed to decode default_sports_config.json", exc) }
+            },
+        )
+
+    override fun onEnabledAppModulesChanged(modules: EnabledAppModules) {
+        val prefs = app.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean(PeriodicSyncWorker.PREF_MODULE_IPTV_LIVE, modules.iptvLive)
+            .putBoolean(PeriodicSyncWorker.PREF_MODULE_SPORTS, modules.effectiveSports)
+            .putBoolean(PeriodicSyncWorker.PREF_MODULE_DVR, modules.effectiveDvr)
+            .putBoolean(PeriodicSyncWorker.PREF_MODULE_PLEX, modules.plex)
+            .putBoolean(PeriodicSyncWorker.PREF_MODULE_JELLYFIN, modules.jellyfin)
+            .apply()
+        if (!modules.plex && TvHomeChannelPublisher.isTvHomeSupported(app)) {
+            tvHomePublishScope.launch {
+                TvHomeChannelPublisher.clearPlexWatchNext(app)
+            }
+        }
+        val needsPeriodicWork = modules.iptvLive || modules.plex
+        if (!needsPeriodicWork) {
+            PeriodicSyncWorker.cancel(app)
+        } else if (prefs.getBoolean(PeriodicSyncWorker.PREF_BG_SYNC_ENABLED, true)) {
+            val intervalHours = prefs.getInt(
+                "epg_refresh_hours",
+                prefs.getInt("epg_refresh_interval_hours", BackgroundSyncPolicy.DEFAULT_INTERVAL_HOURS),
+            )
+            val allowMetered = prefs.getBoolean("sync_on_metered", false)
+            PeriodicSyncWorker.schedule(
+                context = app,
+                intervalHours = intervalHours,
+                enabled = true,
+                allowMetered = allowMetered,
+                forceUpdate = false,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+private val tvHomePublishScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
+internal fun isWifiOrUnmeteredNetwork(context: Context): Boolean {
+    val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return false
+    val active = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(active) ?: return false
+    return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+}
+
+internal fun resolveAppDownloadsDir(context: Context): File {
+    val appCtx = context.applicationContext
+    val base = runCatching { appCtx.getExternalFilesDir("downloads") }.getOrNull()
+        ?: File(appCtx.filesDir, "downloads")
+    return base.also { runCatching { it.mkdirs() } }
+}
+
+internal fun readMaxOfflineStorageBytes(context: Context): Long {
+    val prefs = context.applicationContext.getSharedPreferences("dialbird_prefs", Context.MODE_PRIVATE)
+    val explicitBytes = prefs.getLong("plex_offline_max_storage_bytes", 0L)
+    if (explicitBytes > 0L) return explicitBytes
+    val gb = prefs.getInt("plex_offline_max_storage_gb", 0)
+    return if (gb > 0) gb.toLong() * 1024L * 1024L * 1024L else 0L
+}
+
+/** Production [PlexPlatform]: Android artwork auth, Build.MODEL, elapsedRealtime, and read-only SMB share probe. */
+class AndroidPlexPlatform(private val app: Application) : PlexPlatform {
+    override fun clearPlexArtworkAuth() = AndroidArtworkLoaders.clearPlexArtworkAuth()
+
+    override fun setPlexArtworkAuth(origin: ParsedHttpUrl, token: String) =
+        AndroidArtworkLoaders.setPlexArtworkAuth(origin, token)
+
+    override fun deviceModel(): String? = Build.MODEL
+
+    override fun elapsedRealtime(): Long = SystemClock.elapsedRealtime()
+
+    override suspend fun probeSmbShare(
+        config: PlexConfig,
+        host: String,
+        shareName: String,
+        relativePath: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanHost = host.trim()
+        val cleanShare = shareName.trim().trim('/', '\\')
+        if (cleanHost.isEmpty() || cleanShare.isEmpty()) return@withContext false
+        val smbCfg = SmbDvrConfig(
+            enabled = true,
+            host = cleanHost,
+            share = cleanShare,
+            subdir = "",
+            username = config.smbUsername,
+            password = config.smbPassword,
+            domain = config.smbDomain,
+            allowUnencryptedSmb2Fallback = config.smbAllowUnencryptedSmb2Fallback,
+        )
+        val trimmedRel = relativePath.trim()
+        val probePath = trimmedRel.ifEmpty { ".dialbird_smb_probe" }
+        val res = runCatching {
+            SmbRecordingStorage.recordingSizeResult(smbCfg, probePath)
+        }.getOrDefault(SmbSizeResult.Unreachable)
+        val leaf = trimmedRel.substringAfterLast('\\').substringAfterLast('/')
+        if (trimmedRel.isEmpty() || leaf == "probe") {
+            res is SmbSizeResult.Found || res is SmbSizeResult.NotFound
+        } else {
+            res is SmbSizeResult.Found
+        }
+    }
+
+    override fun publishWatchNext(items: List<PlexMediaItem>, plexConfig: PlexConfig) {
+        if (!TvHomeChannelPublisher.isTvHomeSupported(app)) return
+        tvHomePublishScope.launch {
+            TvHomeChannelPublisher.publishPlexWatchNext(
+                context = app,
+                items = items,
+                plexConfig = plexConfig,
+            )
+        }
+    }
+}
+
+class CredentialPlexSecretStore(private val store: CredentialStore) : PlexSecretStore {
+    constructor(app: Application) : this(CredentialStore.getInstance(app))
+
+    override fun getPlexConfig(): PlexConfig = store.getPlexConfig()
+    override fun setPlexConfig(config: PlexConfig) = store.setPlexConfig(config)
+    override fun clearPlexConfig() = store.clearPlexConfig()
+}
+
+class AndroidVodDownloadPlatformHost(
+    private val app: Application,
+) : VodDownloadPlatformHost {
+
+    private val resolvedDownloadsDir: File by lazy { resolveAppDownloadsDir(app) }
+
+    override fun downloadsDirPath(): String? = resolvedDownloadsDir.absolutePath
+
+    override fun isWifiConnected(): Boolean = isWifiOrUnmeteredNetwork(app)
+
+    override fun maxOfflineStorageBytes(): Long = readMaxOfflineStorageBytes(app)
+
+    override fun onDownloadActiveChanged(activeCount: Int, activeTitle: String?) {
+        if (activeCount > 0) {
+            VodDownloadService.startOrUpdate(app, activeCount, activeTitle)
+        } else {
+            VodDownloadService.stop(app)
+        }
+    }
+
+    override fun deleteLocalFile(path: String): Boolean {
+        val clean = path.trim()
+        if (clean.isEmpty()) return false
+        return runCatching {
+            val rootPath = resolvedDownloadsDir.canonicalFile.toPath().normalize()
+            val targetPath = File(clean).canonicalFile.toPath().normalize()
+            if (targetPath == rootPath || !targetPath.startsWith(rootPath)) {
+                return@runCatching false
+            }
+            val file = targetPath.toFile()
+            !file.exists() || file.delete()
+        }.getOrDefault(false)
+    }
 }

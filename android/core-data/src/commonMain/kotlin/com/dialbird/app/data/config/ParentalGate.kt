@@ -3,6 +3,7 @@
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.sports.GameEventItem
 
@@ -12,8 +13,132 @@ import com.dialbird.app.sports.GameEventItem
  * deep links, and backup/clone imports.
  */
 object ParentalGate {
+    const val KIDS_DEFAULT_MAX_RATING = "TV-PG"
     private val REPLAY_LIKE_TYPES = setOf("replay", "vod", "catchup", "iptv_vod")
     private val RECORDING_TYPES = setOf("recording", "dvr")
+    private val ADULT_CATEGORY_RE = Regex(
+        """\b(?:adults?|xxx\w*|porn\w*|eroti\w*|playboy|hustler|penthouse|brazzers|sex\w*|after[\s-]*dark|nsfw|nc[\s-]*17|tv[\s-]*ma|r[\s-]*rated)\b|(?:^|\D)18\s*\+""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Sentinel default for [allowsVodCategory]'s `contentRating`: the call is a category-level check
+     * (library section, view, VOD category) with no item behind it, so the rating ceiling is skipped.
+     * Any explicitly passed rating — including null/blank — is item-level and fails closed under a ceiling.
+     */
+    const val CATEGORY_ONLY_RATING: String = "\u0000category-only"
+
+    /** Alphabetic country/board slash prefixes such as `AU/MA15+`, `UK/12A`, `NZ/RP13`, `DE/FSK 12`, `US/TV-PG`. */
+    private val SLASH_BOARD_PREFIX_RE = Regex("""^[A-Z]{2,8}\s*/\s*(.+)$""")
+
+    private val TV_Y7_FV_RE = Regex("""^TV[-\s]*Y7[-\s]*FV(?:[-\s]+[DLSV]{1,4})*$""")
+    private val TV_VCHIP_RE = Regex("""^TV[-\s]*(Y7|Y|G|PG|14|MA)(?:[-\s]+[DLSV]{1,4})*$""")
+    private val MA15_DESCRIPTOR_RE = Regex("""^MA[-\s]*15\+?(?:[-\s]+[A-Z]{1,4})*$""")
+    private val MA_DESCRIPTOR_RE = Regex("""^MA(?:[-\s]+[DLSV]{1,4})+$""")
+
+    /**
+     * Country / board prefixes Plex, Jellyfin and IPTV providers put in front of the actual rating.
+     * Two-letter country prefixes explicitly exclude rating tokens (`TV`, `PG`, `MA`, `NC`, `RP`, `NR`, etc.)
+     * so ratings such as `MA-L` or `TV-MA-L` can never be misread as country-prefixed codes.
+     */
+    private val RATING_PREFIX_RE = Regex(
+        """^(?:(?:FSK|FSF|BBFC|MPAA|MPA|ACB|OFLC|CHVRS|RCQ|CBFC|KMRB|KMRC|EIRIN|DJCTQ|INCAA|ICAA|CNC|IFCO|NICAM|RATED|RATING|AGE|AGES)(?:[\s:_.-]+|(?=\d))|(?!(?:TV|PG|MA|NC|RP|NR|UA|AL|RC|AO|XX)\b)[A-Z]{2}[\s:_.-]+)""",
+    )
+
+    /** Age-number ratings with an optional board letter prefix / suffix: R18, 18A, 14A, PG12, R15+, RP16, -12, 16+. */
+    private val AGE_RATING_RE = Regex("""^(?:[A-Z]{1,2})?-?(\d{1,2})\s*[A-Z]?\+?$""")
+    private val WHITESPACE_RE = Regex("""\s+""")
+
+    private fun normalizeRatingDescriptors(token: String): String {
+        if (TV_Y7_FV_RE.matches(token)) return "TV-Y7-FV"
+        TV_VCHIP_RE.matchEntire(token)?.let { m -> return "TV-${m.groupValues[1]}" }
+        if (MA15_DESCRIPTOR_RE.matches(token)) return "MA15+"
+        if (MA_DESCRIPTOR_RE.matches(token)) return "MA"
+        return token
+    }
+
+    private fun ratingRankExact(clean: String): Int? = when (clean) {
+        "TV-Y", "TVY", "Y", "G", "TV-G", "TVG", "U", "ALL", "E", "L", "AL", "TP", "APTA" -> 0
+        "TV-Y7", "TVY7", "TV-Y7-FV", "TVY7FV", "Y7" -> 1
+        "PG", "TV-PG", "TVPG" -> 2
+        "PG-13", "PG13", "TV-14", "TV14", "12", "12A", "13+", "14+", "15", "16", "M", "UA" -> 3
+        "R", "TV-MA", "TVMA", "NC-17", "NC17", "X", "XX", "XXX", "AO", "18", "18+", "MA", "ADULT", "NR", "UNRATED",
+        "NOT RATED", "MA15+", "MA 15+", "MA15", "R18+", "R 18+", "R18", "X18+", "RC", "A", "18A", "R-18", "R-18+" -> 4
+        else -> null
+    }
+
+    private fun ageToRank(age: Int): Int = when {
+        age <= 5 -> 0
+        age <= 8 -> 1
+        age <= 11 -> 2
+        age <= 16 -> 3
+        else -> 4
+    }
+
+    /**
+     * Maps a provider rating to a 0 (all ages) .. 4 (adult) rank, or null when unrecognised.
+     * Normalises country/board prefixes (`nz/R18`, `GB-18`, `FSK-18`, `BBFC 15`, `MPAA R`, `au/MA15+`)
+     * and age-number families (R16/R18, 14A/18A, numeric ages, FSK, TV-*).
+     *
+     * A bare number or numeric fraction (`7`, `7.5/10`, `4/5`) is an IMDb/review score rather than an age
+     * rating and fails closed (`null`).
+     */
+    private fun ratingRank(raw: String?): Int? {
+        var clean = raw?.trim()?.uppercase()?.replace(WHITESPACE_RE, " ").orEmpty()
+        if (clean.isEmpty()) return null
+        var qualified = false
+        SLASH_BOARD_PREFIX_RE.matchEntire(clean)?.let { m ->
+            clean = m.groupValues[1].trim()
+            qualified = true
+        }
+        if ('/' in clean || clean.isEmpty()) return null
+        clean = normalizeRatingDescriptors(clean)
+        ratingRankExact(clean)?.let { return it }
+        repeat(2) { _ ->
+            val stripped = RATING_PREFIX_RE.find(clean)?.let { m -> clean.substring(m.range.last + 1).trim() }
+            if (!stripped.isNullOrEmpty() && stripped != clean) {
+                clean = normalizeRatingDescriptors(stripped)
+                qualified = true
+                ratingRankExact(clean)?.let { return it }
+            }
+        }
+        AGE_RATING_RE.matchEntire(clean)?.let { m ->
+            val age = m.groupValues[1].toIntOrNull() ?: return null
+            if (!qualified && age < 12 && clean.all { it.isDigit() }) return null
+            return ageToRank(age)
+        }
+        return null
+    }
+
+    internal fun stricterMaxRating(a: String?, b: String?): String? {
+        val rankA = ratingRank(a)
+        val rankB = ratingRank(b)
+        return when {
+            rankA == null -> b?.trim()?.takeIf { it.isNotEmpty() }
+            rankB == null -> a?.trim()?.takeIf { it.isNotEmpty() }
+            rankA <= rankB -> a!!.trim()
+            else -> b!!.trim()
+        }
+    }
+
+    fun isAdultCategory(raw: String): Boolean {
+        val clean = raw.trim()
+        return clean.isNotEmpty() && ADULT_CATEGORY_RE.containsMatchIn(clean)
+    }
+
+    /**
+     * Synthesizes a baseline restricted policy for all Kids profiles (`restricted = true`, `blockAdult = true`, `TV-PG`/`PG` rating ceiling),
+     * while preserving any stricter explicit [rules] already configured.
+     */
+    fun effectiveRules(rules: ParentRules, profile: UserProfileEntity): ParentRules {
+        if (!profile.isKidsProfile) return rules
+        return rules.copy(
+            enabled = true,
+            unlocked = false,
+            blockAdult = true,
+            maxRating = stricterMaxRating(rules.maxRating, KIDS_DEFAULT_MAX_RATING),
+        )
+    }
 
     /**
      * External launcher surfaces (Android TV Home row & Watch Next) are visible on a
@@ -26,11 +151,50 @@ object ParentalGate {
     fun allowsExternalHandoff(rules: ParentRules): Boolean =
         !(rules.enabled && !rules.unlocked)
 
-    fun allowsVodCategory(categoryName: String, rules: ParentRules): Boolean {
+    /** True when [rules] are restricted and carry a non-blank rating ceiling. */
+    fun hasRatingCeiling(rules: ParentRules): Boolean =
+        rules.restricted && !rules.maxRating.isNullOrBlank()
+
+    /**
+     * Item rating with an episode -> series fallback: an episode with a blank rating inherits
+     * [seriesRating] (when the caller has it) before the ceiling is evaluated.
+     */
+    fun effectiveItemRating(itemRating: String?, seriesRating: String?): String =
+        itemRating?.trim()?.takeIf { it.isNotEmpty() } ?: seriesRating?.trim().orEmpty()
+
+    /**
+     * Rating ceiling check. Fails CLOSED under a restricted ceiling when the rating is blank or
+     * cannot be mapped (unknown board/country system), matching the watchlist and offline-download
+     * policy. Unrestricted rules, and restricted rules without a ceiling, still allow unrated items.
+     */
+    fun allowsRating(contentRating: String?, rules: ParentRules): Boolean {
+        if (!rules.restricted) return true
+        val raw = contentRating?.trim().orEmpty()
+        val ceiling = rules.maxRating?.trim().orEmpty()
+        if (raw.isEmpty()) return ceiling.isEmpty()
+        if (rules.blockAdult && isAdultCategory(raw)) return false
+        if (ceiling.isEmpty()) return true
+        val ceilingRank = ratingRank(ceiling) ?: return false
+        val itemRank = ratingRank(raw) ?: return false
+        return itemRank <= ceilingRank
+    }
+
+    /**
+     * Category gate plus (when [contentRating] is passed) the item rating ceiling. Omitting
+     * [contentRating] performs a category-only check; passing null/blank for an item fails closed
+     * under a restricted ceiling.
+     */
+    fun allowsVodCategory(
+        categoryName: String,
+        rules: ParentRules,
+        contentRating: String? = CATEGORY_ONLY_RATING,
+    ): Boolean {
         if (!rules.restricted) return true
         if (rules.lockReplays) return false
-        if (rules.groups.isEmpty()) return true
+        if (contentRating != CATEGORY_ONLY_RATING && !allowsRating(contentRating, rules)) return false
         val clean = categoryName.trim()
+        if (rules.blockAdult && isAdultCategory(clean)) return false
+        if (rules.groups.isEmpty()) return true
         if (clean.isEmpty()) return false
         return rules.groups.none { it.trim().equals(clean, ignoreCase = true) }
     }
@@ -86,6 +250,9 @@ object ParentalGate {
         // on this device cannot be bypassed.
         if (recording.sourceId == Recording.NAS_SHARED_SOURCE_ID) {
             if (recording.groupKey.isBlank()) return false
+            if (rules.blockAdult && (isAdultCategory(recording.channelTitle) || isAdultCategory(recording.title))) {
+                return false
+            }
             val feedKey = recording.feedKey.trim()
             if (feedKey.isNotEmpty()) {
                 val feedMatches = if (channelsByFeedKey != null) {
@@ -148,6 +315,7 @@ object ParentalGate {
         val recById = recordings.associateBy { it.id }
         return items.filter { item ->
             if (item.title.isBlank() || item.itemId.isBlank()) return@filter false
+            if (rules.restricted && rules.blockAdult && isAdultCategory(item.title)) return@filter false
             val typeLower = item.itemType.lowercase()
             when (typeLower) {
                 in REPLAY_LIKE_TYPES -> {
@@ -160,7 +328,7 @@ object ParentalGate {
                     }
                     val chId = item.channelId?.takeIf { it.isNotBlank() }
                     if (typeLower == "iptv_vod") {
-                        if (rules.restricted && (rules.lockReplays || (rules.groups.isNotEmpty() && (chId == null || !allowsVodCategory(chId, rules))))) {
+                        if (rules.restricted && ((rules.blockAdult || rules.groups.isNotEmpty()) && (chId == null || !allowsVodCategory(chId, rules)))) {
                             return@filter false
                         }
                     } else if (chId != null) {

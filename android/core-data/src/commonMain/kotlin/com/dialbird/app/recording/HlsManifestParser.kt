@@ -261,7 +261,7 @@ object HlsManifestParser {
                                 averageBandwidth = attrs["AVERAGE-BANDWIDTH"]?.toLongOrNull(),
                                 codecs = attrs["CODECS"],
                                 resolution = attrs["RESOLUTION"],
-                                frameRate = attrs["FRAME-RATE"]?.toDoubleOrNull(),
+                                frameRate = attrs["FRAME-RATE"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 },
                                 audioGroupId = attrs["AUDIO"],
                                 videoGroupId = attrs["VIDEO"],
                                 subtitlesGroupId = attrs["SUBTITLES"],
@@ -392,7 +392,7 @@ object HlsManifestParser {
                     } else {
                         ""
                     }
-                    val durSec = durStr.toDoubleOrNull()
+                    val durSec = durStr.toDoubleOrNull()?.takeIf { it.isFinite() }
                         ?: throw HlsManifestParseException("Invalid #EXTINF duration: $line")
                     pendingDurationUs = (durSec * 1_000_000.0).roundToLong().coerceAtLeast(0L)
                     pendingTitle = title

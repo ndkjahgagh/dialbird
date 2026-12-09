@@ -1,11 +1,11 @@
 package com.dialbird.app.ui
 
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,19 +24,19 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -67,10 +67,8 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -84,8 +82,6 @@ import com.dialbird.app.DialbirdStore
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.ToastState
-import com.dialbird.app.i18n.shortTitleRes
-import com.dialbird.app.i18n.titleRes
 import com.dialbird.app.ui.browse.AllChannelsScreen
 import com.dialbird.app.ui.browse.FavoritesScreen
 import com.dialbird.app.ui.guide.TvGuideScreen
@@ -94,15 +90,14 @@ import com.dialbird.app.ui.onboarding.OnboardingScreen
 import com.dialbird.app.ui.player.PlayerScreen
 import com.dialbird.app.ui.settings.SettingsScreen
 import com.dialbird.app.ui.sports.SportsScreen
-import com.dialbird.app.ui.theme.ClubhouseFocus
 import com.dialbird.app.ui.theme.DialbirdActionPill
+import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdCardSurface
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import com.dialbird.app.ui.theme.DialbirdGold
-import com.dialbird.app.ui.theme.DialbirdInk
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
-import com.dialbird.app.ui.theme.DialbirdObsidian
+import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdShapeCard
 import com.dialbird.app.ui.theme.DialbirdShapeControl
 import com.dialbird.app.ui.theme.DialbirdTextMuted
@@ -126,36 +121,59 @@ fun DialbirdRootApp(
     val activeTimeZone = remember(state.useDeviceLocalTimezone, state.manualTimezoneId) {
         resolveDisplayTimeZone(state.useDeviceLocalTimezone, state.manualTimezoneId)
     }
-    val handheldSections = remember(state.multiViewBudget.isMultiViewSupported, state.showOnDemandTab) {
-        buildList {
-            add(NavSection.TV_GUIDE)
-            add(NavSection.SPORTS)
-            add(NavSection.FAVORITES)
-            add(NavSection.ALL_CHANNELS)
-            if (state.multiViewBudget.isMultiViewSupported) {
-                add(NavSection.MULTI_VIEW)
-            }
-            add(NavSection.RECORDINGS)
-            if (state.showOnDemandTab) {
-                add(NavSection.VOD_LIBRARY)
-            }
-            add(NavSection.SETTINGS)
-        }
+    val handheldSections = remember(
+        state.enabledModules,
+        state.multiViewBudget.isMultiViewSupported,
+        state.showOnDemandTab,
+    ) {
+        DialbirdNavPolicy.handheldSectionsFor(state)
     }
 
-    val tvSections = remember(state.multiViewBudget.isMultiViewSupported, state.showOnDemandTab) {
-        buildList {
-            add(NavSection.HOME)
-            add(NavSection.TV_GUIDE)
-            add(NavSection.SPORTS)
-            if (state.showOnDemandTab) add(NavSection.VOD_LIBRARY)
-            add(NavSection.RECORDINGS)
-            if (state.multiViewBudget.isMultiViewSupported) add(NavSection.MULTI_VIEW)
-            add(NavSection.SETTINGS)
+    val tvSections = remember(
+        state.enabledModules,
+        state.multiViewBudget.isMultiViewSupported,
+        state.showOnDemandTab,
+        state.simpleTvMode,
+    ) {
+        val base = DialbirdNavPolicy.tvSectionsFor(state)
+        if (state.simpleTvMode) {
+            base.filter {
+                it == NavSection.HOME ||
+                    it == NavSection.TV_GUIDE ||
+                    it == NavSection.VOD_LIBRARY ||
+                    it == NavSection.RECORDINGS ||
+                    it == NavSection.SETTINGS
+            }.ifEmpty { base }
+        } else {
+            base
         }
     }
-    val tvSelected = if (state.activeSection in tvSections) state.activeSection else NavSection.TV_GUIDE
-    val rootSection = if (state.isTvDevice) NavSection.HOME else NavSection.TV_GUIDE
+    val tvSelected = if (state.activeSection in tvSections) state.activeSection else (tvSections.firstOrNull() ?: NavSection.SETTINGS)
+    val handheldSelected = if (state.activeSection in handheldSections) state.activeSection else (handheldSections.firstOrNull() ?: NavSection.SETTINGS)
+    val effectiveSection = if (state.isTvDevice) tvSelected else handheldSelected
+    val rootSection = remember(state.isTvDevice, state.enabledModules, tvSections, handheldSections) {
+        DialbirdNavPolicy.rootSectionFor(state, tvSections, handheldSections)
+    }
+    LaunchedEffect(state.isTvDevice, state.activeSection, effectiveSection) {
+        if (state.activeSection != effectiveSection) {
+            viewModel.selectSection(effectiveSection)
+        }
+    }
+    val launchVoiceSearch = LocalLaunchVoiceSearch.current
+    val isVoiceSearchAvailable = LocalIsVoiceSearchAvailable.current
+    val showCastPicker = LocalShowCastPicker.current
+    val castUi = LocalCastUiSlot.current
+    val showCastOption = !state.isTvDevice && state.cast.isSupported && showCastPicker != null
+    val hasEnabledIptvSource = state.enabledModules.iptvLive && state.sources.any { it.enabled }
+    val canSyncIptv = hasEnabledIptvSource && !state.isSyncing
+    val phoneNavLayout = remember(handheldSections, showCastOption, hasEnabledIptvSource, state.enabledModules.iptvLive) {
+        DialbirdNavPolicy.phoneBottomLayoutFor(
+            handheldSections = handheldSections,
+            showCastOption = showCastOption,
+            canSync = hasEnabledIptvSource,
+            iptvLive = state.enabledModules.iptvLive,
+        )
+    }
 
     var showPhoneMoreSheet by remember { mutableStateOf(false) }
     var pendingRootRailFocus by remember { mutableStateOf(false) }
@@ -164,11 +182,7 @@ fun DialbirdRootApp(
     val sectionRequesters = remember { NavSection.entries.associateWith { FocusRequester() } }
     val onDemandEntryRequester = remember { FocusRequester() }
     val homeEntryRequester = remember { FocusRequester() }
-    val activeTabRequester = sectionRequesters.getValue(if (state.isTvDevice) tvSelected else state.activeSection)
-    val launchVoiceSearch = LocalLaunchVoiceSearch.current
-    val isVoiceSearchAvailable = LocalIsVoiceSearchAvailable.current
-    val showCastPicker = LocalShowCastPicker.current
-    val castUi = LocalCastUiSlot.current
+    val activeTabRequester = sectionRequesters.getValue(effectiveSection)
     val voiceSearchPrompt = stringResource(Res.string.browse_search_voice_prompt)
     val showMiniCastBar = !state.isTvDevice &&
         state.cast.isConnected &&
@@ -205,15 +219,15 @@ fun DialbirdRootApp(
                 }
                 when {
                     ev.isGuideKey() -> {
-                        if (isDown && repeatCount == 0) {
+                        if (state.enabledModules.iptvLive && isDown && repeatCount == 0) {
                             showPhoneMoreSheet = false
                             if (state.singlePlayer.isSinglePlayerOpen) viewModel.closeSinglePlayer()
                             viewModel.selectSection(NavSection.TV_GUIDE)
                         }
-                        true
+                        state.enabledModules.iptvLive
                     }
                     ev.isTvKey() -> {
-                        if (isDown && repeatCount == 0) {
+                        if (state.enabledModules.iptvLive && isDown && repeatCount == 0) {
                             showPhoneMoreSheet = false
                             if (state.singlePlayer.isSinglePlayerOpen && !state.singlePlayer.isLiveStream) {
                                 viewModel.closeSinglePlayer()
@@ -222,29 +236,98 @@ fun DialbirdRootApp(
                                 viewModel.selectSection(NavSection.TV_GUIDE)
                             }
                         }
-                        true
+                        state.enabledModules.iptvLive
                     }
                     ev.isSearchKey() -> {
-                        if (isDown && repeatCount == 0) {
+                        val handled = state.enabledModules.iptvLive || state.enabledModules.hasAnyVod
+                        if (handled && isDown && repeatCount == 0) {
                             showPhoneMoreSheet = false
-                            if (isVoiceSearchAvailable && launchVoiceSearch != null) {
-                                launchVoiceSearch(voiceSearchPrompt) { spoken ->
+                            if (state.enabledModules.iptvLive) {
+                                if (isVoiceSearchAvailable && launchVoiceSearch != null) {
+                                    launchVoiceSearch(voiceSearchPrompt) { spoken ->
+                                        if (state.singlePlayer.isSinglePlayerOpen) viewModel.closeSinglePlayer()
+                                        if (state.isTvDevice) {
+                                            viewModel.openChannelSearch(spoken)
+                                        } else {
+                                            viewModel.setDirectorySearchQuery(spoken)
+                                            viewModel.selectSection(NavSection.ALL_CHANNELS)
+                                        }
+                                    }
+                                } else {
                                     if (state.singlePlayer.isSinglePlayerOpen) viewModel.closeSinglePlayer()
-                                    viewModel.setDirectorySearchQuery(spoken)
-                                    viewModel.selectSection(NavSection.ALL_CHANNELS)
+                                    if (state.isTvDevice) {
+                                        viewModel.openChannelSearch(state.guideSearchQuery.ifBlank { state.directorySearchQuery })
+                                    } else {
+                                        viewModel.selectSection(NavSection.ALL_CHANNELS)
+                                    }
                                 }
                             } else {
                                 if (state.singlePlayer.isSinglePlayerOpen) viewModel.closeSinglePlayer()
-                                viewModel.selectSection(NavSection.ALL_CHANNELS)
+                                viewModel.selectSection(NavSection.VOD_LIBRARY)
                             }
                         }
-                        true
+                        handled
                     }
                     else -> false
                 }
             },
     ) {
-        if (!state.onboardingCompleted || state.showOnboardingOverlay) {
+        if (state.customSeedImportPending || state.customSeedImportError != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 460.dp)
+                        .fillMaxWidth()
+                        .clip(DialbirdShapeCard)
+                        .background(DialbirdCardSurface)
+                        .border(1.dp, DialbirdBorderSubtle, DialbirdShapeCard)
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    if (state.customSeedImportPending) {
+                        CircularProgressIndicator(color = DialbirdGold)
+                        Text(
+                            text = stringResource(Res.string.common_loading),
+                            color = DialbirdWhite,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    } else {
+                        val err = state.customSeedImportError.orEmpty()
+                        Text(
+                            text = stringResource(Res.string.common_error_prefix, err),
+                            color = DialbirdRose,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_retry),
+                                selected = true,
+                                accentTint = DialbirdGold,
+                            ) {
+                                viewModel.retryCustomSeedBootstrap()
+                            }
+                            if (!state.customSeedRecoveryRequired) {
+                                DialbirdActionPill(
+                                    label = stringResource(Res.string.common_continue),
+                                ) {
+                                    viewModel.continueAfterCustomSeedFailure()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!state.onboardingCompleted || state.showOnboardingOverlay) {
             OnboardingScreen(state = state, viewModel = viewModel)
         } else if (state.singlePlayer.isSinglePlayerOpen) {
             PlayerScreen(
@@ -275,7 +358,12 @@ fun DialbirdRootApp(
                 val showRail = !state.isTvDevice && !isPhoneCompact
                 val railCompact = isMediumTablet
                 val railWidth = if (railCompact) 84.dp else 188.dp
-                val showPhoneBottomBar = isPhoneCompact && !(shortWindow && keyboardVisible)
+                val overlayTakesFullscreen = state.customSeedImportPending ||
+                    state.customSeedImportError != null ||
+                    state.singlePlayer.isSinglePlayerOpen ||
+                    !state.onboardingCompleted ||
+                    (state.showProfilePicker && state.profiles.size > 1 && !state.showOnboardingOverlay)
+                val showPhoneBottomBar = isPhoneCompact && !(shortWindow && keyboardVisible) && !overlayTakesFullscreen
                 LaunchedEffect(showPhoneBottomBar) { showPhoneBottomBarGlobal = showPhoneBottomBar }
                 val immersive = state.isTvDevice && state.activeSection == NavSection.MULTI_VIEW && state.multiView.tileChannels.isNotEmpty()
                 val safeX = if (state.isTvDevice) PlayQualityPolicies.tvOverscanHorizontalDp(maxWidth.value, immersive).dp else 0.dp
@@ -303,6 +391,7 @@ fun DialbirdRootApp(
                         if (showRail) {
                             DialbirdNavigationRail(
                                 sections = handheldSections,
+                                modules = state.enabledModules,
                                 activeSection = state.activeSection,
                                 onSelectSection = viewModel::selectSection,
                                 compact = railCompact,
@@ -325,12 +414,15 @@ fun DialbirdRootApp(
                                         compactLandscape = shortWindow,
                                         showMenuButton = false,
                                         onRefresh = { viewModel.syncAllSources() },
+                                        onOpenProfilePicker = { viewModel.openProfilePicker() },
+                                        onOpenSources = { viewModel.selectSection(NavSection.SETTINGS) },
                                     )
                                 }
                                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    sectionStates.SaveableStateProvider(state.activeSection.name) {
+                                    sectionStates.SaveableStateProvider("${state.activeProfile.id}:${effectiveSection.name}") {
                                         SectionContentHost(
                                             state = state,
+                                            activeSection = effectiveSection,
                                             viewModel = viewModel,
                                             activeTimeZone = activeTimeZone,
                                             isPhoneCompact = isPhoneCompact,
@@ -352,7 +444,13 @@ fun DialbirdRootApp(
                                 )
                             }
                             if (showPhoneBottomBar) {
-                                PhoneBottomNavBar(state.activeSection, viewModel::selectSection) { showPhoneMoreSheet = true }
+                                PhoneBottomNavBar(
+                                    layout = phoneNavLayout,
+                                    modules = state.enabledModules,
+                                    activeSection = state.activeSection,
+                                    onSelectSection = viewModel::selectSection,
+                                    onOpenMore = { showPhoneMoreSheet = true },
+                                )
                             }
                         }
                     }
@@ -370,6 +468,7 @@ fun DialbirdRootApp(
                             activeTimeZone = activeTimeZone,
                             state = state,
                             onSelect = viewModel::selectSection,
+                            onOpenProfilePicker = viewModel::openProfilePicker,
                         )
                     }
                 }
@@ -378,10 +477,10 @@ fun DialbirdRootApp(
 
         if (showPhoneMoreSheet) {
             PhoneMoreDialog(
-                multiViewSupported = state.multiViewBudget.isMultiViewSupported,
-                showOnDemand = state.showOnDemandTab,
-                canSync = state.sources.any { it.enabled } && !state.isSyncing,
-                showCastOption = !state.isTvDevice && state.cast.isSupported && showCastPicker != null,
+                moreSections = phoneNavLayout.moreSections,
+                modules = state.enabledModules,
+                canSync = canSyncIptv,
+                showCastOption = showCastOption,
                 isCastConnected = state.cast.isConnected,
                 activeSection = state.activeSection,
                 onSelectSection = { sec ->
@@ -400,7 +499,25 @@ fun DialbirdRootApp(
             )
         }
 
-        if (state.showCastCredentialWarning && !state.isTvDevice && !state.parent.restricted && castUi != null) {
+        if (state.showProfilePicker && state.profiles.size > 1 && state.onboardingCompleted && !state.showOnboardingOverlay) {
+            ProfilePickerDialog(
+                state = state,
+                onSwitchProfile = { profileId, pin -> viewModel.switchProfile(profileId, pin) },
+                onCreateProfile = { name, color, isKids, groupsJson, countryJson, pin ->
+                    viewModel.createProfile(
+                        name = name,
+                        avatarColor = color,
+                        isKidsProfile = isKids,
+                        allowedGroupsJson = groupsJson,
+                        countryFilterJson = countryJson,
+                        pin = pin,
+                    )
+                },
+                onDismiss = viewModel::dismissProfilePicker,
+            )
+        }
+
+        if (state.showCastCredentialWarning && !state.isTvDevice && !state.effectiveParentRules.restricted && castUi != null) {
             castUi.CredentialWarningDialog(
                 onCancel = viewModel::cancelCastCredentialWarning,
                 onContinue = viewModel::confirmCastCredentialWarning,
@@ -412,7 +529,8 @@ fun DialbirdRootApp(
             state.activeSection == NavSection.MULTI_VIEW &&
             state.multiView.tileChannels.isNotEmpty()
         RestoreFocusOnOverlayDismiss(
-            overlayOpen = state.activeReminderBanner != null,
+            overlayOpen = state.activeReminderBanner != null ||
+                (state.showProfilePicker && state.profiles.size > 1 && state.onboardingCompleted && !state.showOnboardingOverlay),
             restoreTarget = activeTabRequester,
             enabled = state.isTvDevice && !state.singlePlayer.isSinglePlayerOpen && !isTvImmersiveMultiView,
         )
@@ -540,8 +658,12 @@ private fun DialbirdToastOverlay(
     var undoFocused by remember(msg, action) { mutableStateOf(false) }
     var dismissFocused by remember(msg, action) { mutableStateOf(false) }
     val toastAnyFocused = undoFocused || dismissFocused
-    LaunchedEffect(toastAnyFocused) {
-        onSetDismissPaused(toastAnyFocused)
+    val currentSetDismissPaused = rememberUpdatedState(onSetDismissPaused)
+    DisposableEffect(toastAnyFocused) {
+        currentSetDismissPaused.value(toastAnyFocused)
+        onDispose {
+            if (toastAnyFocused) currentSetDismissPaused.value(false)
+        }
     }
     PlatformBackHandler(enabled = action != null && toastAnyFocused) {
         onDismiss()
@@ -631,6 +753,7 @@ private fun DialbirdToastOverlay(
 @Composable
 private fun SectionContentHost(
     state: MainUiState,
+    activeSection: NavSection = state.activeSection,
     viewModel: DialbirdStore,
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
@@ -638,7 +761,7 @@ private fun SectionContentHost(
     onDemandEntryRequester: FocusRequester? = null,
     onDemandNavigationRequester: FocusRequester? = null,
 ) {
-    when (state.activeSection) {
+    when (activeSection) {
         NavSection.HOME -> WatchNowHomeScreen(state, viewModel, homeEntryRequester)
         NavSection.TV_GUIDE -> TvGuideScreen(
             state = state,
@@ -695,6 +818,7 @@ private fun TvNavigationRail(
     activeTimeZone: TimeZone,
     state: MainUiState,
     onSelect: (NavSection) -> Unit,
+    onOpenProfilePicker: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val palette = LocalDialbirdColors.current
@@ -703,7 +827,16 @@ private fun TvNavigationRail(
             withFrameNanos { }
             val enteredHome = selected == NavSection.HOME &&
                 runCatching { contentEntry?.requestFocus() == true }.getOrDefault(false)
-            if (!enteredHome) requesters.getValue(selected).requestFocus()
+            if (!enteredHome) {
+                val targetRequester = requesters[selected]
+                if (targetRequester != null) {
+                    val focused = runCatching { targetRequester.requestFocus() }.getOrDefault(false)
+                    if (!focused) {
+                        withFrameNanos { }
+                        runCatching { targetRequester.requestFocus() }
+                    }
+                }
+            }
         }
     }
     Column(
@@ -735,14 +868,7 @@ private fun TvNavigationRail(
         }
         sections.forEach { section ->
             key(section) {
-                val label = stringResource(
-                    when (section) {
-                        NavSection.TV_GUIDE -> Res.string.nav_guide_short
-                        NavSection.VOD_LIBRARY -> Res.string.nav_movies_shows
-                        NavSection.SPORTS -> Res.string.nav_sports
-                        else -> section.titleRes()
-                    },
-                )
+                val label = stringResource(DialbirdNavPolicy.tvRailLabelRes(section, state.enabledModules))
                 NavigationItem(
                     section = section,
                     label = label,
@@ -760,6 +886,21 @@ private fun TvNavigationRail(
             }
         }
         if (expanded) {
+            if (state.profiles.size > 1) {
+                Spacer(Modifier.height(4.dp))
+                DialbirdActionPill(
+                    label = if (state.activeProfile.isKidsProfile) {
+                        "${state.activeProfile.name} · ${stringResource(Res.string.profiles_kids_badge)}"
+                    } else {
+                        state.activeProfile.name
+                    },
+                    selected = state.activeProfile.isKidsProfile,
+                    accentTint = if (state.activeProfile.isKidsProfile) DialbirdLiveGreen else DialbirdGold,
+                    maxLines = 1,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onOpenProfilePicker,
+                )
+            }
             Spacer(Modifier.height(4.dp))
             ClubhouseStatusClock(
                 activeTimeZone = activeTimeZone,
@@ -805,7 +946,6 @@ private fun ClubhouseStatusClock(
             .border(1.dp, palette.cardDivider, CircleShape)
             .padding(horizontal = if (compact) 8.dp else 10.dp, vertical = 5.dp)
             .semantics(mergeDescendants = true) {
-                liveRegion = LiveRegionMode.Polite
                 contentDescription = statusDesc
             },
     ) {
@@ -836,6 +976,7 @@ private fun ClubhouseStatusClock(
 @Composable
 private fun DialbirdNavigationRail(
     sections: List<NavSection>,
+    modules: com.dialbird.app.data.config.EnabledAppModules,
     activeSection: NavSection,
     onSelectSection: (NavSection) -> Unit,
     modifier: Modifier = Modifier,
@@ -879,7 +1020,7 @@ private fun DialbirdNavigationRail(
             val selected = section == activeSection
             NavigationItem(
                 section = section,
-                label = stringResource(if (compact) section.shortTitleRes() else section.titleRes()),
+                label = stringResource(DialbirdNavPolicy.navLabelRes(section, modules, compact = compact)),
                 selected = selected,
                 stacked = compact,
                 modifier = Modifier.fillMaxWidth(),
@@ -1000,23 +1141,13 @@ private fun NavigationItem(
     }
 }
 
-private val phoneTabs = listOf(
-    NavSection.TV_GUIDE,
-    NavSection.SPORTS,
-    NavSection.FAVORITES,
-    NavSection.ALL_CHANNELS,
-)
-
-private val phoneMoreSections = setOf(
-    NavSection.MULTI_VIEW,
-    NavSection.RECORDINGS,
-    NavSection.VOD_LIBRARY,
-    NavSection.SETTINGS,
-)
-
 @Composable
 private fun PhoneBottomNavBar(
-    activeSection: NavSection, onSelectSection: (NavSection) -> Unit, onOpenMore: () -> Unit,
+    layout: PhoneNavLayout,
+    modules: com.dialbird.app.data.config.EnabledAppModules,
+    activeSection: NavSection,
+    onSelectSection: (NavSection) -> Unit,
+    onOpenMore: () -> Unit,
 ) {
     val dividerColor = DialbirdCardDivider
     Row(
@@ -1032,19 +1163,33 @@ private fun PhoneBottomNavBar(
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        phoneTabs.forEach { section ->
-            NavigationItem(section, stringResource(section.shortTitleRes()), activeSection == section, stacked = true, modifier = Modifier.weight(1f),
-                onClick = { onSelectSection(section) })
+        layout.bottomTabs.forEach { section ->
+            NavigationItem(
+                section = section,
+                label = stringResource(DialbirdNavPolicy.navLabelRes(section, modules, compact = true)),
+                selected = activeSection == section,
+                stacked = true,
+                modifier = Modifier.weight(1f),
+                onClick = { onSelectSection(section) },
+            )
         }
-        NavigationItem(null, stringResource(Res.string.common_more), activeSection in phoneMoreSections,
-            stacked = true, modifier = Modifier.weight(1f), onClick = onOpenMore)
+        if (layout.showMoreButton) {
+            NavigationItem(
+                section = null,
+                label = stringResource(Res.string.common_more),
+                selected = activeSection in layout.moreSections,
+                stacked = true,
+                modifier = Modifier.weight(1f),
+                onClick = onOpenMore,
+            )
+        }
     }
 }
 
 @Composable
 private fun PhoneMoreDialog(
-    multiViewSupported: Boolean,
-    showOnDemand: Boolean = false,
+    moreSections: Set<NavSection>,
+    modules: com.dialbird.app.data.config.EnabledAppModules,
     canSync: Boolean,
     showCastOption: Boolean = false,
     isCastConnected: Boolean = false,
@@ -1074,36 +1219,27 @@ private fun PhoneMoreDialog(
                     onClick = onOpenCastPicker,
                 )
             }
-            DialbirdActionPill(stringResource(Res.string.nav_recordings), selected = activeSection == NavSection.RECORDINGS,
-                modifier = Modifier.fillMaxWidth()) { onSelectSection(NavSection.RECORDINGS) }
-            if (showOnDemand) {
+            moreSections.forEach { sec ->
+                val labelRes = when {
+                    sec == NavSection.SETTINGS -> Res.string.nav_settings_and_sources
+                    else -> DialbirdNavPolicy.navLabelRes(sec, modules, compact = false)
+                }
                 DialbirdActionPill(
-                    label = stringResource(Res.string.nav_on_demand),
+                    label = stringResource(labelRes),
                     modifier = Modifier.fillMaxWidth(),
-                    selected = activeSection == NavSection.VOD_LIBRARY,
+                    selected = activeSection == sec,
                     accentTint = DialbirdGold,
-                    onClick = { onSelectSection(NavSection.VOD_LIBRARY) },
+                    onClick = { onSelectSection(sec) },
                 )
             }
-            if (multiViewSupported) {
+            if (modules.iptvLive) {
                 DialbirdActionPill(
-                    label = stringResource(Res.string.nav_multi_view), modifier = Modifier.fillMaxWidth(),
-                    selected = activeSection == NavSection.MULTI_VIEW,
-                    accentTint = DialbirdGold,
-                    onClick = { onSelectSection(NavSection.MULTI_VIEW) },
+                    label = stringResource(Res.string.nav_sync_playlists_and_guide),
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = canSync,
+                    onClick = onSyncNow,
                 )
             }
-            DialbirdActionPill(
-                label = stringResource(Res.string.nav_settings_and_sources), modifier = Modifier.fillMaxWidth(),
-                selected = activeSection == NavSection.SETTINGS,
-                accentTint = DialbirdGold,
-                onClick = { onSelectSection(NavSection.SETTINGS) },
-            )
-            DialbirdActionPill(
-                label = stringResource(Res.string.nav_sync_playlists_and_guide), modifier = Modifier.fillMaxWidth(),
-                enabled = canSync,
-                onClick = onSyncNow,
-            )
         }
     }
 }

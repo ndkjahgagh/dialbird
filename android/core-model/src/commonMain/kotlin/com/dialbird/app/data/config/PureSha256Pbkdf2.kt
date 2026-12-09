@@ -104,7 +104,7 @@ internal object PureSha256Pbkdf2 {
         require(iterations > 0) { "iterations must be positive" }
         require(keyBitLen > 0 && keyBitLen % 8 == 0) { "keyBitLen must be byte-aligned" }
         val dkLen = keyBitLen / 8
-        val passwordBytes = password.concatToString().encodeToByteArray()
+        val passwordBytes = encodeUtf8Zeroable(password)
         return try {
             val hLen = 32
             val blockCount = (dkLen + hLen - 1) / hLen
@@ -140,5 +140,45 @@ internal object PureSha256Pbkdf2 {
             diff = diff or (a[i].toInt() xor b[i].toInt())
         }
         return diff == 0
+    }
+
+    private fun encodeUtf8Zeroable(chars: CharArray): ByteArray {
+        val raw = ByteArray(chars.size * 3 + 3)
+        var outIdx = 0
+        var i = 0
+        while (i < chars.size) {
+            val ch = chars[i]
+            val code = ch.code
+            when {
+                code < 0x80 -> raw[outIdx++] = code.toByte()
+                code < 0x800 -> {
+                    raw[outIdx++] = (0xC0 or (code ushr 6)).toByte()
+                    raw[outIdx++] = (0x80 or (code and 0x3F)).toByte()
+                }
+                ch.isHighSurrogate() && i + 1 < chars.size && chars[i + 1].isLowSurrogate() -> {
+                    val cp = 0x10000 + ((code - 0xD800) shl 10) + (chars[i + 1].code - 0xDC00)
+                    raw[outIdx++] = (0xF0 or (cp ushr 18)).toByte()
+                    raw[outIdx++] = (0x80 or ((cp ushr 12) and 0x3F)).toByte()
+                    raw[outIdx++] = (0x80 or ((cp ushr 6) and 0x3F)).toByte()
+                    raw[outIdx++] = (0x80 or (cp and 0x3F)).toByte()
+                    i++
+                }
+                ch.isSurrogate() -> {
+                    // Replace unpaired surrogate with U+FFFD (EF BF BD) without heap-allocating String
+                    raw[outIdx++] = 0xEF.toByte()
+                    raw[outIdx++] = 0xBF.toByte()
+                    raw[outIdx++] = 0xBD.toByte()
+                }
+                else -> {
+                    raw[outIdx++] = (0xE0 or (code ushr 12)).toByte()
+                    raw[outIdx++] = (0x80 or ((code ushr 6) and 0x3F)).toByte()
+                    raw[outIdx++] = (0x80 or (code and 0x3F)).toByte()
+                }
+            }
+            i++
+        }
+        val trimmed = raw.copyOf(outIdx)
+        raw.fill(0)
+        return trimmed
     }
 }

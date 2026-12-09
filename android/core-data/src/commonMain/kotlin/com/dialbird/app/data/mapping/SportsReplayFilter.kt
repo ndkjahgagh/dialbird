@@ -95,12 +95,15 @@ object SportsReplayFilter {
     }
 
     private fun extractTitleDateToken(normalizedTitle: String): Pair<String, String> {
+        fun formatYmd(y: Int, mo: Int, d: Int): String =
+            "${y.toString().padStart(4, '0')}-${mo.toString().padStart(2, '0')}-${d.toString().padStart(2, '0')}"
+
         YMD_DATE_RE.find(normalizedTitle)?.let { m ->
             val y = m.groupValues[1].toIntOrNull()
             val mo = m.groupValues[2].toIntOrNull()
             val d = m.groupValues[3].toIntOrNull()
-            if (y != null && mo in 1..12 && d in 1..31) {
-                return "`${y.toString().padStart(4, '0')}-`${mo.toString().padStart(2, '0')}-`${d.toString().padStart(2, '0')}" to m.value
+            if (y != null && mo != null && d != null && mo in 1..12 && d in 1..31) {
+                return formatYmd(y, mo, d) to m.value
             }
         }
         MDY_OR_DMY_DATE_RE.find(normalizedTitle)?.let { m ->
@@ -111,7 +114,7 @@ object SportsReplayFilter {
                 val y = if (rawY < 100) 2000 + rawY else rawY
                 val (mo, d) = if (p1 > 12 && p2 in 1..12) p2 to p1 else p1 to p2
                 if (mo in 1..12 && d in 1..31) {
-                    return "`${y.toString().padStart(4, '0')}-`${mo.toString().padStart(2, '0')}-`${d.toString().padStart(2, '0')}" to m.value
+                    return formatYmd(y, mo, d) to m.value
                 }
             }
         }
@@ -119,16 +122,16 @@ object SportsReplayFilter {
             val mo = parseMonthNumber(m.groupValues[1])
             val d = m.groupValues[2].toIntOrNull()
             val y = m.groupValues[3].toIntOrNull()
-            if (mo != null && d in 1..31 && y != null) {
-                return "`${y.toString().padStart(4, '0')}-`${mo.toString().padStart(2, '0')}-`${d.toString().padStart(2, '0')}" to m.value
+            if (mo != null && d != null && y != null && d in 1..31) {
+                return formatYmd(y, mo, d) to m.value
             }
         }
         DAY_MONTH_YEAR_RE.find(normalizedTitle)?.let { m ->
             val d = m.groupValues[1].toIntOrNull()
             val mo = parseMonthNumber(m.groupValues[2])
             val y = m.groupValues[3].toIntOrNull()
-            if (mo != null && d in 1..31 && y != null) {
-                return "`${y.toString().padStart(4, '0')}-`${mo.toString().padStart(2, '0')}-`${d.toString().padStart(2, '0')}" to m.value
+            if (mo != null && d != null && y != null && d in 1..31) {
+                return formatYmd(y, mo, d) to m.value
             }
         }
         STANDALONE_YEAR_RE.find(normalizedTitle)?.let { m ->

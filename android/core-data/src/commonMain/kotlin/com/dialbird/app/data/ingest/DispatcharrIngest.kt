@@ -1,11 +1,13 @@
 package com.dialbird.app.data.ingest
 
-import com.dialbird.app.data.config.PlatformCrypto
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import okio.Buffer
 import okio.BufferedSource
+import okio.HashingSink
+import okio.blackholeSink
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class DispatcharrIngestBase()
@@ -24,7 +26,6 @@ object DispatcharrIngest : DispatcharrIngestBase() {
     }
 
     private val CHANNEL_NUMBER_RE = Regex("""^\d+(\.\d+)?$""")
-    private val HEX = "0123456789abcdef".toCharArray()
 
     /** "102" -> 102; "102.5" -> 102 (Int column; decimal part dropped); non-numeric / < 1 -> null. */
     fun parseChannelNumber(raw: String?): Int? {
@@ -173,18 +174,20 @@ object DispatcharrIngest : DispatcharrIngestBase() {
     /** "dsp1:" + sha256hex(fingerprintScope + '\u0000' + bytes). */
     fun fingerprint(cfg: DispatcharrConfig, playlistBytes: ByteArray): String {
         val prefix = DispatcharrUrls.fingerprintScope(cfg).encodeToByteArray()
-        val combined = ByteArray(prefix.size + 1 + playlistBytes.size)
-        prefix.copyInto(combined, destinationOffset = 0)
-        combined[prefix.size] = 0
-        playlistBytes.copyInto(combined, destinationOffset = prefix.size + 1)
-        val digest = PlatformCrypto.sha256(combined)
-        val hex = buildString(digest.size * 2) {
-            for (b in digest) {
-                val v = b.toInt() and 0xFF
-                append(HEX[v ushr 4])
-                append(HEX[v and 0x0F])
+        val hashingSink = HashingSink.sha256(blackholeSink())
+        val buf = Buffer()
+        hashingSink.use { sink ->
+            buf.write(prefix)
+            buf.writeByte(0)
+            sink.write(buf, buf.size)
+            var offset = 0
+            while (offset < playlistBytes.size) {
+                val chunk = minOf(65_536, playlistBytes.size - offset)
+                buf.write(playlistBytes, offset, chunk)
+                sink.write(buf, buf.size)
+                offset += chunk
             }
         }
-        return "dsp1:$hex"
+        return "dsp1:${hashingSink.hash.hex()}"
     }
 }

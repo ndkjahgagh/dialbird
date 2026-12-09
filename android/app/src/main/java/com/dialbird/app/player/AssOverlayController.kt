@@ -1,0 +1,495 @@
+package com.dialbird.app.player
+
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+import androidx.media3.extractor.text.SubtitleParser
+import io.github.peerless2012.ass.Ass
+import io.github.peerless2012.ass.AssRender
+import io.github.peerless2012.ass.AssTexType
+import io.github.peerless2012.ass.AssTrack
+import io.github.peerless2012.ass.media.AssHandler
+import io.github.peerless2012.ass.media.AssHandlerConfig
+import io.github.peerless2012.ass.media.factory.AssRenderersFactory
+import io.github.peerless2012.ass.media.parser.AssSubtitleParserFactory
+import io.github.peerless2012.ass.media.type.AssRenderType
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+/**
+ * Isolated `libass-android` ([Ass] / [AssRender] / [AssTrack]) and `ass-media:0.5.1`
+ * ([AssHandler] / [AssRenderersFactory] / [AssSubtitleParserFactory]) subtitle overlay controller
+ * rendering styled ASS/SSA frames onto a dedicated transparent overlay [SurfaceView]
+ * (`PixelFormat.TRANSLUCENT`, `setZOrderMediaOverlay(true)`), completely decoupled from
+ * tunneled Dolby Vision / HDR hardware video surfaces.
+ *
+ * All native `libass` calls are guarded against missing native libraries so JVM unit tests
+ * and fallback paths remain crash-free.
+ */
+@OptIn(UnstableApi::class)
+class AssOverlayController {
+
+    private val lock = Any()
+    private var ass: Ass? = null
+    private var assRender: AssRender? = null
+    private var assTrack: AssTrack? = null
+    private var boundAssHandler: AssHandler? = null
+    private var boundAssRender: AssRender? = null
+    private var surfaceView: SurfaceView? = null
+    private var surfaceWidth: Int = 0
+    private var surfaceHeight: Int = 0
+    private var videoWidth: Int = 0
+    private var videoHeight: Int = 0
+    private var surfaceReady: Boolean = false
+    private var hasDrawnFrame: Boolean = false
+    private var released: Boolean = false
+    private var hdrBrightnessPercent: Int = PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT
+    private var drawPaint: Paint? = null
+    private var drawPaintDirty: Boolean = true
+    private val _renderRevision = MutableStateFlow(0)
+    val renderRevision: StateFlow<Int> = _renderRevision.asStateFlow()
+
+    private val surfaceCallback = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            synchronized(lock) {
+                surfaceReady = true
+                hasDrawnFrame = false
+                clearCanvasLocked(holder)
+            }
+            _renderRevision.update { it + 1 }
+        }
+
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            synchronized(lock) {
+                surfaceWidth = width
+                surfaceHeight = height
+                surfaceReady = width > 0 && height > 0
+                hasDrawnFrame = false
+                applyRenderSizesLocked()
+            }
+            _renderRevision.update { it + 1 }
+        }
+
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            synchronized(lock) {
+                surfaceReady = false
+                hasDrawnFrame = false
+            }
+        }
+    }
+
+    val isTrackLoaded: Boolean
+        get() = synchronized(lock) {
+            if (released) return@synchronized false
+            if (assTrack != null) return@synchronized true
+            val handler = boundAssHandler ?: return@synchronized false
+            handler.track != null && (boundAssRender != null || handler.render != null)
+        }
+
+    /**
+     * Binds a Media3 `ass-media:0.5.1` [AssHandler] to this overlay controller so embedded MKV
+     * and external ASS/SSA subtitle tracks render on the isolated overlay [SurfaceView].
+     */
+    fun bindAssHandler(handler: AssHandler?) {
+        synchronized(lock) {
+            if (released) return
+            if (boundAssHandler === handler) return
+            boundAssHandler?.let { prev ->
+                runCatching {
+                    prev.renderCallback = null
+                    prev.videoTimeCallback = null
+                }
+            }
+            boundAssHandler = handler
+            boundAssRender = handler?.render
+            hasDrawnFrame = false
+            if (handler != null) {
+                handler.renderCallback = { render ->
+                    synchronized(lock) {
+                        if (boundAssHandler === handler && !released) {
+                            boundAssRender = render
+                            hasDrawnFrame = false
+                            applyRenderSizesLocked()
+                            if (render == null) {
+                                surfaceView?.holder?.let { h ->
+                                    if (surfaceReady && h.surface?.isValid == true) {
+                                        clearCanvasLocked(h)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _renderRevision.update { it + 1 }
+                }
+                handler.videoTimeCallback = { timeMs ->
+                    if (timeMs >= 0L) {
+                        renderAtTimeMs(timeMs)
+                    }
+                }
+                applyRenderSizesLocked()
+            } else if (assTrack == null) {
+                surfaceView?.holder?.let { h ->
+                    if (surfaceReady && h.surface?.isValid == true) {
+                        clearCanvasLocked(h)
+                    }
+                }
+            }
+            _renderRevision.update { it + 1 }
+        }
+    }
+
+    /**
+     * Attaches an isolated transparent overlay [SurfaceView] above the video surface without
+     * interfering with tunneled Dolby Vision / MediaCodec video output.
+     */
+    fun attachSurfaceView(view: SurfaceView) {
+        synchronized(lock) {
+            if (released) return
+            if (surfaceView === view) return
+            detachSurfaceViewLocked()
+            view.setZOrderMediaOverlay(true)
+            view.holder.setFormat(PixelFormat.TRANSLUCENT)
+            view.holder.addCallback(surfaceCallback)
+            surfaceView = view
+            val frame = view.holder.surfaceFrame
+            if (frame != null && frame.width() > 0 && frame.height() > 0) {
+                surfaceWidth = frame.width()
+                surfaceHeight = frame.height()
+                surfaceReady = view.holder.surface?.isValid == true
+                applyRenderSizesLocked()
+            }
+        }
+        _renderRevision.update { it + 1 }
+    }
+
+    fun detachSurfaceView() {
+        synchronized(lock) {
+            detachSurfaceViewLocked()
+        }
+    }
+
+    private fun detachSurfaceViewLocked() {
+        surfaceView?.holder?.removeCallback(surfaceCallback)
+        surfaceView = null
+        surfaceReady = false
+        surfaceWidth = 0
+        surfaceHeight = 0
+        hasDrawnFrame = false
+    }
+
+    /** Updates the video storage dimensions used by libass layout scaling. */
+    fun setVideoSize(width: Int, height: Int) {
+        synchronized(lock) {
+            if (released || width <= 0 || height <= 0) return
+            videoWidth = width
+            videoHeight = height
+            applyRenderSizesLocked()
+        }
+    }
+
+    /** Optional HDR SDR-white dimming (`30..100`) applied when compositing ASS bitmaps over HDR video. */
+    fun setHdrBrightnessPercent(brightnessPercent: Int) {
+        synchronized(lock) {
+            val clamped = PgsMergeSubtitleParserFactory.clampBrightnessPercent(brightnessPercent)
+            if (clamped == hdrBrightnessPercent) return
+            hdrBrightnessPercent = clamped
+            drawPaintDirty = true
+            hasDrawnFrame = false
+        }
+    }
+
+    private fun ensureDrawPaintLocked(): Paint {
+        val paint = drawPaint ?: Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).also { drawPaint = it }
+        if (drawPaintDirty) {
+            if (hdrBrightnessPercent >= PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT) {
+                paint.colorFilter = null
+            } else {
+                val scale = PgsMergeSubtitleParserFactory.computeBrightnessScale(hdrBrightnessPercent)
+                paint.colorFilter = ColorMatrixColorFilter(
+                    ColorMatrix(
+                        floatArrayOf(
+                            scale, 0f, 0f, 0f, 0f,
+                            0f, scale, 0f, 0f, 0f,
+                            0f, 0f, scale, 0f, 0f,
+                            0f, 0f, 0f, 1f, 0f,
+                        ),
+                    ),
+                )
+            }
+            drawPaintDirty = false
+        }
+        return paint
+    }
+
+    /** Registers an embedded font attachment (e.g. from MKV/Plex) with the native libass engine. */
+    fun addFont(name: String, data: ByteArray): Boolean = synchronized(lock) {
+        if (released || name.isBlank() || data.isEmpty()) return false
+        val engine = ensureNativeEngineLocked() ?: return false
+        runCatching {
+            engine.addFont(name, data)
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Loads a full ASS/SSA subtitle script from raw UTF-8/UTF-16 bytes. */
+    fun loadAssTrack(bytes: ByteArray): Boolean = synchronized(lock) {
+        if (released || bytes.isEmpty()) return false
+        val engine = ensureNativeEngineLocked() ?: return false
+        val render = assRender ?: return false
+        return try {
+            val nextTrack = engine.createTrack()
+            try {
+                nextTrack.readBuffer(bytes, 0, bytes.size)
+            } catch (t: Throwable) {
+                runCatching { nextTrack.release() }
+                throw t
+            }
+            val prevTrack = assTrack
+            assTrack = nextTrack
+            render.setTrack(nextTrack)
+            applyRenderSizesLocked()
+            hasDrawnFrame = false
+            runCatching { prevTrack?.release() }
+            _renderRevision.update { it + 1 }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Loads a full ASS/SSA subtitle script from text. */
+    fun loadAssTrack(text: String): Boolean {
+        if (text.isBlank()) return false
+        return loadAssTrack(text.toByteArray(Charsets.UTF_8))
+    }
+
+    /** Feeds an incremental MKV/streaming ASS dialogue chunk into the currently loaded track. */
+    fun appendDialogueChunk(startTimeMs: Long, durationMs: Long, data: ByteArray): Boolean = synchronized(lock) {
+        val track = assTrack ?: return false
+        if (released || data.isEmpty()) return false
+        runCatching {
+            track.readChunk(startTimeMs, durationMs, data, 0, data.size)
+            hasDrawnFrame = false
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Renders the active ASS/SSA track at [timeMs] onto the attached translucent [SurfaceView].
+     * Returns `true` if a frame was rendered or preserved cleanly, or `false` if unavailable.
+     */
+    fun renderAtTimeMs(timeMs: Long): Boolean = synchronized(lock) {
+        if (released || !surfaceReady || surfaceWidth <= 0 || surfaceHeight <= 0) return false
+        val hasDirectTrack = assTrack != null
+        val handlerTrack = boundAssHandler?.track
+        if (!hasDirectTrack && handlerTrack == null) return false
+        val render = if (hasDirectTrack) {
+            assRender
+        } else {
+            boundAssRender ?: boundAssHandler?.render
+        } ?: return false
+        val holder = surfaceView?.holder ?: return false
+        if (holder.surface?.isValid != true) return false
+
+        val frame = try {
+            render.renderFrame(timeMs.coerceAtLeast(0L), AssTexType.BITMAP_RGBA)
+        } catch (_: Throwable) {
+            return false
+        }
+
+        if (frame == null) {
+            if (hasDrawnFrame) {
+                clearCanvasLocked(holder)
+                hasDrawnFrame = false
+            }
+            return true
+        }
+        if (frame.changed == 0 && hasDrawnFrame) {
+            return true
+        }
+
+        val canvas = try {
+            holder.lockCanvas()
+        } catch (_: Throwable) {
+            null
+        } ?: return false
+        try {
+            val paint = ensureDrawPaintLocked()
+            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            val images = frame.images
+            if (images != null) {
+                for (tex in images) {
+                    val bmp = tex.bitmap ?: continue
+                    if (!bmp.isRecycled) {
+                        canvas.drawBitmap(bmp, tex.x.toFloat(), tex.y.toFloat(), paint)
+                    }
+                }
+            }
+            hasDrawnFrame = true
+        } finally {
+            runCatching { holder.unlockCanvasAndPost(canvas) }
+        }
+        return true
+    }
+
+    /** Clears the currently loaded ASS track and wipes the transparent overlay canvas. */
+    fun clear() {
+        synchronized(lock) {
+            val prevTrack = assTrack
+            assTrack = null
+            runCatching { assRender?.setTrack(null) }
+            runCatching { prevTrack?.release() }
+            hasDrawnFrame = false
+            surfaceView?.holder?.let { holder ->
+                if (surfaceReady && holder.surface?.isValid == true) {
+                    clearCanvasLocked(holder)
+                }
+            }
+        }
+    }
+
+    /** Releases native libass resources and detaches the overlay [SurfaceView] idempotently. */
+    fun release() {
+        synchronized(lock) {
+            if (released) return
+            released = true
+            val track = assTrack
+            val render = assRender
+            val engine = ass
+            val handler = boundAssHandler
+            assTrack = null
+            assRender = null
+            ass = null
+            boundAssHandler = null
+            boundAssRender = null
+            runCatching {
+                handler?.renderCallback = null
+                handler?.videoTimeCallback = null
+            }
+            detachSurfaceViewLocked()
+            runCatching { render?.setTrack(null) }
+            runCatching { track?.release() }
+            runCatching { render?.release() }
+            runCatching { engine?.release() }
+        }
+    }
+
+    private fun ensureNativeEngineLocked(): Ass? {
+        if (released) return null
+        ass?.let { existing ->
+            if (assRender == null) {
+                assRender = runCatching { existing.createRender() }.getOrNull()
+            }
+            return if (assRender != null) existing else null
+        }
+        return try {
+            val createdAss = Ass()
+            val createdRender = try {
+                createdAss.createRender()
+            } catch (t: Throwable) {
+                runCatching { createdAss.release() }
+                throw t
+            }
+            ass = createdAss
+            assRender = createdRender
+            applyRenderSizesLocked()
+            createdAss
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun applyRenderSizesLocked() {
+        if (surfaceWidth <= 0 || surfaceHeight <= 0) return
+        val storageW = if (videoWidth > 0) videoWidth else surfaceWidth
+        val storageH = if (videoHeight > 0) videoHeight else surfaceHeight
+        assRender?.let { render ->
+            runCatching { render.setFrameSize(surfaceWidth, surfaceHeight) }
+            runCatching { render.setStorageSize(storageW, storageH) }
+        }
+        (boundAssRender ?: boundAssHandler?.render)?.let { render ->
+            runCatching { render.setFrameSize(surfaceWidth, surfaceHeight) }
+            runCatching { render.setStorageSize(storageW, storageH) }
+        }
+        boundAssHandler?.let { handler ->
+            runCatching { handler.onSurfaceSizeChanged(surfaceWidth, surfaceHeight) }
+            if (videoWidth > 0 && videoHeight > 0) {
+                runCatching { handler.setVideoSize(videoWidth, videoHeight) }
+            }
+        }
+    }
+
+    private fun clearCanvasLocked(holder: SurfaceHolder) {
+        val canvas = runCatching { holder.lockCanvas() }.getOrNull() ?: return
+        try {
+            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        } finally {
+            runCatching { holder.unlockCanvasAndPost(canvas) }
+        }
+    }
+
+    companion object {
+        /** Creates an `ass-media:0.5.1` [AssHandler] when native `libass` is available, or `null` otherwise. */
+        fun createOverlayAssHandler(
+            config: AssHandlerConfig = AssHandlerConfig(),
+        ): AssHandler? {
+            if (!isNativeLibraryAvailable()) return null
+            return runCatching {
+                AssHandler(AssRenderType.OVERLAY_CANVAS, config)
+            }.getOrNull()
+        }
+
+        /** Wraps [delegate] with [AssRenderersFactory] when [assHandler] is non-null. */
+        fun wrapRenderersFactory(
+            delegate: RenderersFactory,
+            assHandler: AssHandler?,
+        ): RenderersFactory = if (assHandler != null) {
+            AssRenderersFactory(assHandler, delegate)
+        } else {
+            delegate
+        }
+
+        /**
+         * Builds the Media3 [SubtitleParser.Factory] wiring `ass-media:0.5.1` ([AssSubtitleParserFactory])
+         * alongside [PgsMergeSubtitleParserFactory] display-set replacement + HDR dimming support.
+         */
+        fun createSubtitleParserFactory(
+            assHandler: AssHandler?,
+            fallback: SubtitleParser.Factory = DefaultSubtitleParserFactory(),
+        ): SubtitleParser.Factory {
+            val base: SubtitleParser.Factory = if (assHandler != null) {
+                AssSubtitleParserFactory(assHandler)
+            } else {
+                fallback
+            }
+            return PgsMergeSubtitleParserFactory(base, useDisplaySetReplacement = true)
+        }
+
+        /** Best-effort probe returning `true` only when native `libass` / `libasskt` is loadable. */
+        fun isNativeLibraryAvailable(): Boolean = nativeLibraryAvailable
+
+        private val nativeLibraryAvailable by lazy {
+            try {
+                val probe = Ass()
+                probe.release()
+                true
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+}

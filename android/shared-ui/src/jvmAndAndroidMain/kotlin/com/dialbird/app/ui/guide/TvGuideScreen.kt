@@ -11,9 +11,11 @@ import com.dialbird.app.ui.LocalIsVoiceSearchAvailable
 import com.dialbird.app.ui.LocalLaunchVoiceSearch
 import com.dialbird.app.ui.PlatformVideoSurface
 import com.dialbird.app.ui.collectAsStateMultiplatform
+import com.dialbird.app.ui.dialbirdDigitCharOrNull
 import com.dialbird.app.ui.dialbirdIsCanceled
 import com.dialbird.app.ui.dialbirdIsLongPress
 import com.dialbird.app.ui.dialbirdRepeatCount
+import com.dialbird.app.ui.isBackOrEscapeKey
 import com.dialbird.app.ui.isChannelDownKey
 import com.dialbird.app.ui.isChannelUpKey
 import com.dialbird.app.ui.isConfirmKeyPress
@@ -34,7 +36,6 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
@@ -54,6 +55,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -83,8 +85,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.MutableIntState
@@ -92,8 +92,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -101,6 +100,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -112,6 +112,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -124,7 +125,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -137,6 +137,7 @@ import com.dialbird.app.EpgSearchResult
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.ReminderEntity
 import com.dialbird.app.i18n.DialbirdLocales
@@ -152,14 +153,13 @@ import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.ChannelContextMenuDialog
 import com.dialbird.app.ui.theme.ClubhouseTextField
+import com.dialbird.app.ui.theme.DialbirdAccentText
 import com.dialbird.app.ui.theme.DialbirdActionPill
 import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdCardSurface
-import com.dialbird.app.ui.theme.DialbirdCardSurfaceFocused
 import com.dialbird.app.ui.theme.DialbirdDoubleRingCard
 import com.dialbird.app.ui.theme.DialbirdFavoritePill
-import com.dialbird.app.ui.AdaptiveDialog
 import com.dialbird.app.ui.theme.DialbirdDrawerBlack
 import com.dialbird.app.ui.theme.DialbirdGold
 import com.dialbird.app.ui.theme.DialbirdObsidian
@@ -170,11 +170,14 @@ import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
 import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
+import com.dialbird.app.ui.theme.LocalDialbirdColors
 import com.dialbird.app.ui.theme.formatEpochClock
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import com.dialbird.app.ui.theme.rememberEpgNowBucketSecState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -182,7 +185,7 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.TimeZone
 
-private val GUIDE_TALL_SCRIPT_LANGS = setOf("hi", "ar", "fa", "ur", "th")
+private val GUIDE_TALL_SCRIPT_LANGS = setOf("hi", "ar")
 private const val MIN_GUIDE_STEP_OFFSET = -144
 private const val MAX_GUIDE_STEP_OFFSET = 96
 
@@ -229,6 +232,8 @@ fun TvGuideScreen(
     }
 
     val platformUi = LocalDialbirdPlatformUi.current
+    val guideSlotsMap by viewModel.playbackEngine.slots.collectAsStateMultiplatform()
+    val hasPreviewSlot0 = guideSlotsMap.containsKey(0)
     val showFavoritesOnly = state.tvGuideFavoritesOnly
     val showReplaysOnly = state.tvGuideReplaysOnly
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
@@ -253,26 +258,28 @@ fun TvGuideScreen(
     val baseDisplayedChannels = remember(showFavoritesOnly, favoriteChannels, healthyBucketChannels) {
         if (showFavoritesOnly) favoriteChannels else healthyBucketChannels
     }
-    val replayFilterResult = remember(
+    val replayFilterResult by remember(
         showReplaysOnly,
         baseDisplayedChannels,
         state.replayWindowProgramsByChannelId,
         state.epgByChannelId,
-        nowSecState.value,
+        nowSecState,
     ) {
-        if (!showReplaysOnly) {
-            null
-        } else {
-            val mergedPrograms = LinkedHashMap<String, List<EpgProgramEntity>>(state.epgByChannelId.size + state.replayWindowProgramsByChannelId.size).apply {
-                putAll(state.epgByChannelId)
-                putAll(state.replayWindowProgramsByChannelId)
+        derivedStateOf {
+            if (!showReplaysOnly) {
+                null
+            } else {
+                val mergedPrograms = LinkedHashMap<String, List<EpgProgramEntity>>(state.epgByChannelId.size + state.replayWindowProgramsByChannelId.size).apply {
+                    putAll(state.epgByChannelId)
+                    putAll(state.replayWindowProgramsByChannelId)
+                }
+                ReplayGuideFilterPolicy.filterCatchupChannelsAndPrograms(
+                    channels = baseDisplayedChannels,
+                    programsByChannelId = mergedPrograms,
+                    nowEpochSec = nowSecState.value,
+                    isCatchupAvailable = StreamUrlResolver::isCatchupAvailable,
+                )
             }
-            ReplayGuideFilterPolicy.filterCatchupChannelsAndPrograms(
-                channels = baseDisplayedChannels,
-                programsByChannelId = mergedPrograms,
-                nowEpochSec = nowSecState.value,
-                isCatchupAvailable = StreamUrlResolver::isCatchupAvailable,
-            )
         }
     }
     val displayedChannels = replayFilterResult?.channels ?: baseDisplayedChannels
@@ -292,8 +299,26 @@ fun TvGuideScreen(
     var recordingTarget by remember { mutableStateOf<Pair<ChannelEntity, EpgProgramEntity>?>(null) }
     var showGuideSearch by remember { mutableStateOf(false) }
     var showDateJump by remember { mutableStateOf(false) }
+    var keypadBuffer by remember { mutableStateOf("") }
     val dateJumpFocus = remember { FocusRequester() }
     val windowStep = rememberSaveable { mutableIntStateOf(0) }
+    val currentlyPlayingChannelId = when {
+        state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.activeChannelId.isNotBlank() -> state.singlePlayer.activeChannelId
+        !state.guidePreviewChannelId.isNullOrBlank() -> state.guidePreviewChannelId
+        else -> null
+    }
+    val hasLiveTvBacking = (state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.isLiveStream) ||
+        !state.guidePreviewChannelId.isNullOrBlank()
+    val hasAnyGuideModal = contextChannel != null || detailTarget != null || recordingTarget != null || showGuideSearch || showDateJump
+
+    LaunchedEffect(keypadBuffer) {
+        if (keypadBuffer.isNotEmpty()) {
+            delay(1_600L)
+            val digits = keypadBuffer
+            keypadBuffer = ""
+            viewModel.jumpToChannelNumber(digits)
+        }
+    }
 
     RestoreFocusOnOverlayDismiss(
         overlayOpen = showDateJump,
@@ -313,8 +338,34 @@ fun TvGuideScreen(
         enabled = state.isTvDevice,
     )
 
-    LaunchedEffect(state.parent.restricted, state.visibleChannels) {
-        if (state.parent.restricted && showGuideSearch) showGuideSearch = false
+    val replaysLocked = state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays
+    var prevGuideRestricted by remember { mutableStateOf(state.effectiveParentRules.restricted) }
+    var prevGuideProfileId by remember { mutableStateOf(state.activeProfile.id) }
+
+    LaunchedEffect(replaysLocked, state.tvGuideReplaysOnly) {
+        if (replaysLocked && state.tvGuideReplaysOnly) {
+            viewModel.setTvGuideReplaysOnly(false)
+        }
+    }
+
+    LaunchedEffect(state.guideSearchQuery) {
+        if (state.guideSearchQuery.isNotBlank() && !state.effectiveParentRules.restricted) {
+            showGuideSearch = true
+        }
+    }
+
+    LaunchedEffect(state.effectiveParentRules.restricted, state.activeProfile.id, state.visibleChannels, state.enabledModules.effectiveDvr) {
+        val restrictedNow = state.effectiveParentRules.restricted
+        val profileNow = state.activeProfile.id
+        if (restrictedNow && showGuideSearch && (!prevGuideRestricted || profileNow != prevGuideProfileId)) {
+            detailReturnFocus = null
+            showGuideSearch = false
+        }
+        prevGuideRestricted = restrictedNow
+        prevGuideProfileId = profileNow
+        if (!state.enabledModules.effectiveDvr && recordingTarget != null) {
+            recordingTarget = null
+        }
         val cId = contextChannel?.channelId
         val dId = detailTarget?.first?.channelId
         val rId = recordingTarget?.first?.channelId
@@ -335,8 +386,25 @@ fun TvGuideScreen(
         }
     }
 
-    val listItemIndex = remember(targetChannelId, displayedChannels) {
-        if (targetChannelId != null) displayedChannels.indexOfFirst { it.channelId == targetChannelId } else -1
+    val listItemIndex = remember(
+        targetChannelId,
+        displayedChannels,
+        state.tvGuideGridMode,
+        isPhoneCompact,
+        state.previewInGuide,
+        state.autoPreviewInGuide,
+        state.guidePreviewChannelId,
+        hasPreviewSlot0,
+    ) {
+        val rowIdx = if (targetChannelId != null) displayedChannels.indexOfFirst { it.channelId == targetChannelId } else -1
+        if (rowIdx < 0) {
+            -1
+        } else {
+            val hasScrollableSpotlight = state.tvGuideGridMode &&
+                !isPhoneCompact &&
+                !(state.previewInGuide && (state.autoPreviewInGuide || (state.guidePreviewChannelId != null && hasPreviewSlot0)))
+            rowIdx + if (hasScrollableSpotlight) 1 else 0
+        }
     }
     RestoreChannelFocusEffect(
         pendingRestore = state.pendingDirectoryFocusRestore && !(state.tvGuideGridMode && state.lastReturnedProgramStartSec != null),
@@ -349,18 +417,87 @@ fun TvGuideScreen(
         onConsumed = viewModel::consumePendingDirectoryFocusRestore,
     )
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // UI-P1-19 & UI-P2-06: selectableGroup() + stable item keys on filter bar.
-        LazyRow(
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown || hasAnyGuideModal) return@onPreviewKeyEvent false
+                ev.dialbirdDigitCharOrNull()?.let { digit ->
+                    if (keypadBuffer.length < 6) {
+                        keypadBuffer += digit
+                    }
+                    return@onPreviewKeyEvent true
+                }
+                if (keypadBuffer.isNotEmpty()) {
+                    when {
+                        ev.isConfirmKeyPress() -> {
+                            val digits = keypadBuffer
+                            keypadBuffer = ""
+                            viewModel.jumpToChannelNumber(digits)
+                            return@onPreviewKeyEvent true
+                        }
+                        ev.isBackOrEscapeKey() -> {
+                            keypadBuffer = ""
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                }
+                false
+            },
+    ) {
+        if (hasLiveTvBacking && !previewVisible) {
+            PlatformVideoSurface(
+                slotId = 0,
+                aspectMode = VideoAspectMode.FILL,
+                useTextureView = false,
+                modifier = Modifier.matchParentSize(),
+            )
+            Box(Modifier.matchParentSize().background(Color(0xC8070B09)))
+        } else if (hasLiveTvBacking) {
+            Box(Modifier.matchParentSize().background(Color(0xB8070B09)))
+        }
+        Column(modifier = Modifier.fillMaxSize()) {
+        // UI-P1-19 & UI-P2-06: selectableGroup() + stable item keys on filter bar + Desktop mouse-wheel scroll & edge fades.
+        val filterBarState = rememberLazyListState()
+        val filterScrollScope = rememberCoroutineScope()
+        val filterFadeBg = LocalDialbirdColors.current.canvas
+        val filterIsRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        Box(
             modifier = Modifier
-                .focusGroup()
-                .selectableGroup()
+                .fillMaxWidth()
                 .clip(GuideBarShape)
-                .border(1.dp, DialbirdCardDivider, GuideBarShape)
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .border(1.dp, DialbirdCardDivider, GuideBarShape),
         ) {
+            LazyRow(
+                state = filterBarState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusGroup()
+                    .selectableGroup()
+                    .pointerInput(filterIsRtl) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.type == PointerEventType.Scroll) {
+                                    val delta = event.changes.firstOrNull()?.scrollDelta ?: Offset.Zero
+                                    val raw = when {
+                                        kotlin.math.abs(delta.x) > 0.01f -> delta.x
+                                        kotlin.math.abs(delta.y) > 0.01f -> delta.y
+                                        else -> 0f
+                                    }
+                                    if (raw != 0f) {
+                                        event.changes.forEach { it.consume() }
+                                        val px = raw * 48.dp.toPx() * (if (filterIsRtl) -1f else 1f)
+                                        filterScrollScope.launch { filterBarState.scrollBy(px) }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
             if (state.isTvDevice && state.tvGuideGridMode) {
                 item(key = "act_now") {
                     DialbirdActionPill(
@@ -394,7 +531,10 @@ fun TvGuideScreen(
                     accentTint = DialbirdGold,
                     focusRequester = searchBtnFocusRequester,
                     maxLines = 1,
-                    onClick = { showGuideSearch = true },
+                    onClick = {
+                        detailReturnFocus = null
+                        showGuideSearch = true
+                    },
                 )
             }
             item(key = "div_guide_actions") {
@@ -425,16 +565,18 @@ fun TvGuideScreen(
                     onClick = { viewModel.setTvGuideFavoritesOnly(!showFavoritesOnly) },
                 )
             }
-            item(key = "flt_replays") {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.guide_replays_filter),
-                    selected = showReplaysOnly,
-                    selectable = true,
-                    role = Role.Checkbox,
-                    accentTint = DialbirdGold,
-                    maxLines = 1,
-                    onClick = { viewModel.setTvGuideReplaysOnly(!showReplaysOnly) },
-                )
+            if (!replaysLocked) {
+                item(key = "flt_replays") {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_replays_filter),
+                        selected = showReplaysOnly,
+                        selectable = true,
+                        role = Role.Checkbox,
+                        accentTint = DialbirdGold,
+                        maxLines = 1,
+                        onClick = { viewModel.setTvGuideReplaysOnly(!showReplaysOnly) },
+                    )
+                }
             }
             if (offlineCount > 0 || state.showUnhealthyFeeds) {
                 item(key = "flt_offline") {
@@ -466,6 +608,27 @@ fun TvGuideScreen(
                 )
             }
         }
+            if (filterBarState.canScrollBackward) {
+                val startFadeColors = if (filterIsRtl) listOf(Color.Transparent, filterFadeBg) else listOf(filterFadeBg, Color.Transparent)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .width(20.dp)
+                        .height(36.dp)
+                        .background(Brush.horizontalGradient(startFadeColors)),
+                )
+            }
+            if (filterBarState.canScrollForward) {
+                val endFadeColors = if (filterIsRtl) listOf(filterFadeBg, Color.Transparent) else listOf(Color.Transparent, filterFadeBg)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(20.dp)
+                        .height(36.dp)
+                        .background(Brush.horizontalGradient(endFadeColors)),
+                )
+            }
+        }
         if (state.guideHealth.shouldShowBanner) {
             Spacer(modifier = Modifier.height(8.dp))
             GuideHealthBanner(
@@ -473,6 +636,7 @@ fun TvGuideScreen(
                 isSyncing = state.isSyncing,
                 activeTimeZone = activeTimeZone,
                 use24HourTime = state.use24HourTime,
+                onSyncAll = { viewModel.syncAllSources() },
                 onRetryGuide = { viewModel.syncEpgOnlyNow() },
                 onOpenSettings = { viewModel.selectSection(NavSection.SETTINGS) },
             )
@@ -490,6 +654,21 @@ fun TvGuideScreen(
                 }
                 return@Column
             }
+            val failingSources = state.sources.filter { it.enabled && it.lastSyncError.isNotBlank() }
+            val hasZeroChannelErrors = !resetFilter && !state.isSyncing && failingSources.isNotEmpty()
+            val cardBody = if (hasZeroChannelErrors) {
+                failingSources.joinToString("\n") { "${it.name}: ${it.lastSyncError}" }
+            } else {
+                stringResource(
+                    when {
+                        state.isSyncing -> Res.string.guide_loading_channels_title
+                        showReplaysOnly -> Res.string.guide_no_replays_body
+                        showFavoritesOnly -> Res.string.guide_no_favorites_body
+                        resetFilter -> Res.string.guide_no_group_channels_body
+                        else -> Res.string.guide_no_channels_body
+                    }
+                )
+            }
             DialbirdInfoCard(
                 title = stringResource(
                     when {
@@ -500,15 +679,7 @@ fun TvGuideScreen(
                         else -> Res.string.guide_no_channels_title
                     }
                 ),
-                body = stringResource(
-                    when {
-                        state.isSyncing -> Res.string.guide_loading_channels_body
-                        showReplaysOnly -> Res.string.guide_no_replays_body
-                        showFavoritesOnly -> Res.string.guide_no_favorites_body
-                        resetFilter -> Res.string.guide_no_group_channels_body
-                        else -> Res.string.guide_no_channels_body
-                    }
-                ),
+                body = cardBody,
                 actionLabel = when {
                     resetFilter -> stringResource(Res.string.guide_show_all_channels)
                     state.isSyncing -> null
@@ -535,6 +706,7 @@ fun TvGuideScreen(
                 isPhoneCompact = isPhoneCompact,
                 listState = listState,
                 targetChannelId = targetChannelId,
+                currentlyPlayingChannelId = currentlyPlayingChannelId,
                 targetFocusRequester = targetFocusRequester,
                 windowStep = windowStep,
                 showDateJump = showDateJump,
@@ -591,6 +763,7 @@ fun TvGuideScreen(
                             isPhoneCompact = isPhoneCompact,
                             isFavorite = ch.channelId in state.favoriteChannelIds,
                             isUnhealthy = ch.channelId in state.unhealthyChannelIds,
+                            isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                             verifiedBadge = verifiedBadge,
                             cardFocusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
                             onToggleFavorite = {
@@ -622,12 +795,52 @@ fun TvGuideScreen(
             }
         }
     }
+    if (keypadBuffer.isNotEmpty()) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(18.dp)
+                .clip(GuideBarShape)
+                .background(Color(0xEB070C0A))
+                .border(1.5.dp, DialbirdGold, GuideBarShape)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = keypadBuffer,
+                color = DialbirdWhite,
+                style = com.dialbird.app.ui.theme.TabularTextStyle,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = stringResource(Res.string.guide_keypad_hint),
+                color = DialbirdTextMuted,
+                fontSize = 11.sp,
+            )
+        }
+    }
+    }
 
-    recordingTarget?.let { (ch, prog) ->
-        com.dialbird.app.ui.recording.RecordDialog(ch, prog.title, prog.startEpochSec, prog.endEpochSec,
-            activeTimeZone, viewModel) { recordingTarget = null }
+    if (state.enabledModules.effectiveDvr) {
+        recordingTarget?.let { (ch, prog) ->
+            com.dialbird.app.ui.recording.RecordDialog(ch, prog.title, prog.startEpochSec, prog.endEpochSec,
+                activeTimeZone, viewModel) { recordingTarget = null }
+        }
     }
     detailTarget?.let { (ch, prog) ->
+        val canDirectArchive = StreamUrlResolver.isCatchupAvailable(ch, prog, nowSecState.value)
+        val allowCatchup = !(state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays)
+        val syntheticCatchupEligible = allowCatchup &&
+            !canDirectArchive &&
+            prog.endEpochSec <= nowSecState.value &&
+            viewModel.isChannelOrSourceCatchupCapable(ch, state)
+        val isFollowed = prog.title.isNotBlank() && state.followedProgrammes.any { rule ->
+            !rule.deleted &&
+                rule.titleQuery.equals(prog.title.trim(), ignoreCase = true) &&
+                (rule.channelId.isNullOrBlank() || rule.channelId == ch.channelId)
+        }
         ProgramDetailDialog(
             channel = ch,
             program = prog,
@@ -636,7 +849,10 @@ fun TvGuideScreen(
             use24Hour = state.use24HourTime,
             reminders = state.reminders,
             showAsInspector = state.isTvDevice,
-            allowCatchup = !(state.parent.restricted && state.parent.lockReplays),
+            allowCatchup = allowCatchup,
+            isSyntheticCatchupEligible = syntheticCatchupEligible,
+            isFollowedProgramme = isFollowed,
+            canRecord = state.enabledModules.effectiveDvr,
             onRecord = { detailTarget = null; recordingTarget = ch to prog },
             onWatchLive = {
                 detailTarget = null
@@ -645,6 +861,17 @@ fun TvGuideScreen(
             onPlayCatchup = {
                 detailTarget = null
                 viewModel.openCatchupProgram(ch, prog)
+            },
+            onPlaySyntheticCatchup = {
+                detailTarget = null
+                viewModel.playSyntheticCatchup(ch, prog)
+            },
+            onToggleFollowProgramme = {
+                viewModel.toggleFollowProgramme(
+                    title = prog.title,
+                    channelId = ch.channelId,
+                    channelName = ch.title,
+                )
             },
             onToggleReminder = { rem ->
                 if (rem != null) {
@@ -670,29 +897,61 @@ fun TvGuideScreen(
     if (showGuideSearch) {
         val searchNowSec = nowSecState.value
         GuideProgramSearchDialog(
+            initialQuery = state.guideSearchQuery,
             nowSec = searchNowSec,
             activeTimeZone = activeTimeZone,
             use24Hour = state.use24HourTime,
+            channelPrefs = state.channelPrefs,
+            epgByChannelId = state.epgByChannelId,
+            onSearchChannels = { q -> viewModel.searchGuideChannels(q) },
+            onSelectChannel = { ch ->
+                detailReturnFocus = null
+                showGuideSearch = false
+                viewModel.clearGuideSearchQuery()
+                viewModel.openChannelInSinglePlayer(ch)
+            },
+            onJumpToGuideChannel = { ch ->
+                detailReturnFocus = null
+                showGuideSearch = false
+                viewModel.clearGuideSearchQuery()
+                windowStep.intValue = 0
+                viewModel.focusChannelInGuide(ch.channelId)
+            },
             onSearch = { q -> viewModel.searchGuidePrograms(q) },
             onSelectHit = { hit ->
                 showGuideSearch = false
+                viewModel.clearGuideSearchQuery()
                 val prog = hit.program
                 val isLive = searchNowSec in prog.startEpochSec until prog.endEpochSec
-                val isPastCatchup = prog.endEpochSec <= searchNowSec && StreamUrlResolver.isCatchupAvailable(hit.channel, prog, searchNowSec)
+                val allowCatchup = !replaysLocked
+                val isPastCatchup = allowCatchup && prog.endEpochSec <= searchNowSec && StreamUrlResolver.isCatchupAvailable(hit.channel, prog, searchNowSec)
                 when {
-                    isLive -> viewModel.openChannelInSinglePlayer(hit.channel, guideProgramStartSec = prog.startEpochSec.takeIf { state.tvGuideGridMode })
-                    isPastCatchup -> viewModel.openCatchupProgram(hit.channel, prog)
-                    else -> detailTarget = hit.channel to prog
+                    isLive -> {
+                        detailReturnFocus = null
+                        viewModel.openChannelInSinglePlayer(hit.channel, guideProgramStartSec = prog.startEpochSec.takeIf { state.tvGuideGridMode })
+                    }
+                    isPastCatchup -> {
+                        detailReturnFocus = null
+                        viewModel.openCatchupProgram(hit.channel, prog)
+                    }
+                    else -> {
+                        detailReturnFocus = searchBtnFocusRequester
+                        detailTarget = hit.channel to prog
+                    }
                 }
             },
-            onDismiss = { showGuideSearch = false },
+            onDismiss = {
+                detailReturnFocus = null
+                showGuideSearch = false
+                viewModel.clearGuideSearchQuery()
+            },
         )
     }
 
     contextChannel?.let { ch ->
         val chPref = state.channelPrefs[ch.channelId]
         val castChannel = LocalCastChannel.current
-        val restricted = state.parent.restricted
+        val restricted = state.isMutationRestricted
         ChannelContextMenuDialog(
             channel = ch,
             isFavorite = ch.channelId in state.favoriteChannelIds,
@@ -717,8 +976,8 @@ fun TvGuideScreen(
             onSearchEpgChannels = if (restricted) null else ({ query -> viewModel.searchEpgChannels(query) }),
             backupCandidates = if (restricted) emptyList() else state.allEnabledChannels,
             onSetBackupChannelId = if (restricted) null else ({ backupId -> viewModel.setChannelBackupChannelId(ch.channelId, backupId) }),
-            onCastChannel = if (!state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
-            onOpenExternal = if (restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
+            onCastChannel = if (!restricted && !state.effectiveParentRules.restricted && !state.isTvDevice && state.cast.isSupported && castChannel != null) ({ castChannel(ch) }) else null,
+            onOpenExternal = if (restricted || state.effectiveParentRules.restricted) null else ({ platformUi.openChannelInExternalPlayer(viewModel, ch) }),
             onDismiss = { contextChannel = null },
         )
     }
@@ -726,9 +985,15 @@ fun TvGuideScreen(
 
 @Composable
 private fun GuideProgramSearchDialog(
+    initialQuery: String = "",
     nowSec: Long,
     activeTimeZone: TimeZone,
     use24Hour: Boolean,
+    channelPrefs: Map<String, ChannelPrefEntity> = emptyMap(),
+    epgByChannelId: Map<String, List<EpgProgramEntity>> = emptyMap(),
+    onSearchChannels: suspend (String) -> List<ChannelEntity> = { emptyList() },
+    onSelectChannel: (ChannelEntity) -> Unit = {},
+    onJumpToGuideChannel: ((ChannelEntity) -> Unit)? = null,
     onSearch: suspend (String) -> List<EpgSearchResult>,
     onSelectHit: (EpgSearchResult) -> Unit,
     onDismiss: () -> Unit,
@@ -736,7 +1001,8 @@ private fun GuideProgramSearchDialog(
     val activeLocale = rememberActiveDialbirdLocale()
     val isVoiceAvailable = LocalIsVoiceSearchAvailable.current
     val launchVoice = LocalLaunchVoiceSearch.current
-    var query by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
+    var channelResults by remember { mutableStateOf<List<ChannelEntity>>(emptyList()) }
     var results by remember { mutableStateOf<List<EpgSearchResult>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     val searchFocus = remember { FocusRequester() }
@@ -746,22 +1012,47 @@ private fun GuideProgramSearchDialog(
         runCatching { searchFocus.requestFocus() }
     }
 
+    val currentChannelSearch = rememberUpdatedState(onSearchChannels)
+    val currentSearch = rememberUpdatedState(onSearch)
     LaunchedEffect(query) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) {
+            channelResults = emptyList()
             results = emptyList()
             searching = false
             return@LaunchedEffect
         }
         searching = true
         delay(200L)
-        results = try {
-            onSearch(trimmed)
+        val (chHits, progHits) = try {
+            coroutineScope {
+                val chDeferred = async {
+                    try {
+                        currentChannelSearch.value(trimmed).distinctBy { it.channelId }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                }
+                val progDeferred = async {
+                    try {
+                        currentSearch.value(trimmed).distinctBy { it.channel.channelId to it.program.startEpochSec }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                }
+                chDeferred.await() to progDeferred.await()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
-            emptyList()
+            emptyList<ChannelEntity>() to emptyList()
         }
+        channelResults = chHits
+        results = progHits
         searching = false
     }
 
@@ -806,10 +1097,10 @@ private fun GuideProgramSearchDialog(
                     fontSize = 12.sp,
                 )
             }
-            searching && results.isEmpty() -> {
+            searching && channelResults.isEmpty() && results.isEmpty() -> {
                 Text(stringResource(Res.string.guide_searching_schedule), color = DialbirdTextMuted, fontSize = 13.sp)
             }
-            results.isEmpty() -> {
+            channelResults.isEmpty() && results.isEmpty() -> {
                 Text(stringResource(Res.string.guide_search_no_results), color = DialbirdTextMuted, fontSize = 13.sp)
             }
             else -> {
@@ -817,6 +1108,79 @@ private fun GuideProgramSearchDialog(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (channelResults.isNotEmpty()) {
+                        item(key = "gs_hdr_channels") {
+                            Text(
+                                text = "${stringResource(Res.string.nav_channels_short)} (${channelResults.size})",
+                                color = DialbirdAccentText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        items(channelResults, key = { "gs_ch_${it.channelId}" }) { ch ->
+                            val pref = channelPrefs[ch.channelId]
+                            val dispTitle = pref?.customTitle?.takeIf { it.isNotBlank() } ?: ch.title
+                            val numPrefix = ch.channelNumber?.let { "$it · " }.orEmpty()
+                            val nowProg = EpgSelectionPolicy.selectCurrentAndNext(epgByChannelId[ch.channelId].orEmpty(), nowSec).first
+                            val rawGroupLabel = pref?.customGroup?.takeIf { it.isNotBlank() } ?: ch.bucket.ifBlank { ch.rawGroup }
+                            val groupLabel = DialbirdStringMappers.localizedBucketLabel(rawGroupLabel)
+                            val subText = if (nowProg != null && nowProg.title.isNotBlank()) {
+                                "$groupLabel · ${nowProg.title}"
+                            } else {
+                                groupLabel
+                            }
+                            DialbirdDoubleRingCard(onClick = { onSelectChannel(ch) }) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    ChannelBadgeOrLogo(ch, size = 34.dp)
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = "$numPrefix$dispTitle",
+                                                color = DialbirdWhite,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
+                                        }
+                                        if (subText.isNotBlank()) {
+                                            Text(
+                                                text = subText,
+                                                color = DialbirdTextMuted,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    if (onJumpToGuideChannel != null) {
+                                        DialbirdActionPill(
+                                            label = stringResource(Res.string.nav_guide_short),
+                                            maxLines = 1,
+                                            onClick = { onJumpToGuideChannel(ch) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (results.isNotEmpty()) {
+                        item(key = "gs_hdr_programs") {
+                            Text(
+                                text = "${stringResource(Res.string.nav_guide_short)} (${results.size})",
+                                color = DialbirdAccentText,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(top = if (channelResults.isNotEmpty()) 6.dp else 0.dp),
+                            )
+                        }
+                    }
                     items(results, key = { "gs_${it.channel.channelId}_${it.program.startEpochSec}" }) { hit ->
                         val prog = hit.program
                         val isLive = nowSec in prog.startEpochSec until prog.endEpochSec
@@ -850,7 +1214,7 @@ private fun GuideProgramSearchDialog(
                                         )
                                         when {
                                             isLive -> DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
-                                            isPastCatchup -> DialbirdMetadataTag(stringResource(Res.string.common_catchup), com.dialbird.app.ui.theme.DialbirdAccentText)
+                                            isPastCatchup -> DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdAccentText)
                                             else -> DialbirdMetadataTag(stringResource(Res.string.common_upcoming), DialbirdTextMuted)
                                         }
                                     }
@@ -909,7 +1273,7 @@ private fun GuideSpotlightBanner(
     previewRenderedChannelId: String?,
     guidePreviewChannelId: String?,
     reservePreviewFrame: Boolean,
-    lazyWindowPrograms: Map<String, List<EpgProgramEntity>>,
+    lazyProgramSlot: (String) -> MutableState<List<EpgProgramEntity>?>,
     epgByChannelId: Map<String, List<EpgProgramEntity>>,
     favoriteChannelIds: Set<String>,
     nowSecState: State<Long>,
@@ -933,22 +1297,34 @@ private fun GuideSpotlightBanner(
     }
     val fCh = focusedChannel ?: activePreview
     val bannerId = fCh?.channelId
-    val fProg by remember(bannerId, focusedId, focusedStart, lazyWindowPrograms[bannerId], epgByChannelId[bannerId], nowSecState) {
+    val bannerLazyPrograms = bannerId?.let { lazyProgramSlot(it).value }
+    val fProg by remember(bannerId, focusedId, focusedStart, bannerLazyPrograms, epgByChannelId[bannerId], nowSecState) {
         derivedStateOf {
             val id = bannerId ?: return@derivedStateOf null
             val currentPrograms = epgByChannelId[id].orEmpty()
             val explicitStart = focusedStart?.takeIf { id == focusedId }
             val selected = explicitStart?.let { start ->
-                (lazyWindowPrograms[id] ?: currentPrograms).firstOrNull { it.startEpochSec == start }
+                (bannerLazyPrograms ?: currentPrograms).firstOrNull { it.startEpochSec == start }
             }
             selected ?: EpgSelectionPolicy.selectCurrentAndNext(currentPrograms, nowSecState.value).first
         }
     }
     val titleFontFamily = if (isTv || DialbirdLocales.needsSystemFont(activeLocale)) FontFamily.Default else FontFamily.Serif
-    val nowSec = nowSecState.value
-    val isLiveProg = fProg != null && nowSec in fProg!!.startEpochSec until fProg!!.endEpochSec
-    val isPastCatchup = fProg != null && fCh != null && fProg!!.endEpochSec <= nowSec &&
-        StreamUrlResolver.isCatchupAvailable(fCh, fProg!!, nowSec)
+    val isLiveProg by remember(fProg, nowSecState) {
+        derivedStateOf {
+            val cur = nowSecState.value
+            val prog = fProg
+            prog != null && cur in prog.startEpochSec until prog.endEpochSec
+        }
+    }
+    val isPastCatchup by remember(fProg, fCh, nowSecState) {
+        derivedStateOf {
+            val cur = nowSecState.value
+            val prog = fProg
+            prog != null && fCh != null && prog.endEpochSec <= cur &&
+                StreamUrlResolver.isCatchupAvailable(fCh, prog, cur)
+        }
+    }
     val timeRangeText = remember(fProg?.startEpochSec, fProg?.endEpochSec, activeTimeZone, use24HourTime, activeLocale, isRtl) {
         val prog = fProg ?: return@remember ""
         LocaleFormatters.bidiWrap(
@@ -1046,10 +1422,10 @@ private fun GuideSpotlightBanner(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (fProg != null) {
+                fProg?.let { bannerProg ->
                     if (isLiveProg) DialbirdMetadataTag(stringResource(Res.string.common_live), DialbirdLiveGreen)
                     if (isPastCatchup) DialbirdMetadataTag(stringResource(Res.string.common_catchup), com.dialbird.app.ui.theme.DialbirdAccentText)
-                    if (fProg!!.isNew) DialbirdMetadataTag(stringResource(Res.string.common_new), com.dialbird.app.ui.theme.DialbirdAccentText)
+                    if (bannerProg.isNew) DialbirdMetadataTag(stringResource(Res.string.common_new), com.dialbird.app.ui.theme.DialbirdAccentText)
                 }
             }
             Text(
@@ -1144,6 +1520,7 @@ private fun VirtualizedTimelineEpgView(
     isPhoneCompact: Boolean,
     listState: LazyListState,
     targetChannelId: String?,
+    currentlyPlayingChannelId: String? = null,
     targetFocusRequester: FocusRequester,
     windowStep: MutableIntState,
     showDateJump: Boolean,
@@ -1204,7 +1581,10 @@ private fun VirtualizedTimelineEpgView(
         state.sources.filter { it.enabled }.map { Triple(it.id, it.priority, it.epgOffsetMinutes) }
     }
     val lazyWindowPrograms = remember(state.epgRevision, guideSources, state.channelPrefs) {
-        mutableStateMapOf<String, List<EpgProgramEntity>>()
+        HashMap<String, MutableState<List<EpgProgramEntity>?>>()
+    }
+    val lazyProgramSlot: (String) -> MutableState<List<EpgProgramEntity>?> = remember(lazyWindowPrograms) {
+        { channelId -> lazyWindowPrograms.getOrPut(channelId) { mutableStateOf(null) } }
     }
     val loadedRangeByChannel = remember(state.epgRevision, guideSources, state.channelPrefs) {
         HashMap<String, LongRange>()
@@ -1214,7 +1594,7 @@ private fun VirtualizedTimelineEpgView(
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<EpgProgramEntity>>?): Boolean {
                 val evict = size > 180
                 if (evict && eldest != null) {
-                    lazyWindowPrograms.remove(eldest.key)
+                    lazyWindowPrograms.remove(eldest.key)?.value = null
                     loadedRangeByChannel.remove(eldest.key)
                 }
                 return evict
@@ -1264,12 +1644,20 @@ private fun VirtualizedTimelineEpgView(
                 if (missing.isNotEmpty()) {
                     val fetchFrom = windowStartSec - 1800L
                     val fetchTo = windowEndSec + 1800L
-                    val loaded = viewModel.loadProgramsForWindow(missing, fetchFrom, fetchTo)
-                    for (ch in missing) {
-                        val progs = loaded[ch.channelId].orEmpty()
-                        loadedRangeByChannel[ch.channelId] = fetchFrom..fetchTo
-                        lruWindowCache[ch.channelId] = progs
-                        lazyWindowPrograms[ch.channelId] = progs
+                    val loaded = try {
+                        viewModel.loadProgramsForWindow(missing, fetchFrom, fetchTo)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (loaded != null) {
+                        for (ch in missing) {
+                            val progs = loaded[ch.channelId].orEmpty()
+                            loadedRangeByChannel[ch.channelId] = fetchFrom..fetchTo
+                            lruWindowCache[ch.channelId] = progs
+                            lazyProgramSlot(ch.channelId).value = progs
+                        }
                     }
                 }
             }
@@ -1328,7 +1716,7 @@ private fun VirtualizedTimelineEpgView(
                 previewRenderedChannelId = previewRenderedChannelId,
                 guidePreviewChannelId = state.guidePreviewChannelId,
                 reservePreviewFrame = pinSpotlightPermanently,
-                lazyWindowPrograms = lazyWindowPrograms,
+                lazyProgramSlot = lazyProgramSlot,
                 epgByChannelId = state.epgByChannelId,
                 favoriteChannelIds = state.favoriteChannelIds,
                 nowSecState = nowSecState,
@@ -1503,6 +1891,23 @@ private fun VirtualizedTimelineEpgView(
             if (rowIdx >= 0 && listState.layoutInfo.visibleItemsInfo.none { it.key == targetChannelId }) {
                 listState.scrollToItem(rowIdx + headerItemOffset)
             }
+            if (targetChannelId != null) {
+                val targetSlot = lazyProgramSlot(targetChannelId)
+                val alreadyHasTargetProgram = state.epgByChannelId[targetChannelId]?.any { it.startEpochSec == retStart } == true ||
+                    state.replayWindowProgramsByChannelId[targetChannelId]?.any { it.startEpochSec == retStart } == true ||
+                    targetSlot.value?.any { it.startEpochSec == retStart } == true
+                if (!alreadyHasTargetProgram) {
+                    withTimeoutOrNull(1_500L) {
+                        snapshotFlow {
+                            val covered = loadedRangeByChannel[targetChannelId]
+                            targetSlot.value != null &&
+                                covered != null &&
+                                windowStartSec >= covered.first &&
+                                windowEndSec <= covered.last
+                        }.first { it }
+                    }
+                }
+            }
             androidx.compose.runtime.withFrameNanos { }
             val focused = runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
             if (!focused) {
@@ -1518,10 +1923,11 @@ private fun VirtualizedTimelineEpgView(
         val rowJumpFocusRequester = remember { FocusRequester() }
         LaunchedEffect(pendingEdgeRestore, windowStepOffset) {
             val pending = pendingEdgeRestore ?: return@LaunchedEffect
-            kotlinx.coroutines.withTimeoutOrNull(600L) {
+            val pendingSlot = lazyProgramSlot(pending.first)
+            withTimeoutOrNull(600L) {
                 snapshotFlow {
                     val covered = loadedRangeByChannel[pending.first]
-                    pending.first in lazyWindowPrograms &&
+                    pendingSlot.value != null &&
                         covered != null &&
                         windowStartSec >= covered.first &&
                         windowEndSec <= covered.last
@@ -1630,7 +2036,7 @@ private fun VirtualizedTimelineEpgView(
                             previewHasSlot = previewHasSlot,
                             previewRenderedChannelId = previewRenderedChannelId,
                             guidePreviewChannelId = state.guidePreviewChannelId,
-                            lazyWindowPrograms = lazyWindowPrograms,
+                            lazyProgramSlot = lazyProgramSlot,
                             epgByChannelId = state.epgByChannelId,
                             favoriteChannelIds = state.favoriteChannelIds,
                             nowSecState = nowSecState,
@@ -1645,18 +2051,28 @@ private fun VirtualizedTimelineEpgView(
                 }
                 items(channels.size, key = { channels[it].channelId }, contentType = { "guide_channel_row" }) { rowIdx ->
                     val ch = channels[rowIdx]
-                    val rawProgs = (if (state.tvGuideReplaysOnly) state.replayWindowProgramsByChannelId[ch.channelId] else null)
-                        ?: lazyWindowPrograms[ch.channelId]?.takeIf { it.isNotEmpty() }
-                        ?: state.replayWindowProgramsByChannelId[ch.channelId]
-                        ?: state.epgByChannelId[ch.channelId]
-                        ?: lazyWindowPrograms[ch.channelId]
-                        ?: emptyList()
-                    val progs = remember(rawProgs, windowStartSec, windowEndSec, state.tvGuideReplaysOnly, nowSecState.value, ch.channelId) {
-                        rawProgs.filter { prog ->
-                            prog.endEpochSec > windowStartSec &&
-                                prog.startEpochSec < windowEndSec &&
-                                (!state.tvGuideReplaysOnly || StreamUrlResolver.isCatchupAvailable(ch, prog, nowSecState.value))
-                        }.sortedBy { it.startEpochSec }
+                    val rowLazyPrograms = lazyProgramSlot(ch.channelId).value
+                    val rawProgs = if (state.tvGuideReplaysOnly) {
+                        state.replayWindowProgramsByChannelId[ch.channelId]?.takeIf { it.isNotEmpty() }
+                            ?: state.epgByChannelId[ch.channelId]
+                            ?: rowLazyPrograms
+                            ?: emptyList()
+                    } else {
+                        state.epgByChannelId[ch.channelId]?.takeIf { it.isNotEmpty() }
+                            ?: rowLazyPrograms?.takeIf { it.isNotEmpty() }
+                            ?: state.replayWindowProgramsByChannelId[ch.channelId]
+                            ?: rowLazyPrograms
+                            ?: emptyList()
+                    }
+                    val progs by remember(rawProgs, windowStartSec, windowEndSec, state.tvGuideReplaysOnly, ch.channelId, nowSecState) {
+                        derivedStateOf {
+                            val curNow = if (state.tvGuideReplaysOnly) nowSecState.value else 0L
+                            rawProgs.filter { prog ->
+                                prog.endEpochSec > windowStartSec &&
+                                    prog.startEpochSec < windowEndSec &&
+                                    (!state.tvGuideReplaysOnly || StreamUrlResolver.isCatchupAvailable(ch, prog, curNow))
+                            }.sortedBy { it.startEpochSec }
+                        }
                     }
                     val edgeRestoreForRow = pendingEdgeRestore?.takeIf { it.first == ch.channelId }?.second
                     val isRowJumpTarget = pendingRowFocusIdx == rowIdx
@@ -1685,6 +2101,7 @@ private fun VirtualizedTimelineEpgView(
                         isFavorite = ch.channelId in state.favoriteChannelIds,
                         isOffline = ch.channelId in state.unhealthyChannelIds,
                         isPreviewing = state.guidePreviewChannelId == ch.channelId,
+                        isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                         verifiedBadge = state.verifiedStreamStats[ch.channelId]
                             ?.let(VerifiedStreamStatsFormatter::formatBadge),
                         focusRequester = if (isTargetRow) targetFocusRequester else null,
@@ -1912,6 +2329,26 @@ fun buildTimelineCells(
     }
 }
 
+internal fun findTimelineFocusTransferIndex(
+    cells: List<TimelineCellSpec>,
+    lostCellKey: String?,
+    lostCellMidSec: Long?,
+    anchorCellIndex: Int,
+    channelId: String,
+): Int? {
+    if (lostCellKey == null || cells.isEmpty()) return null
+    if (cells.any { it.key == lostCellKey }) return null
+    if (lostCellKey == "empty_$channelId") {
+        return anchorCellIndex.coerceIn(0, cells.lastIndex)
+    }
+    val targetSec = lostCellMidSec ?: return anchorCellIndex.coerceIn(0, cells.lastIndex)
+    val exact = cells.indexOfFirst { targetSec in it.startSec until it.endSec }
+    if (exact >= 0) return exact
+    return cells.indices.minByOrNull { idx ->
+        kotlin.math.abs((cells[idx].startSec + cells[idx].endSec) / 2L - targetSec)
+    }
+}
+
 @Composable
 private fun TimelineChannelRowVirtualized(
     channel: ChannelEntity,
@@ -1929,6 +2366,7 @@ private fun TimelineChannelRowVirtualized(
     isFavorite: Boolean,
     isOffline: Boolean,
     isPreviewing: Boolean,
+    isNowPlaying: Boolean = false,
     verifiedBadge: String? = null,
     focusRequester: FocusRequester?,
     rowJumpFocusRequester: FocusRequester? = null,
@@ -2076,6 +2514,9 @@ private fun TimelineChannelRowVirtualized(
                             if (isOffline) {
                                 DialbirdMetadataTag(stringResource(Res.string.common_offline), DialbirdRose)
                             }
+                            if (isNowPlaying) {
+                                DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
+                            }
                             if (isPreviewing) {
                                 Box(Modifier.width(6.dp).height(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(DialbirdLiveGreen))
                             }
@@ -2113,12 +2554,55 @@ private fun TimelineChannelRowVirtualized(
 
         // Exact absolute-positioned timeline Layout aligned strictly to header columns & now-line (U-G1)
         val spanSec = (windowEndSec - windowStartSec).coerceAtLeast(1L).toDouble()
-        val cellScope = longPressScope ?: rememberCoroutineScope()
+        val fallbackScope = rememberCoroutineScope()
+        val cellScope = longPressScope ?: fallbackScope
+        var lastFocusedCellKey by remember { mutableStateOf<String?>(null) }
+        var lastFocusedCellMidSec by remember { mutableStateOf<Long?>(null) }
+        val cellReplacementRequester = remember { FocusRequester() }
+        val latestCells by rememberUpdatedState(cells)
+        val transferCellIdx = remember(
+            cells,
+            lastFocusedCellKey,
+            lastFocusedCellMidSec,
+            anchorCellIndex,
+            channel.channelId,
+            rowJumpFocusRequester,
+            edgeRestoreFocusRequester,
+        ) {
+            if (rowJumpFocusRequester != null || edgeRestoreFocusRequester != null) {
+                null
+            } else {
+                findTimelineFocusTransferIndex(
+                    cells = cells,
+                    lostCellKey = lastFocusedCellKey,
+                    lostCellMidSec = lastFocusedCellMidSec,
+                    anchorCellIndex = anchorCellIndex,
+                    channelId = channel.channelId,
+                )
+            }
+        }
+        LaunchedEffect(cells, transferCellIdx) {
+            if (transferCellIdx != null) {
+                withFrameNanos { }
+                runCatching { cellReplacementRequester.requestFocus() }
+                lastFocusedCellKey = cells.getOrNull(transferCellIdx)?.key
+                lastFocusedCellMidSec = cells.getOrNull(transferCellIdx)?.let { (it.startSec + it.endSec) / 2L }
+            }
+        }
         Layout(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight()
-                .then(if (pan != null) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier),
+                .then(if (pan != null) Modifier.horizontalScroll(pan).width(gridWidth) else Modifier)
+                .onFocusChanged { focusState ->
+                    if (!focusState.hasFocus) {
+                        val activeKey = lastFocusedCellKey
+                        if (activeKey != null && latestCells.any { it.key == activeKey }) {
+                            lastFocusedCellKey = null
+                            lastFocusedCellMidSec = null
+                        }
+                    }
+                },
             content = {
                 cells.forEachIndexed { idx, cell ->
                     key(cell.key) {
@@ -2128,6 +2612,7 @@ private fun TimelineChannelRowVirtualized(
                             rowJumpFocusRequester != null && idx == anchorCellIndex -> rowJumpFocusRequester
                             edgeRestoreFocusRequester != null && ((edgeRestoreAtEnd && isLast) || (!edgeRestoreAtEnd && isFirst)) -> edgeRestoreFocusRequester
                             cell.program != null && restoreStart == cell.program.startEpochSec -> focusRequester
+                            transferCellIdx == idx -> cellReplacementRequester
                             else -> null
                         }
                         val cellMidSec = (cell.startSec + cell.endSec) / 2L
@@ -2159,7 +2644,11 @@ private fun TimelineChannelRowVirtualized(
                             canPageLater = canPageLater,
                             onPageTimeWindow = onPageTimeWindow,
                             onVerticalStepRow = onVerticalStepRow,
-                            onFocused = { onFocusItem(cell.program, cellMidSec) },
+                            onFocused = {
+                                lastFocusedCellKey = cell.key
+                                lastFocusedCellMidSec = cellMidSec
+                                onFocusItem(cell.program, cellMidSec)
+                            },
                             onLongClick = onLongClickChannel,
                             onClick = {
                                 val p = cell.program
@@ -2237,6 +2726,9 @@ private fun TimelineProgramCell(
 ) {
     var focused by remember { mutableStateOf(false) }
     val keyHold = remember { TimelineCellKeyHoldState() }
+    androidx.compose.runtime.DisposableEffect(keyHold) {
+        onDispose { keyHold.reset() }
+    }
     val currentOnClick by rememberUpdatedState(onClick)
     val currentOnLongClick by rememberUpdatedState(onLongClick)
     val interactionSource = remember { MutableInteractionSource() }
@@ -2446,6 +2938,11 @@ fun ProgramDetailDialog(
     onDismiss: () -> Unit,
     showAsInspector: Boolean = false,
     allowCatchup: Boolean = true,
+    isSyntheticCatchupEligible: Boolean = false,
+    isFollowedProgramme: Boolean = false,
+    canRecord: Boolean = true,
+    onPlaySyntheticCatchup: () -> Unit = {},
+    onToggleFollowProgramme: () -> Unit = {},
 ) {
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -2455,14 +2952,16 @@ fun ProgramDetailDialog(
     val isPast = program.endEpochSec <= nowSec
     val isFuture = program.startEpochSec > nowSec
     val canArchive = allowCatchup && StreamUrlResolver.isCatchupAvailable(channel, program, nowSec)
+    val canSyntheticArchive = allowCatchup && !canArchive && isSyntheticCatchupEligible
     val existingReminder = reminders.firstOrNull {
         it.channelId == channel.channelId && it.triggerEpochSec == program.startEpochSec
     }
     // UI-P0-13: Guarantee initial TV focus across ALL program states (Live, Catch-Up, Future, Past).
     val focusOnWatchLive = isLive
     val focusOnCatchup = !isLive && canArchive
-    val focusOnReminder = !isLive && !canArchive && isFuture
-    val focusOnTuneFallback = !focusOnWatchLive && !focusOnCatchup && !focusOnReminder
+    val focusOnSyntheticCatchup = !isLive && !canArchive && canSyntheticArchive
+    val focusOnReminder = !isLive && !canArchive && !canSyntheticArchive && isFuture
+    val focusOnTuneFallback = !focusOnWatchLive && !focusOnCatchup && !focusOnSyntheticCatchup && !focusOnReminder
 
     val timeRange = LocaleFormatters.bidiWrap(
         "${formatEpochClock(program.startEpochSec, activeTimeZone, use24Hour, activeLocale)} – ${formatEpochClock(program.endEpochSec, activeTimeZone, use24Hour, activeLocale)}",
@@ -2504,7 +3003,7 @@ fun ProgramDetailDialog(
                     )
                 }
             }
-            if (isPast && allowCatchup && channel.hasCatchup && !canArchive) {
+            if (isPast && allowCatchup && channel.hasCatchup && !canArchive && !canSyntheticArchive) {
                 Text(stringResource(Res.string.guide_outside_catchup_window), color = DialbirdTextMuted)
             }
             if (program.description.isNotBlank()) {
@@ -2539,6 +3038,14 @@ fun ProgramDetailDialog(
                         accentTint = DialbirdGold,
                         onClick = onPlayCatchup,
                     )
+                } else if (canSyntheticArchive) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_synthetic_catchup),
+                        focusRequester = if (focusOnSyntheticCatchup) primaryFocus else null,
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        onClick = onPlaySyntheticCatchup,
+                    )
                 }
                 if (isFuture) {
                     DialbirdActionPill(
@@ -2549,13 +3056,22 @@ fun ProgramDetailDialog(
                         onClick = { onToggleReminder(existingReminder) },
                     )
                 }
-                if (!isPast) DialbirdActionPill(stringResource(if (isFuture) Res.string.guide_schedule_recording else Res.string.guide_record_program), onClick = onRecord)
+                if (!isPast && canRecord) DialbirdActionPill(stringResource(if (isFuture) Res.string.guide_schedule_recording else Res.string.guide_record_program), onClick = onRecord)
+                if (program.title.isNotBlank()) {
+                    DialbirdActionPill(
+                        label = stringResource(if (isFollowedProgramme) Res.string.guide_following_programme else Res.string.guide_follow_programme),
+                        selected = isFollowedProgramme,
+                        accentTint = com.dialbird.app.ui.theme.DialbirdAccentText,
+                        onClick = onToggleFollowProgramme,
+                    )
+                }
                 DialbirdActionPill(stringResource(Res.string.guide_channel_options), onClick = onOpenChannelOptions)
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChannelGuideRow(
     channel: ChannelEntity,
@@ -2569,6 +3085,7 @@ fun ChannelGuideRow(
     isPhoneCompact: Boolean = false,
     isFavorite: Boolean = false,
     isUnhealthy: Boolean = false,
+    isNowPlaying: Boolean = false,
     verifiedBadge: String? = null,
     cardFocusRequester: FocusRequester? = null,
     onToggleFavorite: (() -> Unit)? = null,
@@ -2638,8 +3155,13 @@ fun ChannelGuideRow(
                                     DialbirdFavoriteStarGlyph(filled = true, tint = com.dialbird.app.ui.theme.DialbirdAccentText, size = 13.dp)
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), modifier = Modifier.weight(1f, fill = false), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (isNowPlaying) DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
                                 if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)
                                 else if (channel.heightPx > 0) DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), com.dialbird.app.ui.theme.DialbirdAccentText)
                                 if (channel.hasCatchup) DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdLiveGreen)
@@ -2733,8 +3255,13 @@ fun ChannelGuideRow(
                                 DialbirdFavoriteStarGlyph(filled = true, tint = com.dialbird.app.ui.theme.DialbirdAccentText, size = 14.dp)
                             }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), modifier = Modifier.weight(1f, fill = false), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (isNowPlaying) DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
                             if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)
                             else if (channel.heightPx > 0) DialbirdMetadataTag(ChannelDirectoryPolicy.formatQualityBadge(channel.heightPx, channel.fpsTier), com.dialbird.app.ui.theme.DialbirdAccentText)
                             if (channel.hasCatchup) DialbirdMetadataTag(stringResource(Res.string.common_catchup), DialbirdLiveGreen)
@@ -2836,7 +3363,8 @@ fun RestoreChannelFocusEffect(
         if (listItemIndex >= 0) {
             scrollToItem(listItemIndex)
             delay(24L)
-            if (runCatching { targetFocusRequester.requestFocus() }.isFailure) {
+            val restored = runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
+            if (!restored) {
                 runCatching { fallbackFocusRequester.requestFocus() }
             }
         } else {
@@ -2853,6 +3381,7 @@ private fun GuideHealthBanner(
     isSyncing: Boolean,
     activeTimeZone: TimeZone,
     use24HourTime: Boolean,
+    onSyncAll: () -> Unit,
     onRetryGuide: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -2879,16 +3408,21 @@ private fun GuideHealthBanner(
             com.dialbird.app.data.ingest.GuideHealthStatus.HEALTHY -> Res.string.guide_health_importing_title
         }
     )
+    val displayErrorText = when {
+        health.sourceErrorLines.isNotEmpty() -> health.sourceErrorLines.joinToString("\n")
+        health.errorSummary.isNotBlank() -> health.errorSummary
+        else -> ""
+    }
     val bodyText = when (health.status) {
         com.dialbird.app.data.ingest.GuideHealthStatus.IMPORTING_GUIDE ->
             stringResource(Res.string.guide_health_importing_body)
         com.dialbird.app.data.ingest.GuideHealthStatus.NO_GUIDE_CONFIGURED ->
             stringResource(Res.string.guide_health_none_body)
         com.dialbird.app.data.ingest.GuideHealthStatus.GUIDE_STALE ->
-            if (health.errorSummary.isNotBlank()) {
-                stringResource(Res.string.guide_health_stale_body, health.errorSummary)
-            } else {
-                stringResource(Res.string.guide_health_stale_body_generic)
+            when {
+                health.hasPlaylistSyncError && displayErrorText.isNotEmpty() -> displayErrorText
+                displayErrorText.isNotEmpty() -> stringResource(Res.string.guide_health_stale_body, displayErrorText)
+                else -> stringResource(Res.string.guide_health_stale_body_generic)
             }
         com.dialbird.app.data.ingest.GuideHealthStatus.NO_CHANNELS_MATCHED ->
             stringResource(Res.string.guide_health_unmatched_body, sourcesText)
@@ -2930,7 +3464,13 @@ private fun GuideHealthBanner(
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(titleText, color = titleColor, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             if (bodyText.isNotEmpty()) {
-                Text(bodyText, color = DialbirdTextMuted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    text = bodyText,
+                    color = if (health.hasPlaylistSyncError) DialbirdRose else DialbirdTextMuted,
+                    fontSize = 12.sp,
+                    maxLines = if (health.sourceErrorLines.isNotEmpty() || health.hasPlaylistSyncError) 4 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             if (health.latestPlaylistSyncEpochSec > 0L || health.latestGuideSyncEpochSec > 0L) {
                 Text(
@@ -2949,13 +3489,27 @@ private fun GuideHealthBanner(
                     onClick = onOpenSettings,
                 )
             } else if (health.status != com.dialbird.app.data.ingest.GuideHealthStatus.IMPORTING_GUIDE) {
-                DialbirdActionPill(
-                    label = stringResource(Res.string.guide_health_retry_btn),
-                    selected = true,
-                    accentTint = DialbirdGold,
-                    enabled = !isSyncing,
-                    onClick = onRetryGuide,
-                )
+                if (health.hasPlaylistSyncError) {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_sync_now),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        enabled = !isSyncing,
+                        onClick = onSyncAll,
+                    )
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_health_settings_btn),
+                        onClick = onOpenSettings,
+                    )
+                } else {
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.guide_health_retry_btn),
+                        selected = true,
+                        accentTint = DialbirdGold,
+                        enabled = !isSyncing,
+                        onClick = onRetryGuide,
+                    )
+                }
             }
         }
     }

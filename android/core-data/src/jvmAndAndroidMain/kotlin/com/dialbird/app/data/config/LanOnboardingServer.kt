@@ -16,7 +16,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.datetime.toKotlinTimeZone
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.BufferedInputStream
@@ -337,6 +336,10 @@ class LanOnboardingServer(
                         handleClient(client)
                     } catch (_: IOException) {
                         // Browsers can close their first handshake while showing the certificate prompt.
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (failure: Throwable) {
+                        java.util.logging.Logger.getLogger("LanOnboardingServer").warning("Client request failed (${failure.javaClass.simpleName})")
                     } finally {
                         activeClientSockets.remove(client)
                         runCatching { client.close() }
@@ -358,13 +361,17 @@ class LanOnboardingServer(
     }
 
     private fun runCloneDiscoveryResponder(myGen: Long) {
-        val sock = runCatching {
-            java.net.DatagramSocket(null).apply {
+        val rawSock = runCatching { java.net.DatagramSocket(null) }.getOrNull() ?: return
+        val sock = try {
+            rawSock.apply {
                 reuseAddress = true
                 bind(InetSocketAddress(LanTvCloneClient.DISCOVERY_PORT))
                 soTimeout = 600
             }
-        }.getOrNull() ?: return
+        } catch (_: Exception) {
+            runCatching { rawSock.close() }
+            return
+        }
         discoverySocket = sock
         val deviceLabel = com.dialbird.app.recording.SmbSharedDvrIndex.localDeviceLabel()
             .replace('|', ' ')
@@ -496,7 +503,7 @@ class LanOnboardingServer(
                     if (editorHtml == null || editorHandler == null) {
                         writeResponse(out, 404, "text/plain; charset=utf-8", strings.errNotFound)
                     } else {
-                        writeResponse(out, 200, "text/html; charset=utf-8", editorHtml)
+                        writeResponse(out, 200, "text/html; charset=utf-8", localizeEditorHtml(editorHtml, lang))
                     }
                 }
                 req.method == "POST" && req.path == "/api/source" -> {
@@ -590,7 +597,7 @@ class LanOnboardingServer(
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errFieldTooLong)}}""")
                         return
                     }
-                    if (!StreamUrlResolver.isSafeHttpUrl(cleanUrl)) {
+                    if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(cleanUrl)) {
                         writeResponse(out, 400, "application/json", """{"ok":false,"error":${jsonEscape(strings.errUnsafeUrl)}}""")
                         return
                     }
@@ -1314,7 +1321,7 @@ class LanOnboardingServer(
 $langOptions
     </select>
   </div>
-  <p class="sub">${htmlEscape(s.subtitle)}${if (editorHandler != null && editorHtmlProvider != null) """ · <a href="/editor" style="color:#4ADE80;font-weight:700">Open Playlist &amp; EPG Editor →</a>""" else ""}</p>
+  <p class="sub">${htmlEscape(s.subtitle)}${if (editorHandler != null && editorHtmlProvider != null) """ · <a href="/editor?lang=${htmlEscape(lang)}" style="color:#4ADE80;font-weight:700">${htmlEscape(s.openEditorLink)}</a>""" else ""}</p>
   <form id="sourceForm" class="card" onsubmit="event.preventDefault();saveSource()">
     <label for="pin">${htmlEscape(s.pinLabel)}</label>
     <input id="pin" dir="ltr" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="${htmlEscape(s.pinPlaceholder)}" />
@@ -1438,13 +1445,13 @@ $langOptions
     </div>
     <button id="jfSaveBtn" class="sec" type="submit">${htmlEscape(jellyfinStringsFor(lang).saveBtnLabel)}</button>
     <div id="jfMsg" class="status-msg" role="status" aria-live="polite"></div>
-  </form>""" else ""}${if (onConfigureSmb != null) """
+  </form>""" else ""}${if (onConfigureSmb != null) { val smb = smbStringsFor(lang); """
   <form id="smbForm" class="card" onsubmit="event.preventDefault();saveSmb()">
-    <label for="smbHost">SMB NAS DVR Host / IP</label>
+    <label for="smbHost">${htmlEscape(smb.hostLabel)}</label>
     <input id="smbHost" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="192.168.1.50" />
     <div class="row">
-      <div><label for="smbShare">SMB Share</label><input id="smbShare" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="recordings" /></div>
-      <div><label for="smbSubdir">Subfolder</label><input id="smbSubdir" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" value="Dialbird" /></div>
+      <div><label for="smbShare">${htmlEscape(smb.shareLabel)}</label><input id="smbShare" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="recordings" /></div>
+      <div><label for="smbSubdir">${htmlEscape(smb.subdirLabel)}</label><input id="smbSubdir" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" value="Dialbird" /></div>
     </div>
     <div class="row">
       <div><label for="smbUser">${htmlEscape(s.usernameLabel)}</label><input id="smbUser" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
@@ -1457,12 +1464,12 @@ $langOptions
       </div>
     </div>
     <div class="row">
-      <div><label for="smbDomain">Workgroup / Domain</label><input id="smbDomain" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
-      <div style="display:flex;align-items:flex-end"><label for="smbFall" style="margin:0"><input id="smbFall" type="checkbox" style="width:auto;margin-inline-end:6px" />Allow SMB2 unencrypted fallback</label></div>
+      <div><label for="smbDomain">${htmlEscape(smb.domainLabel)}</label><input id="smbDomain" dir="ltr" autocapitalize="none" autocorrect="off" spellcheck="false" /></div>
+      <div style="display:flex;align-items:flex-end"><label for="smbFall" style="margin:0"><input id="smbFall" type="checkbox" style="width:auto;margin-inline-end:6px" />${htmlEscape(smb.allowFallbackLabel)}</label></div>
     </div>
-    <button id="smbSaveBtn" class="sec" type="submit">Save SMB NAS Config</button>
+    <button id="smbSaveBtn" class="sec" type="submit">${htmlEscape(smb.saveBtnLabel)}</button>
     <div id="smbMsg" class="status-msg" role="status" aria-live="polite"></div>
-  </form>""" else ""}
+  </form>""" } else ""}
   <form id="restoreForm" class="card" onsubmit="event.preventDefault();restoreBackup()">
     <label for="bakFile">${htmlEscape(s.restoreLabel)}</label>
     <input id="bakFile" type="file" accept=".json,application/json" />
@@ -1494,13 +1501,13 @@ var T = {
   restored: ${jsonEscape(s.jsRestored)},
   restoreFail: ${jsonEscape(s.jsRestoreFailed)}
 };
-var DRAFT_IDS = ['pin','preset','name','xBase','xBackup','xUser','xPass','xEpg','portalUrl','portalMac','portalUser','portalPass','portalEpg','playlistUrl','epgUrl','hdrName','hdrVal','hdhrHost','hdhrEpg','dspUrl','dspProfile','dspUser','mode','maxConn','expiryDate'];
+var DRAFT_IDS = ['preset','name','xBase','xBackup','xUser','xEpg','portalUrl','portalMac','portalUser','portalEpg','playlistUrl','epgUrl','hdrName','hdhrHost','hdhrEpg','dspUrl','dspProfile','dspUser','mode','maxConn','expiryDate'];
 function switchLanguage(nextLang) {
   try {
     var snap = { checks: { unmatched: document.getElementById('unmatched').checked, replays: document.getElementById('replays').checked, dspAuto: document.getElementById('dspAuto').checked } };
     for (var i = 0; i < DRAFT_IDS.length; i++) {
       var el = document.getElementById(DRAFT_IDS[i]);
-      if (el) snap[DRAFT_IDS[i]] = el.value;
+      if (el && el.type !== 'password') snap[DRAFT_IDS[i]] = el.value;
     }
     sessionStorage.setItem(DRAFT_KEY, JSON.stringify(snap));
   } catch (e) {}
@@ -1694,7 +1701,7 @@ async function restoreBackup(){
       for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       return btoa(bin);
     }
-    var bakPass = document.getElementById('bakPass').value.trim();
+    var bakPass = document.getElementById('bakPass').value;
     var hdrs = {'Content-Type':'application/json','X-Setup-Pin':pin,'X-Setup-Lang':LANG};
     if (bakPass) hdrs['X-Backup-Passphrase-B64'] = utf8ToBase64(bakPass);
     var r=await fetch('/api/restore?lang='+encodeURIComponent(LANG),{method:'POST',headers:hdrs,body:text});
@@ -1724,6 +1731,74 @@ toggleFields();
         "pt-BR" -> JellyfinPairingStrings("Servidor Jellyfin (URL opcional)", "Conectar Jellyfin", "O nome de usuário do Jellyfin é obrigatório")
         "fr" -> JellyfinPairingStrings("Serveur Jellyfin (URL optionnelle)", "Connecter Jellyfin", "Le nom d'utilisateur Jellyfin est requis")
         else -> JellyfinPairingStrings("Jellyfin Media Server (optional URL)", "Connect Jellyfin", "Jellyfin username is required")
+    }
+
+    private data class SmbPairingStrings(
+        val hostLabel: String,
+        val shareLabel: String,
+        val subdirLabel: String,
+        val domainLabel: String,
+        val allowFallbackLabel: String,
+        val saveBtnLabel: String,
+    )
+
+    private fun smbStringsFor(lang: String): SmbPairingStrings = when (lang) {
+        "es" -> SmbPairingStrings(
+            "Host / IP del NAS SMB para DVR",
+            "Recurso compartido SMB",
+            "Subcarpeta",
+            "Grupo de trabajo / Dominio",
+            "Permitir respaldo SMB2 sin cifrar",
+            "Guardar configuración NAS SMB",
+        )
+        "zh-CN" -> SmbPairingStrings(
+            "SMB NAS DVR 主机 / IP",
+            "SMB 共享",
+            "子文件夹",
+            "工作组 / 域",
+            "允许 SMB2 未加密回退",
+            "保存 SMB NAS 配置",
+        )
+        "hi" -> SmbPairingStrings(
+            "SMB NAS DVR होस्ट / IP",
+            "SMB शेयर",
+            "सबफ़ोल्डर",
+            "वर्कग्रुप / डोमेन",
+            "SMB2 अनएन्क्रिप्टेड फ़ॉलबैक की अनुमति दें",
+            "SMB NAS कॉन्फ़िगरेशन सहेजें",
+        )
+        "ar" -> SmbPairingStrings(
+            "مضيف / عنوان IP لـ SMB NAS DVR",
+            "مشاركة SMB",
+            "مجلد فرعي",
+            "مجموعة العمل / النطاق",
+            "السماح بالرجوع إلى SMB2 غير المشفّر",
+            "حفظ إعدادات SMB NAS",
+        )
+        "pt-BR" -> SmbPairingStrings(
+            "Host / IP do NAS SMB para DVR",
+            "Compartilhamento SMB",
+            "Subpasta",
+            "Grupo de trabalho / Domínio",
+            "Permitir fallback SMB2 sem criptografia",
+            "Salvar configuração NAS SMB",
+        )
+        "fr" -> SmbPairingStrings(
+            "Hôte / IP du NAS SMB pour DVR",
+            "Partage SMB",
+            "Sous-dossier",
+            "Groupe de travail / Domaine",
+            "Autoriser le repli SMB2 non chiffré",
+            "Enregistrer la configuration NAS SMB",
+        )
+        else -> SmbPairingStrings(
+            "SMB NAS DVR Host / IP",
+            "SMB Share",
+            "Subfolder",
+            "Workgroup / Domain",
+            "Allow SMB2 unencrypted fallback",
+            "Save SMB NAS Config",
+        )
     }
 
     private data class PairingStrings(
@@ -1825,6 +1900,7 @@ toggleFields();
         val dispatcharrAutoStreamsLabel: String,
         val errDispatcharrUrl: String,
         val errDispatcharrCredsPair: String,
+        val openEditorLink: String,
     )
 
     companion object : LanOnboardingServerCompanionBase() {
@@ -1995,6 +2071,7 @@ toggleFields();
                 dispatcharrAutoStreamsLabel = "Simultaneous streams: Auto (from Dispatcharr)",
                 errDispatcharrUrl = "Enter a valid Dispatcharr URL, e.g. http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "Enter both the XC username and password, or leave both blank",
+                openEditorLink = "Open Playlist & EPG Editor →",
             ),
             "es" to PairingStrings(
                 pageTitle = "Dialbird — Configuración rápida",
@@ -2095,6 +2172,7 @@ toggleFields();
                 dispatcharrAutoStreamsLabel = "Transmisiones simultáneas: automático (desde Dispatcharr)",
                 errDispatcharrUrl = "Introduce una URL de Dispatcharr válida, p. ej. http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "Introduce el usuario y la contraseña XC, o deja ambos en blanco",
+                openEditorLink = "Abrir editor de listas y EPG →",
             ),
             "zh-CN" to PairingStrings(
                 pageTitle = "Dialbird — 快速设置",
@@ -2195,6 +2273,7 @@ toggleFields();
                 dispatcharrAutoStreamsLabel = "同时播放流数：自动（由 Dispatcharr 决定）",
                 errDispatcharrUrl = "请输入有效的 Dispatcharr 地址，例如 http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "请同时填写 XC 用户名和密码，或两者都留空",
+                openEditorLink = "打开播放列表与 EPG 编辑器 →",
             ),
             "hi" to PairingStrings(
                 pageTitle = "Dialbird — त्वरित सेटअप",
@@ -2295,6 +2374,7 @@ toggleFields();
                 dispatcharrAutoStreamsLabel = "एक साथ स्ट्रीम: स्वचालित (Dispatcharr से)",
                 errDispatcharrUrl = "मान्य Dispatcharr URL दर्ज करें, उदा. http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "XC उपयोगकर्ता नाम और पासवर्ड दोनों दर्ज करें, या दोनों खाली छोड़ें",
+                openEditorLink = "प्लेलिस्ट और EPG संपादक खोलें →",
             ),
             "ar" to PairingStrings(
                 pageTitle = "Dialbird — إعداد سريع",
@@ -2395,6 +2475,7 @@ toggleFields();
                 dispatcharrAutoStreamsLabel = "البث المتزامن: تلقائي (من Dispatcharr)",
                 errDispatcharrUrl = "أدخل عنوان Dispatcharr صالحًا، مثل ⁦http://192.168.1.50:9191⁩",
                 errDispatcharrCredsPair = "أدخل اسم مستخدم XC وكلمة المرور معًا، أو اترك كليهما فارغين",
+                openEditorLink = "فتح محرر القوائم ودليل البرامج ←",
             ),
             "pt-BR" to PairingStrings(
                 pageTitle = "Dialbird — Configuração rápida",
@@ -2495,6 +2576,7 @@ toggleFields();
                 dispatcharrAutoStreamsLabel = "Transmissões simultâneas: automático (do Dispatcharr)",
                 errDispatcharrUrl = "Informe uma URL do Dispatcharr válida, ex.: http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "Informe o usuário e a senha XC, ou deixe ambos em branco",
+                openEditorLink = "Abrir editor de listas e EPG →",
             ),
             "fr" to PairingStrings(
                 pageTitle = "Dialbird — Configuration rapide",
@@ -2595,12 +2677,618 @@ toggleFields();
                 dispatcharrAutoStreamsLabel = "Flux simultanés : automatique (depuis Dispatcharr)",
                 errDispatcharrUrl = "Saisissez une URL Dispatcharr valide, ex. http://192.168.1.50:9191",
                 errDispatcharrCredsPair = "Saisissez le nom d'utilisateur et le mot de passe XC, ou laissez les deux vides",
+                openEditorLink = "Ouvrir l’éditeur de listes et d’EPG →",
             ),
             )
         }
 
         private fun stringsFor(lang: String): PairingStrings =
             STRINGS_BY_LANG[normalizeLanguageTag(lang) ?: "en"] ?: STRINGS_BY_LANG.getValue("en")
+
+        private val EDITOR_I18N_BY_LANG: Map<String, Map<String, String>> by lazy {
+            mapOf(
+                "es" to mapOf(
+                    "pageTitle" to "Editor LAN de listas y EPG de Dialbird",
+                    "heading" to "Editor LAN de Dialbird",
+                    "subtitle" to "Edita canales, grupos, fuentes XMLTV EPG y prueba duplicados por HTTPS.",
+                    "pinPlaceholder" to "PIN de 6 dígitos",
+                    "loadCatalog" to "Cargar catálogo",
+                    "backSetup" to "Configurar fuentes y NAS",
+                    "tabChannels" to "Canales",
+                    "tabGroups" to "Grupos",
+                    "tabEpg" to "Fuentes EPG",
+                    "tabDups" to "Duplicados y prueba",
+                    "tabUndo" to "Deshacer",
+                    "searchPlaceholder" to "Buscar título, grupo, TVG ID…",
+                    "allSources" to "Todas las fuentes",
+                    "allGroups" to "Todos los grupos",
+                    "ungrouped" to "(Sin grupo)",
+                    "hiddenOnly" to "Solo ocultos",
+                    "hideShown" to "Ocultar visibles",
+                    "showShown" to "Mostrar visibles",
+                    "enterPinPrompt" to "Ingresa el PIN y haz clic en Cargar catálogo.",
+                    "colChannel" to "Canal",
+                    "colCustomTitle" to "Título personalizado",
+                    "colCustomGroup" to "Grupo personalizado",
+                    "colCustomTvg" to "TVG ID personalizado",
+                    "colBackup" to "Respaldo",
+                    "colFav" to "Fav",
+                    "colShow" to "Ver",
+                    "colSave" to "Guardar",
+                    "prev" to "Anterior",
+                    "next" to "Siguiente",
+                    "grpHelp" to "Cambia la visibilidad, el orden o renombra el grupo personalizado de sus canales.",
+                    "colGroupKey" to "Grupo",
+                    "colChannels" to "Canales",
+                    "colRenameTo" to "Renombrar canales a",
+                    "colVisible" to "Visible",
+                    "colOrder" to "Orden",
+                    "renamePlaceholder" to "Nuevo grupo personalizado (opcional)",
+                    "epgNamePlaceholder" to "Nombre EPG (opcional)",
+                    "addXmltv" to "Agregar XMLTV",
+                    "syncEpgNow" to "Sincronizar EPG",
+                    "colName" to "Nombre",
+                    "colHost" to "Host",
+                    "colPrograms" to "Programas",
+                    "colStatus" to "Estado",
+                    "colActions" to "Acciones",
+                    "probeSelected" to "Probar seleccionados (máx. 25)",
+                    "cancelProbe" to "Cancelar prueba",
+                    "selectUnchecked" to "Seleccionar sin probar",
+                    "probeHint" to "Selecciona streams duplicados para verificar disponibilidad HTTP y latencia.",
+                    "colPick" to "Elegir",
+                    "colCluster" to "Grupo / Clúster",
+                    "colSource" to "Fuente",
+                    "colQuality" to "Calidad",
+                    "colProbeResult" to "Resultado",
+                    "colAction" to "Acción",
+                    "undoLast" to "Deshacer último cambio",
+                    "undoHelp" to "Vuelve a enviar el estado anterior de canales o grupos en esta sesión LAN.",
+                    "autoLabel" to "(Auto)",
+                    "matchingChannels" to "{matching} canales coincidentes (mostrando {shown})",
+                    "pageInfo" to "Página {cur} / {total}",
+                    "loadedSummary" to "Cargados {channels} canales y {groups} grupos.",
+                    "savedPrefix" to "Guardado ",
+                    "updatedChannels" to "Se actualizaron {count} canales.",
+                    "savedGroupPrefix" to "Grupo guardado ",
+                    "enabledLabel" to "Activo",
+                    "pausedLabel" to "Pausado",
+                    "pauseBtn" to "Pausar",
+                    "enableBtn" to "Activar",
+                    "removeBtn" to "Eliminar",
+                    "addedEpg" to "EPG agregado",
+                    "doneLabel" to "Listo",
+                    "probeOk" to "OK",
+                    "probeFail" to "FALLO",
+                    "notProbed" to "Sin probar",
+                    "hideBtn" to "Ocultar",
+                    "unhideBtn" to "Mostrar",
+                    "noDups" to "No se detectaron grupos de canales duplicados.",
+                    "hidPrefix" to "Ocultado ",
+                    "restoredPrefix" to "Mostrado ",
+                    "selectProbeFirst" to "Selecciona hasta 25 canales primero.",
+                    "probingMsg" to "Probando {count} streams (máx. 5 s)…",
+                    "probeDone" to "Listo: {up} / {total} disponibles.",
+                    "probeCancelled" to "Prueba cancelada.",
+                    "nothingToUndo" to "Nada para deshacer.",
+                    "undidPrefix" to "Deshecho: ",
+                    "editPrefix" to "Editar ",
+                    "groupPrefix" to "Grupo ",
+                    "reorderLabel" to "Reordenar grupos",
+                    "visibilityLabel" to "Visibilidad del canal",
+                    "hideActionPrefix" to "Ocultar ",
+                    "showActionPrefix" to "Mostrar ",
+                    "invalidResponse" to "Respuesta no válida del servidor",
+                ),
+                "zh-CN" to mapOf(
+                    "pageTitle" to "Dialbird 局域网播放列表与 EPG 编辑器",
+                    "heading" to "Dialbird 局域网编辑器",
+                    "subtitle" to "通过 HTTPS 编辑频道、分组、XMLTV EPG 源并检测重复频道。",
+                    "pinPlaceholder" to "6 位 PIN 码",
+                    "loadCatalog" to "加载目录",
+                    "backSetup" to "源与 NAS 设置",
+                    "tabChannels" to "频道",
+                    "tabGroups" to "分组",
+                    "tabEpg" to "EPG 源",
+                    "tabDups" to "重复与检测",
+                    "tabUndo" to "撤销",
+                    "searchPlaceholder" to "搜索名称、分组、TVG ID…",
+                    "allSources" to "所有源",
+                    "allGroups" to "所有分组",
+                    "ungrouped" to "（未分组）",
+                    "hiddenOnly" to "仅显示已隐藏",
+                    "hideShown" to "隐藏当前列表",
+                    "showShown" to "显示当前列表",
+                    "enterPinPrompt" to "输入 PIN 码并点击“加载目录”。",
+                    "colChannel" to "频道",
+                    "colCustomTitle" to "自定义名称",
+                    "colCustomGroup" to "自定义分组",
+                    "colCustomTvg" to "自定义 TVG ID",
+                    "colBackup" to "备用频道",
+                    "colFav" to "收藏",
+                    "colShow" to "显示",
+                    "colSave" to "保存",
+                    "prev" to "上一页",
+                    "next" to "下一页",
+                    "grpHelp" to "切换显示状态、调整分组顺序，或重命名分组内频道的自定义分组。",
+                    "colGroupKey" to "分组名",
+                    "colChannels" to "频道数",
+                    "colRenameTo" to "重命名频道至",
+                    "colVisible" to "可见",
+                    "colOrder" to "排序",
+                    "renamePlaceholder" to "新自定义分组（可选）",
+                    "epgNamePlaceholder" to "EPG 名称（可选）",
+                    "addXmltv" to "添加 XMLTV",
+                    "syncEpgNow" to "立即同步 EPG",
+                    "colName" to "名称",
+                    "colHost" to "主机",
+                    "colPrograms" to "节目数",
+                    "colStatus" to "状态",
+                    "colActions" to "操作",
+                    "probeSelected" to "检测所选（最多 25 个）",
+                    "cancelProbe" to "取消检测",
+                    "selectUnchecked" to "选择未检测项",
+                    "probeHint" to "选择重复流以检查 HTTP 可达性与延迟。",
+                    "colPick" to "选择",
+                    "colCluster" to "分组 / 簇",
+                    "colSource" to "源",
+                    "colQuality" to "画质",
+                    "colProbeResult" to "检测结果",
+                    "colAction" to "操作",
+                    "undoLast" to "撤销上次更改",
+                    "undoHelp" to "在此局域网会话中重放先前的频道/分组状态。",
+                    "autoLabel" to "（自动）",
+                    "matchingChannels" to "匹配 {matching} 个频道（显示 {shown} 个）",
+                    "pageInfo" to "第 {cur} / {total} 页",
+                    "loadedSummary" to "已加载 {channels} 个频道，{groups} 个分组。",
+                    "savedPrefix" to "已保存 ",
+                    "updatedChannels" to "已更新 {count} 个频道。",
+                    "savedGroupPrefix" to "已保存分组 ",
+                    "enabledLabel" to "已启用",
+                    "pausedLabel" to "已暂停",
+                    "pauseBtn" to "暂停",
+                    "enableBtn" to "启用",
+                    "removeBtn" to "移除",
+                    "addedEpg" to "已添加 EPG",
+                    "doneLabel" to "完成",
+                    "probeOk" to "正常",
+                    "probeFail" to "失败",
+                    "notProbed" to "未检测",
+                    "hideBtn" to "隐藏",
+                    "unhideBtn" to "取消隐藏",
+                    "noDups" to "未检测到重复频道。",
+                    "hidPrefix" to "已隐藏 ",
+                    "restoredPrefix" to "已恢复 ",
+                    "selectProbeFirst" to "请先选择最多 25 个频道。",
+                    "probingMsg" to "正在检测 {count} 个流（最长 5 秒超时）…",
+                    "probeDone" to "完成：{up} / {total} 可用。",
+                    "probeCancelled" to "检测已取消。",
+                    "nothingToUndo" to "没有可撤销的操作。",
+                    "undidPrefix" to "已撤销：",
+                    "editPrefix" to "编辑 ",
+                    "groupPrefix" to "分组 ",
+                    "reorderLabel" to "调整分组顺序",
+                    "visibilityLabel" to "频道可见性",
+                    "hideActionPrefix" to "隐藏 ",
+                    "showActionPrefix" to "显示 ",
+                    "invalidResponse" to "服务器返回无效",
+                ),
+                "hi" to mapOf(
+                    "pageTitle" to "Dialbird LAN प्लेलिस्ट और EPG संपादक",
+                    "heading" to "Dialbird LAN संपादक",
+                    "subtitle" to "HTTPS पर चैनल, समूह, XMLTV EPG स्रोत संपादित करें और डुप्लिकेट जांचें।",
+                    "pinPlaceholder" to "6-अंकों का PIN",
+                    "loadCatalog" to "कैटलॉग लोड करें",
+                    "backSetup" to "स्रोत और NAS सेटअप",
+                    "tabChannels" to "चैनल",
+                    "tabGroups" to "समूह",
+                    "tabEpg" to "EPG स्रोत",
+                    "tabDups" to "डुप्लिकेट व जांच",
+                    "tabUndo" to "पूर्ववत करें",
+                    "searchPlaceholder" to "शीर्षक, समूह, TVG ID खोजें…",
+                    "allSources" to "सभी स्रोत",
+                    "allGroups" to "सभी समूह",
+                    "ungrouped" to "(बिना समूह)",
+                    "hiddenOnly" to "केवल छिपे हुए",
+                    "hideShown" to "दिखे चैनल छिपाएँ",
+                    "showShown" to "दिखे चैनल दिखाएँ",
+                    "enterPinPrompt" to "PIN दर्ज करें और कैटलॉग लोड करें पर क्लिक करें।",
+                    "colChannel" to "चैनल",
+                    "colCustomTitle" to "कस्टम शीर्षक",
+                    "colCustomGroup" to "कस्टम समूह",
+                    "colCustomTvg" to "कस्टम TVG ID",
+                    "colBackup" to "बैकअप",
+                    "colFav" to "पसंदीदा",
+                    "colShow" to "दिखाएँ",
+                    "colSave" to "सहेजें",
+                    "prev" to "पिछला",
+                    "next" to "अगला",
+                    "grpHelp" to "दृश्यता बदलें, क्रम समायोजित करें, या समूह के चैनलों का कस्टम समूह नाम बदलें।",
+                    "colGroupKey" to "समूह कुंजी",
+                    "colChannels" to "चैनल",
+                    "colRenameTo" to "चैनलों का नया समूह",
+                    "colVisible" to "दिखाई दे",
+                    "colOrder" to "क्रम",
+                    "renamePlaceholder" to "नया कस्टम समूह (वैकल्पिक)",
+                    "epgNamePlaceholder" to "EPG नाम (वैकल्पिक)",
+                    "addXmltv" to "XMLTV जोड़ें",
+                    "syncEpgNow" to "अभी EPG सिंक करें",
+                    "colName" to "नाम",
+                    "colHost" to "होस्ट",
+                    "colPrograms" to "कार्यक्रम",
+                    "colStatus" to "स्थिति",
+                    "colActions" to "कार्रवाई",
+                    "probeSelected" to "चयनित जांचें (अधिकतम 25)",
+                    "cancelProbe" to "जांच रद्द करें",
+                    "selectUnchecked" to "अनजांचे चुनें",
+                    "probeHint" to "HTTP पहुंच और विलंबता जांचने के लिए डुप्लिकेट स्ट्रीम चुनें।",
+                    "colPick" to "चुनें",
+                    "colCluster" to "समूह / क्लस्टर",
+                    "colSource" to "स्रोत",
+                    "colQuality" to "गुणवत्ता",
+                    "colProbeResult" to "जांच परिणाम",
+                    "colAction" to "कार्रवाई",
+                    "undoLast" to "अंतिम बदलाव पूर्ववत करें",
+                    "undoHelp" to "इस LAN सत्र में पिछली चैनल/समूह स्थिति फिर से लागू करता है।",
+                    "autoLabel" to "(स्वतः)",
+                    "matchingChannels" to "{matching} मिलते चैनल ({shown} दिखाए जा रहे हैं)",
+                    "pageInfo" to "पृष्ठ {cur} / {total}",
+                    "loadedSummary" to "{channels} चैनल, {groups} समूह लोड किए गए।",
+                    "savedPrefix" to "सहेजा गया ",
+                    "updatedChannels" to "{count} चैनल अपडेट किए गए।",
+                    "savedGroupPrefix" to "समूह सहेजा गया ",
+                    "enabledLabel" to "सक्रिय",
+                    "pausedLabel" to "रुका हुआ",
+                    "pauseBtn" to "रोकें",
+                    "enableBtn" to "सक्रिय करें",
+                    "removeBtn" to "हटाएँ",
+                    "addedEpg" to "EPG जोड़ा गया",
+                    "doneLabel" to "पूर्ण",
+                    "probeOk" to "ठीक",
+                    "probeFail" to "विफल",
+                    "notProbed" to "जांचा नहीं",
+                    "hideBtn" to "छिपाएँ",
+                    "unhideBtn" to "दिखाएँ",
+                    "noDups" to "कोई डुप्लिकेट चैनल नहीं मिला।",
+                    "hidPrefix" to "छिपाया गया ",
+                    "restoredPrefix" to "बहाल किया गया ",
+                    "selectProbeFirst" to "पहले अधिकतम 25 चैनल चुनें।",
+                    "probingMsg" to "{count} स्ट्रीम जांचे जा रहे हैं (अधिकतम 5 सेकंड)…",
+                    "probeDone" to "पूर्ण: {up} / {total} उपलब्ध।",
+                    "probeCancelled" to "जांच रद्द।",
+                    "nothingToUndo" to "पूर्ववत करने के लिए कुछ नहीं।",
+                    "undidPrefix" to "पूर्ववत: ",
+                    "editPrefix" to "संपादित ",
+                    "groupPrefix" to "समूह ",
+                    "reorderLabel" to "समूह क्रम बदलें",
+                    "visibilityLabel" to "चैनल दृश्यता",
+                    "hideActionPrefix" to "छिपाएँ ",
+                    "showActionPrefix" to "दिखाएँ ",
+                    "invalidResponse" to "अमान्य सर्वर उत्तर",
+                ),
+                "ar" to mapOf(
+                    "pageTitle" to "محرر القوائم ودليل البرامج LAN في Dialbird",
+                    "heading" to "محرر LAN في Dialbird",
+                    "subtitle" to "عدّل القنوات والمجموعات ومصادر XMLTV وافحص التكرارات عبر HTTPS.",
+                    "pinPlaceholder" to "PIN من 6 أرقام",
+                    "loadCatalog" to "تحميل الدليل",
+                    "backSetup" to "إعداد المصادر وNAS",
+                    "tabChannels" to "القنوات",
+                    "tabGroups" to "المجموعات",
+                    "tabEpg" to "مصادر EPG",
+                    "tabDups" to "التكرارات والفحص",
+                    "tabUndo" to "تراجع",
+                    "searchPlaceholder" to "ابحث بالاسم أو المجموعة أو TVG ID…",
+                    "allSources" to "كل المصادر",
+                    "allGroups" to "كل المجموعات",
+                    "ungrouped" to "(بدون مجموعة)",
+                    "hiddenOnly" to "المخفية فقط",
+                    "hideShown" to "إخفاء الظاهر",
+                    "showShown" to "إظهار الظاهر",
+                    "enterPinPrompt" to "أدخل رمز PIN ثم اضغط تحميل الدليل.",
+                    "colChannel" to "القناة",
+                    "colCustomTitle" to "الاسم المخصص",
+                    "colCustomGroup" to "المجموعة المخصصة",
+                    "colCustomTvg" to "معرف TVG المخصص",
+                    "colBackup" to "الاحتياط",
+                    "colFav" to "مفضلة",
+                    "colShow" to "إظهار",
+                    "colSave" to "حفظ",
+                    "prev" to "السابق",
+                    "next" to "التالي",
+                    "grpHelp" to "بدّل الظهور أو غيّر ترتيب المجموعات أو أعد تسمية المجموعة المخصصة لقنواتها.",
+                    "colGroupKey" to "المجموعة",
+                    "colChannels" to "القنوات",
+                    "colRenameTo" to "تغيير اسم المجموعة إلى",
+                    "colVisible" to "مرئية",
+                    "colOrder" to "الترتيب",
+                    "renamePlaceholder" to "مجموعة مخصصة جديدة (اختياري)",
+                    "epgNamePlaceholder" to "اسم EPG (اختياري)",
+                    "addXmltv" to "إضافة XMLTV",
+                    "syncEpgNow" to "مزامنة EPG الآن",
+                    "colName" to "الاسم",
+                    "colHost" to "المضيف",
+                    "colPrograms" to "البرامج",
+                    "colStatus" to "الحالة",
+                    "colActions" to "إجراءات",
+                    "probeSelected" to "فحص المحدد (حد 25)",
+                    "cancelProbe" to "إلغاء الفحص",
+                    "selectUnchecked" to "تحديد غير المفحوص",
+                    "probeHint" to "اختر القنوات المكررة لفحص الاتصال وزمن الاستجابة.",
+                    "colPick" to "تحديد",
+                    "colCluster" to "المجموعة / العنقود",
+                    "colSource" to "المصدر",
+                    "colQuality" to "الجودة",
+                    "colProbeResult" to "نتيجة الفحص",
+                    "colAction" to "إجراء",
+                    "undoLast" to "تراجع عن آخر تعديل",
+                    "undoHelp" to "يعيد تطبيق الحالة السابقة للقنوات أو المجموعات في جلسة LAN.",
+                    "autoLabel" to "(تلقائي)",
+                    "matchingChannels" to "{matching} قناة مطابقة (يُعرض {shown})",
+                    "pageInfo" to "صفحة {cur} / {total}",
+                    "loadedSummary" to "تم تحميل {channels} قناة و{groups} مجموعة.",
+                    "savedPrefix" to "تم حفظ ",
+                    "updatedChannels" to "تم تحديث {count} قناة.",
+                    "savedGroupPrefix" to "تم حفظ المجموعة ",
+                    "enabledLabel" to "مفعّل",
+                    "pausedLabel" to "متوقف مؤقتًا",
+                    "pauseBtn" to "إيقاف مؤقت",
+                    "enableBtn" to "تفعيل",
+                    "removeBtn" to "إزالة",
+                    "addedEpg" to "تمت إضافة EPG",
+                    "doneLabel" to "تم",
+                    "probeOk" to "نجح",
+                    "probeFail" to "فشل",
+                    "notProbed" to "غير مفحوص",
+                    "hideBtn" to "إخفاء",
+                    "unhideBtn" to "إظهار",
+                    "noDups" to "لم يتم العثور على قنوات مكررة.",
+                    "hidPrefix" to "تم إخفاء ",
+                    "restoredPrefix" to "تمت استعادة ",
+                    "selectProbeFirst" to "اختر ما يصل إلى 25 قناة أولًا.",
+                    "probingMsg" to "جارٍ فحص {count} بث (مهلة 5 ثوانٍ)…",
+                    "probeDone" to "تم: {up} / {total} متاح.",
+                    "probeCancelled" to "تم إلغاء الفحص.",
+                    "nothingToUndo" to "لا يوجد ما يمكن التراجع عنه.",
+                    "undidPrefix" to "تم التراجع: ",
+                    "editPrefix" to "تعديل ",
+                    "groupPrefix" to "مجموعة ",
+                    "reorderLabel" to "إعادة ترتيب المجموعات",
+                    "visibilityLabel" to "ظهور القناة",
+                    "hideActionPrefix" to "إخفاء ",
+                    "showActionPrefix" to "إظهار ",
+                    "invalidResponse" to "استجابة غير صالحة من الخادم",
+                ),
+                "pt-BR" to mapOf(
+                    "pageTitle" to "Editor LAN de Listas e EPG do Dialbird",
+                    "heading" to "Editor LAN do Dialbird",
+                    "subtitle" to "Edite canais, grupos, fontes XMLTV EPG e teste duplicados por HTTPS.",
+                    "pinPlaceholder" to "PIN de 6 dígitos",
+                    "loadCatalog" to "Carregar catálogo",
+                    "backSetup" to "Configurar fontes e NAS",
+                    "tabChannels" to "Canais",
+                    "tabGroups" to "Grupos",
+                    "tabEpg" to "Fontes EPG",
+                    "tabDups" to "Duplicados e Teste",
+                    "tabUndo" to "Desfazer",
+                    "searchPlaceholder" to "Buscar título, grupo, TVG ID…",
+                    "allSources" to "Todas as fontes",
+                    "allGroups" to "Todos os grupos",
+                    "ungrouped" to "(Sem grupo)",
+                    "hiddenOnly" to "Apenas ocultos",
+                    "hideShown" to "Ocultar exibidos",
+                    "showShown" to "Mostrar exibidos",
+                    "enterPinPrompt" to "Informe o PIN e clique em Carregar catálogo.",
+                    "colChannel" to "Canal",
+                    "colCustomTitle" to "Título personalizado",
+                    "colCustomGroup" to "Grupo personalizado",
+                    "colCustomTvg" to "TVG ID personalizado",
+                    "colBackup" to "Backup",
+                    "colFav" to "Fav",
+                    "colShow" to "Exibir",
+                    "colSave" to "Salvar",
+                    "prev" to "Anterior",
+                    "next" to "Próxima",
+                    "grpHelp" to "Altere a visibilidade, a ordem ou renomeie o grupo personalizado dos canais.",
+                    "colGroupKey" to "Grupo",
+                    "colChannels" to "Canais",
+                    "colRenameTo" to "Renomear canais para",
+                    "colVisible" to "Visível",
+                    "colOrder" to "Ordem",
+                    "renamePlaceholder" to "Novo grupo personalizado (opcional)",
+                    "epgNamePlaceholder" to "Nome EPG (opcional)",
+                    "addXmltv" to "Adicionar XMLTV",
+                    "syncEpgNow" to "Sincronizar EPG",
+                    "colName" to "Nome",
+                    "colHost" to "Host",
+                    "colPrograms" to "Programas",
+                    "colStatus" to "Status",
+                    "colActions" to "Ações",
+                    "probeSelected" to "Testar selecionados (máx. 25)",
+                    "cancelProbe" to "Cancelar teste",
+                    "selectUnchecked" to "Selecionar não testados",
+                    "probeHint" to "Selecione streams duplicados para verificar disponibilidade HTTP e latência.",
+                    "colPick" to "Marcar",
+                    "colCluster" to "Grupo / Cluster",
+                    "colSource" to "Fonte",
+                    "colQuality" to "Qualidade",
+                    "colProbeResult" to "Resultado",
+                    "colAction" to "Ação",
+                    "undoLast" to "Desfazer última alteração",
+                    "undoHelp" to "Reaplica o estado anterior de canais/grupos nesta sessão LAN.",
+                    "autoLabel" to "(Automático)",
+                    "matchingChannels" to "{matching} canais correspondentes (exibindo {shown})",
+                    "pageInfo" to "Página {cur} / {total}",
+                    "loadedSummary" to "Carregados {channels} canais e {groups} grupos.",
+                    "savedPrefix" to "Salvo ",
+                    "updatedChannels" to "{count} canais atualizados.",
+                    "savedGroupPrefix" to "Grupo salvo ",
+                    "enabledLabel" to "Ativo",
+                    "pausedLabel" to "Pausado",
+                    "pauseBtn" to "Pausar",
+                    "enableBtn" to "Ativar",
+                    "removeBtn" to "Remover",
+                    "addedEpg" to "EPG adicionado",
+                    "doneLabel" to "Concluído",
+                    "probeOk" to "OK",
+                    "probeFail" to "FALHA",
+                    "notProbed" to "Não testado",
+                    "hideBtn" to "Ocultar",
+                    "unhideBtn" to "Mostrar",
+                    "noDups" to "Nenhum grupo duplicado encontrado.",
+                    "hidPrefix" to "Ocultado ",
+                    "restoredPrefix" to "Restaurado ",
+                    "selectProbeFirst" to "Selecione até 25 canais primeiro.",
+                    "probingMsg" to "Testando {count} streams (limite de 5s)…",
+                    "probeDone" to "Concluído: {up} / {total} acessíveis.",
+                    "probeCancelled" to "Teste cancelado.",
+                    "nothingToUndo" to "Nada para desfazer.",
+                    "undidPrefix" to "Desfeito: ",
+                    "editPrefix" to "Editar ",
+                    "groupPrefix" to "Grupo ",
+                    "reorderLabel" to "Reordenar grupos",
+                    "visibilityLabel" to "Visibilidade do canal",
+                    "hideActionPrefix" to "Ocultar ",
+                    "showActionPrefix" to "Mostrar ",
+                    "invalidResponse" to "Resposta inválida do servidor",
+                ),
+                "fr" to mapOf(
+                    "pageTitle" to "Éditeur LAN de listes et d'EPG Dialbird",
+                    "heading" to "Éditeur LAN Dialbird",
+                    "subtitle" to "Modifiez chaînes, groupes et sources XMLTV et testez les doublons via HTTPS.",
+                    "pinPlaceholder" to "PIN à 6 chiffres",
+                    "loadCatalog" to "Charger le catalogue",
+                    "backSetup" to "Sources et NAS",
+                    "tabChannels" to "Chaînes",
+                    "tabGroups" to "Groupes",
+                    "tabEpg" to "Sources EPG",
+                    "tabDups" to "Doublons et test",
+                    "tabUndo" to "Annuler",
+                    "searchPlaceholder" to "Rechercher titre, groupe, TVG ID…",
+                    "allSources" to "Toutes les sources",
+                    "allGroups" to "Tous les groupes",
+                    "ungrouped" to "(Sans groupe)",
+                    "hiddenOnly" to "Masquées uniquement",
+                    "hideShown" to "Masquer la sélection",
+                    "showShown" to "Afficher la sélection",
+                    "enterPinPrompt" to "Saisissez le PIN et cliquez sur Charger le catalogue.",
+                    "colChannel" to "Chaîne",
+                    "colCustomTitle" to "Titre personnalisé",
+                    "colCustomGroup" to "Groupe personnalisé",
+                    "colCustomTvg" to "TVG ID personnalisé",
+                    "colBackup" to "Secours",
+                    "colFav" to "Fav",
+                    "colShow" to "Afficher",
+                    "colSave" to "Enregistrer",
+                    "prev" to "Préc.",
+                    "next" to "Suiv.",
+                    "grpHelp" to "Modifiez la visibilité, l'ordre ou renommez le groupe personnalisé des chaînes.",
+                    "colGroupKey" to "Groupe",
+                    "colChannels" to "Chaînes",
+                    "colRenameTo" to "Renommer les chaînes vers",
+                    "colVisible" to "Visible",
+                    "colOrder" to "Ordre",
+                    "renamePlaceholder" to "Nouveau groupe personnalisé (facultatif)",
+                    "epgNamePlaceholder" to "Nom EPG (facultatif)",
+                    "addXmltv" to "Ajouter XMLTV",
+                    "syncEpgNow" to "Synchroniser EPG",
+                    "colName" to "Nom",
+                    "colHost" to "Hôte",
+                    "colPrograms" to "Programmes",
+                    "colStatus" to "État",
+                    "colActions" to "Actions",
+                    "probeSelected" to "Tester sélection (max 25)",
+                    "cancelProbe" to "Annuler le test",
+                    "selectUnchecked" to "Sélectionner non testés",
+                    "probeHint" to "Sélectionnez les flux en double pour vérifier l'accessibilité HTTP et la latence.",
+                    "colPick" to "Choix",
+                    "colCluster" to "Groupe / Grappe",
+                    "colSource" to "Source",
+                    "colQuality" to "Qualité",
+                    "colProbeResult" to "Résultat",
+                    "colAction" to "Action",
+                    "undoLast" to "Annuler la dernière modification",
+                    "undoHelp" to "Réapplique l'état précédent des chaînes/groupes sur cette session LAN.",
+                    "autoLabel" to "(Auto)",
+                    "matchingChannels" to "{matching} chaînes correspondantes ({shown} affichées)",
+                    "pageInfo" to "Page {cur} / {total}",
+                    "loadedSummary" to "{channels} chaînes et {groups} groupes chargés.",
+                    "savedPrefix" to "Enregistré : ",
+                    "updatedChannels" to "{count} chaînes mises à jour.",
+                    "savedGroupPrefix" to "Groupe enregistré : ",
+                    "enabledLabel" to "Activé",
+                    "pausedLabel" to "En pause",
+                    "pauseBtn" to "Mettre en pause",
+                    "enableBtn" to "Activer",
+                    "removeBtn" to "Supprimer",
+                    "addedEpg" to "EPG ajouté",
+                    "doneLabel" to "Terminé",
+                    "probeOk" to "OK",
+                    "probeFail" to "ÉCHEC",
+                    "notProbed" to "Non testé",
+                    "hideBtn" to "Masquer",
+                    "unhideBtn" to "Afficher",
+                    "noDups" to "Aucun groupe de chaînes en double détecté.",
+                    "hidPrefix" to "Masqué : ",
+                    "restoredPrefix" to "Rétabli : ",
+                    "selectProbeFirst" to "Sélectionnez jusqu'à 25 chaînes d'abord.",
+                    "probingMsg" to "Test de {count} flux (délai max 5 s)…",
+                    "probeDone" to "Terminé : {up} / {total} accessibles.",
+                    "probeCancelled" to "Test annulé.",
+                    "nothingToUndo" to "Rien à annuler.",
+                    "undidPrefix" to "Annulé : ",
+                    "editPrefix" to "Modifier ",
+                    "groupPrefix" to "Groupe ",
+                    "reorderLabel" to "Réorganiser groupes",
+                    "visibilityLabel" to "Visibilité chaîne",
+                    "hideActionPrefix" to "Masquer ",
+                    "showActionPrefix" to "Afficher ",
+                    "invalidResponse" to "Réponse serveur invalide",
+                ),
+            )
+        }
+
+        private fun escapeInlineJsonString(raw: String): String {
+            val sb = StringBuilder(raw.length + 16)
+            sb.append('"')
+            for (ch in raw) {
+                when (ch) {
+                    '\\' -> sb.append("\\\\")
+                    '"' -> sb.append("\\\"")
+                    '\b' -> sb.append("\\b")
+                    '\u000C' -> sb.append("\\f")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    '<' -> sb.append("\\u003c")
+                    '>' -> sb.append("\\u003e")
+                    '&' -> sb.append("\\u0026")
+                    '\u2028' -> sb.append("\\u2028")
+                    '\u2029' -> sb.append("\\u2029")
+                    else -> if (ch < ' ') {
+                        sb.append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+            sb.append('"')
+            return sb.toString()
+        }
+
+        internal fun localizeEditorHtml(rawHtml: String, langTag: String): String {
+            val lang = normalizeLanguageTag(langTag) ?: "en"
+            val dir = if (lang == "ar") "rtl" else "ltr"
+            val dict = EDITOR_I18N_BY_LANG[lang].orEmpty()
+            val entriesJson = dict.entries.joinToString(",", prefix = "{", postfix = "}") { (k, v) ->
+                "${escapeInlineJsonString(k)}:${escapeInlineJsonString(v)}"
+            }
+            val inject = "<script>window.__DIALBIRD_LANG__=${escapeInlineJsonString(lang)};window.__DIALBIRD_I18N__=$entriesJson;</script>"
+            return rawHtml
+                .replaceFirst("<html lang=\"en\" dir=\"ltr\">", "<html lang=\"$lang\" dir=\"$dir\">")
+                .replaceFirst("<html lang=\"en\">", "<html lang=\"$lang\" dir=\"$dir\">")
+                .replace("<!--DIALBIRD_I18N-->", inject)
+        }
 
         /**
          * Pure mapping of a phone-form submission (POST /api/source) to a new source entity + secrets.
@@ -2650,7 +3338,13 @@ toggleFields();
             ) {
                 return reject(strings.errInvalidStalker)
             }
-            if (!StreamUrlResolver.isSafeHttpUrl(primaryUrl)) {
+            val hasCredentials = sType == SourceType.XTREAM || sub.exportHeaderValue.isNotBlank()
+            if (!StreamUrlResolver.isSafePlaybackOrProviderTransport(
+                    primaryUrl,
+                    requireInitializedSecrets = !isDispatcharr && sType != SourceType.HDHOMERUN,
+                    hasPrivateHeaders = hasCredentials,
+                )
+            ) {
                 return reject(if (isDispatcharr) strings.errDispatcharrUrl else strings.errUnsafeUrl)
             }
             if (sType == SourceType.XTREAM && (sub.xtreamUsername.isBlank() || sub.xtreamPassword.isBlank())) {
@@ -2668,11 +3362,11 @@ toggleFields();
                 }
             }
             val cleanBackupUrl = StreamUrlResolver.normalizeXtreamBaseUrl(sub.xtreamBackupBaseUrl).takeIf { sType == SourceType.XTREAM }.orEmpty()
-            if (sType == SourceType.XTREAM && cleanBackupUrl.isNotEmpty() && !StreamUrlResolver.isSafeHttpUrl(cleanBackupUrl)) {
+            if (sType == SourceType.XTREAM && cleanBackupUrl.isNotEmpty() && !StreamUrlResolver.isSafePlaybackOrProviderTransport(cleanBackupUrl, hasPrivateHeaders = true)) {
                 return reject(strings.errUnsafeBackupUrl)
             }
             // Dispatcharr's guide URL is always derived from its base URL; any submitted epgUrl is ignored.
-            if (!isDispatcharr && sub.epgUrl.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(sub.epgUrl)) {
+            if (!isDispatcharr && sub.epgUrl.isNotBlank() && !StreamUrlResolver.isSafePlaybackOrProviderTransport(sub.epgUrl, hasPrivateHeaders = sub.exportHeaderValue.isNotBlank())) {
                 return reject(strings.errUnsafeEpgUrl)
             }
             if (sType == SourceType.STALKER && !StreamUrlResolver.isCredentialSafeTransport(primaryUrl, true)) {
@@ -2778,8 +3472,8 @@ toggleFields();
             }.getOrDefault(raw)
         }
 
-        fun resolveLocalLanIp(ulaFallbackFallback: String? = null): String {
-            var ulaFallback: String? = ulaFallbackFallback
+        fun resolveLocalLanIp(initialUlaFallback: String? = null): String {
+            var ulaFallback: String? = initialUlaFallback
             runCatching {
                 val blockedPrefixes = listOf("tun", "tap", "wg", "ppp", "rmnet", "ccmni", "v4-", "utun", "ipsec")
                 val ifaces = NetworkInterface.getNetworkInterfaces()

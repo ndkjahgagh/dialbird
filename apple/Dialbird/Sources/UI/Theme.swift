@@ -33,6 +33,10 @@ struct DialbirdTheme {
     var overlayTextMuted: Color { Self.color(tokens.overlayTextMuted) }
     var overlayBorder: Color { Self.color(tokens.overlayBorder) }
 
+    private static let fontLock = NSLock()
+    private static var fontAvailabilityCache: [String: Bool] = [:]
+    private static var fontCache: [String: Font] = [:]
+
     static func resolve(
         mode: AppThemeMode,
         systemScheme: ColorScheme,
@@ -89,18 +93,53 @@ struct DialbirdTheme {
         return Color(.sRGB, red: r, green: g, blue: b, opacity: a)
     }
 
+    static func color(hex: String, fallback: Color = Color(red: 0.22, green: 0.74, blue: 0.97)) -> Color {
+        let clean = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# \t\n\r"))
+        guard clean.count == 6, let rgb = UInt64(clean, radix: 16) else {
+            return fallback
+        }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        return Color(.sRGB, red: r, green: g, blue: b, opacity: 1.0)
+    }
+
     static func font(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         let familyName: String
+        let weightTag: String
         switch weight {
-        case .bold, .heavy, .black: familyName = "IBMPlexSans-Bold"
-        case .semibold: familyName = "IBMPlexSans-SemiBold"
-        case .medium: familyName = "IBMPlexSans-Medium"
-        default: familyName = "IBMPlexSans-Regular"
+        case .bold, .heavy, .black:
+            familyName = "IBMPlexSans-Bold"
+            weightTag = "bold"
+        case .semibold:
+            familyName = "IBMPlexSans-SemiBold"
+            weightTag = "semibold"
+        case .medium:
+            familyName = "IBMPlexSans-Medium"
+            weightTag = "medium"
+        default:
+            familyName = "IBMPlexSans-Regular"
+            weightTag = "regular"
         }
-        if UIFont(name: familyName, size: size) != nil {
-            return Font.custom(familyName, size: size)
+        let cacheKey = "\(familyName)|\(weightTag)|\(size)"
+        fontLock.lock()
+        if let cached = fontCache[cacheKey] {
+            fontLock.unlock()
+            return cached
         }
-        return Font.system(size: size, weight: weight, design: .default)
+        let available: Bool
+        if let cachedAvail = fontAvailabilityCache[familyName] {
+            available = cachedAvail
+        } else {
+            available = (UIFont(name: familyName, size: 14) != nil)
+            fontAvailabilityCache[familyName] = available
+        }
+        let resolved = available
+            ? Font.custom(familyName, size: size)
+            : Font.system(size: size, weight: weight, design: .default)
+        fontCache[cacheKey] = resolved
+        fontLock.unlock()
+        return resolved
     }
 }
 
@@ -112,6 +151,17 @@ extension EnvironmentValues {
     var dialbirdTheme: DialbirdTheme {
         get { self[DialbirdThemeEnvironmentKey.self] }
         set { self[DialbirdThemeEnvironmentKey.self] = newValue }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func dialbirdTextFieldStyle() -> some View {
+        #if os(tvOS)
+        self.textFieldStyle(.automatic)
+        #else
+        self.textFieldStyle(.roundedBorder)
+        #endif
     }
 }
 
@@ -165,6 +215,200 @@ struct DialbirdPill: View {
     }
 }
 
+/// Thread-safe origin-scoped Plex artwork token store so `DialbirdAsyncImage` attaches `X-Plex-Token`
+/// strictly to the active Plex server origin without embedding tokens in image URLs, and purges cached
+/// images/epochs on Home user switch or lock.
+final class ApplePlexArtworkAuthStore {
+    static let shared = ApplePlexArtworkAuthStore()
+    private let lock = NSLock()
+    private var allowedOrigin: String = ""
+    private var token: String = ""
+    private var authEpoch: UInt64 = 1
+    private let imageCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 256
+        c.totalCostLimit = 48 * 1024 * 1024
+        return c
+    }()
+
+    let artworkSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = 12
+        return URLSession(configuration: cfg)
+    }()
+
+    private init() {}
+
+    var currentEpoch: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return authEpoch
+    }
+
+    func update(baseUrl: String, token: String) {
+        let origin = Self.normalizedOrigin(for: baseUrl) ?? ""
+        let cleanToken = origin.isEmpty ? "" : token.trimmingCharacters(in: .whitespacesAndNewlines)
+        var changed = false
+        var purged = false
+        lock.lock()
+        if allowedOrigin != origin || self.token != cleanToken {
+            allowedOrigin = origin
+            self.token = cleanToken
+            authEpoch &+= 1
+            imageCache.removeAllObjects()
+            changed = true
+            purged = origin.isEmpty || cleanToken.isEmpty
+        }
+        lock.unlock()
+        if changed && purged {
+            URLCache.shared.removeAllCachedResponses()
+        }
+    }
+
+    func clearAndPurgeCache() {
+        lock.lock()
+        allowedOrigin = ""
+        token = ""
+        authEpoch &+= 1
+        imageCache.removeAllObjects()
+        lock.unlock()
+        URLCache.shared.removeAllCachedResponses()
+    }
+
+    func tokenHeader(for requestUrl: URL) -> (token: String, epoch: UInt64)? {
+        guard let reqOrigin = Self.normalizedOrigin(for: requestUrl) else { return nil }
+        lock.lock()
+        let ok = !allowedOrigin.isEmpty && reqOrigin == allowedOrigin && !token.isEmpty
+        let res: (String, UInt64)? = ok ? (token, authEpoch) : nil
+        lock.unlock()
+        return res
+    }
+
+    func cachedImage(forUrl urlString: String, epoch: UInt64) -> UIImage? {
+        imageCache.object(forKey: "\(epoch)|\(urlString)" as NSString)
+    }
+
+    func storeCachedImage(_ image: UIImage, forUrl urlString: String, epoch: UInt64) {
+        lock.lock()
+        let activeEpoch = authEpoch
+        lock.unlock()
+        guard epoch == activeEpoch else { return }
+        imageCache.setObject(image, forKey: "\(epoch)|\(urlString)" as NSString)
+    }
+
+    private static func normalizedOrigin(for urlString: String) -> String? {
+        guard let u = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return normalizedOrigin(for: u)
+    }
+
+    private static func normalizedOrigin(for url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(host):\(port)"
+    }
+}
+
+/// Authenticated image loader that attaches Jellyfin/Plex artwork authorization headers
+/// strictly when the image URL matches the active server origin.
+struct DialbirdAsyncImage<Placeholder: View>: View {
+    let urlString: String
+    var contentMode: ContentMode = .fill
+    var attachMediaServerAuth: Bool = true
+    @ViewBuilder let placeholder: () -> Placeholder
+
+    @State private var loadedImage: UIImage?
+    @State private var attemptedKey: String = ""
+
+    var body: some View {
+        let epochSnapshot = attachMediaServerAuth ? ApplePlexArtworkAuthStore.shared.currentEpoch : 0
+        let taskKey = "\(attachMediaServerAuth)-\(epochSnapshot)-\(urlString)"
+        Group {
+            if let loadedImage {
+                let img = Image(uiImage: loadedImage).resizable()
+                if contentMode == .fit {
+                    img.scaledToFit()
+                } else {
+                    img.scaledToFill()
+                }
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: taskKey) {
+            await loadImageIfNeeded(taskKey: taskKey, expectedEpoch: epochSnapshot)
+        }
+    }
+
+    private func loadImageIfNeeded(taskKey: String, expectedEpoch: UInt64) async {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else {
+            loadedImage = nil
+            attemptedKey = ""
+            return
+        }
+        if attemptedKey == taskKey && loadedImage != nil {
+            return
+        }
+        if attemptedKey != taskKey {
+            loadedImage = nil
+        }
+        attemptedKey = taskKey
+
+        if attachMediaServerAuth {
+            if expectedEpoch != ApplePlexArtworkAuthStore.shared.currentEpoch {
+                loadedImage = nil
+                return
+            }
+            if let cached = ApplePlexArtworkAuthStore.shared.cachedImage(forUrl: trimmed, epoch: expectedEpoch) {
+                loadedImage = cached
+                return
+            }
+        }
+
+        var req = URLRequest(
+            url: url,
+            cachePolicy: attachMediaServerAuth ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad,
+            timeoutInterval: 12
+        )
+        if attachMediaServerAuth {
+            if let auth = IptvHttpClient.Companion.shared.resolveJellyfinArtworkAuthHeader(allowedOriginUrl: trimmed),
+               !auth.isEmpty {
+                req.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+            if let plexAuth = ApplePlexArtworkAuthStore.shared.tokenHeader(for: url),
+               plexAuth.epoch == expectedEpoch {
+                req.setValue(plexAuth.token, forHTTPHeaderField: "X-Plex-Token")
+            }
+        }
+        let session = attachMediaServerAuth ? ApplePlexArtworkAuthStore.shared.artworkSession : URLSession.shared
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard !Task.isCancelled,
+                  let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let uiImg = UIImage(data: data) else {
+                return
+            }
+            if attachMediaServerAuth {
+                guard ApplePlexArtworkAuthStore.shared.currentEpoch == expectedEpoch else {
+                    loadedImage = nil
+                    return
+                }
+                ApplePlexArtworkAuthStore.shared.storeCachedImage(uiImg, forUrl: trimmed, epoch: expectedEpoch)
+            }
+            loadedImage = uiImg
+        } catch {
+            // Keep placeholder on transient image load errors.
+        }
+    }
+}
+
 struct ChannelLogoBadge: View {
     @Environment(\.dialbirdTheme) private var theme
     let logoUrl: String
@@ -183,17 +427,13 @@ struct ChannelLogoBadge: View {
         ZStack {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(theme.pillIdle)
-            if !logoUrl.isEmpty, let url = URL(string: logoUrl) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let img):
-                        img.resizable().scaledToFit().padding(4)
-                    default:
-                        Text(monogram)
-                            .font(DialbirdTheme.font(size * 0.34, weight: .bold))
-                            .foregroundStyle(theme.accentText)
-                    }
+            if !logoUrl.isEmpty, URL(string: logoUrl) != nil {
+                DialbirdAsyncImage(urlString: logoUrl, contentMode: .fit, attachMediaServerAuth: false) {
+                    Text(monogram)
+                        .font(DialbirdTheme.font(size * 0.34, weight: .bold))
+                        .foregroundStyle(theme.accentText)
                 }
+                .padding(4)
             } else {
                 Text(monogram)
                     .font(DialbirdTheme.font(size * 0.34, weight: .bold))

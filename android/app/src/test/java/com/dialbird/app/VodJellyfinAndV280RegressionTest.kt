@@ -14,17 +14,14 @@ import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.UrlRedactionContext
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
-import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.M3uStreamParser
 import com.dialbird.app.data.ingest.XtreamClient
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.player.DeviceMemoryTier
 import com.dialbird.app.player.MultiViewBudgetPolicy
-import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodKind
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

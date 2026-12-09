@@ -25,15 +25,12 @@ class Dialbird255UiAuditTest {
         assertEquals("FS1", extractBadgeCode("FS1", maxGraphemes = 4))
         assertEquals("NFL", extractBadgeCode("National Football League", maxGraphemes = 3))
         // Multi-codepoint Devanagari cluster must never split combining vowel signs/virama mid-grapheme.
-        val hindi = "हिन्दी समाचार"
-        val hindiCode = extractBadgeCode(hindi, maxGraphemes = 3)
-        assertTrue("Expected non-blank Hindi badge code", hindiCode.isNotBlank())
-        assertFalse("Must not contain trailing whitespace", hindiCode.contains(' '))
-        // Arabic text with spaces produces clean non-blank graphemes without slicing combining marks.
-        val arabic = "بي إن سبورتس"
-        val arabicCode = extractBadgeCode(arabic, maxGraphemes = 3)
-        assertTrue("Expected non-blank Arabic badge code", arabicCode.isNotBlank())
-        assertFalse(arabicCode.contains(' '))
+        val hindiCode = extractBadgeCode("हिन्दी समाचार", maxGraphemes = 3)
+        assertEquals("हिस", hindiCode)
+        assertEquals("हिन्दी", extractBadgeCode("हिन्दी", maxGraphemes = 2))
+        // Arabic text with spaces produces clean initial graphemes across words without slicing combining marks.
+        val arabicCode = extractBadgeCode("بي إن سبورتس", maxGraphemes = 3)
+        assertEquals("بإس", arabicCode)
     }
 
     private fun assertStrictlyAscending(label: String, values: List<Int>) {

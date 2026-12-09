@@ -28,7 +28,6 @@ actual open class DialbirdDatabaseCompanionBase {
                     connection.prepare("PRAGMA busy_timeout = 10000").use { it.step() }
                 }
             })
-            .fallbackToDestructiveMigrationOnDowngrade(true)
             .build()
 
     fun buildAppleInMemoryDatabase(cacheSizeKb: Int = -8_000): DialbirdDatabase =

@@ -176,8 +176,84 @@ data class LeagueMeta(
     val label: String,
 )
 
+data class StandingStatCell(
+    val name: String,
+    val abbreviation: String,
+    val displayValue: String,
+)
+
+data class TeamStandingRow(
+    val teamId: String = "",
+    val teamName: String,
+    val abbreviation: String = "",
+    val wins: String = "",
+    val losses: String = "",
+    val ties: String = "",
+    val winPercent: String = "",
+    val gamesBack: String = "",
+    val streak: String = "",
+    val pointsFor: String = "",
+    val pointsAgainst: String = "",
+    val seed: Int? = null,
+    val stats: List<StandingStatCell> = emptyList(),
+)
+
+data class StandingGroup(
+    val name: String,
+    val entries: List<TeamStandingRow> = emptyList(),
+)
+
+data class LeagueStandings(
+    val leagueKey: String,
+    val leagueLabel: String,
+    val seasonLabel: String = "",
+    val groups: List<StandingGroup> = emptyList(),
+    val fetchedAtMs: Long = 0L,
+)
+
+data class TeamBoxScoreStat(
+    val name: String,
+    val label: String,
+    val displayValue: String,
+)
+
+data class PlayerBoxScoreLine(
+    val playerId: String = "",
+    val displayName: String,
+    val jersey: String = "",
+    val position: String = "",
+    val stats: List<Pair<String, String>> = emptyList(),
+)
+
+data class PlayerBoxScoreCategory(
+    val name: String,
+    val labels: List<String> = emptyList(),
+    val athletes: List<PlayerBoxScoreLine> = emptyList(),
+)
+
+data class TeamBoxScoreSection(
+    val teamId: String = "",
+    val teamName: String,
+    val abbreviation: String = "",
+    val score: String = "",
+    val linescores: List<String> = emptyList(),
+    val teamStats: List<TeamBoxScoreStat> = emptyList(),
+    val playerCategories: List<PlayerBoxScoreCategory> = emptyList(),
+)
+
+data class GameBoxScore(
+    val gameId: String,
+    val espnEventId: String,
+    val leagueKey: String,
+    val statusDetail: String = "",
+    val homeTeam: TeamBoxScoreSection? = null,
+    val awayTeam: TeamBoxScoreSection? = null,
+    val leadersSummary: List<String> = emptyList(),
+    val fetchedAtMs: Long = 0L,
+)
+
 object ChannelDirectoryPolicy {
-    private val WHITESPACE_RE = Regex("""\s+""")
+    private val TOKEN_SPLIT_RE = Regex("""[\s_./:-]+""")
 
     fun formatQualityBadge(heightPx: Int, fpsTier: Int): String = when {
         heightPx >= 2160 && fpsTier >= 2 -> "4K60"
@@ -196,17 +272,27 @@ object ChannelDirectoryPolicy {
         favoriteIds: Set<String> = emptySet(),
         favoritesOnly: Boolean = false,
     ): List<ChannelEntity> {
-        val tokens = query.trim().split(WHITESPACE_RE).filter { it.isNotEmpty() }
-        if (!favoritesOnly && tokens.isEmpty()) return channels
+        val trimmed = query.trim()
+        val rawTokens = trimmed.split(TOKEN_SPLIT_RE).filter { it.isNotEmpty() }
+        if (!favoritesOnly && rawTokens.isEmpty()) return channels
+        val normTokens = rawTokens.map {
+            com.dialbird.app.data.mapping.SmartChannelMapper.normalizeProviderText(it).uppercase()
+        }
         return channels.filter { ch ->
             if (favoritesOnly && ch.channelId !in favoriteIds) return@filter false
-            if (tokens.isEmpty()) return@filter true
-            tokens.all { tok ->
+            if (rawTokens.isEmpty()) return@filter true
+            if (ch.channelNumber?.toString() == trimmed) return@filter true
+            rawTokens.indices.all { idx ->
+                val tok = rawTokens[idx]
+                val normTok = normTokens.getOrElse(idx) { "" }
                 ch.title.contains(tok, ignoreCase = true) ||
+                    ch.tvgName.contains(tok, ignoreCase = true) ||
                     ch.bucket.contains(tok, ignoreCase = true) ||
                     ch.rawGroup.contains(tok, ignoreCase = true) ||
                     ch.callSign.contains(tok, ignoreCase = true) ||
-                    ch.network.contains(tok, ignoreCase = true)
+                    ch.network.contains(tok, ignoreCase = true) ||
+                    ch.channelNumber?.toString()?.contains(tok, ignoreCase = true) == true ||
+                    (normTok.isNotEmpty() && ch.normBlob.contains(normTok, ignoreCase = true))
             }
         }
     }

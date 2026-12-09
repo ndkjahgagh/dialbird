@@ -1,23 +1,29 @@
 import Foundation
 import SwiftUI
 import Observation
+import CoreImage
 import DialbirdCore
+#if os(tvOS)
+import TVServices
+#endif
 
 /// Shared App Group Top Shelf snapshot model consumed by `DialbirdTopShelf`.
-struct TopShelfChannelEntry: Codable {
+struct TopShelfChannelEntry: Codable, Equatable {
     var channelId: String
     var title: String
     var programTitle: String
     var badge: String
+    var logoUrl: String? = nil
 }
 
-struct TopShelfResumeEntry: Codable {
+struct TopShelfResumeEntry: Codable, Equatable {
     var itemKey: String
     var title: String
     var progressFraction: Double
+    var artworkUrl: String? = nil
 }
 
-struct TopShelfSnapshot: Codable {
+struct TopShelfSnapshot: Codable, Equatable {
     var parentalRestricted: Bool
     var favoriteChannels: [TopShelfChannelEntry]
     var continueWatching: [TopShelfResumeEntry]
@@ -34,24 +40,83 @@ final class AppModel {
     let stringsBridge: AppleStringsBridge
     let companionClient: LanDvrCompanionClient
     let playbackEngine: ApplePlaybackEngine
+    let vodDownloadManager: AppleVodDownloadManager
+    let userSyncBridge: AppleUserSyncBridge
     let container: DialbirdAppleContainer
     private var dvrBridge: AppleDvrBridge?
 
     private(set) var uiState: MainUiState
     private(set) var toastState: ToastState?
     private(set) var syncStatusText: String
+    private(set) var subtitleCues: [TextCue] = []
     var companionStatus: CompanionStatusResponse?
-    var companionRecordings: [CompanionRecordingItem] = []
+    private(set) var companionPairingRevision: Int = 0
+    /// Raw `/api/dvr/recordings` reply. Never render this directly: use `companionRecordings`.
+    private var companionRecordingsRaw: [CompanionRecordingItem] = []
+    private var lastCompanionProfileId: String?
+
+    var isCompanionPaired: Bool {
+        _ = companionPairingRevision
+        return companionClient.currentServer != nil
+    }
+
+    /// LAN DVR Companion recordings the active profile may see: gated through the same
+    /// parental/profile policy as local recordings (`DialbirdStore.canAccessRecording`, which fails
+    /// closed for unknown channels while restricted), and hidden entirely while replays are locked.
+    var companionRecordings: [CompanionRecordingItem] {
+        guard !isCompanionReplayLocked else { return [] }
+        return companionRecordingsRaw.filter { canAccessCompanionRecording($0) }
+    }
+
+    var isCompanionReplayLocked: Bool {
+        let rules = uiState.effectiveParentRules
+        return rules.restricted && rules.lockReplays
+    }
+
+    func canAccessCompanionRecording(_ item: CompanionRecordingItem) -> Bool {
+        guard !isCompanionReplayLocked else { return false }
+        return store.canAccessRecording(item: Self.gateRecording(from: item))
+    }
+
+    private static func gateRecording(from item: CompanionRecordingItem) -> Recording {
+        Recording(
+            id: item.id,
+            channelId: item.channelId,
+            sourceId: item.sourceId,
+            channelTitle: item.channelTitle,
+            groupKey: item.groupKey ?? "",
+            feedKey: item.feedKey ?? "",
+            title: item.title,
+            startMs: item.startMs,
+            endMs: item.endMs,
+            status: item.status,
+            detail: item.detail,
+            safDocumentUri: nil,
+            prePaddingMinutes: Int32(clamping: item.prePaddingMinutes ?? 0),
+            postPaddingMinutes: Int32(clamping: item.postPaddingMinutes ?? 0),
+            detailCode: nil,
+            smbRelativePath: item.smbRelativePath,
+            adMarkersJson: nil,
+            failoverCount: 0,
+            originDevice: nil,
+            smbTargetId: nil
+        )
+    }
 
     private var stateTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var syncStatusTask: Task<Void, Never>?
+    private var subtitleCuesTask: Task<Void, Never>?
     private var toastDismissWork: Task<Void, Never>?
+    private var topShelfPersistWork: Task<Void, Never>?
+    private var lastAppliedLanguageTag: String?
+    private var lastTopShelfKey: String = ""
 
     var store: DialbirdStore { container.store }
 
     init() {
         AppleCryptoBridge.shared.register()
+        ApplePinnedHttpBridge.shared.register(provider: ApplePinnedHttpProvider.shared)
         AppleSmbClient.shared.register()
 
         let keychainStore = AppleKeychainStore()
@@ -62,12 +127,22 @@ final class AppModel {
         self.companionClient = companion
         let engine = ApplePlaybackEngine()
         self.playbackEngine = engine
+        let downloadManager = AppleVodDownloadManager()
+        self.vodDownloadManager = downloadManager
+        let syncBridge = AppleUserSyncBridge()
+        self.userSyncBridge = syncBridge
 
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.2.0"
-        let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.0"
+        #if os(tvOS)
+        let dbBaseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
-        let dbPath = supportDir.appendingPathComponent("dialbird.db").path
+        #else
+        let dbBaseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        #endif
+        let storageDir = dbBaseDir.appendingPathComponent("Dialbird", isDirectory: true)
+        try? FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        let dbPath = storageDir.appendingPathComponent("dialbird.db").path
 
         #if os(tvOS)
         let isTvDevice = true
@@ -112,28 +187,79 @@ final class AppModel {
                 } else {
                     UserDefaults.standard.set([tag], forKey: "AppleLanguages")
                 }
+                return KotlinUnit()
             },
             onClearJellyfinArtworkCache: {
                 URLCache.shared.removeAllCachedResponses()
+                return KotlinUnit()
             },
-            onLocalPlaybackActive: { _ in }
+            onClearPlexArtworkCache: {
+                ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
+                return KotlinUnit()
+            },
+            onLocalPlaybackActive: { _ in KotlinUnit() },
+            platformDownloadsDir: downloadManager.downloadsDirPath(),
+            vodDownloadPlatformHost: downloadManager
         )
         weakContainerRef = builtContainer
         self.container = builtContainer
+        companion.setMutationRestrictedProvider { [weak weakContainerRef] in
+            // Fail closed if the container is gone.
+            weakContainerRef?.uiState.value.isMutationRestricted ?? true
+        }
+        dvrBridge.setCompanionReplayLockedProvider { [weak weakContainerRef] in
+            // Fail closed if the container is gone.
+            guard let state = weakContainerRef?.uiState.value else { return true }
+            let rules = state.effectiveParentRules
+            return (rules.restricted && rules.lockReplays) || !state.enabledModules.effectiveDvr
+        }
+        engine.plexConfigProvider = { [weak weakContainerRef] in
+            weakContainerRef?.store.plexSecretStore.getPlexConfig()
+        }
+        engine.plexActiveTargetFallbackProvider = { [weak weakContainerRef] in
+            (weakContainerRef?.store.activeTarget as? ActivePlaybackTarget.PlexItemTarget)?.plan.fallbackUrl
+        }
+        engine.plexActiveBaseUrlProvider = { [weak weakContainerRef] in
+            weakContainerRef?.uiState.value.plex.activeBaseUrl ?? ""
+        }
+        syncBridge.attach(container: builtContainer)
         self.uiState = builtContainer.uiState.value
         self.toastState = builtContainer.toastState.value
         self.syncStatusText = builtContainer.syncStatusText.value
-        strings.setLanguageTag(builtContainer.uiState.value.appLanguageTag)
+        self.lastCompanionProfileId = builtContainer.uiState.value.activeProfile.id
+        let initialTag = builtContainer.uiState.value.appLanguageTag
+        self.lastAppliedLanguageTag = initialTag
+        strings.setLanguageTag(initialTag)
+        companion.setOnPairingChanged { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.companionPairingRevision &+= 1
+            }
+        }
 
         startObservers()
     }
 
-    func loc(_ key: String, fallback: String? = nil, _ args: Any...) -> String {
-        stringsBridge.string(forKey: key, fallback: fallback, args: args)
+    var activeLocale: Locale {
+        let clean = uiState.appLanguageTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? .autoupdatingCurrent : Locale(identifier: clean)
     }
 
-    func pluralLoc(_ key: String, count: Int) -> String {
-        stringsBridge.pluralString(forKey: key, count: count)
+    var activeLayoutDirection: LayoutDirection {
+        let clean = uiState.appLanguageTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let langCode = clean.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init)
+            ?? Locale.autoupdatingCurrent.languageCode
+            ?? "en"
+        return Locale.characterDirection(forLanguage: langCode) == .rightToLeft ? .rightToLeft : .leftToRight
+    }
+
+    func loc(_ key: String, fallback: String? = nil, _ args: Any...) -> String {
+        _ = uiState.appLanguageTag
+        return stringsBridge.string(forKey: key, fallback: fallback, args: args)
+    }
+
+    func pluralLoc(_ key: String, count: Int, _ args: Any...) -> String {
+        _ = uiState.appLanguageTag
+        return stringsBridge.pluralString(forKey: key, count: count, args: args)
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
@@ -153,9 +279,10 @@ final class AppModel {
         let host = url.host?.lowercased() ?? ""
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let query = Dictionary(
-            uniqueKeysWithValues: (components?.queryItems ?? []).compactMap { item in
+            (components?.queryItems ?? []).compactMap { item in
                 item.value.map { (item.name, $0) }
-            }
+            },
+            uniquingKeysWith: { _, latest in latest }
         )
         let targetId = query["id"] ?? url.pathComponents.dropFirst().first ?? ""
         switch host {
@@ -169,6 +296,13 @@ final class AppModel {
             if let ch = query["channelId"], let startSec = query["startSec"].flatMap(Int64.init) {
                 store.handleDeepLinkCatchup(channelId: ch, startEpochSec: startSec)
             }
+        case "plex":
+            let segments = url.pathComponents.filter { $0 != "/" }
+            let machineId = query["serverMachineId"] ?? (segments.count >= 2 ? segments[0] : uiState.plex.serverMachineId)
+            let ratingKey = query["ratingKey"] ?? (segments.count >= 2 ? segments[1] : targetId)
+            if !ratingKey.isEmpty {
+                store.openPlexDeepLink(serverMachineId: machineId, ratingKey: ratingKey)
+            }
         case "home":
             store.selectSection(section: .home)
         default:
@@ -179,24 +313,430 @@ final class AppModel {
     func refreshCompanionStatus() {
         guard companionClient.currentServer != nil else {
             companionStatus = nil
-            companionRecordings = []
+            companionRecordingsRaw = []
             return
         }
+        let requestedProfileId = uiState.activeProfile.id
         Task {
             companionStatus = try? await companionClient.fetchStatus()
-            if let recs = try? await companionClient.fetchRecordings() {
-                companionRecordings = recs
+            if let recs = try? await companionClient.fetchRecordings(),
+               uiState.activeProfile.id == requestedProfileId {
+                companionRecordingsRaw = recs
             }
         }
     }
 
     func copyRedactedDiagnosticsToClipboard() {
+        #if !os(tvOS)
         let text = store.buildRedactedPlaybackDetailsText()
         guard !text.isEmpty else { return }
-        #if !os(tvOS)
         UIPasteboard.general.string = text
-        #endif
         store.showToast(msg: stringsBridge.string(forKey: "player_details_copied"), action: nil)
+        #endif
+    }
+
+    // MARK: - Profiles & Kids Mode
+
+    func openProfilePicker() {
+        container.openProfilePicker()
+    }
+
+    func dismissProfilePicker() {
+        container.dismissProfilePicker()
+    }
+
+    func switchProfile(profileId: String, pinInput: String? = nil) async -> Bool {
+        do {
+            let res = try await container.switchProfile(profileId: profileId, pinInput: pinInput)
+            return dialbirdUnwrapBool(res)
+        } catch {
+            return false
+        }
+    }
+
+    func createProfile(
+        name: String,
+        avatarColor: String = "#38BDF8",
+        isKidsProfile: Bool = false,
+        allowedGroupsJson: String? = nil,
+        countryFilterJson: String? = nil,
+        pin: String? = nil
+    ) async throws -> UserProfileEntity {
+        try await container.createProfile(
+            name: name,
+            avatarColor: avatarColor,
+            isKidsProfile: isKidsProfile,
+            allowedGroupsJson: allowedGroupsJson,
+            countryFilterJson: countryFilterJson,
+            pin: pin
+        )
+    }
+
+    func updateProfile(
+        profileId: String,
+        name: String? = nil,
+        avatarColor: String? = nil,
+        isKidsProfile: Bool? = nil,
+        allowedGroupsJson: String? = nil,
+        countryFilterJson: String? = nil,
+        pin: String? = nil,
+        clearPin: Bool = false,
+        clearAllowedGroups: Bool = false,
+        clearCountryFilter: Bool = false
+    ) async throws -> UserProfileEntity? {
+        try await container.updateProfile(
+            profileId: profileId,
+            name: name,
+            avatarColor: avatarColor,
+            isKidsProfile: isKidsProfile.map { KotlinBoolean(bool: $0) },
+            allowedGroupsJson: allowedGroupsJson,
+            countryFilterJson: countryFilterJson,
+            pin: pin,
+            clearPin: clearPin,
+            clearAllowedGroups: clearAllowedGroups,
+            clearCountryFilter: clearCountryFilter
+        )
+    }
+
+    func deleteProfile(profileId: String) async -> Bool {
+        do {
+            let res = try await container.deleteProfile(profileId: profileId)
+            return dialbirdUnwrapBool(res)
+        } catch {
+            return false
+        }
+    }
+
+    func unlockKidsSettings(pinInput: String?) async -> Bool {
+        do {
+            let res = try await container.unlockKidsSettings(pinInput: pinInput)
+            return dialbirdUnwrapBool(res)
+        } catch {
+            return false
+        }
+    }
+
+    func lockKidsSettings() {
+        container.lockKidsSettings()
+    }
+
+    // MARK: - Manual Catch-Up & Diagnostics
+
+    func playManualCatchup(channel: ChannelEntity, startEpochSec: Int64, durationMinutes: Int = 120) {
+        container.playManualCatchup(channel: channel, startEpochSec: startEpochSec, durationMinutes: Int32(durationMinutes))
+    }
+
+    func runCatchupDiagnostics(channel: ChannelEntity) {
+        container.runCatchupDiagnostics(channel: channel)
+    }
+
+    func dismissCatchupDiagnostics() {
+        container.dismissCatchupDiagnostics()
+    }
+
+    // MARK: - Audio Boost & Dual Engine Preference
+
+    func setAudioGainPercent(_ percent: Int, channelId: String? = nil) {
+        container.setAudioGainPercent(percent: Int32(percent), channelId: channelId)
+    }
+
+    func setPlaybackEnginePreference(_ pref: PlaybackEnginePreference, channelId: String? = nil) {
+        container.setPlaybackEnginePreference(pref: pref, channelId: channelId)
+    }
+
+    // MARK: - Jellyfin MediaSegments
+
+    func activeSkipSegment(positionMs: Int64) -> JellyfinMediaSegment? {
+        container.activeSkipSegment(positionMs: positionMs)
+    }
+
+    func skipActiveMediaSegment() {
+        container.skipActiveMediaSegment()
+    }
+
+    // MARK: - Offline VOD Downloads
+
+    @discardableResult
+    func enqueueIptvVodDownload(item: VodCatalogItem, episode: VodEpisodeItem? = nil) -> String {
+        container.enqueueIptvVodDownload(item: item, episode: episode)
+    }
+
+    func enqueueJellyfinDownload(item: JellyfinItem) {
+        container.enqueueJellyfinDownload(item: item)
+    }
+
+    func enqueuePlexDownload(item: PlexMediaItem, mode: PlexDownloadMode = .original) {
+        vodDownloadManager.enqueuePlexDownload(container: container, item: item, mode: mode)
+    }
+
+    // MARK: - Modular App Features & Plex Media Server
+
+    func setEnabledAppModules(_ modules: EnabledAppModules) {
+        store.setEnabledAppModules(next: modules)
+    }
+
+    func startPlexPinAuth() {
+        store.startPlexPinAuth()
+    }
+
+    func cancelPlexAuth() {
+        store.cancelPlexAuth()
+    }
+
+    func loadPlexHomeUsers() {
+        store.loadPlexHomeUsers()
+    }
+
+    func switchPlexHomeUser(userUuid: String, pin: String? = nil) async -> Bool {
+        do {
+            let res = try await store.switchPlexHomeUser(userUuid: userUuid, pin: pin)
+            return dialbirdUnwrapBool(res)
+        } catch {
+            return false
+        }
+    }
+
+    func configurePlexServerManually(
+        baseUrl: String,
+        token: String,
+        serverName: String = "",
+        machineId: String = ""
+    ) async -> Bool {
+        do {
+            let res = try await store.configurePlexServerManually(
+                baseUrl: baseUrl,
+                token: token,
+                serverName: serverName,
+                machineId: machineId,
+                allowSmbDirectPath: nil,
+                smbHostOverride: nil
+            )
+            return dialbirdUnwrapBool(res)
+        } catch {
+            return false
+        }
+    }
+
+    func upsertPlexSmbMapping(_ mapping: PlexSmbPathMapping) {
+        store.upsertPlexSmbMapping(mapping: mapping)
+    }
+
+    func removePlexSmbMapping(_ mappingIdOrPrefix: String) {
+        store.removePlexSmbMapping(mappingIdOrPrefix: mappingIdOrPrefix)
+    }
+
+    func updatePlexSmbCredentials(
+        allowSmbDirectPath: Bool,
+        smbHostOverride: String = "",
+        smbUsername: String = "",
+        smbPassword: String = "",
+        keepExistingPassword: Bool = true,
+        smbDomain: String = "",
+        smbAllowUnencryptedSmb2Fallback: Bool = false
+    ) {
+        store.updatePlexSmbCredentials(
+            allowSmbDirectPath: allowSmbDirectPath,
+            smbHostOverride: smbHostOverride,
+            smbUsername: smbUsername,
+            smbPassword: smbPassword,
+            keepExistingPassword: keepExistingPassword,
+            smbDomain: smbDomain,
+            smbAllowUnencryptedSmb2Fallback: smbAllowUnencryptedSmb2Fallback
+        )
+    }
+
+    func setPlexPreferredPlaybackMode(_ mode: PlexPlaybackMode) {
+        store.setPlexPreferredPlaybackMode(mode: mode)
+    }
+
+    func setPlexRemoteMaxBitrateKbps(_ kbps: Int) {
+        store.setPlexRemoteMaxBitrateKbps(kbps: Int32(kbps))
+    }
+
+    func setPlexTranscodeMaxBitrateKbps(_ kbps: Int) {
+        store.setPlexTranscodeMaxBitrateKbps(kbps: Int32(kbps))
+    }
+
+    func disconnectPlex() {
+        store.disconnectPlex()
+    }
+
+    func racePlexEndpoints(forceRefresh: Bool = false) {
+        store.racePlexEndpoints(forceRefresh: forceRefresh)
+    }
+
+    func loadPlexHomeHubs(forceRefresh: Bool = false) {
+        store.loadPlexHomeHubs(forceRefresh: forceRefresh)
+    }
+
+    func selectPlexSection(_ sectionKey: String?) {
+        store.selectPlexSection(sectionKey: sectionKey)
+    }
+
+    func loadPlexSectionItems(sectionKey: String, limit: Int = 60, offset: Int = 0) {
+        store.loadPlexSectionItems(sectionKey: sectionKey, limit: Int32(limit), offset: Int32(offset))
+    }
+
+    func loadPlexChildren(ratingKey: String) {
+        store.loadPlexChildren(ratingKey: ratingKey)
+    }
+
+    func openPlexItemDetail(_ item: PlexMediaItem) {
+        store.openPlexItemDetail(item: item)
+    }
+
+    func dismissPlexDetail() {
+        store.dismissPlexDetail()
+    }
+
+    func searchPlex(_ query: String) {
+        store.searchPlex(query: query)
+    }
+
+    @discardableResult
+    func persistSelectedPartStreams(
+        partId: Int64,
+        audioStreamId: Int64? = nil,
+        subtitleStreamId: Int64? = nil,
+        allParts: Bool = true
+    ) async -> Bool {
+        do {
+            let res = try await store.plexController.persistSelectedPartStreams(
+                partId: partId,
+                audioStreamId: audioStreamId.map { KotlinLong(value: $0) },
+                subtitleStreamId: subtitleStreamId.map { KotlinLong(value: $0) },
+                allParts: allParts
+            )
+            return dialbirdUnwrapBool(res)
+        } catch {
+            return false
+        }
+    }
+
+    func openPlexPlayback(
+        item: PlexMediaItem,
+        nextEpisode: PlexMediaItem? = nil,
+        episodeQueue: [PlexMediaItem] = [],
+        startOver: Bool = false,
+        modeOverride: PlexPlaybackMode? = nil,
+        overrideStartPositionMs: Int64 = PlaybackConstants.shared.TIME_UNSET,
+        selectedAudioStreamId: Int64? = nil,
+        selectedSubtitleStreamId: Int64? = nil
+    ) {
+        store.openPlexPlayback(
+            item: item,
+            nextEpisode: nextEpisode,
+            episodeQueue: episodeQueue,
+            startOver: startOver,
+            modeOverride: modeOverride,
+            overrideStartPositionMs: overrideStartPositionMs,
+            selectedAudioStreamId: selectedAudioStreamId.map { KotlinLong(value: $0) },
+            selectedSubtitleStreamId: selectedSubtitleStreamId.map { KotlinLong(value: $0) }
+        )
+    }
+
+    func upsertPlexSmartRule(_ rule: PlexDownloadRuleEntity) async {
+        try? await store.upsertPlexSmartRule(rule: rule)
+    }
+
+    func deletePlexSmartRule(serverMachineId: String, seriesRatingKey: String) async {
+        try? await store.deletePlexSmartRule(
+            profileId: uiState.activeProfile.id,
+            serverMachineId: serverMachineId,
+            seriesRatingKey: seriesRatingKey
+        )
+    }
+
+    func flushPlexOfflineOutbox() async -> Int {
+        await vodDownloadManager.flushPlexOfflineOutboxAndPrune(container: container)
+    }
+
+    func makeQrCodeImage(for urlString: String, dimension: CGFloat = 180) -> UIImage? {
+        guard !urlString.isEmpty,
+              let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            return nil
+        }
+        filter.setValue(Data(urlString.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaleX = max(1.0, dimension / max(1.0, output.extent.width))
+        let scaleY = max(1.0, dimension / max(1.0, output.extent.height))
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+        let context = CIContext()
+        guard let cgImg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cgImg)
+    }
+
+    func pauseVodDownload(downloadId: String) {
+        container.pauseVodDownload(downloadId: downloadId)
+    }
+
+    func resumeVodDownload(downloadId: String) {
+        container.resumeVodDownload(downloadId: downloadId)
+    }
+
+    func deleteVodDownload(downloadId: String) {
+        container.deleteVodDownload(downloadId: downloadId)
+    }
+
+    func playOfflineDownload(downloadId: String) {
+        container.playOfflineDownload(downloadId: downloadId)
+    }
+
+    // MARK: - Opt-In TMDB Enrichment & Cast Filter
+
+    func setTmdbReadToken(_ token: String) {
+        container.setTmdbReadToken(token: token)
+    }
+
+    func enrichVodMetadata(kind: VodKind, title: String, year: String = "") {
+        container.enrichVodMetadata(kind: kind, title: title, year: year)
+    }
+
+    func enrichVodMetadataNow(kind: VodKind, title: String, year: String = "") async -> VodMetadataCacheEntity? {
+        try? await container.enrichVodMetadataNow(kind: kind, title: title, year: year)
+    }
+
+    func filterVodByPerson(_ personName: String) {
+        container.filterVodByPerson(personName: personName)
+    }
+
+    func filteredIptvVodItems() -> [VodCatalogItem] {
+        container.filteredIptvVodItems()
+    }
+
+    func filteredJellyfinBrowseItems() -> [JellyfinItem] {
+        container.filteredJellyfinBrowseItems()
+    }
+
+    // MARK: - Self-Hosted Encrypted User Sync
+
+    func saveUserSyncConfig(
+        config: UserSyncConfig,
+        passwordOrToken: String? = nil,
+        passphrase: String? = nil
+    ) async -> Bool {
+        await userSyncBridge.saveConfig(config: config, passwordOrToken: passwordOrToken, passphrase: passphrase)
+    }
+
+    func clearUserSyncConfig() {
+        userSyncBridge.clearConfig()
+    }
+
+    func testUserSyncConnection() {
+        userSyncBridge.testConnection()
+    }
+
+    func testUserSyncConnectionNow() async -> Bool {
+        await userSyncBridge.testConnectionNow()
+    }
+
+    func syncNowWithUserRemote() {
+        userSyncBridge.syncNow()
+    }
+
+    func syncNowWithUserRemoteAsync() async -> UserSyncResult {
+        await userSyncBridge.syncNowAsync()
     }
 
     private func startObservers() {
@@ -204,8 +744,39 @@ final class AppModel {
             guard let self else { return }
             for await state in self.container.uiState {
                 self.uiState = state
-                self.stringsBridge.setLanguageTag(state.appLanguageTag)
-                self.persistTopShelfSnapshot(from: state)
+                let profileChanged = state.activeProfile.id != self.lastCompanionProfileId
+                if profileChanged {
+                    // Never carry one profile's companion recordings into another profile.
+                    self.lastCompanionProfileId = state.activeProfile.id
+                    self.companionRecordingsRaw = []
+                }
+                if profileChanged ||
+                    (state.effectiveParentRules.restricted && state.effectiveParentRules.lockReplays) ||
+                    !state.enabledModules.effectiveDvr {
+                    self.companionClient.revokeLoopbackStreams()
+                }
+                if profileChanged {
+                    self.refreshCompanionStatus()
+                }
+                if state.appLanguageTag != self.lastAppliedLanguageTag {
+                    self.lastAppliedLanguageTag = state.appLanguageTag
+                    self.stringsBridge.setLanguageTag(state.appLanguageTag)
+                }
+                let plexState = state.plex
+                if state.enabledModules.plex &&
+                    plexState.isConfigured &&
+                    !plexState.homeSessionLocked &&
+                    !plexState.activeBaseUrl.isEmpty {
+                    let targetUuid = plexState.activeHomeUserUuid.isEmpty ? nil : plexState.activeHomeUserUuid
+                    let tok = self.store.plexSecretStore.getPlexConfig().effectiveTokenForUser(
+                        userUuid: targetUuid,
+                        strict: true
+                    )
+                    ApplePlexArtworkAuthStore.shared.update(baseUrl: plexState.activeBaseUrl, token: tok)
+                } else {
+                    ApplePlexArtworkAuthStore.shared.clearAndPurgeCache()
+                }
+                self.scheduleTopShelfSnapshotUpdate(from: state)
             }
         }
         toastTask = Task { @MainActor [weak self] in
@@ -228,42 +799,74 @@ final class AppModel {
                 self.syncStatusText = status
             }
         }
+        subtitleCuesTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for await cues in self.container.store.subtitleCues {
+                self.subtitleCues = cues
+            }
+        }
     }
 
-    private func persistTopShelfSnapshot(from state: MainUiState) {
-        let restricted = state.parent.restricted
+    private func scheduleTopShelfSnapshotUpdate(from state: MainUiState) {
+        let restricted = ParentalGate.shared.forExternalLauncher(rules: state.effectiveParentRules).restricted
+        let mods = state.enabledModules
+        let favIds = mods.iptvLive ? Array(state.favoriteOrderIds.prefix(8)) : []
+        let cwKeys = state.continueWatching.prefix(6).map { "\($0.itemKey):\($0.positionMs)" }
+        let fallbackIds = (mods.iptvLive && favIds.isEmpty) ? state.visibleChannels.prefix(8).map(\.channelId) : []
+        let sig = "\(restricted)|\(mods.iptvLive)|\(favIds.joined(separator: ","))|\(fallbackIds.joined(separator: ","))|\(cwKeys.joined(separator: ","))|\(state.epgRevision)"
+        guard sig != lastTopShelfKey else { return }
+        lastTopShelfKey = sig
+
         var favEntries: [TopShelfChannelEntry] = []
         var resumeEntries: [TopShelfResumeEntry] = []
-
         if !restricted {
-            let nowSec = Int64(Date().timeIntervalSince1970)
-            let channelById = Dictionary(uniqueKeysWithValues: state.visibleChannels.map { ($0.channelId, $0) })
-            let favOrdered = state.favoriteOrderIds.compactMap { channelById[$0] }
-            let channelsForShelf = favOrdered.isEmpty ? Array(state.visibleChannels.prefix(8)) : Array(favOrdered.prefix(8))
-            favEntries = channelsForShelf.map { ch in
-                let curProg = state.epgByChannelId[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
-                return TopShelfChannelEntry(
-                    channelId: ch.channelId,
-                    title: ch.title,
-                    programTitle: curProg?.title ?? ch.bucket,
-                    badge: ChannelDirectoryPolicy.shared.formatQualityBadge(heightPx: ch.heightPx, fpsTier: ch.fpsTier)
+            if mods.iptvLive {
+                let nowSec = Int64(Date().timeIntervalSince1970)
+                let channelById = Dictionary(
+                    state.visibleChannels.map { ($0.channelId, $0) },
+                    uniquingKeysWith: { first, _ in first }
                 )
+                let favOrdered = state.favoriteOrderIds.compactMap { channelById[$0] }
+                let channelsForShelf = favOrdered.isEmpty ? Array(state.visibleChannels.prefix(8)) : Array(favOrdered.prefix(8))
+                favEntries = channelsForShelf.map { ch in
+                    let curProg = state.epgByChannelId[ch.channelId]?.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+                    return TopShelfChannelEntry(
+                        channelId: ch.channelId,
+                        title: ch.title,
+                        programTitle: curProg?.title ?? ch.bucket,
+                        badge: ChannelDirectoryPolicy.shared.formatQualityBadge(heightPx: ch.heightPx, fpsTier: ch.fpsTier),
+                        logoUrl: ch.logoUrl
+                    )
+                }
             }
             resumeEntries = state.continueWatching.prefix(6).map { item in
                 let fraction = item.durationMs > 0 ? min(1.0, max(0.0, Double(item.positionMs) / Double(item.durationMs))) : 0.0
-                return TopShelfResumeEntry(itemKey: item.itemKey, title: item.title, progressFraction: fraction)
+                return TopShelfResumeEntry(
+                    itemKey: item.itemKey,
+                    title: item.title,
+                    progressFraction: fraction,
+                    artworkUrl: ""
+                )
             }
         }
 
-        let snapshot = TopShelfSnapshot(
-            parentalRestricted: restricted,
-            favoriteChannels: favEntries,
-            continueWatching: resumeEntries,
-            updatedAtEpochSec: Int64(Date().timeIntervalSince1970)
-        )
-        if let defaults = UserDefaults(suiteName: Self.appGroupId),
-           let data = try? JSONEncoder().encode(snapshot) {
-            defaults.set(data, forKey: Self.topShelfDefaultsKey)
+        topShelfPersistWork?.cancel()
+        topShelfPersistWork = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            let snapshot = TopShelfSnapshot(
+                parentalRestricted: restricted,
+                favoriteChannels: favEntries,
+                continueWatching: resumeEntries,
+                updatedAtEpochSec: Int64(Date().timeIntervalSince1970)
+            )
+            if let defaults = UserDefaults(suiteName: Self.appGroupId),
+               let data = try? JSONEncoder().encode(snapshot) {
+                defaults.set(data, forKey: Self.topShelfDefaultsKey)
+                #if os(tvOS)
+                TVTopShelfContentProvider.topShelfContentDidChange()
+                #endif
+            }
         }
     }
 }

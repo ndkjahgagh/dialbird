@@ -131,6 +131,7 @@ internal class PureJsonReader(
                     count++
                 }
                 PEEKED_END_ARRAY, PEEKED_END_OBJECT -> {
+                    if (count == 0) return
                     stackSize--
                     count--
                 }

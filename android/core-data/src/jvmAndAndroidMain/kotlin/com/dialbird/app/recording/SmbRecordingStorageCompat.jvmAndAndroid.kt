@@ -27,8 +27,11 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.EnumSet
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 
 class SmbWriteHandle(
     val outputStream: OutputStream,
@@ -59,6 +62,8 @@ internal actual fun platformResolveSmbHostBytes(host: String): List<ByteArray>? 
     runCatching { InetAddress.getAllByName(host)?.map { it.address } }.getOrNull()
 
 internal actual fun defaultSmbPlatformTransport(): SmbPlatformTransport = object : SmbPlatformTransport {
+    private val shareLocks = ConcurrentHashMap<String, JvmShareLockEntry>()
+
     override fun testConnection(config: SmbDvrConfig): SmbTestResult =
         SmbRecordingStorage.testConnectionJvm(config)
 
@@ -82,6 +87,32 @@ internal actual fun defaultSmbPlatformTransport(): SmbPlatformTransport = object
     ): Boolean = SmbRecordingStorage.withExclusiveIndexLock(config, lockRelativePath, maxAttempts) { share ->
         block(JvmSmbIndexSession(share))
     } ?: false
+
+    override fun <T> withProcessShareLock(
+        lockKey: String,
+        fallback: (() -> T) -> T,
+        block: () -> T,
+    ): T {
+        val entry = shareLocks.compute(lockKey) { _, cur ->
+            (cur ?: JvmShareLockEntry()).also { it.refs.incrementAndGet() }
+        }!!
+        entry.lock.lock()
+        return try {
+            block()
+        } finally {
+            entry.lock.unlock()
+            if (entry.refs.decrementAndGet() <= 0 && shareLocks.size > 16) {
+                shareLocks.computeIfPresent(lockKey) { _, cur ->
+                    if (cur === entry && cur.refs.get() <= 0) null else cur
+                }
+            }
+        }
+    }
+}
+
+private class JvmShareLockEntry {
+    val lock = ReentrantLock()
+    val refs = AtomicInteger(0)
 }
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
@@ -91,6 +122,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
         private const val SO_TIMEOUT_SEC = 15L
         private const val MAX_WRITE_RECONNECTS = 3
         private const val SMB_STAGE_BUFFER_BYTES = 64 * 1024
+        private const val HEALTHY_BYTES_TO_RESET_RECONNECT = 1024L * 1024L
         private val HOSTNAME_RE =
             Regex("""^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$""")
     }
@@ -456,7 +488,17 @@ actual open class SmbRecordingStorageBase actual constructor() {
         val stageBuf = ByteArray(SMB_STAGE_BUFFER_BYTES)
         var stageLen = 0
         var reconnectCount = 0
+        var healthyBytesSinceReconnect = 0L
         val closedFlag = AtomicBoolean(false)
+
+        fun recordHealthyWriteBytesLocked(bytesWritten: Long) {
+            if (reconnectCount <= 0 || bytesWritten <= 0L) return
+            healthyBytesSinceReconnect += bytesWritten
+            if (healthyBytesSinceReconnect >= HEALTHY_BYTES_TO_RESET_RECONNECT) {
+                reconnectCount = 0
+                healthyBytesSinceReconnect = 0L
+            }
+        }
 
         val releaseAll = {
             if (closedFlag.compareAndSet(false, true)) {
@@ -481,6 +523,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                     committedOffset += nLong
                     curOff += n
                     remaining -= n
+                    recordHealthyWriteBytesLocked(nLong)
                 } catch (firstErr: Exception) {
                     if (closedFlag.get() || reconnectCount >= MAX_WRITE_RECONNECTS) {
                         throw StorageSinkException("SMB recording write failed", firstErr)
@@ -488,6 +531,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                     sink.closeQuietly()
                     currentSink = null
                     reconnectCount++
+                    healthyBytesSinceReconnect = 0L
                     runCatching { Thread.sleep(400L * reconnectCount) }
                     val reconnected = try {
                         openSink(reopen = true).also { currentSink = it }
@@ -502,6 +546,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                         committedOffset += nLong
                         curOff += n
                         remaining -= n
+                        recordHealthyWriteBytesLocked(nLong)
                     } catch (retryErr: Exception) {
                         retryErr.addSuppressed(firstErr)
                         throw StorageSinkException("SMB write failed after reconnect", retryErr)
@@ -654,6 +699,7 @@ actual open class SmbRecordingStorageBase actual constructor() {
                     out.write(buf, 0, n)
                     offset += n.toLong()
                 }
+                if (offset < len) return SmbTextReadResult.ReadError
                 SmbTextReadResult.Found(String(out.toByteArray(), Charsets.UTF_8))
             }
         } catch (e: Exception) {
@@ -733,14 +779,6 @@ actual open class SmbRecordingStorageBase actual constructor() {
             null
         }
     }
-
-    fun <T> withAdvisoryLock(
-        config: SmbDvrConfig,
-        lockRelativePath: String,
-        @Suppress("UNUSED_PARAMETER") staleMs: Long = 30_000L,
-        maxAttempts: Int = 8,
-        block: () -> T,
-    ): T? = withExclusiveIndexLock(config, lockRelativePath, maxAttempts = maxAttempts) { block() }
 
     fun writeTextFileAtomic(share: DiskShare, cleanPath: String, content: String): Boolean {
         val parentDir = cleanPath.substringBeforeLast('\\', "")

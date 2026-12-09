@@ -22,26 +22,14 @@ actual open class StreamUrlResolverBase : StreamUrlResolverPlatformBase() {
     fun isEmbeddedIpv4Address(addr: InetAddress): Boolean =
         DialbirdIpUtils.isEmbeddedIpv4AddressBytes(addr.address)
 
+    fun isNonNat64EmbeddedIpv4Address(addr: InetAddress): Boolean =
+        DialbirdIpUtils.isNonNat64TransitionOrMappedIpv6Bytes(addr.address)
+
     fun isBlockedSpecialAddress(addr: InetAddress): Boolean =
         DialbirdIpUtils.isBlockedSpecialAddressBytes(addr.address)
 
     fun isPrivateLanAddress(addr: InetAddress): Boolean =
         DialbirdIpUtils.isPrivateLanAddressBytes(addr.address)
-
-    fun containsKnownSecret(url: HttpUrl, knownSecrets: Collection<String>): Boolean {
-        val parsed = url.toString().toParsedHttpUrlOrNull() ?: return false
-        return StreamUrlResolver.containsKnownSecret(parsed, knownSecrets)
-    }
-
-    fun isCredentialSafeTransportParsed(
-        url: HttpUrl,
-        raw: String,
-        credentialed: Boolean = false,
-        knownSecrets: Collection<String> = emptyList(),
-    ): Boolean {
-        val parsed = url.toString().toParsedHttpUrlOrNull() ?: return false
-        return StreamUrlResolver.isCredentialSafeTransportParsed(parsed, raw, credentialed, knownSecrets)
-    }
 
     fun isConfiguredDispatcharrProxyUrl(url: HttpUrl): Boolean {
         val parsed = url.toString().toParsedHttpUrlOrNull() ?: return false

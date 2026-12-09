@@ -172,8 +172,10 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
     }
 
     func probeServerCertificateFingerprint(host: String, port: Int32) -> String {
-        guard let url = URL(string: "https://\(host):\(port)/api/clone-export") else { return "" }
-        let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: nil)
+        guard let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(host),
+              port > 0 && port <= 65535,
+              let url = URL(string: "https://\(urlHost):\(port)/api/clone-export") else { return "" }
+        let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: nil, allowTrustOnFirstUseProbe: true)
         let semaphore = DispatchSemaphore(value: 0)
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
@@ -189,8 +191,12 @@ final class AppleLanBridge: NSObject, AppleLanBridgeDelegate {
     }
 
     func pullBackupJson(host: String, port: Int32, pin: String, expectedFingerprintPrefix: String) -> String {
-        guard let url = URL(string: "https://\(host):\(port)/api/clone-export") else { return "" }
-        let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: expectedFingerprintPrefix)
+        let cleanPin = expectedFingerprintPrefix.filter { $0.isHexDigit }.uppercased()
+        guard cleanPin.count >= 32,
+              let urlHost = LanDvrCompanionClient.validatedLanHostForUrl(host),
+              port > 0 && port <= 65535,
+              let url = URL(string: "https://\(urlHost):\(port)/api/clone-export") else { return "" }
+        let delegate = CompanionPinnedSessionDelegate(expectedFingerprintHex: cleanPin, allowTrustOnFirstUseProbe: false)
         let semaphore = DispatchSemaphore(value: 0)
         var resultBackup = ""
 

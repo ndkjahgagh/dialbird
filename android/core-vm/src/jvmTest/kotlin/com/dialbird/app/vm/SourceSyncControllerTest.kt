@@ -13,6 +13,7 @@ import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StartupCatalogSnapshot
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
@@ -33,10 +34,16 @@ import com.dialbird.app.vm.core.UiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -46,6 +53,8 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,6 +63,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.nio.file.Files
+import java.util.concurrent.Executors
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SourceSyncControllerTest {
@@ -183,8 +194,12 @@ class SourceSyncControllerTest {
         }
     }
 
-    private fun TestScope.env(initial: MainUiState = MainUiState(), checker: DispatcharrChangeChecker? = null): Env {
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+    private fun TestScope.env(
+        initial: MainUiState = MainUiState(),
+        checker: DispatcharrChangeChecker? = null,
+        database: DialbirdDatabase? = null,
+    ): Env {
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ui = FakeUi(initial); val host = FakeHost(); val platform = FakePlatform(); val prefs = FakePrefs()
         val secrets = InMemorySecretStore()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
@@ -197,7 +212,7 @@ class SourceSyncControllerTest {
             platform = platform,
             prefs = prefs,
             secretStore = secrets,
-            dbProvider = { error("Room must not be touched by these paths") },
+            dbProvider = { database ?: error("Room must not be touched by these paths") },
             syncRepositoryFactory = {
                 repoCalls++
                 throw IllegalStateException("no SyncRepository in JVM tests")
@@ -239,6 +254,13 @@ class SourceSyncControllerTest {
         assertEquals(
             "Source b: boom",
             e.c.computeIdleSyncStatusText(listOf(source("a"), source("b", error = "boom")), 5),
+        )
+        assertEquals(
+            "Source b: boom (+1)",
+            e.c.computeIdleSyncStatusText(
+                listOf(source("a"), source("b", error = "boom"), source("c", error = "HTTP 503")),
+                5,
+            ),
         )
         assertEquals(
             "${VmStringKey.COMMON_SOURCE_STATUS_PAIR}:${VmPluralKey.SOURCES}#2,${VmPluralKey.CHANNELS}#7",
@@ -447,6 +469,41 @@ class SourceSyncControllerTest {
         e.secrets.setExtraEpgUrl("x2", "not a url")
         assertEquals(mapOf("x1" to "https://epg.example"), e.c.buildExtraEpgDisplayHosts())
         assertEquals("", e.c.extractDisplayOrigin("garbage"))
+    }
+
+    @Test
+    fun persistSourceDoesNotReplayAnOldProviderMirrorAfterAccountReplacement() = runTest(dispatcher) {
+        val dir = Files.createTempDirectory("dialbird-source-edit-test").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        try {
+            val old = source("account", type = SourceType.XTREAM)
+            db.playlistSourceDao().upsert(old)
+            val fixture = env(database = db)
+            val saved = SourceSecrets(
+                xtreamBaseUrl = "https://primary.example.com",
+                xtreamBackupBaseUrl = "https://backup.example.com/previous-path",
+                xtreamFallbackBaseUrls = listOf("https://mirror.example.com/package,one;v2"),
+                xtreamUsername = "fixture-old-user",
+                xtreamPassword = "fixture-old-pass",
+            )
+            fixture.secrets.setSecrets(old.id, saved)
+            fixture.c.persistSource(old.copy(name = "Renamed"), saved)
+            assertEquals(saved.xtreamBackupBaseUrl, fixture.secrets.getSecrets(old.id).xtreamBackupBaseUrl)
+            assertEquals(saved.xtreamFallbackBaseUrls, fixture.secrets.getSecrets(old.id).xtreamFallbackBaseUrls)
+
+            fixture.c.persistSource(old, saved.copy(
+                xtreamBaseUrl = "https://replacement.example.com",
+                xtreamUsername = "fixture-new-user",
+                xtreamPassword = "fixture-new-pass",
+                xtreamFallbackBaseUrls = saved.xtreamFallbackBaseUrls + "https://new-mirror.example.com",
+            ))
+            val persisted = fixture.secrets.getSecrets(old.id)
+            assertEquals("", persisted.xtreamBackupBaseUrl)
+            assertEquals(listOf("https://new-mirror.example.com"), persisted.xtreamFallbackBaseUrls)
+        } finally {
+            db.close()
+            dir.deleteRecursively()
+        }
     }
 
     @Test
@@ -751,6 +808,83 @@ class SourceSyncControllerTest {
             LaunchSyncAction.EPG_ONLY,
             LaunchSyncPolicy.decide(listOf(synced("a", NOW_SEC + 600L)), emptyList(), NOW_SEC, 12, BackgroundSyncScope.EPG_ONLY),
         )
+    }
+
+    @Test
+    fun sourceMutatorsAreRefusedWhileRestricted() = runTest(dispatcher) {
+        val e = env(MainUiState(parent = restricted, sources = listOf(source("a"))))
+        e.c.updateSourceIncludedGroups("a", listOf("Sports"))
+        e.c.deleteSource("a")
+        e.c.toggleSourceEnabled(source("a"), false)
+        e.c.setSourceCatchupOffsetMinutes("a", 60)
+        e.c.setBgSyncEnabled(false)
+        e.c.setBgSyncScope(BackgroundSyncScope.EPG_ONLY)
+        e.c.setSyncOnLaunch(false)
+        e.c.setSyncOnMetered(true)
+        e.c.setEpgRefreshIntervalHours(6)
+        e.c.setStartupCatalogCacheEnabled(false)
+        e.c.clearStartupCatalogCache()
+        advanceUntilIdle()
+
+        assertEquals(11, e.host.settingsOpened)
+        assertEquals(0, e.repoFactoryCalls())
+        assertTrue(e.prefs.values.isEmpty())
+        assertEquals(0, e.platform.cacheClears)
+        assertNull(e.toasts.state.value)
+    }
+
+    @Test
+    fun syncSingleSourcePrefixesReturnedErrorWithSourceName() = runBlocking {
+        val dir = Files.createTempDirectory("dialbird-src-sync-prefix-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db"))
+        val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "src-sync-prefix-test") }
+        val localDispatcher = exec.asCoroutineDispatcher()
+        val parent = CoroutineScope(SupervisorJob() + localDispatcher)
+        try {
+            val failingSource = PlaylistSourceEntity(
+                id = "src_dream",
+                name = "Dream4k",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                enabled = true,
+            )
+            db.playlistSourceDao().upsert(failingSource)
+            val ui = FakeUi(MainUiState(sources = listOf(failingSource)))
+            val secrets = InMemorySecretStore()
+            val toasts = ToastController(parent, mainImmediate = localDispatcher)
+            val c = SourceSyncController(
+                parent = parent,
+                ui = ui,
+                host = FakeHost(),
+                playback = FakePlayback(),
+                platform = FakePlatform(),
+                prefs = FakePrefs(),
+                secretStore = secrets,
+                dbProvider = { db },
+                syncRepositoryFactory = { SyncRepository(db = db, secretProvider = secrets) },
+                configMutex = Mutex(),
+                toasts = toasts,
+                strings = FakeStrings,
+                ioDispatcher = localDispatcher,
+                mainImmediate = localDispatcher,
+                nowMs = { 1_700_000_000_000L },
+            )
+            c.syncSingleSource("src_dream")
+            val statusText = withTimeout(5_000) {
+                c.syncStatusText.first { it.startsWith("Dream4k: ") }
+            }
+            ui.flow.first { !it.isSyncing }
+            assertTrue("Expected Dream4k prefix in status: $statusText", statusText.startsWith("Dream4k: "))
+            val toastMsg = toasts.state.value?.message.orEmpty()
+            assertTrue("Expected Dream4k prefix in toast: $toastMsg", toastMsg.contains("Dream4k: "))
+        } finally {
+            withContext(NonCancellable) {
+                parent.coroutineContext[Job]?.cancelAndJoin()
+            }
+            exec.shutdownNow()
+            db.close()
+            dir.deleteRecursively()
+        }
     }
 
     private companion object {

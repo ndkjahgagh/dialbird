@@ -81,9 +81,17 @@ class ReminderController(
                 val state = ui.value
                 val now = nowMs() / 1000L
                 if (state.activeReminderBanner == null && !savedRecordingOpen) {
+                    val effRules = com.dialbird.app.data.config.ParentalGate.effectiveRules(
+                        state.parent,
+                        state.activeProfile,
+                    )
+                    val restrictionActive = effRules.restricted ||
+                        !state.activeProfile.allowedGroupsJson.isNullOrBlank() ||
+                        !state.activeProfile.countryFilterJson.isNullOrBlank()
                     val due = state.reminders.firstOrNull { reminder ->
                         !reminder.fired && reminder.triggerEpochSec in (now - 3600L)..(now + 15L) &&
-                            (!state.parent.restricted || host.hasEnabledChannel(reminder.channelId))
+                            (!restrictionActive || host.hasEnabledChannel(reminder.channelId)) &&
+                            host.allowsChannelId(reminder.channelId)
                     }
                     if (due != null) {
                         val title = host.enabledChannel(due.channelId)?.title
@@ -110,6 +118,7 @@ class ReminderController(
                 handleForegroundAlarmReminderByIdSync(reminderId)
             }
         } else {
+            alarms.registerForegroundEntityHandler(null)
             alarms.registerForegroundHandler(null)
             handoffActiveReminderBannerToNotificationIfNeeded()
         }
@@ -122,26 +131,15 @@ class ReminderController(
 
     internal fun handleForegroundAlarmReminderSync(reminder: ReminderEntity): Boolean {
         if (!isHostForeground || ui.value.isInPictureInPictureMode || savedRecordingOpen) return false
-        return runCatching {
-            kotlinx.coroutines.runBlocking(mainImmediate) {
-                kotlinx.coroutines.withTimeoutOrNull(1_500L) {
-                    if (!isHostForeground || ui.value.isInPictureInPictureMode || savedRecordingOpen) {
-                        return@withTimeoutOrNull false
-                    }
-                    val st = ui.value
-                    if (st.activeReminderBanner?.reminder?.reminderId == reminder.reminderId) {
-                        return@withTimeoutOrNull true
-                    }
-                    if (reminder.fired) return@withTimeoutOrNull false
-                    if (st.parent.restricted && !host.hasEnabledChannel(reminder.channelId)) {
-                        return@withTimeoutOrNull false
-                    }
-                    val title = host.enabledChannel(reminder.channelId)?.title
-                    triggerReminderBanner(reminder, title ?: reminder.subtitle, missed = false)
-                    ui.value.activeReminderBanner?.reminder?.reminderId == reminder.reminderId
-                } ?: false
-            }
-        }.getOrDefault(false)
+        val st = ui.value
+        if (st.activeReminderBanner?.reminder?.reminderId == reminder.reminderId) return true
+        if (reminder.fired || !host.allowsChannelId(reminder.channelId)) return false
+        val restricted = st.effectiveParentRules.restricted || !st.activeProfile.allowedGroupsJson.isNullOrBlank() ||
+            !st.activeProfile.countryFilterJson.isNullOrBlank()
+        if (restricted && !host.hasEnabledChannel(reminder.channelId)) return false
+        val title = host.enabledChannel(reminder.channelId)?.title
+        triggerReminderBanner(reminder, title ?: reminder.subtitle, missed = false)
+        return ui.value.activeReminderBanner?.reminder?.reminderId == reminder.reminderId
     }
 
     private fun handoffActiveReminderBannerToNotificationIfNeeded() {
@@ -156,7 +154,10 @@ class ReminderController(
             val current = store.getById(reminder.reminderId) ?: return@launch
             if (!current.fired) {
                 store.markFired(current.reminderId)
-                val rules = alarms.parentRules()
+                val rules = com.dialbird.app.data.config.ParentalGate.effectiveRules(
+                    alarms.parentRules(),
+                    ui.value.activeProfile,
+                )
                 if (rules.restricted && current.channelId.isNotBlank()) {
                     val channel = store.channelById(current.channelId)
                     val customGroup = store.customGroupFor(current.channelId)
@@ -167,7 +168,7 @@ class ReminderController(
                     }
                     if (blocked) return@launch
                 }
-                alarms.postNotificationNow(current)
+                if (host.allowsChannelId(current.channelId)) alarms.postNotificationNow(current)
             }
         }
     }
@@ -219,6 +220,7 @@ class ReminderController(
         if (!isHostForeground || ui.value.isInPictureInPictureMode || savedRecordingOpen) return
         val banner = ui.value.activeReminderBanner ?: return
         dismissReminderBanner()
+        if (!host.allowsChannelId(banner.reminder.channelId)) return
         val ch = host.enabledChannel(banner.reminder.channelId)
         if (ch != null) {
             host.tune(ch, banner.reminder.gameId.takeIf { it.isNotBlank() })
@@ -288,6 +290,8 @@ class ReminderController(
      * which also cancels the ticker and countdown jobs).
      */
     override fun onCleared() {
+        super.onCleared()
+        alarms.registerForegroundEntityHandler(null)
         alarms.registerForegroundHandler(null)
         alarms.activeBannerReminderId = null
     }

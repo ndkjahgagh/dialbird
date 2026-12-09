@@ -58,7 +58,11 @@ internal class ViewerTransport(private val account: String) : EventListener() {
         private const val REMOTE_CAST_CLOSE_MS = 1500L
 
         private fun extendSettleWindow(durationMs: Long, account: String? = null) {
-            val next = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(durationMs)
+            val nowNs = System.nanoTime()
+            if (settleUntilByAccountNs.isNotEmpty()) {
+                settleUntilByAccountNs.entries.removeAll { (_, expiry) -> expiry - nowNs <= 0L }
+            }
+            val next = nowNs + TimeUnit.MILLISECONDS.toNanos(durationMs)
             if (account.isNullOrBlank()) {
                 val previous = globalSettleUntilNs
                 if (previous == null || next - previous > 0L) globalSettleUntilNs = next
@@ -74,6 +78,14 @@ internal class ViewerTransport(private val account: String) : EventListener() {
 
         fun remoteCastClosed(account: String? = null) {
             synchronized(lock) { extendSettleWindow(REMOTE_CAST_CLOSE_MS, account) }
+        }
+
+        internal fun resetForTests() {
+            synchronized(lock) {
+                draining.clear()
+                globalSettleUntilNs = null
+                settleUntilByAccountNs.clear()
+            }
         }
 
         suspend fun awaitHandoff(account: String): Boolean = withTimeoutOrNull(10_000L) {

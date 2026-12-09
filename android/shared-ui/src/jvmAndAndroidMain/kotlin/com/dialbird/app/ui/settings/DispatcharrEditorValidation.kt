@@ -98,8 +98,9 @@ object DispatcharrEditorValidation {
         apiUser: String = "",
         apiPass: String = "",
         apiToken: String = "",
+        strictHttpsCredentials: Boolean = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
     ): SourceSecrets? {
-        if (validateError(url, user, pass, apiUser = apiUser, apiPass = apiPass, apiToken = apiToken) != null) return null
+        if (validateError(url, user, pass, strictHttpsCredentials = strictHttpsCredentials, apiUser = apiUser, apiPass = apiPass, apiToken = apiToken) != null) return null
         val normalized = DispatcharrUrls.normalizeBaseUrl(url) ?: return null
         return SourceSecrets(
             dispatcharrUrl = normalized.baseUrl,

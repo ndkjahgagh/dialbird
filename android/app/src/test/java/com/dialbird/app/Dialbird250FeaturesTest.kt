@@ -116,7 +116,8 @@ class Dialbird250FeaturesTest {
             pkt[s + 3] = 0x00 // protocol_version
             pkt[s + 4] = 0x00 // not encrypted
             pkt[s + 11] = 0x00
-            pkt[s + 12] = 0x14 // splice_command_length
+            val commandLength = 10 + if (durationSec == null) 0 else 5
+            pkt[s + 12] = commandLength.toByte()
             pkt[s + 13] = 0x05 // splice_insert
             // splice_event_id (4 bytes)
             pkt[s + 18] = 0x00 // cancel=0
@@ -131,7 +132,10 @@ class Dialbird250FeaturesTest {
                 pkt[s + 23] = ((ticks ushr 8) and 0xFFL).toByte()
                 pkt[s + 24] = (ticks and 0xFFL).toByte()
             }
-            return pkt
+            val descriptorOffset = s + 14 + commandLength
+            pkt[descriptorOffset] = 0
+            pkt[descriptorOffset + 1] = 0
+            return pkt.finishSpliceSection(s, descriptorOffset + 2)
         }
 
         val outPkt = buildSctePacket(outOfNetwork = true, durationSec = 90)

@@ -1,5 +1,6 @@
 package com.dialbird.app.tvhome
 
+import com.dialbird.app.data.config.runSuspendCatching
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -37,12 +38,19 @@ class TvHomeLiveExpiryReceiver : BroadcastReceiver() {
                     if (rekeyed) {
                         // Legacy poster files were purged: re-point published channel cards at
                         // freshly keyed posters instead of waiting for the next UI sync.
-                        runCatching {
-                            val channels = DialbirdDatabase.getInstance(appCtx).channelDao().getAllEnabledChannels()
-                            TvHomeChannelPublisher.refreshPublishedPosterArt(appCtx, channels)
+                        runSuspendCatching {
+                            val publishedIds = TvHomeChannelPublisher.queryPublishedChannelIds(appCtx)
+                            if (publishedIds.isNotEmpty()) {
+                                val channels = DialbirdDatabase.getInstance(appCtx)
+                                    .channelDao()
+                                    .getByIds(publishedIds.toList())
+                                TvHomeChannelPublisher.refreshPublishedPosterArt(appCtx, channels)
+                            }
                         }
                     }
                 }
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
             } catch (_: Throwable) {
                 // Non-fatal: next foreground/worker sync reconciles the channel rows.
             } finally {

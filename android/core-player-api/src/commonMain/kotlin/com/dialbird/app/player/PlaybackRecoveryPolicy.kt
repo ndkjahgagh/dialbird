@@ -9,6 +9,7 @@ import kotlin.math.roundToInt
 enum class PlaybackFailureCategory {
     DECODER,
     AUTH,
+    PROVIDER_BLOCKED,
     NOT_FOUND,
     RATE_LIMIT,
     SERVER,
@@ -22,6 +23,7 @@ enum class PlaybackRecoveryHint {
     DECODER,
     AUTH_HTTP_403,
     AUTH,
+    PROVIDER_HTTP_456,
     NOT_FOUND,
     RATE_LIMIT,
     SERVER,
@@ -40,6 +42,7 @@ object PlaybackRecoveryPolicy {
         errorCode == PlaybackErrorCode.TRANSPORT_BLOCKED -> PlaybackFailureCategory.TRANSPORT_BLOCKED
         isDecoderFailure || errorCode == PlaybackErrorCode.CODEC_EXHAUSTED -> PlaybackFailureCategory.DECODER
         httpStatusCode == 401 || httpStatusCode == 403 -> PlaybackFailureCategory.AUTH
+        httpStatusCode == 456 -> PlaybackFailureCategory.PROVIDER_BLOCKED
         httpStatusCode == 404 || httpStatusCode == 410 -> PlaybackFailureCategory.NOT_FOUND
         httpStatusCode == 429 -> PlaybackFailureCategory.RATE_LIMIT
         httpStatusCode != null && httpStatusCode in 500..599 -> PlaybackFailureCategory.SERVER
@@ -53,8 +56,12 @@ object PlaybackRecoveryPolicy {
         httpStatusCode: Int?,
     ): PlaybackRecoveryHint = when (category) {
         PlaybackFailureCategory.DECODER -> PlaybackRecoveryHint.DECODER
-        PlaybackFailureCategory.AUTH ->
-            if (httpStatusCode == 403) PlaybackRecoveryHint.AUTH_HTTP_403 else PlaybackRecoveryHint.AUTH
+        PlaybackFailureCategory.AUTH -> if (httpStatusCode == 403) {
+            PlaybackRecoveryHint.AUTH_HTTP_403
+        } else {
+            PlaybackRecoveryHint.AUTH
+        }
+        PlaybackFailureCategory.PROVIDER_BLOCKED -> PlaybackRecoveryHint.PROVIDER_HTTP_456
         PlaybackFailureCategory.NOT_FOUND -> PlaybackRecoveryHint.NOT_FOUND
         PlaybackFailureCategory.RATE_LIMIT -> PlaybackRecoveryHint.RATE_LIMIT
         PlaybackFailureCategory.SERVER -> PlaybackRecoveryHint.SERVER
@@ -62,7 +69,11 @@ object PlaybackRecoveryPolicy {
         PlaybackFailureCategory.TRANSPORT_BLOCKED -> PlaybackRecoveryHint.TRANSPORT_BLOCKED
         PlaybackFailureCategory.RECORDING_HANDOFF,
         PlaybackFailureCategory.UNKNOWN,
-        -> if (httpStatusCode == 403) PlaybackRecoveryHint.AUTH_HTTP_403 else PlaybackRecoveryHint.NONE
+        -> when (httpStatusCode) {
+            403 -> PlaybackRecoveryHint.AUTH_HTTP_403
+            456 -> PlaybackRecoveryHint.PROVIDER_HTTP_456
+            else -> PlaybackRecoveryHint.NONE
+        }
     }
 
     fun shouldOfferSoftwareDecoding(
@@ -83,16 +94,38 @@ object PlaybackRecoveryPolicy {
  * codecs, resolution, bitrate, and dropped frames while strictly omitting URLs, IPs, hosts, and credentials.
  */
 object PlaybackDiagnosticsClipboardFormatter {
-    private val schemeUrlRe = Regex("""(?:https?|rtsps?|rtmps?|rtmp|udp|rtp|smb)://\S+""", RegexOption.IGNORE_CASE)
-    private val userInfoRe = Regex("""\b[^\s:@/]+:[^\s@/]+@[^\s/]+""")
-    private val ipv4Re = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b""")
-    private val bracketedIpv6Re = Regex("""\[[0-9A-Fa-f:]+\](?::\d{1,5})?""")
+    private val sensitiveHeaderLinesRe = Regex(
+        """(?:"(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))"\s*:\s*"(?:\\.|[^"\\\r\n])*")|""" +
+            """(?:'(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))'\s*:\s*'(?:\\.|[^'\\\r\n])*')|""" +
+            """(?:(?:^|\b)(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))\s*(?::|=)\s*[^\r\n]+)""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE),
+    )
+
+    // Matches FeedbackDialog redaction rules while requiring `::` or 7 colons for unbracketed IPv6
+    // so `HH:MM:SS` timestamps in `formatRedactedSummary` are never clobbered.
+    private val privateDetailsRe = Regex(
+        """[a-z][a-z0-9+.-]*://\S+|""" +
+            """\\\\[^\s\\]+\\[^\s]+|""" +
+            """\b(?:bearer|basic)\s+\S+|""" +
+            """["']?(?:user(?:name)?|pass(?:word|phrase)?|pwd|token|auth(?:orization)?|api[_-]?key|secret|cookie|mac|exportheadervalue)["']?\s*(?::|=)\s*(?:"[^"\r\n]+"|'[^'\r\n]+'|\S+)|""" +
+            """\b(?:[0-9a-f]{2}(?::|-)){5}[0-9a-f]{2}\b|""" +
+            """\[[0-9:a-f]+\](?::\d{1,5})?(?:/\S*)?|""" +
+            """(?<![A-Za-z0-9:])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:)*[0-9a-f]{0,4}::(?:[0-9a-f]{0,4}:)*(?:[0-9a-f]{1,4}|(?:\d{1,3}\.){3}\d{1,3})?)(?:/\d{1,3})?(?![A-Za-z0-9:])|""" +
+            """\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/\S*)?\b|""" +
+            """\blocalhost(?::\d{1,5})?(?:/\S*)?\b|""" +
+            """\bwww\.[^\s]+|""" +
+            """(?:[^\s/@]+@)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)+(?::\d{1,5})?(?:/\S*)?|""" +
+            """\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5}|/\S+)|""" +
+            """(?<![A-Za-z0-9.-])(?!(?:c2|omx|vnd)\.)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\b|""" +
+            """\b(?:resolve\s+host|connect\s+to|hostname)\s*[:=]?\s*["']?[\w.-]+["']?|""" +
+            """/(?:live|movie|series|timeshift)/[^/\s]+/[^/\s]+(?:/[^\s]*)?|""" +
+            """(?:[a-z]:[\\/]Users[\\/]|/(?:home|Users)/)[^/\\\r\n]+(?:[/\\][^\r\n]*)?""",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun scrubEndpointsAndCredentials(raw: String): String {
-        var out = schemeUrlRe.replace(raw, "[redacted]")
-        out = userInfoRe.replace(out, "[redacted]")
-        out = ipv4Re.replace(out, "[redacted]")
-        out = bracketedIpv6Re.replace(out, "[redacted]")
+        var out = sensitiveHeaderLinesRe.replace(raw, "[redacted]")
+        out = privateDetailsRe.replace(out, "[redacted]")
         return out
     }
 

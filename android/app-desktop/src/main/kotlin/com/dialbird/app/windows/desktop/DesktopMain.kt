@@ -1,48 +1,82 @@
 package com.dialbird.app.windows.desktop
 
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.ui.LocalDesktopPrimaryWindow
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
-import coil3.PlatformContext
 import com.dialbird.app.DialbirdStore
-import com.dialbird.app.data.config.LanOnboardingServer
+import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.ModuleGatingPolicy
 import com.dialbird.app.data.config.ParentalControls
+import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.desktop.DesktopPlatformPaths
 import com.dialbird.app.data.ingest.IptvHttpClient
-import com.dialbird.app.data.windows.WindowsCredentialStore
 import com.dialbird.app.data.windows.WindowsPlatformPaths
 import com.dialbird.app.data.windows.WindowsPreferencesStore
 import com.dialbird.app.data.windows.WindowsTlsKeyStore
 import com.dialbird.app.i18n.ComposeResourceStrings
 import com.dialbird.app.i18n.DialbirdLocales
 import com.dialbird.app.player.VideoAspectMode
+import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.ui.DialbirdRootApp
+import com.dialbird.app.ui.JvmPlatformArtworkHost
 import com.dialbird.app.ui.LocalDesktopMuteToggle
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.LocalLaunchDvrFolderPicker
@@ -55,11 +89,16 @@ import com.dialbird.app.ui.LocalToggleFullscreen
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.SavedRecordingPlayerFactory
 import com.dialbird.app.ui.VideoBoundsPx
+import com.dialbird.app.ui.theme.AppThemeMode
 import com.dialbird.app.ui.theme.DialbirdAppTheme
+import com.dialbird.app.ui.theme.DialbirdGold
+import com.dialbird.app.ui.theme.DialbirdLiveGreen
+import com.dialbird.app.ui.theme.LocalCanForceOrientation
+import com.dialbird.app.ui.theme.LocalDialbirdLocale
+import com.dialbird.app.ui.theme.LocalIsTvDevice
+import com.dialbird.app.ui.theme.LocalMinuteClockEpoch
 import com.dialbird.app.ui.theme.resolveDialbirdPalette
 import com.dialbird.app.ui.theme.resolveDisplayTimeZone
-import com.dialbird.app.sports.EspnFetchSnapshot
-import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.JvmJellyfinPlatform
 import com.dialbird.app.vm.core.JvmMultiViewPlatform
 import com.dialbird.app.vm.core.JvmReminderAlarms
@@ -68,39 +107,42 @@ import com.dialbird.app.vm.core.PlaybackServiceHook
 import com.dialbird.app.vm.core.PreferencesSportsPrefs
 import com.dialbird.app.vm.core.PreferencesSyncPrefs
 import com.dialbird.app.vm.core.TvHomeHook
+import com.dialbird.app.windows.agent.DesktopDvrSchedulers
 import com.dialbird.app.windows.agent.WindowsRecordingStorage
-import com.dialbird.app.windows.agent.WindowsTaskScheduler
 import com.dialbird.app.windows.desktop.player.LibMpvNative
 import com.dialbird.app.windows.desktop.player.LibMpvPlaybackEngine
 import com.dialbird.app.windows.desktop.player.WindowsLiveVideoSurface
-import com.dialbird.app.windows.desktop.player.WindowsSavedVideoSurface
 import com.dialbird.app.windows.desktop.player.WindowsSavedRecordingPlayer
+import com.dialbird.app.windows.desktop.player.WindowsSavedVideoSurface
+import com.sun.jna.Native
+import com.sun.jna.Platform
+import com.sun.jna.platform.win32.User32
+import com.sun.jna.platform.win32.WinDef
+import com.sun.jna.platform.win32.WinUser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.awt.AWTEvent
-import java.awt.BasicStroke
 import java.awt.Frame
 import java.awt.GraphicsEnvironment
-import java.awt.MenuItem
-import java.awt.PopupMenu
-import java.awt.RenderingHints
 import java.awt.SystemTray
 import java.awt.Toolkit
-import java.awt.TrayIcon
 import java.awt.event.AWTEventListener
-import java.awt.event.KeyEvent
-import java.awt.image.BufferedImage
+import java.awt.event.WindowStateListener
 import java.io.File
 import java.util.Locale
-import javax.imageio.ImageIO
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
+import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 
 @Serializable
@@ -128,8 +170,13 @@ private fun findCliArgValue(args: Array<String>, flag: String): String? {
 }
 
 fun main(args: Array<String>) {
+    if (args.firstOrNull() == "--dvr-agent") {
+        com.dialbird.app.windows.agent.main(args.drop(1).toTypedArray())
+        return
+    }
     val dataDir = findCliArgValue(args, "--data-dir")?.let(::File)
-    val paths = WindowsPlatformPaths.detect(dataDir).ensureDirectories()
+    val desktopPaths = DesktopPlatformPaths.detect(dataDir).ensureDirectories()
+    val paths = WindowsPlatformPaths.detect(desktopPaths.rootDir).ensureDirectories()
 
     if (args.contains("--probe")) {
         val libAvailable = LibMpvNative.isAvailable()
@@ -138,7 +185,7 @@ fun main(args: Array<String>) {
             app = "DialbirdDesktop",
             packaged = paths.isPackaged,
             libmpvLoaded = libAvailable,
-            libmpvPath = LibMpvNative.resolvedDllFile?.absolutePath,
+            libmpvPath = LibMpvNative.resolvedLibraryFile?.absolutePath,
             rootDir = paths.rootDir.absolutePath,
             databasePath = paths.databaseFile.absolutePath,
         )
@@ -149,16 +196,51 @@ fun main(args: Array<String>) {
         return
     }
 
-    val tlsStore = WindowsTlsKeyStore(paths).registerGlobally()
-    tlsStore.getOrCreateCompanionPairingSecret()
+    val pendingRaiseBeforeUiReady = AtomicBoolean(false)
+    val raiseExistingWindowCallback = AtomicReference<(() -> Unit)?>(null)
+    val singleInstanceLock = DesktopSingleInstanceCoordinator.acquireOrSignalExisting(
+        rootDir = paths.rootDir,
+        onRaiseRequested = {
+            val cb = raiseExistingWindowCallback.get()
+            if (cb != null) {
+                cb.invoke()
+            } else {
+                pendingRaiseBeforeUiReady.set(true)
+            }
+        },
+    )
+    if (singleInstanceLock == null) {
+        System.err.println("DialbirdDesktop is already running for ${paths.rootDir.absolutePath}; raised existing window.")
+        return
+    }
+    Runtime.getRuntime().addShutdownHook(
+        Thread { runCatching { singleInstanceLock.close() } }.apply {
+            isDaemon = true
+            name = "dialbird-single-instance-release"
+        },
+    )
+
+    val tlsStore = WindowsTlsKeyStore(desktopPaths).registerGlobally()
+    // The pairing secret only serves the optional LAN DVR companion: fail closed for that feature (no tray copy
+    // item) instead of aborting startup when the vault cannot be keyed/decrypted. The vault file is left untouched.
+    val companionPairingSecret: String? = tlsStore.companionPairingSecretOrNull { e ->
+        System.err.println(
+            "DialbirdDesktop: LAN DVR companion pairing disabled; pairing vault could not be keyed or decrypted " +
+                "(${e.javaClass.simpleName}). If this persists after the OS keyring is available, remove the paired-clients vault to reset pairing.",
+        )
+    }
     val prefs = WindowsPreferencesStore(paths)
-    val creds = WindowsCredentialStore(paths)
-    val taskScheduler = WindowsTaskScheduler(paths)
-    // Register logon DVR recovery silently without UAC.
-    Thread { runCatching { taskScheduler.registerLogonRecoveryTask() } }.apply {
-        isDaemon = true
-        name = "dialbird-logon-task-sync"
-    }.start()
+    val parentalPrefs = prefs.openParentalStore(paths)
+    val creds = DesktopCredentialStore(desktopPaths)
+    val plexSecretStore = WindowsPlexSecretStore(creds)
+    val taskScheduler = DesktopDvrSchedulers.forCurrentOs(paths)
+    // Register logon DVR recovery silently without UAC when the DVR module is enabled.
+    if (ModuleGatingPolicy.isDvrModuleEnabledInPrefs(prefs)) {
+        Thread { runCatching { taskScheduler.registerLogonRecoveryTask() } }.apply {
+            isDaemon = true
+            name = "dialbird-logon-task-sync"
+        }.start()
+    }
 
     var dbInstance: DialbirdDatabase? = null
     val dbLock = Any()
@@ -167,14 +249,23 @@ fun main(args: Array<String>) {
     }
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    val playbackEngine = LibMpvPlaybackEngine(paths = paths)
+    val rawPlaybackEngine = LibMpvPlaybackEngine(
+        paths = paths,
+        plexConfigProvider = { plexSecretStore.getPlexConfig() },
+        fallbackSmbDvrConfigProvider = { creds.getSmbDvrConfig() },
+    )
+    val initialNativeHdrSurface = Platform.isWindows() &&
+        prefs.getBoolean(DesktopTrayManager.PREF_NATIVE_HDR_SURFACE, false)
+    rawPlaybackEngine.setNativeWidPreferred(0, initialNativeHdrSurface)
+    val playbackEngine = DesktopPlaybackEngine(rawPlaybackEngine)
+    val httpClient = IptvHttpClient()
 
     val languageTagState = mutableStateOf(prefs.getString(WindowsLocaleHost.PREF_APP_LANGUAGE).orEmpty())
     val localeHost = WindowsLocaleHost(prefs) { nextTag ->
         languageTagState.value = nextTag
     }
     val strings = ComposeResourceStrings { languageTagState.value }
-    val storePlatform = WindowsStorePlatformHost(paths = paths, prefs = prefs, scheduler = taskScheduler)
+    val artworkHost = JvmPlatformArtworkHost(cacheRootDir = desktopPaths.cacheDir)
     val dvrPlatform = WindowsRecordingScheduler(
         paths = paths,
         prefs = prefs,
@@ -182,6 +273,24 @@ fun main(args: Array<String>) {
         dbProvider = ::getDb,
         scheduler = taskScheduler,
     )
+    appScope.launch(Dispatchers.IO) {
+        runSuspendCatching { dvrPlatform.cancelScheduledDvrWorkIfDisabled() }
+    }
+    val storePlatform = WindowsStorePlatformHost(
+        paths = paths,
+        prefs = prefs,
+        scheduler = taskScheduler,
+        onModulesChanged = { modules ->
+            if (!modules.effectiveDvr) {
+                appScope.launch(Dispatchers.IO) {
+                    runSuspendCatching { dvrPlatform.cancelScheduledDvrWorkIfDisabled() }
+                }
+            }
+        },
+        dbProvider = ::getDb,
+        onShutdownJellyfinImageLoader = { artworkHost.shutdownJellyfinImageLoader() },
+    )
+    val plexPlatform = WindowsPlexPlatform(storePlatform = storePlatform)
     val lanPlatform = WindowsLanPlatform(
         localeHost = localeHost,
         assetReader = { name -> WindowsPlatformUiBridge.readBundledResourceText(name) },
@@ -194,23 +303,28 @@ fun main(args: Array<String>) {
         },
     )
 
-    val espnFetcher = EspnFetcher { _, _, _, _, _ ->
-        EspnFetchSnapshot(
-            scoreboardEventsByLeague = emptyMap(),
-            teamSchedules = emptyMap(),
-            allEvents = emptyList(),
-            scoresStale = false,
-            lastSuccessEpochSec = 0.0,
-        )
-    }
+    val espnFetcher = createDesktopEspnFetcher(
+        httpClient = httpClient,
+        isSportsModuleEnabled = { storeRef?.uiState?.value?.enabledModules?.effectiveSports != false },
+    )
 
+    val parentalControls = ParentalControls(
+        prefs = parentalPrefs,
+        elapsed = storePlatform::elapsedRealtimeMs,
+        bootCount = { storePlatform.bootSessionToken },
+    )
     val store = DialbirdStore(
         parentScope = appScope,
         prefs = prefs,
-        parental = ParentalControls(prefs),
+        parental = parentalControls,
         secretStore = creds,
         smbSecretStore = creds,
         jellyfinSecretStore = creds,
+        tmdbSecretStore = creds,
+        userSyncSecretStore = creds,
+        vodDownloadPlatform = DesktopVodDownloadPlatformHost(paths.downloadsDir),
+        plexSecretStore = plexSecretStore,
+        plexPlatform = plexPlatform,
         dbProvider = ::getDb,
         playbackEngine = playbackEngine,
         storePlatform = storePlatform,
@@ -222,29 +336,37 @@ fun main(args: Array<String>) {
         sourceSyncPlatform = sourceSyncPlatform,
         syncPrefs = PreferencesSyncPrefs(prefs),
         multiViewPlatform = JvmMultiViewPlatform(prefs, storePlatform, playbackEngine),
-        reminderAlarms = JvmReminderAlarms(ParentalControls(prefs)),
+        reminderAlarms = JvmReminderAlarms(parentalControls),
         reminderStore = LazyRoomReminderStore(::getDb),
         sportsPrefs = PreferencesSportsPrefs(prefs),
         espnFetcher = espnFetcher,
         lanPlatform = lanPlatform,
         strings = strings,
-        httpClient = IptvHttpClient(),
+        httpClient = httpClient,
         mainImmediate = Dispatchers.Main.immediate,
     )
     storeRef = store
 
-    // Ensure LAN onboarding server uses Windows DPAPI TLS identity cleanly.
-    val lanServerCleanup: () -> Unit = {
-        runCatching { LanOnboardingServer::class }
-    }
-
     val uiBridge = WindowsPlatformUiBridge(
         localeHost = localeHost,
-        playbackEngine = playbackEngine,
+        playbackEngine = rawPlaybackEngine,
         initialDirProvider = { WindowsRecordingStorage.resolveConfiguredRootDir(paths, prefs) },
+        prefs = prefs,
     )
-    val artworkHost = WindowsPlatformArtworkHost(PlatformContext.INSTANCE)
-    val savedPlayerFactory = SavedRecordingPlayerFactory { _, smbRelativePath, expectedTargetId, isGrowingProvider, httpHeaders, allowedHttpOriginBaseUrl ->
+    uiBridge.syncSlotVolume(0)
+    val volumeSyncListener = object : com.dialbird.app.player.api.PlaybackEngineListener {
+        override fun onPoolChanged() {
+            appScope.launch(Dispatchers.Main.immediate) {
+                for (id in 0..3) {
+                    if (rawPlaybackEngine.hasSlot(id)) {
+                        uiBridge.syncSlotVolume(id)
+                    }
+                }
+            }
+        }
+    }
+    rawPlaybackEngine.addListener(volumeSyncListener)
+    val savedPlayerFactory = SavedRecordingPlayerFactory { recId, smbRelativePath, expectedTargetId, isGrowingProvider, httpHeaders, allowedHttpOriginBaseUrl ->
         WindowsSavedRecordingPlayer(
             paths = paths,
             smbSecretStore = creds,
@@ -253,15 +375,19 @@ fun main(args: Array<String>) {
             isGrowingProvider = isGrowingProvider,
             httpHeaders = httpHeaders,
             allowedHttpOriginBaseUrl = allowedHttpOriginBaseUrl,
+            recordingId = recId.orEmpty(),
         )
     }
 
+    val trayManager = DesktopTrayManager(prefs = prefs)
     val savedBounds = loadInitialWindowBounds(prefs)
-    val startMinimized = args.contains("--minimized")
+    val traySupported = !GraphicsEnvironment.isHeadless() && SystemTray.isSupported()
+    val startMinimized = args.contains("--minimized") && traySupported
 
     application(exitProcessOnExit = true) {
         var isVisible by remember { mutableStateOf(!startMinimized) }
         var isFullscreen by remember { mutableStateOf(false) }
+        var consumeNextEscapeKeyUp by remember { mutableStateOf(false) }
         var preFullscreenPlacement by remember {
             mutableStateOf(if (savedBounds.maximized) WindowPlacement.Maximized else WindowPlacement.Floating)
         }
@@ -270,41 +396,225 @@ fun main(args: Array<String>) {
             position = savedBounds.position,
             size = DpSize(savedBounds.widthDp.dp, savedBounds.heightDp.dp),
         )
+        var primaryWindow by remember { mutableStateOf<java.awt.Window?>(null) }
         val uiState by store.uiState.collectAsState()
+        val playbackSlots by playbackEngine.slots.collectAsState()
         val ioScope = rememberCoroutineScope()
 
-        fun shutdownUiKeepDvrActive() {
-            runCatching { store.onCleared() }
-            runCatching { playbackEngine.releaseAll() }
-            runCatching { appScope.cancel() }
-            synchronized(dbLock) {
-                runCatching { dbInstance?.close() }
-                dbInstance = null
+        var popOutMultiViewWorkspace by remember { mutableStateOf(false) }
+        var poppedOutTileIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
+        var volumeOsdPercent by remember { mutableStateOf<Int?>(null) }
+        var volumeOsdSeq by remember { mutableIntStateOf(0) }
+        var preferNativeHdrSurface by remember { mutableStateOf(initialNativeHdrSurface) }
+
+        val powerInhibitor = remember { DesktopPowerInhibitor() }
+        val afrManager = remember { WindowsDisplayAfrManager() }
+        val mediaAndTaskbarBridge = remember { WindowsMediaAndTaskbarBridge() }
+        val desktopWindowIcon = remember { DesktopTrayManager.loadTrayAwtImage() }
+        val shuttingDown = remember { AtomicBoolean(false) }
+
+        fun showVolumeOsd(fraction: Float) {
+            volumeOsdPercent = (fraction * 100f).roundToInt().coerceIn(0, 100)
+            volumeOsdSeq++
+        }
+
+        LaunchedEffect(volumeOsdSeq) {
+            if (volumeOsdPercent != null) {
+                delay(1_400L)
+                volumeOsdPercent = null
             }
-            lanServerCleanup()
-            exitApplication()
+        }
+
+        fun raiseMainWindow() {
+            isVisible = true
+            DesktopSingleInstanceCoordinator.raiseAwtWindow(trayManager.windowRef)
+        }
+
+        DisposableEffect(Unit) {
+            raiseExistingWindowCallback.set { raiseMainWindow() }
+            if (pendingRaiseBeforeUiReady.compareAndSet(true, false)) {
+                raiseMainWindow()
+            }
+            onDispose {
+                raiseExistingWindowCallback.set(null)
+                runCatching { mediaAndTaskbarBridge.close() }
+                runCatching { afrManager.close() }
+                runCatching { powerInhibitor.close() }
+            }
+        }
+
+        fun shutdownUiKeepDvrActive() {
+            if (!shuttingDown.compareAndSet(false, true)) return
+            isVisible = false
+            popOutMultiViewWorkspace = false
+            poppedOutTileIndices = emptySet()
+            runCatching { rawPlaybackEngine.detachNativeWindow(0) }
+            runCatching { mediaAndTaskbarBridge.clearTaskbarProgress(trayManager.windowRef) }
+            runCatching { trayManager.uninstall() }
+            // Run native mpv/COM/DB/artwork teardown off the AWT EDT to avoid Win32 HWND cross-thread deadlocks.
+            Thread({
+                runCatching {
+                    kotlinx.coroutines.runBlocking {
+                        store.flushShutdownStopReports(1_500L)
+                    }
+                }
+                runCatching { rawPlaybackEngine.removeListener(volumeSyncListener) }
+                runCatching { uiBridge.close() }
+                runCatching { trayManager.finishPreferenceWrites() }
+                runCatching { store.onCleared() }
+                runCatching { appScope.cancel() }
+                runCatching { dvrPlatform.close() }
+                runCatching { mediaAndTaskbarBridge.close() }
+                runCatching { afrManager.close() }
+                runCatching { powerInhibitor.close() }
+                runCatching { artworkHost.shutdown() }
+                synchronized(dbLock) {
+                    runCatching { dbInstance?.close() }
+                    dbInstance = null
+                }
+                runCatching { singleInstanceLock.close() }
+                SwingUtilities.invokeLater { exitApplication() }
+            }, "dialbird-desktop-shutdown").apply {
+                isDaemon = false
+                start()
+            }
+        }
+
+        fun enterFullscreen() {
+            if (isFullscreen) return
+            preFullscreenPlacement = if (windowState.placement == WindowPlacement.Maximized) {
+                WindowPlacement.Maximized
+            } else {
+                WindowPlacement.Floating
+            }
+            isFullscreen = true
+            windowState.placement = WindowPlacement.Fullscreen
+        }
+
+        fun exitFullscreen() {
+            if (!isFullscreen) return
+            isFullscreen = false
+            windowState.placement = preFullscreenPlacement
         }
 
         fun toggleFullscreen() {
-            if (isFullscreen) {
-                isFullscreen = false
-                windowState.placement = preFullscreenPlacement
-            } else {
-                preFullscreenPlacement = if (windowState.placement == WindowPlacement.Maximized) {
-                    WindowPlacement.Maximized
-                } else {
-                    WindowPlacement.Floating
-                }
-                isFullscreen = true
-                windowState.placement = WindowPlacement.Fullscreen
+            if (isFullscreen) exitFullscreen() else enterFullscreen()
+        }
+
+        fun toggleActiveSlotMute() {
+            val tile = if (uiState.activeSection == NavSection.MULTI_VIEW && !uiState.singlePlayer.isSinglePlayerOpen) {
+                uiState.multiView.availableAudioTile(uiState.multiView.audioPlayingTileIndex).takeIf { it >= 0 } ?: return
+            } else 0
+            val muted = uiBridge.toggleMuteSlot(tile)
+            showVolumeOsd(if (muted) 0f else uiBridge.getMediaVolumeFraction())
+        }
+
+        fun togglePopOutMultiViewWorkspace() {
+            if (uiState.activeSection == NavSection.MULTI_VIEW && uiState.multiView.tileChannels.isNotEmpty()) {
+                popOutMultiViewWorkspace = !popOutMultiViewWorkspace
             }
         }
 
-        fun toggleMuteSlot0() {
-            val slot = playbackEngine.acquireSlot(0)
-            val nextMute = !playbackEngine.getSlotMute(0)
-            playbackEngine.setSlotMute(0, nextMute)
-            slot.setVolume(if (nextMute) 0f else 1f)
+        fun togglePopOutTile(tileIndex: Int) {
+            val tiles = uiState.multiView.tileChannels
+            if (uiState.activeSection != NavSection.MULTI_VIEW || tileIndex !in tiles.indices) return
+            poppedOutTileIndices = if (tileIndex in poppedOutTileIndices) {
+                poppedOutTileIndices - tileIndex
+            } else {
+                poppedOutTileIndices + tileIndex
+            }
+        }
+
+        // Prune popped-out Multi-View windows if Multi-View exits or tiles shrink.
+        LaunchedEffect(uiState.activeSection, uiState.multiView.tileChannels.size) {
+            val tileCount = uiState.multiView.tileChannels.size
+            if (uiState.activeSection != NavSection.MULTI_VIEW || tileCount == 0) {
+                popOutMultiViewWorkspace = false
+                poppedOutTileIndices = emptySet()
+            } else if (poppedOutTileIndices.any { it !in 0 until tileCount }) {
+                poppedOutTileIndices = poppedOutTileIndices.filterTo(LinkedHashSet()) { it in 0 until tileCount }
+            }
+        }
+
+        // Prevent OS display/system sleep during active playback off the AWT EDT.
+        val playbackActive by remember {
+            derivedStateOf {
+                DesktopPowerInhibitor.shouldInhibitDesktopSleep(
+                    state = uiState,
+                    slots = playbackSlots,
+                    popOutMultiViewActive = popOutMultiViewWorkspace || poppedOutTileIndices.isNotEmpty(),
+                )
+            }
+        }
+        val latestPlaybackActive by rememberUpdatedState(playbackActive)
+        LaunchedEffect(powerInhibitor) {
+            snapshotFlow { latestPlaybackActive }
+                .distinctUntilChanged()
+                .collect { active ->
+                    powerInhibitor.updatePlaybackActive(active)
+                }
+        }
+
+        // Sync Windows Display Auto Frame Rate (AFR) off-EDT; keep matched rate across brief pause/resume.
+        val currentAfrRequest by rememberUpdatedState(
+            WindowsDisplayAfrManager.AfrUpdateRequest(
+                afrMode = uiState.afrMode,
+                afrScope = uiState.afrScope,
+                windowsAfrPrefEnabled = false,
+                videoActive = uiState.singlePlayer.isSinglePlayerOpen &&
+                    uiState.singlePlayer.errorMessage == null,
+                isLiveStream = uiState.singlePlayer.isLiveStream,
+                videoFpsFloat = playbackSlots[0]?.videoFpsFloat?.takeIf { it > 1f }
+                    ?: uiState.singlePlayer.decodedFpsFloat,
+                isMultiView = uiState.activeSection == NavSection.MULTI_VIEW && !uiState.singlePlayer.isSinglePlayerOpen,
+                isCasting = uiState.cast.isConnected,
+                holdTransition = uiState.activeSection == NavSection.SETTINGS ||
+                    uiState.showOnboardingOverlay ||
+                    uiState.showProfilePicker ||
+                    uiState.showCastCredentialWarning ||
+                    uiState.lanSetup.isActive ||
+                    uiState.activeReminderBanner != null ||
+                    uiState.catchupDiagnostics.isLoading ||
+                    uiState.catchupDiagnostics.report != null,
+                window = primaryWindow,
+            ),
+        )
+        LaunchedEffect(afrManager) {
+            snapshotFlow { currentAfrRequest }
+                .distinctUntilChanged()
+                .collect { req ->
+                    val enabled = withContext(Dispatchers.IO) { WindowsDisplayAfrManager.isWindowsAfrPrefEnabled(prefs) }
+                    afrManager.updateForPlaybackAsync(req.copy(windowsAfrPrefEnabled = enabled))
+                }
+        }
+
+        // Keep ITaskbarList3 shell progress synced cleanly off the UI thread.
+        LaunchedEffect(
+            uiState.singlePlayer,
+            uiState.vodDownloads,
+            uiState.recordings,
+            uiState.cast.isConnected,
+            playbackSlots[0]?.isPlaying,
+            playbackSlots[0]?.isBuffering,
+            primaryWindow,
+        ) {
+            val win = primaryWindow
+            val hasPeriodicWork = uiState.singlePlayer.isSinglePlayerOpen ||
+                uiState.recordings.any { it.status == Recording.ACTIVE } ||
+                uiState.vodDownloads.any { it.status == com.dialbird.app.data.db.VodDownloadEntity.STATUS_DOWNLOADING }
+            while (true) {
+                val slot0 = if (playbackEngine.hasSlot(0)) playbackEngine.acquireSlot(0) else null
+                val posMs = slot0?.currentPositionMs()?.takeIf { it >= 0L } ?: 0L
+                val durMs = slot0?.durationMs()?.takeIf { it > 0L } ?: 0L
+                mediaAndTaskbarBridge.updateFromUiState(
+                    window = win,
+                    state = uiState,
+                    playbackPositionMs = posMs,
+                    playbackDurationMs = durMs,
+                )
+                if (!hasPeriodicWork) break
+                delay(1_000L)
+            }
         }
 
         // Persist window position & dimensions whenever floating geometry changes.
@@ -322,14 +632,16 @@ fun main(args: Array<String>) {
                 .debounce(400L)
                 .collect { snap ->
                     if (snap.placement == WindowPlacement.Fullscreen) return@collect
-                    prefs.edit {
-                        putBoolean(PREF_WIN_MAX, snap.placement == WindowPlacement.Maximized)
-                        if (snap.placement == WindowPlacement.Floating && snap.w >= 480 && snap.h >= 320) {
-                            putInt(PREF_WIN_W, snap.w)
-                            putInt(PREF_WIN_H, snap.h)
-                            if (snap.x != null && snap.y != null) {
-                                putInt(PREF_WIN_X, snap.x)
-                                putInt(PREF_WIN_Y, snap.y)
+                    withContext(Dispatchers.IO) {
+                        prefs.edit {
+                            putBoolean(PREF_WIN_MAX, snap.placement == WindowPlacement.Maximized)
+                            if (snap.placement == WindowPlacement.Floating && snap.w >= 480 && snap.h >= 320) {
+                                putInt(PREF_WIN_W, snap.w)
+                                putInt(PREF_WIN_H, snap.h)
+                                if (snap.x != null && snap.y != null) {
+                                    putInt(PREF_WIN_X, snap.x)
+                                    putInt(PREF_WIN_Y, snap.y)
+                                }
                             }
                         }
                     }
@@ -339,10 +651,35 @@ fun main(args: Array<String>) {
         val activeTimeZone = remember(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId) {
             resolveDisplayTimeZone(uiState.useDeviceLocalTimezone, uiState.manualTimezoneId)
         }
-        val systemDark = remember { Win32WindowStyle.isSystemDarkMode() }
+        var systemDark by remember { mutableStateOf(true) }
+        var minuteClockEpochMs by remember { mutableStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(Unit) {
+            while (true) {
+                val now = System.currentTimeMillis()
+                minuteClockEpochMs = now
+                val toNextMinute = (60_000L - (now % 60_000L)).coerceIn(1_000L, 60_000L)
+                delay(toNextMinute)
+            }
+        }
+        LaunchedEffect(uiState.themeMode) {
+            if (!Platform.isWindows() || uiState.themeMode != AppThemeMode.SYSTEM) return@LaunchedEffect
+            while (true) {
+                val latestDark = withContext(Dispatchers.IO) { Win32WindowStyle.isSystemDarkMode() }
+                if (latestDark != systemDark) {
+                    systemDark = latestDark
+                }
+                delay(5_000L)
+            }
+        }
+        LaunchedEffect(languageTagState.value) {
+            withContext(Dispatchers.IO) {
+                runSuspendCatching { strings.prewarm(languageTagState.value) }
+            }
+        }
         val activePalette = remember(
             uiState.themeMode,
             systemDark,
+            minuteClockEpochMs,
             activeTimeZone,
             uiState.themeLightStartMin,
             uiState.themeDarkStartMin,
@@ -350,7 +687,7 @@ fun main(args: Array<String>) {
             resolveDialbirdPalette(
                 mode = uiState.themeMode,
                 systemDark = systemDark,
-                nowMs = System.currentTimeMillis(),
+                nowMs = minuteClockEpochMs,
                 timeZone = activeTimeZone,
                 lightStartMin = uiState.themeLightStartMin,
                 darkStartMin = uiState.themeDarkStartMin,
@@ -359,80 +696,234 @@ fun main(args: Array<String>) {
         }
         val activeLocale = remember(languageTagState.value) {
             val tag = languageTagState.value.ifBlank { Locale.getDefault().toLanguageTag() }
-            DialbirdLocales.resolveLocaleForTag(tag).also { resolved ->
-                Locale.setDefault(resolved)
-            }
+            DialbirdLocales.resolveLocaleForTag(tag)
         }
 
         val activeCount = uiState.recordings.count { it.status == Recording.ACTIVE }
         val scheduledCount = uiState.recordings.count { it.status == Recording.SCHEDULED }
 
-        // System Tray integration (Open Dialbird, DVR summary, Quit UI — Keep DVR Active).
-        val trayStateHolder = remember { DesktopTrayHolder() }
+        // System Tray integration (Open Dialbird, Pause/Resume, Pop Out Multi-View, DVR summary, Close to Tray, Quit).
         DisposableEffect(Unit) {
-            trayStateHolder.install(
-                onOpen = {
-                    isVisible = true
-                    SwingUtilities.invokeLater {
-                        trayStateHolder.windowRef?.let { win ->
-                            win.isVisible = true
-                            (win as? Frame)?.let { f ->
-                                f.extendedState = f.extendedState and Frame.ICONIFIED.inv()
-                            }
-                            win.toFront()
-                        }
-                    }
-                },
+            val installed = trayManager.install(
+                onOpen = { raiseMainWindow() },
+                onTogglePause = { appScope.launch { store.togglePauseSinglePlayer() } },
+                onPopOutMultiView = { togglePopOutMultiViewWorkspace() },
                 onQuit = { shutdownUiKeepDvrActive() },
+                onToggleNativeHdrSurface = { enabled ->
+                    val effective = Platform.isWindows() && enabled
+                    preferNativeHdrSurface = effective
+                    rawPlaybackEngine.setNativeWidPreferred(0, effective)
+                },
+                onCopyPairingSecret = if (companionPairingSecret != null) {
+                    { DesktopTrayManager.copyTextToClipboard(companionPairingSecret) }
+                } else {
+                    null
+                },
+                initialLanguageTag = activeLocale.toLanguageTag(),
             )
-            onDispose { trayStateHolder.uninstall() }
+            if (!installed && !isVisible) {
+                isVisible = true
+            }
+            onDispose { trayManager.uninstall() }
+        }
+        LaunchedEffect(activeLocale) {
+            trayManager.updateLocale(activeLocale.toLanguageTag())
         }
         LaunchedEffect(activeCount, scheduledCount) {
-            trayStateHolder.updateDvrSummary(activeCount, scheduledCount)
+            trayManager.updateDvrSummary(activeCount, scheduledCount)
+        }
+        LaunchedEffect(
+            uiState.singlePlayer.isSinglePlayerOpen,
+            uiState.singlePlayer.isPaused,
+            uiState.activeSection,
+            uiState.multiView.tileChannels.size,
+        ) {
+            trayManager.updatePlaybackAndMultiViewState(
+                isPlayerOpen = uiState.singlePlayer.isSinglePlayerOpen,
+                isPaused = uiState.singlePlayer.isPaused,
+                hasMultiViewTiles = uiState.activeSection == NavSection.MULTI_VIEW && uiState.multiView.tileChannels.isNotEmpty(),
+            )
         }
 
-        // Global AWT Media Key dispatch (VK_MEDIA_PLAY_PAUSE / NEXT / PREV / STOP) when focused.
-        DisposableEffect(store) {
-            val listener = AWTEventListener { event ->
-                val ke = event as? KeyEvent ?: return@AWTEventListener
-                if (ke.id != KeyEvent.KEY_PRESSED) return@AWTEventListener
-                when (ke.keyCode) {
-                    179 -> store.togglePauseSinglePlayer() // VK_MEDIA_PLAY_PAUSE
-                    178 -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.closeSinglePlayer() // VK_MEDIA_STOP
-                    176 -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.zapChannel(1) // VK_MEDIA_NEXT_TRACK
-                    177 -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.zapChannel(-1) // VK_MEDIA_PREV_TRACK
-                }
-            }
-            Toolkit.getDefaultToolkit().addAWTEventListener(listener, AWTEvent.KEY_EVENT_MASK)
-            onDispose { Toolkit.getDefaultToolkit().removeAWTEventListener(listener) }
+        val activeDesktopStrings = remember(activeLocale) {
+            DesktopUiStrings.forLanguageTag(activeLocale.toLanguageTag())
         }
 
         Window(
-            onCloseRequest = { shutdownUiKeepDvrActive() },
+            onCloseRequest = {
+                if (trayManager.resolveCloseBehavior() == DesktopTrayManager.CloseBehavior.HIDE_TO_TRAY) {
+                    isVisible = false
+                } else {
+                    shutdownUiKeepDvrActive()
+                }
+            },
             visible = isVisible,
             state = windowState,
             title = "Dialbird",
             onPreviewKeyEvent = { ev ->
-                if (ev.type == KeyEventType.KeyDown && ev.key == Key.F11) {
-                    toggleFullscreen()
-                    true
-                } else {
-                    false
+                when {
+                    ev.type == KeyEventType.KeyDown && ev.key == Key.F11 -> {
+                        toggleFullscreen()
+                        true
+                    }
+                    ev.type == KeyEventType.KeyDown &&
+                        ev.isAltPressed &&
+                        (ev.key == Key.Enter || ev.key == Key.NumPadEnter) -> {
+                        toggleFullscreen()
+                        true
+                    }
+                    ev.type == KeyEventType.KeyDown && ev.key == Key.Escape && isFullscreen -> {
+                        consumeNextEscapeKeyUp = true
+                        exitFullscreen()
+                        true
+                    }
+                    ev.type == KeyEventType.KeyUp && ev.key == Key.Escape && consumeNextEscapeKeyUp -> {
+                        consumeNextEscapeKeyUp = false
+                        true
+                    }
+                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.M -> {
+                        togglePopOutMultiViewWorkspace()
+                        true
+                    }
+                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.One -> {
+                        togglePopOutTile(0)
+                        true
+                    }
+                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Two -> {
+                        togglePopOutTile(1)
+                        true
+                    }
+                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Three -> {
+                        togglePopOutTile(2)
+                        true
+                    }
+                    ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.isShiftPressed && ev.key == Key.Four -> {
+                        togglePopOutTile(3)
+                        true
+                    }
+                    else -> false
                 }
             },
         ) {
             LaunchedEffect(window) {
-                trayStateHolder.windowRef = window
+                primaryWindow = window
+                trayManager.windowRef = window
                 window.minimumSize = java.awt.Dimension(840, 540)
-                loadTrayAwtImage()?.let { window.iconImage = it }
+                window.iconImage = desktopWindowIcon
                 store.onForegroundStart()
             }
 
-            // Sync Win32 dark/light titlebar with Dialbird palette.
-            LaunchedEffect(window, activePalette.isDark) {
-                Win32WindowStyle.applyTitlebarTheme(window, activePalette.isDark)
+            // Optional minimize-to-tray when explicitly enabled and tray is available.
+            DisposableEffect(window) {
+                val stateListener = WindowStateListener { e ->
+                    val iconified = (e.newState and Frame.ICONIFIED) != 0
+                    if (iconified && trayManager.isInstalled && trayManager.isMinimizeToTrayEnabled()) {
+                        SwingUtilities.invokeLater {
+                            isVisible = false
+                        }
+                    }
+                }
+                window.addWindowStateListener(stateListener)
+                onDispose { window.removeWindowStateListener(stateListener) }
             }
 
+            // Idle cursor auto-hide (~3s) during fullscreen playback; restores immediately on motion/key/exit fullscreen.
+            val idleCursorController = remember { IdleCursorController() }
+            val blankCursor = remember { IdleCursorController.createTransparentBlankCursor() }
+            val isPlaybackActiveForCursor = uiState.singlePlayer.isSinglePlayerOpen ||
+                (uiState.activeSection == NavSection.MULTI_VIEW && uiState.multiView.tileChannels.isNotEmpty())
+
+            DisposableEffect(window, blankCursor) {
+                if (GraphicsEnvironment.isHeadless()) {
+                    onDispose { }
+                } else {
+                    val toolkit = Toolkit.getDefaultToolkit()
+                    val awtListener = AWTEventListener { event ->
+                        val src = event.source
+                        val belongsToWindow = src === window ||
+                            (src is java.awt.Component && SwingUtilities.getWindowAncestor(src) === window)
+                        if (belongsToWindow) {
+                            val wasHidden = idleCursorController.onUserActivity()
+                            if (wasHidden) {
+                                IdleCursorController.applyCursorHidden(window, blankCursor, hidden = false)
+                            }
+                        }
+                    }
+                    val mask = AWTEvent.MOUSE_MOTION_EVENT_MASK or
+                        AWTEvent.MOUSE_EVENT_MASK or
+                        AWTEvent.MOUSE_WHEEL_EVENT_MASK or
+                        AWTEvent.KEY_EVENT_MASK
+                    toolkit.addAWTEventListener(awtListener, mask)
+                    onDispose {
+                        toolkit.removeAWTEventListener(awtListener)
+                        IdleCursorController.applyCursorHidden(window, blankCursor, hidden = false)
+                    }
+                }
+            }
+
+            LaunchedEffect(window, isFullscreen, isPlaybackActiveForCursor) {
+                val shouldHideNow = idleCursorController.updatePlaybackContext(
+                    fullscreen = isFullscreen,
+                    playbackActive = isPlaybackActiveForCursor,
+                )
+                if (!isFullscreen || !isPlaybackActiveForCursor) {
+                    IdleCursorController.applyCursorHidden(window, blankCursor, hidden = false)
+                    return@LaunchedEffect
+                }
+                if (shouldHideNow) {
+                    IdleCursorController.applyCursorHidden(window, blankCursor, hidden = true)
+                } else {
+                    IdleCursorController.applyCursorHidden(window, blankCursor, hidden = false)
+                }
+                while (true) {
+                    val sleepMs = if (idleCursorController.isCursorHidden) {
+                        500L
+                    } else {
+                        idleCursorController.remainingUntilHideMs().coerceAtLeast(100L)
+                    }
+                    delay(sleepMs)
+                    if (!idleCursorController.isCursorHidden && idleCursorController.evaluate()) {
+                        IdleCursorController.applyCursorHidden(window, blankCursor, hidden = true)
+                    }
+                }
+            }
+
+            // Focused-window Win32 WH_KEYBOARD hook for hardware media keys (Play/Pause/Stop/Next/Prev),
+            // since AWT maps Win32 VK_MEDIA_* (0xB0..0xB3) to VK_UNDEFINED rather than 176..179.
+            DisposableEffect(window, store, isVisible) {
+                val mediaHook = if (Platform.isWindows() && isVisible) {
+                    Win32MediaKeyHook.install(window) { vkCode ->
+                        appScope.launch {
+                            when (vkCode) {
+                                Win32MediaKeyHook.VK_MEDIA_PLAY_PAUSE -> store.togglePauseSinglePlayer()
+                                Win32MediaKeyHook.VK_MEDIA_STOP -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.closeSinglePlayer()
+                                Win32MediaKeyHook.VK_MEDIA_NEXT_TRACK -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.zapChannel(1)
+                                Win32MediaKeyHook.VK_MEDIA_PREV_TRACK -> if (store.uiState.value.singlePlayer.isSinglePlayerOpen) store.zapChannel(-1)
+                            }
+                        }
+                    }
+                } else {
+                    null
+                }
+                onDispose { mediaHook?.close() }
+            }
+
+            // Sync Win32 dark/light titlebar with Dialbird palette whenever window becomes visible.
+            if (Platform.isWindows()) {
+                LaunchedEffect(window, activePalette.isDark, isVisible) {
+                    if (isVisible) {
+                        Win32WindowStyle.applyTitlebarTheme(window, activePalette.isDark)
+                    }
+                }
+            }
+
+            val isMultiViewGridVisible by remember {
+                derivedStateOf {
+                    uiState.activeSection == NavSection.MULTI_VIEW &&
+                        !uiState.singlePlayer.isSinglePlayerOpen &&
+                        uiState.multiView.tileChannels.isNotEmpty()
+                }
+            }
             val videoSurfaceRenderer = remember {
                 @Composable { slotId: Int,
                               aspectMode: VideoAspectMode,
@@ -440,13 +931,32 @@ fun main(args: Array<String>) {
                               _: Boolean,
                               onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
                               modifier: Modifier ->
-                    WindowsLiveVideoSurface(
-                        engine = playbackEngine,
-                        slotId = slotId,
-                        aspectMode = aspectMode,
-                        onBoundsChanged = onBoundsChanged,
-                        modifier = modifier,
-                    )
+                    val poppedOut = isMultiViewGridVisible &&
+                        (popOutMultiViewWorkspace || slotId in poppedOutTileIndices)
+                    if (poppedOut) {
+                        onBoundsChanged?.invoke(null)
+                        DesktopPoppedOutSlotPlaceholder(
+                            slotId = slotId,
+                            desktopStrings = activeDesktopStrings,
+                            onReturnToGrid = {
+                                if (popOutMultiViewWorkspace && slotId !in poppedOutTileIndices) {
+                                    popOutMultiViewWorkspace = false
+                                } else {
+                                    poppedOutTileIndices = poppedOutTileIndices - slotId
+                                }
+                            },
+                            modifier = modifier,
+                        )
+                    } else {
+                        WindowsLiveVideoSurface(
+                            engine = rawPlaybackEngine,
+                            slotId = slotId,
+                            aspectMode = aspectMode,
+                            onBoundsChanged = onBoundsChanged,
+                            modifier = modifier,
+                            preferNativeWid = preferNativeHdrSurface && slotId == 0,
+                        )
+                    }
                 }
             }
             val savedSurfaceRenderer = remember {
@@ -459,15 +969,18 @@ fun main(args: Array<String>) {
                     ioScope.launch(Dispatchers.IO) {
                         val picked = uiBridge.pickDvrFolder()
                         val uriString = picked?.toURI()?.toString()
-                        if (uriString != null) {
-                            store.setDvrSafTreeUri(uriString)
+                        withContext(Dispatchers.Main) {
+                            if (uriString != null) {
+                                store.setDvrSafTreeUri(uriString)
+                            }
+                            callback(uriString)
                         }
-                        callback(uriString)
                     }
                 }
             }
 
             CompositionLocalProvider(
+                LocalDesktopPrimaryWindow provides window,
                 LocalDialbirdPlatformUi provides uiBridge,
                 LocalPlatformArtworkHost provides artworkHost,
                 LocalPlatformVideoSurface provides videoSurfaceRenderer,
@@ -475,8 +988,12 @@ fun main(args: Array<String>) {
                 LocalSavedRecordingPlayerFactory provides savedPlayerFactory,
                 LocalLaunchDvrFolderPicker provides folderPickerLauncher,
                 LocalToggleFullscreen provides ::toggleFullscreen,
-                LocalDesktopMuteToggle provides ::toggleMuteSlot0,
+                LocalDesktopMuteToggle provides ::toggleActiveSlotMute,
                 LocalPlatformExtraOssComponents provides WindowsPlatformUiBridge.DESKTOP_EXTRA_OSS_COMPONENTS,
+                LocalIsTvDevice provides false,
+                LocalCanForceOrientation provides false,
+                LocalMinuteClockEpoch provides minuteClockEpochMs,
+                LocalDialbirdLocale provides activeLocale,
             ) {
                 key(activeLocale.toLanguageTag()) {
                     DialbirdAppTheme(
@@ -484,12 +1001,634 @@ fun main(args: Array<String>) {
                         locale = activeLocale,
                     ) {
                         val rootBg = if (uiState.singlePlayer.isSinglePlayerOpen) Color.Black else activePalette.canvas
-                        Box(modifier = Modifier.fillMaxSize().background(rootBg)) {
+                        val wheelVolumeEligible = uiState.singlePlayer.isSinglePlayerOpen ||
+                            (uiState.activeSection == NavSection.MULTI_VIEW && uiState.multiView.tileChannels.isNotEmpty())
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(rootBg)
+                                .desktopVolumeWheel(enabled = wheelVolumeEligible) { deltaY ->
+                                    adjustVolumeFromWheelDelta(
+                                        scrollDeltaY = deltaY,
+                                        uiBridge = uiBridge,
+                                    )?.also(::showVolumeOsd)
+                                },
+                        ) {
                             DialbirdRootApp(viewModel = store)
+
+                            if (uiState.activeSection == NavSection.MULTI_VIEW &&
+                                uiState.multiView.tileChannels.isNotEmpty() &&
+                                !uiState.singlePlayer.isSinglePlayerOpen
+                            ) {
+                                val focusedIdx = uiState.multiView.focusedTileIndex
+                                    .coerceIn(0, uiState.multiView.tileChannels.lastIndex)
+                                DesktopMultiViewPopOutBar(
+                                    focusedTileIndex = focusedIdx,
+                                    isTilePoppedOut = focusedIdx in poppedOutTileIndices,
+                                    isWorkspacePoppedOut = popOutMultiViewWorkspace,
+                                    desktopStrings = activeDesktopStrings,
+                                    onTogglePopOutTile = { togglePopOutTile(focusedIdx) },
+                                    onTogglePopOutWorkspace = { togglePopOutMultiViewWorkspace() },
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(16.dp),
+                                )
+                            }
+
+                            volumeOsdPercent?.let { pct ->
+                                DesktopVolumeOsdPill(
+                                    volumePercent = pct,
+                                    desktopStrings = activeDesktopStrings,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 24.dp, end = 24.dp),
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
+
+        // Pop-out Multi-View Workspace window synced with shared DialbirdStore & playback slots.
+        if (popOutMultiViewWorkspace &&
+            uiState.activeSection == NavSection.MULTI_VIEW &&
+            !uiState.singlePlayer.isSinglePlayerOpen &&
+            uiState.multiView.tileChannels.isNotEmpty()
+        ) {
+            val mv = uiState.multiView
+            val workspaceWindowState = rememberWindowState(width = 1120.dp, height = 660.dp)
+            Window(
+                onCloseRequest = { popOutMultiViewWorkspace = false },
+                state = workspaceWindowState,
+                title = activeDesktopStrings.workspaceWindowTitle(mv.tileChannels.size),
+            ) {
+                LaunchedEffect(window) {
+                    window.minimumSize = java.awt.Dimension(640, 380)
+                    window.iconImage = desktopWindowIcon
+                }
+                if (Platform.isWindows()) {
+                    LaunchedEffect(window, activePalette.isDark) {
+                        Win32WindowStyle.applyTitlebarTheme(window, activePalette.isDark)
+                    }
+                }
+                CompositionLocalProvider(LocalDialbirdLocale provides activeLocale) {
+                    key(activeLocale.toLanguageTag()) {
+                        DialbirdAppTheme(palette = activePalette, locale = activeLocale) {
+                            PopOutMultiViewWorkspaceContent(
+                                tileChannels = mv.tileChannels,
+                                focusedTileIndex = mv.focusedTileIndex,
+                                audioPlayingTileIndex = mv.audioPlayingTileIndex,
+                                tileErrors = mv.tileErrors,
+                                playbackSlots = playbackSlots,
+                                playbackEngine = rawPlaybackEngine,
+                                poppedOutTileIndices = poppedOutTileIndices,
+                                desktopStrings = activeDesktopStrings,
+                                onReturnTile = { poppedOutTileIndices = poppedOutTileIndices - it },
+                                onFocusTile = { store.focusMultiViewTile(it) },
+                                onPromoteTile = {
+                                    popOutMultiViewWorkspace = false
+                                    store.promoteMultiViewTileToFullscreen(it)
+                                },
+                                onScrollVolume = { deltaY ->
+                                    adjustVolumeFromWheelDelta(deltaY, uiBridge)?.also(::showVolumeOsd)
+                                },
+                                volumeOsdPercent = volumeOsdPercent,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Individual Pop-out Multi-View Tile windows synced with shared DialbirdStore & slot [tileIdx].
+        if (!uiState.singlePlayer.isSinglePlayerOpen && uiState.activeSection == NavSection.MULTI_VIEW) {
+            for (tileIdx in poppedOutTileIndices.sorted()) {
+                val channel = uiState.multiView.tileChannels.getOrNull(tileIdx) ?: continue
+                key(tileIdx) {
+                    val tileWindowState = rememberWindowState(width = 720.dp, height = 430.dp)
+                    Window(
+                        onCloseRequest = { poppedOutTileIndices = poppedOutTileIndices - tileIdx },
+                        state = tileWindowState,
+                        title = activeDesktopStrings.tileWindowTitle(channel.title, tileIdx + 1),
+                    ) {
+                        LaunchedEffect(window) {
+                            window.minimumSize = java.awt.Dimension(400, 250)
+                            window.iconImage = desktopWindowIcon
+                        }
+                        if (Platform.isWindows()) {
+                            LaunchedEffect(window, activePalette.isDark) {
+                                Win32WindowStyle.applyTitlebarTheme(window, activePalette.isDark)
+                            }
+                        }
+                        CompositionLocalProvider(LocalDialbirdLocale provides activeLocale) {
+                            key(activeLocale.toLanguageTag()) {
+                                DialbirdAppTheme(palette = activePalette, locale = activeLocale) {
+                                    PopOutMultiViewTileContent(
+                                        tileIndex = tileIdx,
+                                        channel = channel,
+                                        isFocusedAudio = uiState.multiView.audioPlayingTileIndex == tileIdx,
+                                        errorMessage = uiState.multiView.tileErrors[tileIdx],
+                                        slotState = playbackSlots[tileIdx],
+                                        playbackEngine = rawPlaybackEngine,
+                                        desktopStrings = activeDesktopStrings,
+                                        onFocusAudio = { store.focusMultiViewTile(tileIdx) },
+                                        onPromoteFullscreen = {
+                                            poppedOutTileIndices = poppedOutTileIndices - tileIdx
+                                            store.promoteMultiViewTileToFullscreen(tileIdx)
+                                        },
+                                        onScrollVolume = { deltaY ->
+                                            adjustVolumeFromWheelDelta(deltaY, uiBridge)?.also(::showVolumeOsd)
+                                        },
+                                        volumeOsdPercent = volumeOsdPercent,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal fun adjustVolumeFromWheelDelta(
+    scrollDeltaY: Float,
+    uiBridge: WindowsPlatformUiBridge,
+    stepFraction: Float = WindowsPlatformUiBridge.WHEEL_VOLUME_STEP_FRACTION,
+): Float? {
+    if (scrollDeltaY == 0f || scrollDeltaY.isNaN()) return null
+    val delta = if (scrollDeltaY < 0f) stepFraction else -stepFraction
+    return uiBridge.adjustMediaVolumeByStep(delta)
+}
+
+private fun Modifier.desktopVolumeWheel(
+    enabled: Boolean = true,
+    onScrollDelta: (Float) -> Any?,
+): Modifier = pointerInput(enabled, onScrollDelta) {
+    if (!enabled) return@pointerInput
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Final)
+            if (event.type == PointerEventType.Scroll) {
+                val unconsumed = event.changes.firstOrNull { !it.isConsumed && it.scrollDelta.y != 0f }
+                if (unconsumed != null) {
+                    if (onScrollDelta(unconsumed.scrollDelta.y) != null) {
+                        unconsumed.consume()
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class DesktopUiStrings(
+    val mutedZero: String,
+    val volumeFmt: (Int) -> String,
+    val returnTileFmt: (Int) -> String,
+    val popOutTileFmt: (Int) -> String,
+    val closePopOutGrid: String,
+    val popOutGrid: String,
+    val tilePoppedOutFmt: (Int) -> String,
+    val returnToGrid: String,
+    val audioActive: String,
+    val clickForAudio: String,
+    val workspaceWindowTitle: (Int) -> String,
+    val tileWindowTitle: (String, Int) -> String,
+) {
+    companion object {
+        fun forLanguageTag(rawTag: String): DesktopUiStrings {
+            val norm = DialbirdLocales.normalizeTag(rawTag).lowercase()
+            return when {
+                norm.startsWith("es") -> DesktopUiStrings(
+                    mutedZero = "Silenciado (0%)",
+                    volumeFmt = { "Volumen $it%" },
+                    returnTileFmt = { "Devolver mosaico $it" },
+                    popOutTileFmt = { "Desacoplar mosaico $it" },
+                    closePopOutGrid = "Cerrar cuadrícula externa",
+                    popOutGrid = "Desacoplar cuadrícula",
+                    tilePoppedOutFmt = { "Mosaico $it — Desacoplado" },
+                    returnToGrid = "Volver a la cuadrícula",
+                    audioActive = "AUDIO",
+                    clickForAudio = "CLIC PARA AUDIO",
+                    workspaceWindowTitle = { "Dialbird — Multivista ($it)" },
+                    tileWindowTitle = { title, idx -> "Dialbird — $title (Mosaico $idx)" },
+                )
+                norm.startsWith("zh") -> DesktopUiStrings(
+                    mutedZero = "已静音 (0%)",
+                    volumeFmt = { "音量 $it%" },
+                    returnTileFmt = { "还原分屏 $it" },
+                    popOutTileFmt = { "弹出分屏 $it" },
+                    closePopOutGrid = "关闭弹出多画面",
+                    popOutGrid = "弹出多画面网格",
+                    tilePoppedOutFmt = { "分屏 $it — 已弹出" },
+                    returnToGrid = "返回网格",
+                    audioActive = "音频",
+                    clickForAudio = "点击切换音频",
+                    workspaceWindowTitle = { "Dialbird — 多画面 ($it)" },
+                    tileWindowTitle = { title, idx -> "Dialbird — $title (分屏 $idx)" },
+                )
+                norm.startsWith("hi") -> DesktopUiStrings(
+                    mutedZero = "म्यूट (0%)",
+                    volumeFmt = { "वॉल्यूम $it%" },
+                    returnTileFmt = { "टाइल $it वापस करें" },
+                    popOutTileFmt = { "टाइल $it पॉप-आउट करें" },
+                    closePopOutGrid = "पॉप-आउट ग्रिड बंद करें",
+                    popOutGrid = "ग्रिड पॉप-आउट करें",
+                    tilePoppedOutFmt = { "टाइल $it — पॉप-आउट" },
+                    returnToGrid = "ग्रिड पर लौटें",
+                    audioActive = "ऑडियो",
+                    clickForAudio = "ऑडियो के लिए क्लिक करें",
+                    workspaceWindowTitle = { "Dialbird — मल्टी-व्यू ($it)" },
+                    tileWindowTitle = { title, idx -> "Dialbird — $title (टाइल $idx)" },
+                )
+                norm.startsWith("ar") -> DesktopUiStrings(
+                    mutedZero = "مكتوم (0%)",
+                    volumeFmt = { "مستوى الصوت $it%" },
+                    returnTileFmt = { "إرجاع الإطار $it" },
+                    popOutTileFmt = { "فصل الإطار $it" },
+                    closePopOutGrid = "إغلاق الشبكة المنبثقة",
+                    popOutGrid = "فصل الشبكة",
+                    tilePoppedOutFmt = { "الإطار $it — نافذة منفصلة" },
+                    returnToGrid = "العودة إلى الشبكة",
+                    audioActive = "صوت",
+                    clickForAudio = "انقر للصوت",
+                    workspaceWindowTitle = { "Dialbird — العرض المتعدد ($it)" },
+                    tileWindowTitle = { title, idx -> "Dialbird — $title (الإطار $idx)" },
+                )
+                norm.startsWith("pt") -> DesktopUiStrings(
+                    mutedZero = "Sem som (0%)",
+                    volumeFmt = { "Volume $it%" },
+                    returnTileFmt = { "Recolocar bloco $it" },
+                    popOutTileFmt = { "Destacar bloco $it" },
+                    closePopOutGrid = "Fechar grade destacada",
+                    popOutGrid = "Destacar grade",
+                    tilePoppedOutFmt = { "Bloco $it — Destacado" },
+                    returnToGrid = "Voltar para a grade",
+                    audioActive = "ÁUDIO",
+                    clickForAudio = "CLIQUE PARA ÁUDIO",
+                    workspaceWindowTitle = { "Dialbird — Multivisualização ($it)" },
+                    tileWindowTitle = { title, idx -> "Dialbird — $title (Bloco $idx)" },
+                )
+                norm.startsWith("fr") -> DesktopUiStrings(
+                    mutedZero = "Muet (0%)",
+                    volumeFmt = { "Volume $it%" },
+                    returnTileFmt = { "Rattacher la vignette $it" },
+                    popOutTileFmt = { "Détacher la vignette $it" },
+                    closePopOutGrid = "Fermer la grille détachée",
+                    popOutGrid = "Détacher la grille",
+                    tilePoppedOutFmt = { "Vignette $it — Détachée" },
+                    returnToGrid = "Revenir à la grille",
+                    audioActive = "AUDIO",
+                    clickForAudio = "CLIQUER POUR L'AUDIO",
+                    workspaceWindowTitle = { "Dialbird — Multi-Vues ($it)" },
+                    tileWindowTitle = { title, idx -> "Dialbird — $title (Vignette $idx)" },
+                )
+                else -> DesktopUiStrings(
+                    mutedZero = "Muted (0%)",
+                    volumeFmt = { "Volume $it%" },
+                    returnTileFmt = { "Return Tile $it" },
+                    popOutTileFmt = { "Pop Out Tile $it" },
+                    closePopOutGrid = "Close Pop-Out Grid",
+                    popOutGrid = "Pop Out Grid",
+                    tilePoppedOutFmt = { "Tile $it — Popped out" },
+                    returnToGrid = "Return to Grid",
+                    audioActive = "AUDIO",
+                    clickForAudio = "CLICK FOR AUDIO",
+                    workspaceWindowTitle = { "Dialbird — Multi-View ($it)" },
+                    tileWindowTitle = { title, idx -> "Dialbird — $title (Tile $idx)" },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopVolumeOsdPill(
+    volumePercent: Int,
+    desktopStrings: DesktopUiStrings,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    val clamped = volumePercent.coerceIn(0, 100)
+    Column(
+        modifier = modifier
+            .width(164.dp)
+            .clip(shape)
+            .background(Color(0xDE0A110E))
+            .border(1.dp, Color(0x55DCAF4A), shape)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = if (clamped == 0) desktopStrings.mutedZero else desktopStrings.volumeFmt(clamped),
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color(0x33FFFFFF)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(clamped / 100f)
+                    .fillMaxHeight()
+                    .background(DialbirdGold),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DesktopMultiViewPopOutBar(
+    focusedTileIndex: Int,
+    isTilePoppedOut: Boolean,
+    isWorkspacePoppedOut: Boolean,
+    desktopStrings: DesktopUiStrings,
+    onTogglePopOutTile: () -> Unit,
+    onTogglePopOutWorkspace: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(Color(0xD80A110E))
+            .border(1.dp, Color(0x47A5B2AA), shape)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        DesktopPopOutButton(
+            label = if (isTilePoppedOut) desktopStrings.returnTileFmt(focusedTileIndex + 1) else desktopStrings.popOutTileFmt(focusedTileIndex + 1),
+            active = isTilePoppedOut,
+            onClick = onTogglePopOutTile,
+        )
+        DesktopPopOutButton(
+            label = if (isWorkspacePoppedOut) desktopStrings.closePopOutGrid else desktopStrings.popOutGrid,
+            active = isWorkspacePoppedOut,
+            onClick = onTogglePopOutWorkspace,
+        )
+    }
+}
+
+@Composable
+private fun DesktopPopOutButton(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val pillShape = RoundedCornerShape(7.dp)
+    val borderColor = if (active) DialbirdGold else Color(0x47A5B2AA)
+    val fillColor = if (active) Color(0x33DCAF4A) else Color(0xAA131C18)
+    Box(
+        modifier = Modifier
+            .clip(pillShape)
+            .background(fillColor)
+            .border(1.dp, borderColor, pillShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text = label,
+            color = if (active) DialbirdGold else Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun DesktopPoppedOutSlotPlaceholder(
+    slotId: Int,
+    desktopStrings: DesktopUiStrings,
+    onReturnToGrid: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .background(Color(0xFF0A110E))
+            .border(1.dp, Color(0x47DCAF4A), RoundedCornerShape(6.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(12.dp),
+        ) {
+            Text(
+                text = desktopStrings.tilePoppedOutFmt(slotId + 1),
+                color = DialbirdGold,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            DesktopPopOutButton(
+                label = desktopStrings.returnToGrid,
+                active = true,
+                onClick = onReturnToGrid,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PopOutMultiViewWorkspaceContent(
+    tileChannels: List<ChannelEntity>,
+    focusedTileIndex: Int,
+    audioPlayingTileIndex: Int,
+    tileErrors: Map<Int, String>,
+    playbackSlots: Map<Int, PlayerSlotState>,
+    playbackEngine: LibMpvPlaybackEngine,
+    poppedOutTileIndices: Set<Int>,
+    desktopStrings: DesktopUiStrings,
+    onReturnTile: (Int) -> Unit,
+    onFocusTile: (Int) -> Unit,
+    onPromoteTile: (Int) -> Unit,
+    onScrollVolume: (Float) -> Any?,
+    volumeOsdPercent: Int?,
+) {
+    val rows = if (tileChannels.size <= 2) {
+        listOf(tileChannels.indices.toList())
+    } else {
+        tileChannels.indices.toList().chunked(2)
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .desktopVolumeWheel(onScrollDelta = onScrollVolume),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            rows.forEach { rowIndices ->
+                Row(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    rowIndices.forEach { idx ->
+                        val ch = tileChannels[idx]
+                        if (idx in poppedOutTileIndices) {
+                            DesktopPoppedOutSlotPlaceholder(
+                                slotId = idx,
+                                desktopStrings = desktopStrings,
+                                onReturnToGrid = { onReturnTile(idx) },
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                            )
+                        } else {
+                            PopOutMultiViewTileSurface(
+                                tileIndex = idx,
+                                channel = ch,
+                                isFocused = idx == focusedTileIndex,
+                                isAudio = idx == audioPlayingTileIndex && idx !in tileErrors,
+                                errorMessage = tileErrors[idx],
+                                slotState = playbackSlots[idx],
+                                playbackEngine = playbackEngine,
+                                desktopStrings = desktopStrings,
+                                onClick = { onFocusTile(idx) },
+                                onDoubleClick = { onPromoteTile(idx) },
+                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        volumeOsdPercent?.let { pct ->
+            DesktopVolumeOsdPill(
+                volumePercent = pct,
+                desktopStrings = desktopStrings,
+                modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PopOutMultiViewTileContent(
+    tileIndex: Int,
+    channel: ChannelEntity,
+    isFocusedAudio: Boolean,
+    errorMessage: String?,
+    slotState: PlayerSlotState?,
+    playbackEngine: LibMpvPlaybackEngine,
+    desktopStrings: DesktopUiStrings,
+    onFocusAudio: () -> Unit,
+    onPromoteFullscreen: () -> Unit,
+    onScrollVolume: (Float) -> Any?,
+    volumeOsdPercent: Int?,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .desktopVolumeWheel(onScrollDelta = onScrollVolume),
+    ) {
+        PopOutMultiViewTileSurface(
+            tileIndex = tileIndex,
+            channel = channel,
+            isFocused = isFocusedAudio,
+            isAudio = isFocusedAudio && errorMessage == null,
+            errorMessage = errorMessage,
+            slotState = slotState,
+            playbackEngine = playbackEngine,
+            desktopStrings = desktopStrings,
+            onClick = onFocusAudio,
+            onDoubleClick = onPromoteFullscreen,
+            modifier = Modifier.fillMaxSize(),
+        )
+        volumeOsdPercent?.let { pct ->
+            DesktopVolumeOsdPill(
+                volumePercent = pct,
+                desktopStrings = desktopStrings,
+                modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PopOutMultiViewTileSurface(
+    tileIndex: Int,
+    channel: ChannelEntity,
+    isFocused: Boolean,
+    isAudio: Boolean,
+    errorMessage: String?,
+    slotState: PlayerSlotState?,
+    playbackEngine: LibMpvPlaybackEngine,
+    desktopStrings: DesktopUiStrings,
+    onClick: () -> Unit,
+    onDoubleClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val borderColor = when {
+        isAudio -> DialbirdGold
+        isFocused -> DialbirdLiveGreen
+        else -> Color(0x33A5B2AA)
+    }
+    val showPicture = slotState != null &&
+        slotState.firstFrameRendered &&
+        slotState.status != SlotPlaybackStatus.ERROR &&
+        slotState.channelId == channel.channelId
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color.Black)
+            .border(2.dp, borderColor, RoundedCornerShape(6.dp))
+            .pointerInput(tileIndex) {
+                detectTapGestures(
+                    onTap = { onClick() },
+                    onDoubleTap = { onDoubleClick() },
+                )
+            },
+    ) {
+        if (showPicture) {
+            WindowsLiveVideoSurface(
+                engine = playbackEngine,
+                slotId = tileIndex,
+                aspectMode = VideoAspectMode.FIT,
+                onBoundsChanged = null,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        if (errorMessage != null) {
+            Text(
+                text = errorMessage,
+                color = Color(0xFFFCA5A5),
+                fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.Center).padding(16.dp),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .background(Color(0xB8070B09))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "${tileIndex + 1}. ${channel.title}",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = if (isAudio) desktopStrings.audioActive else desktopStrings.clickForAudio,
+                color = if (isAudio) DialbirdGold else Color(0xFFA5B2AA),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+            )
         }
     }
 }
@@ -529,72 +1668,55 @@ private fun loadInitialWindowBounds(prefs: WindowsPreferencesStore): SavedWindow
     return SavedWindowBounds(pos, w, h, maximized)
 }
 
-private class DesktopTrayHolder {
-    @Volatile
-    var windowRef: java.awt.Window? = null
-    private var trayIcon: TrayIcon? = null
-    private var statusItem: MenuItem? = null
+private class Win32MediaKeyHook private constructor(
+    private val hhook: WinUser.HHOOK,
+    @Suppress("unused") private val procRef: KeyboardHookProc,
+) : java.io.Closeable {
 
-    fun install(onOpen: () -> Unit, onQuit: () -> Unit) {
-        if (!SystemTray.isSupported()) return
-        runCatching {
-            val img = loadTrayAwtImage() ?: createFallbackIcon()
-            val popup = PopupMenu()
-            val openItem = MenuItem("Open Dialbird").apply { addActionListener { onOpen() } }
-            val dvrStatus = MenuItem("DVR: Ready (0 active · 0 scheduled)").apply { isEnabled = false }
-            val quitItem = MenuItem("Quit UI — Keep DVR Active").apply { addActionListener { onQuit() } }
-            popup.add(openItem)
-            popup.add(dvrStatus)
-            popup.addSeparator()
-            popup.add(quitItem)
-            val icon = TrayIcon(img, "Dialbird Desktop", popup).apply {
-                isImageAutoSize = true
-                addActionListener { onOpen() }
+    private interface KeyboardHookProc : WinUser.HOOKPROC {
+        fun callback(nCode: Int, wParam: WinDef.WPARAM, lParam: WinDef.LPARAM): WinDef.LRESULT
+    }
+
+    override fun close() {
+        if (Platform.isWindows()) {
+            runCatching { User32.INSTANCE.UnhookWindowsHookEx(hhook) }
+        }
+    }
+
+    companion object {
+        const val VK_MEDIA_NEXT_TRACK = 0xB0
+        const val VK_MEDIA_PREV_TRACK = 0xB1
+        const val VK_MEDIA_STOP = 0xB2
+        const val VK_MEDIA_PLAY_PAUSE = 0xB3
+        private const val HC_ACTION = 0
+
+        fun install(window: java.awt.Window, onMediaKey: (Int) -> Unit): Win32MediaKeyHook? {
+            if (!Platform.isWindows() || !window.isDisplayable) return null
+            val hwndPtr = runCatching { Native.getWindowPointer(window) }.getOrNull() ?: return null
+            val hwnd = WinDef.HWND(hwndPtr)
+            val user32 = User32.INSTANCE
+            val threadId = user32.GetWindowThreadProcessId(hwnd, null)
+            if (threadId == 0) return null
+
+            var hookHandle: WinUser.HHOOK? = null
+            val proc = object : KeyboardHookProc {
+                override fun callback(nCode: Int, wParam: WinDef.WPARAM, lParam: WinDef.LPARAM): WinDef.LRESULT {
+                    if (nCode == HC_ACTION) {
+                        val flags = lParam.toLong()
+                        val isKeyDown = (flags and (1L shl 31)) == 0L
+                        val wasUp = (flags and (1L shl 30)) == 0L
+                        if (isKeyDown && wasUp) {
+                            val vk = wParam.toInt()
+                            if (vk in VK_MEDIA_NEXT_TRACK..VK_MEDIA_PLAY_PAUSE) {
+                                onMediaKey(vk)
+                            }
+                        }
+                    }
+                    return user32.CallNextHookEx(hookHandle, nCode, wParam, lParam)
+                }
             }
-            SystemTray.getSystemTray().add(icon)
-            statusItem = dvrStatus
-            trayIcon = icon
+            hookHandle = user32.SetWindowsHookEx(WinUser.WH_KEYBOARD, proc, null, threadId)
+            return hookHandle?.let { Win32MediaKeyHook(it, proc) }
         }
     }
-
-    fun updateDvrSummary(activeCount: Int, scheduledCount: Int) {
-        val label = if (activeCount > 0) {
-            "DVR: Recording $activeCount active · $scheduledCount scheduled"
-        } else {
-            "DVR: $scheduledCount scheduled"
-        }
-        SwingUtilities.invokeLater {
-            statusItem?.label = label
-            trayIcon?.toolTip = "Dialbird — $label"
-        }
-    }
-
-    fun uninstall() {
-        trayIcon?.let { icon ->
-            runCatching { SystemTray.getSystemTray().remove(icon) }
-        }
-        trayIcon = null
-        statusItem = null
-    }
-}
-
-private fun loadTrayAwtImage(): BufferedImage? = runCatching {
-    WindowsPlatformUiBridge::class.java.classLoader
-        .getResourceAsStream("dialbird_tray.png")
-        ?.use { ImageIO.read(it) }
-}.getOrNull() ?: createFallbackIcon()
-
-private fun createFallbackIcon(): BufferedImage {
-    val size = 64
-    val img = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
-    val g = img.createGraphics()
-    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-    g.color = java.awt.Color(0x0A, 0x11, 0x0E)
-    g.fillRoundRect(2, 2, size - 4, size - 4, 16, 16)
-    g.color = java.awt.Color(0xDC, 0xAF, 0x4A)
-    g.stroke = BasicStroke(4f)
-    g.drawOval(14, 14, 36, 36)
-    g.fillPolygon(intArrayOf(27, 27, 43), intArrayOf(23, 41, 32), 3)
-    g.dispose()
-    return img
 }

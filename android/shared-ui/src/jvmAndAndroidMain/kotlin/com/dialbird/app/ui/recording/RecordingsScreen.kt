@@ -9,7 +9,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
@@ -59,9 +58,11 @@ import androidx.compose.ui.window.DialogProperties
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
 import com.dialbird.app.DialbirdStore
+import com.dialbird.app.FollowedProgrammeMatch
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.CommercialSkipMode
 import com.dialbird.app.data.config.DvrPaddingPolicy
+import com.dialbird.app.data.config.FollowedProgrammeRule
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.PlaybackProgressEntity
@@ -78,7 +79,6 @@ import com.dialbird.app.recording.MultipartTimeline
 import com.dialbird.app.recording.Recording
 import com.dialbird.app.recording.RecordingOrigin
 import com.dialbird.app.recording.RecordingTarget
-import com.dialbird.app.ui.AdaptiveDialog
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdConfirmDialog
 import com.dialbird.app.ui.DialbirdDatePickerDialog
@@ -115,6 +115,7 @@ import com.dialbird.app.ui.rememberPlatformExactAlarmSettingsLauncher
 import com.dialbird.app.ui.rememberPlatformNotificationPermissionRequester
 import com.dialbird.app.ui.rememberTvFocusRestoreScope
 import com.dialbird.app.ui.theme.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -216,6 +217,7 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
     val alarmSettingsFallback = stringResource(Res.string.recordings_alarm_settings_fallback)
     val errFutureTime = stringResource(Res.string.recordings_err_future_time)
     val errDurationRange = stringResource(Res.string.recordings_err_duration_range)
+    val errRecordFailed = stringResource(Res.string.common_error_prefix, stringResource(Res.string.recordings_status_failed))
     val grantExactAlarm = rememberPlatformExactAlarmSettingsLauncher(
         onReturned = { exact = platformUi.hasExactAlarmPermission() },
         onUnavailable = { error = alarmSettingsFallback },
@@ -288,26 +290,33 @@ fun RecordDialog(channel: ChannelEntity, programTitle: String, startSec: Long?, 
                     }
                     busy = true
                     scope.launch {
-                        error = if (targetingServer) {
-                            viewModel.scheduleDispatcharrRecording(
-                                channel = channel,
-                                title = title.trim(),
-                                startMs = ms,
-                                endMs = until,
-                                prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
-                                postPaddingMin = postPaddingMin,
-                            )
-                        } else {
-                            viewModel.addRecording(
-                                channel = channel,
-                                title = title.trim(),
-                                startMs = ms,
-                                endMs = until,
-                                prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
-                                postPaddingMin = postPaddingMin,
-                            )
+                        error = try {
+                            if (targetingServer) {
+                                viewModel.scheduleDispatcharrRecording(
+                                    channel = channel,
+                                    title = title.trim(),
+                                    startMs = ms,
+                                    endMs = until,
+                                    prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
+                                    postPaddingMin = postPaddingMin,
+                                )
+                            } else {
+                                viewModel.addRecording(
+                                    channel = channel,
+                                    title = title.trim(),
+                                    startMs = ms,
+                                    endMs = until,
+                                    prePaddingMin = if (timed || fromGuide) prePaddingMin else 0,
+                                    postPaddingMin = postPaddingMin,
+                                )
+                            }
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (t: Throwable) {
+                            t.message?.takeIf { it.isNotBlank() } ?: errRecordFailed
+                        } finally {
+                            busy = false
                         }
-                        busy = false
                         if (error == null) onDismiss()
                     }
                 }
@@ -535,14 +544,52 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
     val platformUi = LocalDialbirdPlatformUi.current
     var picker by remember { mutableStateOf(false) }
     var target by remember { mutableStateOf<ChannelEntity?>(null) }
-    var playing by remember { mutableStateOf<Recording?>(null) }
+    var playing by remember(state.activeProfile.id) { mutableStateOf<Recording?>(null) }
     var lastPlayedId by remember { mutableStateOf<String?>(null) }
     var playFromStart by remember { mutableStateOf(false) }
     var remove by remember { mutableStateOf<Recording?>(null) }
     var removeServer by remember { mutableStateOf<DispatcharrServerRecording?>(null) }
-    var playingServer by remember { mutableStateOf<Pair<DispatcharrServerRecording, Triple<String, Map<String, String>, String>>?>(null) }
+    var playingServer by remember(state.activeProfile.id) { mutableStateOf<Pair<DispatcharrServerRecording, Triple<String, Map<String, String>, String>>?>(null) }
     var removeRule by remember { mutableStateOf<AutoDvrRuleEntity?>(null) }
+    val replaysLocked = state.effectiveParentRules.run { restricted && lockReplays }
+    val mutationRestricted = state.isMutationRestricted
+    val serverRecordings = remember(state.dispatcharrRecordings, state.activeProfile, state.parent, state.channelPrefs, state.sources, state.allEnabledChannels) {
+        state.dispatcharrRecordings.filter(viewModel::canAccessDispatcharrRecording)
+    }
     var showAddRuleDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(
+        state.parent,
+        state.activeProfile,
+        state.recordings,
+        state.dispatcharrRecordings,
+        state.allEnabledChannels,
+        state.channelPrefs, playing, playingServer, mutationRestricted,
+    ) {
+        if (mutationRestricted) {
+            picker = false
+            showAddRuleDialog = false
+            remove = null
+            removeServer = null
+            removeRule = null
+            if (target != null && !viewModel.isChannelAllowedByParental(target!!)) {
+                target = null
+            }
+        }
+        val activeRec = playing
+        if (activeRec != null && !viewModel.canAccessRecording(activeRec)) {
+            playing = null
+            playFromStart = false
+        }
+        val activeServer = playingServer
+        if (activeServer != null && !viewModel.canAccessDispatcharrRecording(activeServer.first)) {
+            playingServer = null
+        }
+        if (replaysLocked) {
+            playing = null
+            playingServer = null
+            playFromStart = false
+        }
+    }
     val scope = rememberCoroutineScope()
     val hasDispatcharrSources = remember(state.sources) {
         state.sources.any { it.enabled && it.sourceType == SourceType.DISPATCHARR.name }
@@ -568,27 +615,25 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
     PlatformLifecycleObserver(
         onResume = { canSchedule = platformUi.hasExactAlarmPermission() },
     )
-    val allowed by produceState(
-        initialValue = emptyList<Recording>(),
-        key1 = state.recordings,
-        key2 = state.parent,
-        key3 = state.allEnabledChannels,
+    var allowed by remember { mutableStateOf(state.recordings.filter(viewModel::canAccessRecording)) }
+    LaunchedEffect(
+        state.recordings, state.parent, state.allEnabledChannels, state.activeProfile, state.channelPrefs, state.sources,
     ) {
-        value = withContext(Dispatchers.Default) {
+        allowed = withContext(Dispatchers.Default) {
             state.recordings.filter(viewModel::canAccessRecording)
         }
     }
     LaunchedEffect(state.pendingOpenRecordingId, allowed) {
         val pendingId = state.pendingOpenRecordingId ?: return@LaunchedEffect
         val match = allowed.firstOrNull { it.id == pendingId }
-        if (match != null) {
+        if (match != null && !replaysLocked && viewModel.canAccessRecording(match)) {
             viewModel.consumePendingOpenRecordingId()
             playFromStart = false
             playing = match
         }
     }
     val activeRecordings = remember(allowed) { allowed.filter { it.status == Recording.ACTIVE } }
-    val current = playing?.let { p -> allowed.firstOrNull { it.id == p.id } }
+    val current = playing?.takeUnless { replaysLocked }?.let { p -> allowed.firstOrNull { it.id == p.id } }
     var chasePlayReadyIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     LaunchedEffect(activeRecordings) {
         if (activeRecordings.isEmpty()) chasePlayReadyIds = emptySet()
@@ -617,10 +662,13 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
         }
     }
     val focusRestore = rememberTvFocusRestoreScope()
-    val anyModalOpen = picker || target != null || showAddRuleDialog || remove != null || removeRule != null
+    val anyModalOpen = picker || target != null || showAddRuleDialog || remove != null ||
+        removeServer != null || removeRule != null || state.pendingForceRemoveRecording != null
     com.dialbird.app.ui.RestoreFocusOnOverlayDismiss(
-        overlayOpen = current != null,
-        restoreTarget = if (lastPlayedId != null) playedCardFocus else null,
+        overlayOpen = current != null || playingServer != null,
+        restoreTargetProvider = {
+            if (lastPlayedId != null) playedCardFocus else focusRestore.restoreTarget()
+        },
         enabled = state.isTvDevice,
     )
     com.dialbird.app.ui.RestoreFocusOnOverlayDismiss(
@@ -643,7 +691,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                 DialbirdActionPill(
                     stringResource(Res.string.recordings_new_recording),
                     selected = true,
-                    enabled = state.visibleChannels.isNotEmpty(),
+                    enabled = !mutationRestricted && state.visibleChannels.isNotEmpty(),
                     focusRequester = focusRestore.rememberRequester("new_rec"),
                 ) {
                     focusRestore.mark("new_rec")
@@ -656,7 +704,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                         enabled = !state.isSyncingNasLibrary,
                     ) { viewModel.syncSharedNasDvrLibrary() }
                 }
-                if (hasDispatcharrSources && (state.dispatcharrDvrPrivilegesBySource.isNotEmpty() || state.dispatcharrRecordings.isNotEmpty())) {
+                if (hasDispatcharrSources && (state.dispatcharrDvrPrivilegesBySource.isNotEmpty() || serverRecordings.isNotEmpty())) {
                     DialbirdActionPill(
                         label = stringResource(if (state.isSyncingDispatcharrDvr) Res.string.common_syncing else Res.string.recordings_refresh_server),
                         accentTint = DialbirdGold,
@@ -665,7 +713,15 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                 }
             }
         }
-        if (!state.parent.restricted) {
+        if (PlatformSystemInfo.sdkInt >= 34 && state.enabledModules.effectiveDvr) {
+            item(key = "dvr_android14_tip", contentType = "dvr_android14_tip") {
+                DialbirdInfoCard(
+                    title = stringResource(Res.string.dvr_android14_tip_title),
+                    body = stringResource(Res.string.dvr_android14_tip_body),
+                )
+            }
+        }
+        if (!state.isMutationRestricted) {
             item(key = "auto_dvr_rules_card", contentType = "auto_dvr_rules") {
                 AutoDvrRulesCard(
                     rules = state.autoDvrRules,
@@ -684,6 +740,19 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     },
                 )
             }
+            val activeFollowedProgrammes = state.followedProgrammes.filterNot { it.deleted }
+            if (activeFollowedProgrammes.isNotEmpty()) {
+                item(key = "followed_programmes_card", contentType = "followed_programmes") {
+                    FollowedProgrammesCard(
+                        rules = activeFollowedProgrammes,
+                        upcomingMatches = state.upcomingFollowedMatches,
+                        zone = zone,
+                        use24HourTime = state.use24HourTime,
+                        locale = activeLocale,
+                        onRemoveRule = { id -> viewModel.removeFollowedProgramme(id) },
+                    )
+                }
+            }
         }
         if (!canSchedule && PlatformSystemInfo.sdkInt >= 31 && allowed.any { it.status == Recording.SCHEDULED }) {
             item(key = "rec_alarm", contentType = "rec_alarm") {
@@ -700,10 +769,10 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                 )
             }
         }
-        if (allowed.isEmpty() && state.dispatcharrRecordings.isEmpty()) item(key = "rec_empty", contentType = "rec_empty") {
+        if (allowed.isEmpty() && serverRecordings.isEmpty()) item(key = "rec_empty", contentType = "rec_empty") {
             DialbirdInfoCard(stringResource(Res.string.recordings_empty_title), stringResource(Res.string.recordings_empty_body))
         }
-        if (state.dispatcharrRecordings.isNotEmpty()) {
+        if (serverRecordings.isNotEmpty()) {
             item(key = "dsp_rec_hdr", contentType = "dsp_rec_hdr") {
                 Text(
                     text = stringResource(Res.string.recordings_dispatcharr_section_title),
@@ -713,9 +782,9 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     modifier = Modifier.padding(top = 6.dp),
                 )
             }
-            items(state.dispatcharrRecordings, key = { "dsp_${it.sourceId}_${it.id}" }, contentType = { "dsp_rec_card" }) { rec ->
+            items(serverRecordings, key = { "dsp_${it.sourceId}_${it.id}" }, contentType = { "dsp_rec_card" }) { rec ->
                 val priv = state.dispatcharrDvrPrivilegesBySource[rec.sourceId] ?: DispatcharrDvrPrivilege.UNKNOWN
-                val canManage = priv == DispatcharrDvrPrivilege.MANAGE && !state.parent.restricted
+                val canManage = priv == DispatcharrDvrPrivilege.MANAGE && !state.isMutationRestricted
                 val statusLabel = stringResource(
                     when (rec.status) {
                         DispatcharrRecordingStatus.SCHEDULED -> Res.string.recordings_status_scheduled
@@ -772,9 +841,16 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         if ((rec.status == DispatcharrRecordingStatus.COMPLETED || rec.status == DispatcharrRecordingStatus.RECORDING) &&
-                            rec.fileUrl.isNotBlank()
+                            !replaysLocked && rec.fileUrl.isNotBlank()
                         ) {
-                            DialbirdActionPill(label = stringResource(Res.string.common_play), selected = true) {
+                            val playFocusKey = "server_play_${rec.sourceId}_${rec.id}"
+                            DialbirdActionPill(
+                                label = stringResource(Res.string.common_play),
+                                selected = true,
+                                focusRequester = focusRestore.rememberRequester(playFocusKey),
+                            ) {
+                                focusRestore.mark(playFocusKey)
+                                lastPlayedId = null
                                 scope.launch {
                                     val resolved = viewModel.resolveDispatcharrRecordingPlayback(rec)
                                     if (resolved != null) {
@@ -789,13 +865,18 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                                 accentTint = DialbirdRose,
                             ) { viewModel.stopDispatcharrRecording(rec) }
                         } else if (canManage) {
+                            val delFocusKey = "server_del_${rec.sourceId}_${rec.id}"
                             DialbirdActionPill(
                                 label = stringResource(
                                     if (rec.status == DispatcharrRecordingStatus.SCHEDULED) Res.string.recordings_cancel_schedule
                                     else Res.string.common_delete,
                                 ),
                                 accentTint = DialbirdRose,
-                            ) { removeServer = rec }
+                                focusRequester = focusRestore.rememberRequester(delFocusKey),
+                            ) {
+                                focusRestore.mark(delFocusKey)
+                                removeServer = rec
+                            }
                         }
                     }
                 }
@@ -956,7 +1037,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                 }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     val restoreReq = if (item.id == lastPlayedId) playedCardFocus else null
-                    if (item.status == Recording.COMPLETE || item.status == Recording.PARTIAL) {
+                    if (!replaysLocked && (item.status == Recording.COMPLETE || item.status == Recording.PARTIAL)) {
                         DialbirdActionPill(
                             label = stringResource(if (canResume) Res.string.common_resume else Res.string.common_play),
                             selected = true,
@@ -980,7 +1061,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                             selected = isChasePlayReady,
                             accentTint = if (isChasePlayReady) DialbirdLiveGreen else null,
                             focusRequester = restoreReq,
-                            enabled = isChasePlayReady,
+                            enabled = isChasePlayReady && !replaysLocked,
                         ) {
                             lastPlayedId = item.id
                             playFromStart = false
@@ -998,10 +1079,10 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
                         false
                     }
                     if (item.status == Recording.ACTIVE && !isStaleSharedNas) {
-                        if (item.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
+                        if (!mutationRestricted && item.sourceId != Recording.NAS_SHARED_SOURCE_ID) {
                             DialbirdActionPill(stringResource(Res.string.player_stop_recording), accentTint = DialbirdRose) { viewModel.stopRecording(item) }
                         }
-                    } else {
+                    } else if (!mutationRestricted) {
                         val rmKey = "rm_${item.id}"
                         DialbirdActionPill(
                             stringResource(if (item.status == Recording.SCHEDULED) Res.string.recordings_cancel_schedule else Res.string.common_delete),
@@ -1026,7 +1107,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismiss = { picker = false },
         )
     }
-    if (showAddRuleDialog && !state.parent.restricted) {
+    if (showAddRuleDialog && !state.isMutationRestricted) {
         AddAutoDvrRuleDialog(
             channels = state.visibleChannels,
             defaultPrePad = state.dvrPrePaddingMin,
@@ -1044,7 +1125,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismiss = { showAddRuleDialog = false },
         )
     }
-    target?.takeIf { ch -> !state.parent.restricted || viewModel.isChannelAllowedByParental(ch) }
+    target?.takeIf { ch -> !state.isMutationRestricted || viewModel.isChannelAllowedByParental(ch) }
         ?.let { ch -> RecordDialog(ch, ch.title, null, null, zone, viewModel) { target = null } }
     // UI-P2-05: DialbirdConfirmDialog with explicit destructive labels and safe initial TV focus.
     remove?.let { item ->
@@ -1083,7 +1164,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismiss = { viewModel.dismissForceRemoveRecording() },
         )
     }
-    removeRule?.takeIf { !state.parent.restricted }?.let { rule ->
+    removeRule?.takeIf { !state.isMutationRestricted }?.let { rule ->
         DialbirdConfirmDialog(
             title = stringResource(Res.string.recordings_delete_rule_title),
             body = stringResource(Res.string.recordings_delete_rule_body, rule.label),
@@ -1113,7 +1194,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             onDismiss = { removeServer = null },
         )
     }
-    playingServer?.let { (serverRec, resolved) ->
+    playingServer?.takeUnless { replaysLocked }?.let { (serverRec, resolved) ->
         val (uri, headers, originBase) = resolved
         val syntheticItem = remember(serverRec) {
             Recording(
@@ -1136,6 +1217,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             SavedPlayer(
                 item = syntheticItem,
                 viewModel = viewModel,
+                profileId = state.activeProfile.id,
                 startFromBeginning = false,
                 overrideUris = listOf(uri),
                 httpHeaders = headers,
@@ -1152,6 +1234,7 @@ fun RecordingsScreen(state: MainUiState, viewModel: DialbirdStore, zone: TimeZon
             SavedPlayer(
                 item = current,
                 viewModel = viewModel,
+                profileId = state.activeProfile.id,
                 startFromBeginning = playFromStart,
                 onClose = { playing = null; playFromStart = false },
             )
@@ -1364,6 +1447,86 @@ private fun AutoDvrRulesCard(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FollowedProgrammesCard(
+    rules: List<FollowedProgrammeRule>,
+    upcomingMatches: List<FollowedProgrammeMatch>,
+    zone: TimeZone,
+    use24HourTime: Boolean,
+    locale: Locale,
+    onRemoveRule: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(AutoDvrCardShape)
+            .background(DialbirdCardSurface)
+            .border(1.dp, DialbirdBorderSubtle.copy(alpha = 0.7f), AutoDvrCardShape)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = "${stringResource(Res.string.guide_following_programme)} (${rules.size})",
+            color = DialbirdWhite,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            rules.forEach { rule ->
+                val matchesForRule = upcomingMatches.filter { it.ruleId == rule.id }
+                val metaParts = buildList {
+                    rule.channelName?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    if (rule.notifyEnabled) add("-${rule.notifyBeforeMinutes}m")
+                    if (rule.autoRecord) add("Auto-DVR")
+                    if (matchesForRule.isNotEmpty()) {
+                        val nextMatch = matchesForRule.first()
+                        add(readableDateTimeLabel(nextMatch.startEpochSec * 1000L, zone, use24HourTime, locale))
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RecordingCardShape)
+                        .background(DialbirdObsidian)
+                        .border(1.dp, DialbirdBorderSubtle.copy(alpha = 0.6f), RecordingCardShape)
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f).padding(end = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = rule.titleQuery,
+                            color = DialbirdWhite,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (metaParts.isNotEmpty()) {
+                            Text(
+                                text = metaParts.joinToString(" · "),
+                                color = DialbirdTextMuted,
+                                fontSize = 12.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    DialbirdActionPill(
+                        label = stringResource(Res.string.common_delete),
+                        accentTint = DialbirdRose,
+                        onClick = { onRemoveRule(rule.id) },
+                    )
                 }
             }
         }
@@ -1611,6 +1774,7 @@ private val SavedPlayerBottomScrim = Brush.verticalGradient(
 private fun SavedPlayer(
     item: Recording,
     viewModel: DialbirdStore,
+    profileId: String,
     startFromBeginning: Boolean = false,
     overrideUris: List<String>? = null,
     httpHeaders: Map<String, String> = emptyMap(),
@@ -1692,17 +1856,22 @@ private fun SavedPlayer(
         }
         return
     }
+    val sessionKey = item.id to overrideUris
     val adMarkers = remember(item.adMarkersJson) { CommercialSkipMarkers.decode(item.adMarkersJson) }
-    var activeAdBreak by remember(uris) { mutableStateOf<AdBreakMarker?>(null) }
-    val skippedBreakStarts = remember(uris) { mutableStateListOf<Long>() }
+    var activeAdBreak by remember(sessionKey) { mutableStateOf<AdBreakMarker?>(null) }
+    val skippedBreakStarts = remember(sessionKey) { mutableStateListOf<Long>() }
+    var adSkippedBannerVisible by remember(sessionKey) { mutableStateOf(false) }
     val adSkippedMsg = stringResource(Res.string.recordings_ad_skipped)
-    val initialProgress = remember(item.id, startFromBeginning) {
-        if (startFromBeginning) null else viewModel.getSavedWatchProgress("recording", item.id)
+    val initialProgress = remember(item.id, profileId, startFromBeginning, overrideUris) {
+        if (startFromBeginning || overrideUris != null) null else viewModel.getSavedWatchProgress("recording", item.id)
     }
-    val multipartTimeline = remember(uris) { MultipartTimeline(uris.size) }
-    var trackedUris by remember(uris) { mutableStateOf(uris) }
-    LaunchedEffect(uris, platformUi) {
-        withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, uris) }
+    val multipartTimeline = remember(sessionKey) { MultipartTimeline(uris.size) }
+    var trackedUris by remember(sessionKey) { mutableStateOf(uris) }
+    LaunchedEffect(adSkippedBannerVisible) {
+        if (adSkippedBannerVisible) {
+            delay(2_500L)
+            adSkippedBannerVisible = false
+        }
     }
     val isGrowingState = rememberUpdatedState(item.status == Recording.ACTIVE)
     PlatformRepeatWhileStarted(
@@ -1717,14 +1886,14 @@ private fun SavedPlayer(
             }
         }
     }
-    var playbackSpeed by remember(uris) { mutableFloatStateOf(1.0f) }
-    var showSpeedPicker by remember(uris) { mutableStateOf(false) }
-    var topBarFocused by remember(uris) { mutableStateOf(false) }
-    var bottomControlsFocused by remember(uris) { mutableStateOf(false) }
-    var isScrubbing by remember(uris) { mutableStateOf(false) }
-    var scrubCumMs by remember(uris) { mutableStateOf<Long?>(null) }
-    var completed by remember(uris) { mutableStateOf(false) }
-    val player: PlatformSavedRecordingPlayer = remember(uris, httpHeaders, allowedHttpOriginBaseUrl, playerFactory) {
+    var playbackSpeed by remember(sessionKey) { mutableFloatStateOf(1.0f) }
+    var showSpeedPicker by remember(sessionKey) { mutableStateOf(false) }
+    var topBarFocused by remember(sessionKey) { mutableStateOf(false) }
+    var bottomControlsFocused by remember(sessionKey) { mutableStateOf(false) }
+    var isScrubbing by remember(sessionKey) { mutableStateOf(false) }
+    var scrubCumMs by remember(sessionKey) { mutableStateOf<Long?>(null) }
+    var completed by remember(sessionKey) { mutableStateOf(false) }
+    val player: PlatformSavedRecordingPlayer = remember(sessionKey, httpHeaders, allowedHttpOriginBaseUrl, playerFactory) {
         playerFactory?.create(
             item.channelId.ifBlank { null },
             item.smbRelativePath.orEmpty(),
@@ -1733,6 +1902,19 @@ private fun SavedPlayer(
             httpHeaders,
             allowedHttpOriginBaseUrl,
         ) ?: NoopSavedRecordingPlayer()
+    }
+    LaunchedEffect(sessionKey, uris, platformUi) {
+        if (uris.size > trackedUris.size) {
+            val added = uris.subList(trackedUris.size, uris.size)
+            multipartTimeline.expandTo(uris.size)
+            withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, uris) }
+            player.appendMediaItems(added)
+            trackedUris = uris
+        } else {
+            multipartTimeline.expandTo(uris.size)
+            trackedUris = uris
+            withContext(Dispatchers.IO) { platformUi.prefillMultipartTimeline(multipartTimeline, uris) }
+        }
     }
     val playerState by player.state.collectAsStateMultiplatform()
     val playbackError = playerState.hasError
@@ -1794,7 +1976,14 @@ private fun SavedPlayer(
                 partIndex = partIdx,
                 partPositionMs = partPos,
                 isLastPart = isLastPart,
+                profileId = profileId,
             )
+        }
+    }
+
+    fun clearLocalProgress() {
+        if (overrideUris == null) {
+            viewModel.clearWatchProgress(PlaybackProgressEntity.buildKey("recording", item.id), profileId)
         }
     }
 
@@ -1814,11 +2003,21 @@ private fun SavedPlayer(
     LaunchedEffect(playerState.isEnded, isGrowingState.value) {
         if (playerState.isEnded && !isGrowingState.value) {
             completed = true
-            viewModel.clearWatchProgress(PlaybackProgressEntity.buildKey("recording", item.id))
+            clearLocalProgress()
         }
     }
 
-    DisposableEffect(player, uris) {
+    var isDisposed by remember(player, sessionKey) { mutableStateOf(false) }
+    PlatformLifecycleObserver(
+        onStop = {
+            if (!isDisposed) {
+                persistProgressNow()
+                player.pause()
+            }
+        },
+    )
+    DisposableEffect(player, sessionKey) {
+        isDisposed = false
         viewModel.setSavedRecordingOpen(true)
         val startPart = (initialProgress?.partIndex ?: 0).coerceIn(0, (uris.size - 1).coerceAtLeast(0))
         val startPos = when {
@@ -1830,6 +2029,7 @@ private fun SavedPlayer(
         player.setPlaybackSpeed(playbackSpeed)
         player.prepareAndPlay()
         onDispose {
+            isDisposed = true
             persistProgressNow()
             player.release()
             viewModel.setSavedRecordingOpen(false)
@@ -1866,7 +2066,7 @@ private fun SavedPlayer(
                         if (target != null) {
                             skippedBreakStarts.add(match.startMs)
                             player.seekTo(target.first, target.second)
-                            viewModel.showToast(adSkippedMsg)
+                            adSkippedBannerVisible = true
                         }
                         activeAdBreak = null
                     } else {
@@ -1877,14 +2077,8 @@ private fun SavedPlayer(
             delay(500L)
         }
     }
-    PlatformLifecycleObserver(
-        onStop = {
-            persistProgressNow()
-            player.pause()
-        },
-    )
 
-    var controlsVisible by remember(uris) { mutableStateOf(true) }
+    var controlsVisible by remember(sessionKey) { mutableStateOf(true) }
     val surfaceFocusRequester = remember { FocusRequester() }
     val playPauseFocus = remember { FocusRequester() }
     val skipAdFocus = remember { FocusRequester() }
@@ -1946,7 +2140,7 @@ private fun SavedPlayer(
             runCatching { surfaceFocusRequester.requestFocus() }
         }
     }
-    val hadAdBreak = remember(uris) { BooleanArray(1) }
+    val hadAdBreak = remember(sessionKey) { BooleanArray(1) }
     LaunchedEffect(activeAdBreak != null, prefs.isTvDevice, controlsVisible) {
         val hasAd = activeAdBreak != null
         if (hadAdBreak[0] && !hasAd && prefs.isTvDevice && !topBarFocused && !bottomControlsFocused && !playbackError) {
@@ -1981,13 +2175,13 @@ private fun SavedPlayer(
                 val repeatCount = ev.dialbirdRepeatCount
                 val isCanceled = ev.dialbirdIsCanceled
                 val ad = activeAdBreak
-                if (ad != null && isDown && repeatCount == 0 &&
+                if (ad != null && !playbackError && isDown && repeatCount == 0 &&
                     (ev.isMediaFastForwardKey() || (isConfirmKey(ev.key) && !controlsVisible))
                 ) {
                     if (ad.startMs !in skippedBreakStarts) skippedBreakStarts.add(ad.startMs)
                     seekToCumulativeMs(ad.endMs)
                     activeAdBreak = null
-                    viewModel.showToast(adSkippedMsg)
+                    adSkippedBannerVisible = true
                     return@onPreviewKeyEvent true
                 }
                 when {
@@ -2065,7 +2259,7 @@ private fun SavedPlayer(
                     .fillMaxSize()
                     .focusRequester(surfaceFocusRequester)
                     .focusable(!controlsVisible && !keepControlsShown && activeAdBreak == null)
-                    .pointerInput(topBarFocused, bottomControlsFocused, showSpeedPicker) {
+                    .pointerInput(topBarFocused, bottomControlsFocused, showSpeedPicker, keepControlsShown) {
                         detectTapGestures(
                             onTap = {
                                 if (controlsVisible && !keepControlsShown) {
@@ -2145,7 +2339,7 @@ private fun SavedPlayer(
                         ) {
                             DialbirdActionPill(stringResource(Res.string.player_start_over)) {
                                 completed = false
-                                viewModel.clearWatchProgress(PlaybackProgressEntity.buildKey("recording", item.id))
+                                clearLocalProgress()
                                 player.seekTo(0, 0L)
                                 player.setPlayWhenReady(true)
                                 bumpOsd()
@@ -2258,31 +2452,54 @@ private fun SavedPlayer(
                                         fontSize = 12.sp,
                                     )
                                 }
-                                Slider(
-                                    value = sliderFraction,
-                                    onValueChange = { frac ->
-                                        if (totalDurMs > 0L) {
-                                            isScrubbing = true
-                                            scrubCumMs = (frac.coerceIn(0f, 1f) * totalDurMs.toFloat()).toLong()
+                                if (!prefs.isTvDevice) {
+                                    Slider(
+                                        value = sliderFraction,
+                                        onValueChange = { frac ->
+                                            if (totalDurMs > 0L) {
+                                                isScrubbing = true
+                                                scrubCumMs = (frac.coerceIn(0f, 1f) * totalDurMs.toFloat()).toLong()
+                                                bumpOsd()
+                                            }
+                                        },
+                                        onValueChangeFinished = {
+                                            scrubCumMs?.let { seekToCumulativeMs(it) }
+                                            isScrubbing = false
+                                            scrubCumMs = null
                                             bumpOsd()
-                                        }
-                                    },
-                                    onValueChangeFinished = {
-                                        scrubCumMs?.let { seekToCumulativeMs(it) }
-                                        isScrubbing = false
-                                        scrubCumMs = null
-                                        bumpOsd()
-                                    },
-                                    enabled = totalDurMs > 0L,
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = DialbirdGold,
-                                        activeTrackColor = DialbirdGold,
-                                        inactiveTrackColor = Color(0x48FFFFFF),
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .semantics { contentDescription = timelineA11y },
-                                )
+                                        },
+                                        enabled = totalDurMs > 0L,
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = DialbirdGold,
+                                            activeTrackColor = DialbirdGold,
+                                            inactiveTrackColor = Color(0x48FFFFFF),
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .semantics { contentDescription = timelineA11y },
+                                    )
+                                } else {
+                                    val barTrack = Color(0x48FFFFFF)
+                                    val barFill = DialbirdGold
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(10.dp)
+                                            .padding(vertical = 3.dp)
+                                            .semantics { contentDescription = timelineA11y }
+                                            .drawBehind {
+                                                val r = size.height / 2f
+                                                drawRoundRect(barTrack, cornerRadius = CornerRadius(r, r))
+                                                if (sliderFraction > 0f) {
+                                                    drawRoundRect(
+                                                        barFill,
+                                                        size = Size(size.width * sliderFraction, size.height),
+                                                        cornerRadius = CornerRadius(r, r),
+                                                    )
+                                                }
+                                            },
+                                    )
+                                }
                             }
                             Row(
                                 modifier = Modifier
@@ -2292,10 +2509,11 @@ private fun SavedPlayer(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (trackedUris.size > 1) {
+                                    val prevPartNum = if (playerState.currentPositionMs > 3_000L) currentPartIdx + 1 else currentPartIdx.coerceAtLeast(1)
                                     DialbirdActionPill(
                                         label = "|<",
                                         enabled = currentPartIdx > 0 || playerState.currentPositionMs > 3_000L,
-                                        contentDescription = "1/${trackedUris.size}",
+                                        contentDescription = stringResource(Res.string.a11y_previous_part, prevPartNum, trackedUris.size),
                                     ) {
                                         val prevIdx = if (playerState.currentPositionMs > 3_000L) currentPartIdx else (currentPartIdx - 1).coerceAtLeast(0)
                                         player.seekTo(prevIdx, 0L)
@@ -2320,10 +2538,11 @@ private fun SavedPlayer(
                                     bumpOsd()
                                 }
                                 if (trackedUris.size > 1) {
+                                    val nextPartNum = (currentPartIdx + 2).coerceAtMost(trackedUris.size)
                                     DialbirdActionPill(
                                         label = ">|",
                                         enabled = currentPartIdx < trackedUris.lastIndex,
-                                        contentDescription = "${trackedUris.size}/${trackedUris.size}",
+                                        contentDescription = stringResource(Res.string.a11y_next_part, nextPartNum, trackedUris.size),
                                     ) {
                                         val nextIdx = (currentPartIdx + 1).coerceAtMost(trackedUris.lastIndex)
                                         player.seekTo(nextIdx, 0L)
@@ -2335,7 +2554,8 @@ private fun SavedPlayer(
                     }
                 }
             }
-            activeAdBreak?.let { adBreak ->
+            if (!playbackError) {
+                activeAdBreak?.let { adBreak ->
                 CompositionLocalProvider(
                     LocalDialbirdColors provides playbackPalette,
                     LocalVideoOverlaySurface provides true,
@@ -2356,8 +2576,34 @@ private fun SavedPlayer(
                             if (adBreak.startMs !in skippedBreakStarts) skippedBreakStarts.add(adBreak.startMs)
                             seekToCumulativeMs(adBreak.endMs)
                             activeAdBreak = null
-                            viewModel.showToast(adSkippedMsg)
+                            adSkippedBannerVisible = true
                         }
+                    }
+                }
+            }
+            }
+            if (adSkippedBannerVisible && !playbackError) {
+                CompositionLocalProvider(
+                    LocalDialbirdColors provides playbackPalette,
+                    LocalVideoOverlaySurface provides true,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .windowInsetsPadding(WindowInsets.safeDrawing)
+                            .padding(top = maxOf(16.dp, tvSafeY), start = 24.dp + tvSafeX, end = 24.dp + tvSafeX)
+                            .clip(RoundedCornerShape(50))
+                            .background(DialbirdObsidian.copy(alpha = 0.92f))
+                            .border(1.dp, DialbirdGold.copy(alpha = 0.7f), RoundedCornerShape(50))
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = adSkippedMsg,
+                            color = DialbirdGold,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
                     }
                 }
             }

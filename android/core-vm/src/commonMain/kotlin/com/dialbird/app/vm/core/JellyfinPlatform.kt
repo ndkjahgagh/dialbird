@@ -9,6 +9,11 @@ interface JellyfinPlatform {
     fun setJellyfinArtworkAuth(origin: ParsedHttpUrl, authHeader: String)
     fun deviceModel(): String?
     fun elapsedRealtime(): Long
+    /**
+     * Returns true when the device is on a local LAN-capable transport (Wi-Fi/Ethernet),
+     * false when on a metered/WAN-only transport (Cellular), or null when unknown.
+     */
+    fun isOnLocalLanNetwork(): Boolean? = null
 }
 
 /** The Jellyfin slice of the credential store. */

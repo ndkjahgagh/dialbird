@@ -1,5 +1,8 @@
 package com.dialbird.app.player
 
+import android.app.ActivityManager
+import android.content.ComponentCallbacks2
+import android.content.Context
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.Timeline
@@ -29,6 +32,12 @@ class DynamicAdaptiveLoadControl(
     private val allocator: DefaultAllocator = DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
 ) : LoadControl {
 
+    enum class BufferTier {
+        MULTI_VIEW,
+        LIVE,
+        VOD_HIGH_BITRATE,
+    }
+
     data class BufferPolicy(
         val minBufferUs: Long,
         val maxBufferUs: Long,
@@ -37,6 +46,7 @@ class DynamicAdaptiveLoadControl(
         val targetBufferBytes: Int,
         val backBufferDurationUs: Long,
         val retainBackBufferFromKeyframe: Boolean,
+        val tier: BufferTier = BufferTier.LIVE,
     )
 
     private class PlayerLoadingState(
@@ -45,6 +55,9 @@ class DynamicAdaptiveLoadControl(
     )
 
     private val stateLock = Any()
+
+    private var baselinePolicy: BufferPolicy = initialPolicy
+    private var activeTrimLevel: Int = 0
 
     @Volatile
     private var activePolicy: BufferPolicy = initialPolicy
@@ -55,8 +68,35 @@ class DynamicAdaptiveLoadControl(
 
     fun updatePolicy(newPolicy: BufferPolicy) {
         synchronized(stateLock) {
-            activePolicy = newPolicy
+            baselinePolicy = newPolicy
+            activePolicy = if (activeTrimLevel > 0) {
+                computeMemoryPressurePolicy(newPolicy, activeTrimLevel)
+            } else {
+                newPolicy
+            }
             updateAllocatorTargetBufferSizeLocked()
+        }
+    }
+
+    /**
+     * Sheds forward read-ahead and retained back-buffer budgets in place under OS memory pressure
+     * (`ComponentCallbacks2.onTrimMemory`), trimming the [DefaultAllocator] free pool immediately,
+     * and restores the un-shed baseline policy cleanly when [trimLevel] recovers.
+     */
+    @Suppress("DEPRECATION")
+    fun shedBuffersForMemoryPressure(trimLevel: Int): BufferPolicy {
+        synchronized(stateLock) {
+            activeTrimLevel = trimLevel.coerceAtLeast(0)
+            val targetPolicy = computeMemoryPressurePolicy(baselinePolicy, activeTrimLevel)
+            val prev = activePolicy
+            if (targetPolicy != prev) {
+                activePolicy = targetPolicy
+                updateAllocatorTargetBufferSizeLocked()
+                if (targetPolicy.targetBufferBytes < prev.targetBufferBytes) {
+                    runCatching { allocator.trim() }
+                }
+            }
+            return activePolicy
         }
     }
 
@@ -112,7 +152,7 @@ class DynamicAdaptiveLoadControl(
         }
     }
 
-    override fun getAllocator(): Allocator = allocator
+    override fun getAllocator(playerId: PlayerId): Allocator = allocator
 
     override fun getBackBufferDurationUs(playerId: PlayerId): Long = activePolicy.backBufferDurationUs
 
@@ -120,7 +160,7 @@ class DynamicAdaptiveLoadControl(
         activePolicy.retainBackBufferFromKeyframe
 
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
-        val state = playerStates.getOrPut(parameters.playerId) { PlayerLoadingState() }
+        val state = playerStates.computeIfAbsent(parameters.playerId) { PlayerLoadingState() }
         val policy = activePolicy
         val totalTargetBytes = totalTargetBufferBytes(policy)
         val allocatedBytes = allocator.totalBytesAllocated.toLong()
@@ -133,7 +173,10 @@ class DynamicAdaptiveLoadControl(
         val effectiveMinBufferUs = minOf(maxOf(minBufferUs, 500_000L), policy.maxBufferUs)
         val bufferedUs = parameters.bufferedDurationUs
         val starvationFloorUs = minOf(maxOf(policy.bufferForPlaybackAfterRebufferUs, 1_000_000L), policy.maxBufferUs)
-        val starvationHeadroomBytes = maxOf(EMERGENCY_STARVATION_HEADROOM_BYTES, policy.targetBufferBytes.toLong() / 2L)
+        val starvationHeadroomBytes = minOf(
+            EMERGENCY_STARVATION_HEADROOM_BYTES,
+            maxOf(2L * MIB, policy.targetBufferBytes.toLong() / 2L),
+        )
         val canLoadUnderStarvation = policy.backBufferDurationUs > 0L &&
             bufferedUs < starvationFloorUs &&
             allocatedBytes < totalTargetBytes + starvationHeadroomBytes
@@ -148,7 +191,7 @@ class DynamicAdaptiveLoadControl(
     }
 
     override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
-        playerStates.getOrPut(parameters.playerId) { PlayerLoadingState() }
+        playerStates.computeIfAbsent(parameters.playerId) { PlayerLoadingState() }
         val policy = activePolicy
         val bufferedDurationUs = Util.getPlayoutDurationForMediaDuration(
             parameters.bufferedDurationUs,
@@ -163,12 +206,18 @@ class DynamicAdaptiveLoadControl(
             minBufferDurationUs = minOf(parameters.targetLiveOffsetUs / 2L, minBufferDurationUs)
         }
         val allocatorFull = allocator.totalBytesAllocated.toLong() >= totalTargetBufferBytes(policy)
-        return minBufferDurationUs <= 0L ||
-            bufferedDurationUs >= minBufferDurationUs ||
-            (bufferedDurationUs > 0L && allocatorFull)
+        if (minBufferDurationUs <= 0L) return true
+        if (bufferedDurationUs >= minBufferDurationUs) return true
+        if (!allocatorFull || bufferedDurationUs <= 0L) return false
+        if (policy.tier == BufferTier.VOD_HIGH_BITRATE) {
+            val readinessFloorUs = minOf(minBufferDurationUs, VOD_READINESS_FLOOR_US)
+            return bufferedDurationUs >= readinessFloorUs
+        }
+        return true
     }
 
     override fun shouldContinuePreloading(
+        playerId: PlayerId,
         timeline: Timeline,
         mediaPeriodId: MediaSource.MediaPeriodId,
         bufferedDurationUs: Long,
@@ -200,7 +249,147 @@ class DynamicAdaptiveLoadControl(
 
     companion object {
         private const val MIB = 1024 * 1024
+        private const val GIB = 1024L * 1024L * 1024L
         private const val EMERGENCY_STARVATION_HEADROOM_BYTES = 8L * MIB
+
+        /** VOD high-bitrate ring buffer budgets by physical RAM tier (102.8 Mbps 4K remux headroom). */
+        const val VOD_RING_BUFFER_LOW_RAM_BYTES: Int = 64 * MIB
+        const val VOD_RING_BUFFER_MID_RAM_BYTES: Int = 112 * MIB
+        const val VOD_RING_BUFFER_HIGH_RAM_BYTES: Int = 160 * MIB
+
+        const val VOD_HIGH_BITRATE_MIN_BUFFER_US: Long = 15_000_000L
+        const val VOD_HIGH_BITRATE_MAX_BUFFER_US: Long = 45_000_000L
+        const val VOD_HIGH_BITRATE_PLAYBACK_US: Long = 1_500_000L
+        const val VOD_HIGH_BITRATE_REBUFFER_US: Long = 3_000_000L
+        const val VOD_HIGH_BITRATE_BACK_BUFFER_US: Long = 15_000_000L
+        const val VOD_READINESS_FLOOR_US: Long = 1_000_000L
+
+        @Volatile
+        private var cachedDeviceTotalMemBytes: Long = -1L
+
+        /** Queries physical device total RAM via [ActivityManager.MemoryInfo.totalMem]. */
+        fun queryDeviceTotalMemBytes(context: Context): Long {
+            val cached = cachedDeviceTotalMemBytes
+            if (cached > 0L) return cached
+            val probed = runCatching {
+                val am = context.applicationContext.getSystemService(ActivityManager::class.java)
+                val memInfo = ActivityManager.MemoryInfo()
+                am?.getMemoryInfo(memInfo)
+                memInfo.totalMem
+            }.getOrDefault(-1L)
+            if (probed > 0L) {
+                cachedDeviceTotalMemBytes = probed
+            }
+            return probed
+        }
+
+        /**
+         * Selects the `VOD_HIGH_BITRATE` ring buffer budget from physical device RAM:
+         * - `<= 2.0 GiB` (e.g., Outside TV 2 1.86 GiB): 64 MiB
+         * - `2.0..3.0 GiB` (e.g., TCL QM8L 2.29 GiB): 112 MiB
+         * - `> 3.0 GiB` (e.g., Pixel 11 handheld): 160 MiB
+         */
+        fun vodHighBitrateBufferBytes(totalMemBytes: Long): Int = when {
+            totalMemBytes <= 0L || totalMemBytes <= 2L * GIB -> VOD_RING_BUFFER_LOW_RAM_BYTES
+            totalMemBytes <= 3L * GIB -> VOD_RING_BUFFER_MID_RAM_BYTES
+            else -> VOD_RING_BUFFER_HIGH_RAM_BYTES
+        }
+
+        /**
+         * Builds the `VOD_HIGH_BITRATE` policy keeping PSS lean (<180 MB on 2.29 GiB TVs) with
+         * generous duration windows (15s min / 45s max / 1.5s play / 3s rebuffer / 15s back-buffer)
+         * for stall-free 102.8 Mbps 4K Blu-ray remux playback, capped by [DeviceProfile] RAM caps
+         * when provided so 1.8–2 GiB Android TV sticks never retain excessive buffers.
+         */
+        fun computeVodHighBitratePolicy(
+            totalMemBytes: Long,
+            forwardCapBytes: Int = Int.MAX_VALUE,
+            backCapBytes: Int = Int.MAX_VALUE,
+        ): BufferPolicy {
+            val ramBudgetBytes = vodHighBitrateBufferBytes(totalMemBytes)
+            val targetBytes = if (forwardCapBytes < Int.MAX_VALUE || backCapBytes < Int.MAX_VALUE) {
+                val safeForward = forwardCapBytes.toLong().coerceAtLeast(6L * MIB)
+                val safeBack = backCapBytes.toLong().coerceAtLeast(4L * MIB)
+                val combinedCap = (safeForward + safeBack).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                minOf(ramBudgetBytes, combinedCap)
+            } else {
+                ramBudgetBytes
+            }
+            return BufferPolicy(
+                minBufferUs = VOD_HIGH_BITRATE_MIN_BUFFER_US,
+                maxBufferUs = VOD_HIGH_BITRATE_MAX_BUFFER_US,
+                bufferForPlaybackUs = VOD_HIGH_BITRATE_PLAYBACK_US,
+                bufferForPlaybackAfterRebufferUs = VOD_HIGH_BITRATE_REBUFFER_US,
+                targetBufferBytes = targetBytes,
+                backBufferDurationUs = VOD_HIGH_BITRATE_BACK_BUFFER_US,
+                retainBackBufferFromKeyframe = true,
+                tier = BufferTier.VOD_HIGH_BITRATE,
+            )
+        }
+
+        internal enum class MemoryPressureTier {
+            NONE,
+            MODERATE,
+            LOW_OR_UI_HIDDEN,
+            CRITICAL,
+        }
+
+        /** Classifies `ComponentCallbacks2` trim constants explicitly without numeric-range overlap bugs. */
+        @Suppress("DEPRECATION")
+        internal fun classifyTrimMemoryLevel(trimLevel: Int): MemoryPressureTier = when (trimLevel) {
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+            -> MemoryPressureTier.CRITICAL
+
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            -> MemoryPressureTier.LOW_OR_UI_HIDDEN
+
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> MemoryPressureTier.MODERATE
+
+            else -> if (trimLevel > ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+                MemoryPressureTier.CRITICAL
+            } else {
+                MemoryPressureTier.NONE
+            }
+        }
+
+        /** Pure computation of memory-pressure-trimmed [BufferPolicy] for a `ComponentCallbacks2` trim level. */
+        @Suppress("DEPRECATION")
+        fun computeMemoryPressurePolicy(current: BufferPolicy, trimLevel: Int): BufferPolicy {
+            return when (classifyTrimMemoryLevel(trimLevel)) {
+                MemoryPressureTier.CRITICAL -> {
+                    current.copy(
+                        minBufferUs = minOf(current.minBufferUs, 2_000_000L),
+                        maxBufferUs = minOf(current.maxBufferUs, 6_000_000L),
+                        targetBufferBytes = minOf(current.targetBufferBytes, maxOf(4 * MIB, current.targetBufferBytes / 3)),
+                        backBufferDurationUs = 0L,
+                        retainBackBufferFromKeyframe = false,
+                    )
+                }
+                MemoryPressureTier.LOW_OR_UI_HIDDEN -> {
+                    current.copy(
+                        minBufferUs = minOf(current.minBufferUs, 3_000_000L),
+                        maxBufferUs = minOf(current.maxBufferUs, 10_000_000L),
+                        targetBufferBytes = minOf(current.targetBufferBytes, maxOf(6 * MIB, current.targetBufferBytes / 2)),
+                        backBufferDurationUs = 0L,
+                        retainBackBufferFromKeyframe = false,
+                    )
+                }
+                MemoryPressureTier.MODERATE -> {
+                    current.copy(
+                        maxBufferUs = minOf(current.maxBufferUs, 18_000_000L),
+                        targetBufferBytes = minOf(
+                            current.targetBufferBytes,
+                            maxOf(6 * MIB, (current.targetBufferBytes * 3) / 4),
+                        ),
+                    )
+                }
+                MemoryPressureTier.NONE -> current
+            }
+        }
 
         /**
          * Sums declared track bitrates unless any selected video track omits bitrate (`<= 0L`), in
@@ -227,6 +416,8 @@ class DynamicAdaptiveLoadControl(
             effectiveLiveBackBufferMs: Int,
             forwardCapBytes: Int,
             backCapBytes: Int,
+            totalMemBytes: Long = -1L,
+            isProgressiveTsLive: Boolean = false,
         ): BufferPolicy {
             val safeForwardCap = forwardCapBytes.coerceAtLeast(6 * MIB)
             val safeBackCap = backCapBytes.coerceAtLeast(4 * MIB)
@@ -243,23 +434,14 @@ class DynamicAdaptiveLoadControl(
                         targetBufferBytes = minOf(desiredMb * MIB, perTileCap),
                         backBufferDurationUs = 0L,
                         retainBackBufferFromKeyframe = false,
+                        tier = BufferTier.MULTI_VIEW,
                     )
                 }
-                !isLiveContent -> {
-                    val forwardBytes = minOf(32 * MIB, safeForwardCap)
-                    val backHeadroomBytes = minOf(15 * MIB, safeBackCap)
-                    val targetBytes = (forwardBytes + backHeadroomBytes)
-                        .coerceAtMost(safeForwardCap + safeBackCap)
-                    BufferPolicy(
-                        minBufferUs = 4_000_000L,
-                        maxBufferUs = 35_000_000L,
-                        bufferForPlaybackUs = 800_000L,
-                        bufferForPlaybackAfterRebufferUs = 2_000_000L,
-                        targetBufferBytes = targetBytes,
-                        backBufferDurationUs = 15_000_000L,
-                        retainBackBufferFromKeyframe = true,
-                    )
-                }
+                !isLiveContent -> computeVodHighBitratePolicy(
+                    totalMemBytes = totalMemBytes,
+                    forwardCapBytes = safeForwardCap,
+                    backCapBytes = safeBackCap,
+                )
                 else -> {
                     // Cap retained RAM back-buffer duration proportionally to safeBackCap (~1 MiB/s / 8.4 Mbps floor)
                     // so Media3's time-retained back-buffer never exhausts the RAM allocator on HD/4K/OTA streams.
@@ -275,14 +457,20 @@ class DynamicAdaptiveLoadControl(
                     }
                     val totalTarget = (forwardBytes + backHeadroomBytes)
                         .coerceAtMost(safeForwardCap + if (clampedBackMs > 0) safeBackCap else 0)
+                    val playUs = if (isProgressiveTsLive && liveBufferProfile.ordinal <= LiveBufferProfile.NORMAL.ordinal) {
+                        minOf(liveBufferProfile.playMs * 1_000L, 450_000L)
+                    } else {
+                        liveBufferProfile.playMs * 1_000L
+                    }
                     BufferPolicy(
                         minBufferUs = liveBufferProfile.minMs * 1_000L,
                         maxBufferUs = liveBufferProfile.maxMs * 1_000L,
-                        bufferForPlaybackUs = liveBufferProfile.playMs * 1_000L,
+                        bufferForPlaybackUs = playUs,
                         bufferForPlaybackAfterRebufferUs = liveBufferProfile.rebufferMs * 1_000L,
                         targetBufferBytes = totalTarget,
                         backBufferDurationUs = clampedBackMs * 1_000L,
                         retainBackBufferFromKeyframe = clampedBackMs > 0,
+                        tier = BufferTier.LIVE,
                     )
                 }
             }

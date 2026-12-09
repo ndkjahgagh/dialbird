@@ -27,3 +27,21 @@ internal actual fun platformClassifySyncNetworkError(e: Throwable): SyncStringKe
     }
     return null
 }
+
+internal actual fun platformIsTransientSyncStreamAbort(e: Throwable): Boolean {
+    var t: Throwable? = e
+    while (t != null) {
+        val msg = t.message.orEmpty()
+        if (msg.contains("connection abort", ignoreCase = true) ||
+            msg.contains("Connection reset", ignoreCase = true) ||
+            msg.contains("NSURLErrorNetworkConnectionLost", ignoreCase = true) ||
+            msg.contains("-1005")
+        ) {
+            return true
+        }
+        t = t.cause
+    }
+    return false
+}
+
+internal actual fun platformPrepareTransientSyncRetry(httpClient: IptvHttpClient) = Unit

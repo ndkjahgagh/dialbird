@@ -1,5 +1,6 @@
 package com.dialbird.app.reminder
 
+import com.dialbird.app.data.config.runSuspendCatching
 import android.Manifest
 import android.app.AlarmManager
 import android.app.NotificationManager
@@ -14,15 +15,20 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.dialbird.app.MainActivity
 import com.dialbird.app.R
+import com.dialbird.app.data.config.EnabledAppModules
+import com.dialbird.app.data.config.ModulePreferenceKeys
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ParentalGate
 import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ReminderEntity
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.i18n.AppLocaleContext
+import com.dialbird.app.vm.ProfileController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
@@ -32,6 +38,17 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!isIptvLiveModuleEnabled(prefs)) {
+            if (action == ReminderScheduler.ACTION_FIRE_REMINDER) {
+                val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID)
+                    ?: intent.data?.schemeSpecificPart?.let(Uri::decode)
+                if (!reminderId.isNullOrBlank()) {
+                    ReminderScheduler.cancelReminder(appContext, reminderId)
+                }
+            }
+            return
+        }
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
@@ -61,12 +78,32 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val db = DialbirdDatabase.getInstance(context)
         val reminder = db.reminderDao().getPending().firstOrNull { it.reminderId == reminderId } ?: return
 
-        val rules = ParentalControls(context).rules()
-        if (rules.restricted && reminder.channelId.isNotBlank()) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedProfileId = prefs.getString(ProfileController.PREF_ACTIVE_PROFILE_ID, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: UserProfileEntity.DEFAULT_ID
+        val activeProfile = runSuspendCatching {
+            db.userProfileDao().getById(savedProfileId)
+        }.getOrNull() ?: run {
+            db.reminderDao().markFired(reminderId)
+            return
+        }
+        val rawRules = ParentalControls(context).rules()
+        val rules = ParentalGate.forExternalLauncher(ParentalGate.effectiveRules(rawRules, activeProfile))
+        if (rules.restricted && reminder.channelId.isBlank()) {
+            db.reminderDao().markFired(reminderId)
+            return
+        }
+        if (reminder.channelId.isNotBlank()) {
             val channel = db.channelDao().getById(reminder.channelId)
-            val customGroup = db.channelPrefDao().getById(reminder.channelId)?.customGroup
+            val pref = db.channelPrefDao().getById(reminder.channelId)
+            val customGroup = pref?.customGroup
+            val sourceType = channel?.let { runSuspendCatching { db.playlistSourceDao().getById(it.sourceId)?.sourceType }.getOrNull() }
             val blocked = if (channel != null) {
-                !ParentalGate.allowsChannel(channel, rules, customGroup)
+                channel.visibility == "hidden" || pref?.hidden == true ||
+                    !ParentalGate.allowsChannel(channel, rules, customGroup) ||
+                    !ProfileController.allowsChannel(channel, activeProfile, customGroup, sourceType)
             } else {
                 true
             }
@@ -87,6 +124,21 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        private val moduleJson = Json { ignoreUnknownKeys = true }
+
+        internal fun isIptvLiveModuleEnabled(prefs: android.content.SharedPreferences): Boolean {
+            if (prefs.contains(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE)) {
+                return prefs.getBoolean(ModulePreferenceKeys.PREF_MODULE_IPTV_LIVE, true)
+            }
+            val raw = prefs.getString(ModulePreferenceKeys.KEY_ENABLED_APP_MODULES_JSON, null)
+                ?.takeIf { it.isNotBlank() }
+            if (raw != null) {
+                val decoded = runCatching { moduleJson.decodeFromString<EnabledAppModules>(raw) }.getOrNull()
+                if (decoded != null) return decoded.iptvLive
+            }
+            return true
+        }
+
         fun postReminderNotificationNow(context: Context, reminder: ReminderEntity) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
             if (!manager.areNotificationsEnabled()) return
@@ -100,13 +152,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
             val localized = AppLocaleContext.wrap(context)
             ReminderScheduler.ensureNotificationChannel(localized)
 
-            val watchIntent = Intent(context, MainActivity::class.java)
-                .setAction(ACTION_WATCH_REMINDER)
-                .putExtra(EXTRA_REMINDER_ID, reminder.reminderId)
-                .putExtra(EXTRA_REMINDER_CHANNEL_ID, reminder.channelId)
-                .putExtra(EXTRA_REMINDER_GAME_ID, reminder.gameId)
-                .putExtra(EXTRA_INTERNAL_TOKEN, internalIntentToken(context))
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            val watchIntent = buildWatchReminderIntent(context, reminder)
 
             val watchPendingIntent = PendingIntent.getActivity(
                 context,
@@ -132,6 +178,16 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
 
             manager.notify(reminder.reminderId, ReminderScheduler.NOTIFICATION_ID_BASE, notification)
         }
+
+        internal fun buildWatchReminderIntent(context: Context, reminder: ReminderEntity): Intent =
+            Intent(context, MainActivity::class.java)
+                .setAction(ACTION_WATCH_REMINDER)
+                .setData(ReminderScheduler.reminderDataUri(reminder.reminderId))
+                .putExtra(EXTRA_REMINDER_ID, reminder.reminderId)
+                .putExtra(EXTRA_REMINDER_CHANNEL_ID, reminder.channelId)
+                .putExtra(EXTRA_REMINDER_GAME_ID, reminder.gameId)
+                .putExtra(EXTRA_INTERNAL_TOKEN, internalIntentToken(context))
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
 
         const val ACTION_FIRE_REMINDER = ReminderScheduler.ACTION_FIRE_REMINDER
         const val ACTION_WATCH_REMINDER = ReminderScheduler.ACTION_WATCH_REMINDER

@@ -12,8 +12,9 @@ import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.AndroidArtworkLoaders
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.player.AndroidMpvPlaybackEngine
 import com.dialbird.app.player.DeviceMediaCapabilities
-import com.dialbird.app.player.DeviceProfile
+import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.recording.RecordingScheduler
 import com.dialbird.app.recording.RecordingService
 import com.dialbird.app.recording.SmbSharedDvrIndex
@@ -43,6 +44,7 @@ class DialbirdApplication : Application(), Configuration.Provider {
         // P2-CFG-02: Prewarm Keystore / EncryptedSharedPreferences off Main thread so first tune never blocks.
         appInitScope.launch {
             runCatching {
+                com.dialbird.app.ui.sweepStaleBackupExports(cacheDir)
                 val store = CredentialStore.getInstance(this@DialbirdApplication)
                 store.allSecrets()
                 store.getSmbDvrConfig()
@@ -70,11 +72,10 @@ class DialbirdApplication : Application(), Configuration.Provider {
         }
     }
 
-    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         // Soft pre-eviction on moderate pressure before RUNNING_LOW forces a full bitmap purge.
-        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+        if (shouldTrimHalfImageCache(level)) {
             if (AndroidArtworkLoaders.isCoilImageLoaderInitialized) {
                 SingletonImageLoader.get(this).memoryCache?.let { cache ->
                     runCatching { cache.trimToSize((cache.maxSize / 2L).coerceAtLeast(0L)) }
@@ -84,14 +85,54 @@ class DialbirdApplication : Application(), Configuration.Provider {
             return
         }
         // Strictly release RAM caches ONLY on memory pressure; never delete disk caches here.
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
-        ) {
+        if (shouldClearImageCaches(level)) {
             if (AndroidArtworkLoaders.isCoilImageLoaderInitialized) {
                 runCatching { SingletonImageLoader.get(this).memoryCache?.clear() }
             }
             AndroidArtworkLoaders.clearJellyfinImageMemoryCache()
+        }
+        if (shouldNotifyMediaBufferTrim(level)) {
+            runCatching { IptvPlayerPool.notifyTrimMemory(level) }
+            runCatching { AndroidMpvPlaybackEngine.notifyTrimMemory(level) }
+        }
+    }
+
+    companion object {
+        @Suppress("DEPRECATION")
+        internal const val TRIM_LEVEL_RUNNING_MODERATE = ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+        @Suppress("DEPRECATION")
+        internal const val TRIM_LEVEL_RUNNING_LOW = ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        @Suppress("DEPRECATION")
+        internal const val TRIM_LEVEL_RUNNING_CRITICAL = ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        internal const val TRIM_LEVEL_UI_HIDDEN = ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        @Suppress("DEPRECATION")
+        internal const val TRIM_LEVEL_BACKGROUND = ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        @Suppress("DEPRECATION")
+        internal const val TRIM_LEVEL_MODERATE = ComponentCallbacks2.TRIM_MEMORY_MODERATE
+        @Suppress("DEPRECATION")
+        internal const val TRIM_LEVEL_COMPLETE = ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+
+        internal fun shouldTrimHalfImageCache(level: Int): Boolean =
+            level == TRIM_LEVEL_RUNNING_MODERATE || level == TRIM_LEVEL_UI_HIDDEN
+
+        internal fun shouldClearImageCaches(level: Int): Boolean = when (level) {
+            TRIM_LEVEL_RUNNING_LOW,
+            TRIM_LEVEL_RUNNING_CRITICAL,
+            TRIM_LEVEL_BACKGROUND,
+            TRIM_LEVEL_MODERATE,
+            TRIM_LEVEL_COMPLETE,
+            -> true
+            else -> level > TRIM_LEVEL_COMPLETE
+        }
+
+        internal fun shouldNotifyMediaBufferTrim(level: Int): Boolean = when (level) {
+            TRIM_LEVEL_RUNNING_LOW,
+            TRIM_LEVEL_RUNNING_CRITICAL,
+            TRIM_LEVEL_BACKGROUND,
+            TRIM_LEVEL_MODERATE,
+            TRIM_LEVEL_COMPLETE,
+            -> true
+            else -> level > TRIM_LEVEL_COMPLETE
         }
     }
 }

@@ -1,0 +1,471 @@
+{
+  "packages": {
+    "mpvkit": "1.1.0-n9.0.2",
+    "amsmb2": "4.0.3"
+  },
+  "package_revisions": {
+    "mpvkit": "98c3453e252922e3136422da3fbb2e341ed9edc8",
+    "amsmb2": "1726aaaf7adf63d7d1d2a0c5d1b0e635028215c0"
+  },
+  "build_only_packages": [
+    "swift-atomics"
+  ],
+  "static_artifacts": [
+    "Libmpv",
+    "Libavcodec",
+    "Libavdevice",
+    "Libavfilter",
+    "Libavformat",
+    "Libavutil",
+    "Libswresample",
+    "Libswscale",
+    "Libssl",
+    "Libcrypto",
+    "Libass",
+    "Libfreetype",
+    "Libfribidi",
+    "Libharfbuzz",
+    "MoltenVK",
+    "Libshaderc_combined",
+    "lcms2",
+    "Libplacebo",
+    "Libdovi",
+    "Libunibreak",
+    "gmp",
+    "nettle",
+    "hogweed",
+    "gnutls",
+    "Libdav1d",
+    "Libuavs3d",
+    "Libuchardet",
+    "Libbluray"
+  ],
+  "frameworks": [
+    "AMSMB2",
+    "DialbirdCore"
+  ],
+  "distribution_reviews": [
+    "uavs3d"
+  ],
+  "notices": [
+    "Apache-2.0.txt",
+    "dav1d-COPYING.txt",
+    "fast-float-LICENSE.txt",
+    "FreeType-BDF.txt",
+    "FreeType-FTL.txt",
+    "FreeType-LICENSE.txt",
+    "FreeType-PCF.txt",
+    "FreeType-zlib-NOTICE.txt",
+    "glad-LICENSE.txt",
+    "glslang-LICENSE.txt",
+    "HarfBuzz-COPYING.txt",
+    "lcms2-COPYING.txt",
+    "LGPL-2.1.txt",
+    "LGPL-3.0-GPL-reference.txt",
+    "LGPL-3.0.txt",
+    "libass-COPYING.txt",
+    "libdovi-LICENSE.txt",
+    "libdovi-Rust-NOTICES.txt",
+    "libunibreak-LICENSE.txt",
+    "MoltenVK-LICENSE.txt",
+    "OFL-IBM-Plex-Sans.txt",
+    "OpenSSL-LICENSE.txt",
+    "SPIRV-Cross-LICENSE.txt",
+    "SPIRV-Headers-LICENSE.txt",
+    "SPIRV-Tools-LICENSE.txt",
+    "THIRD-PARTY-NOTICES.txt",
+    "uavs3d-COPYING.txt",
+    "Vulkan-Headers-LICENSE.txt",
+    "Vulkan-Headers-MIT.txt"
+  ],
+  "source_components": [
+    "mpvkit",
+    "libmpv",
+    "ffmpeg",
+    "libplacebo",
+    "libbluray",
+    "libudfread",
+    "fribidi",
+    "uchardet",
+    "gnutls",
+    "libtasn1",
+    "libunistring",
+    "nettle",
+    "gmp",
+    "amsmb2",
+    "libsmb2",
+    "openssl",
+    "libass",
+    "freetype",
+    "harfbuzz",
+    "moltenvk",
+    "shaderc",
+    "spirv-tools",
+    "spirv-headers",
+    "spirv-cross",
+    "vulkan-headers",
+    "glslang",
+    "fast-float",
+    "glad",
+    "lcms2",
+    "libdovi",
+    "libdovi-rust-dependencies",
+    "rust-stdlib",
+    "libunibreak",
+    "dav1d",
+    "uavs3d"
+  ],
+  "binary_artifacts": {
+    "Libmpv": {
+      "url": "https://github.com/mpvkit/MPVKit/releases/download/1.1.0-n9.0.2/Libmpv.xcframework.zip",
+      "sha256": "1d8651bebfe467bd5408751647de692cdacb1d19ba825e11785d770bc88c3225"
+    },
+    "Libavcodec": {
+      "url": "https://github.com/mpvkit/MPVKit/releases/download/1.1.0-n9.0.2/Libavcodec.xcframework.zip",
+      "sha256": "d516e904490c711c2875dd238d7d8d9f4f46e335829cb8ee7e0e1623e952e372"
+    },
+    "Libavdevice": {
+      "url": "https://github.com/mpvkit/MPVKit/releases/download/1.1.0-n9.0.2/Libavdevice.xcframework.zip",
+      "sha256": "f29bde9d8f788337996f8b2759645a6e22e9056e4bc1e3494458193405f50a5d"
+    },
+    "Libavfilter": {
+      "url": "https://github.com/mpvkit/MPVKit/releases/download/1.1.0-n9.0.2/Libavfilter.xcframework.zip",
+      "sha256": "e764dc3b3d36abb26d6d0ae2f0c6a1de0b80a453f3ca4bf2bb6596c0f6464b19"
+    },
+    "Libavformat": {
+      "url": "https://github.com/mpvkit/MPVKit/releases/download/1.1.0-n9.0.2/Libavformat.xcframework.zip",
+      "sha256": "0a840424d7a2d971687d6e96d995e21420cce1b27dae74687ff4f5f31dc36e73"
+    },
+    "Libavutil": {
+      "url": "https://github.com/mpvkit/MPVKit/releases/download/1.1.0-n9.0.2/Libavutil.xcframework.zip",
+      "sha256": "0ca518d2a3eab22763310d8bcdc977494ddb3daf3dc3b73a2ed84c5eefc13f75"
+    },
+    "Libswresample": {
+      "url": "https://github.com/mpvkit/MPVKit/releases/download/1.1.0-n9.0.2/Libswresample.xcframework.zip",
+      "sha256": "49edabb3c2e7fb97e6458f2e6a2fea66ab567b55258141e598fecfcd29cd9eeb"
+    },
+    "Libswscale": {
+      "url": "https://github.com/mpvkit/MPVKit/releases/download/1.1.0-n9.0.2/Libswscale.xcframework.zip",
+      "sha256": "5aebc8107219d518d8e89f0af97365ff9758f91b3096a7d5c1a16e092745de39"
+    },
+    "Libssl": {
+      "url": "https://github.com/mpvkit/openssl-build/releases/download/3.3.5/Libssl.xcframework.zip",
+      "sha256": "ff5ffd43d015d7285fd37e4a3145b25cbd8d2842740bd629a711c299a20e226a"
+    },
+    "Libcrypto": {
+      "url": "https://github.com/mpvkit/openssl-build/releases/download/3.3.5/Libcrypto.xcframework.zip",
+      "sha256": "593283be2a90f7fd66f6e6ed331b2f099cf403e0926fe3b4ac09a7062b793965"
+    },
+    "Libass": {
+      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libass.xcframework.zip",
+      "sha256": "3f4c576d2818ceb4544aa2a20e1f55846511c5e706fd19adc3ea9fd842270498"
+    },
+    "Libfreetype": {
+      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libfreetype.xcframework.zip",
+      "sha256": "496ca62488530e14b1e4624d20ee2b237c0bd675cd70c19da578a5768302d02d"
+    },
+    "Libfribidi": {
+      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libfribidi.xcframework.zip",
+      "sha256": "bc15e097b892f2f90424e4a27ba287070cc2f98a74a4da10e6d2481d15cf5ff9"
+    },
+    "Libharfbuzz": {
+      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libharfbuzz.xcframework.zip",
+      "sha256": "aa8e0b9ca0387dac74e3e93c86e34d11982bb013b28022d0e6966a8427a35b2e"
+    },
+    "MoltenVK": {
+      "url": "https://github.com/mpvkit/moltenvk-build/releases/download/1.4.2/MoltenVK.xcframework.zip",
+      "sha256": "aee189c54ad7c62bf734a3dc51eb4cfad5685d1d63b0ec519ecd1b437c332418"
+    },
+    "Libshaderc_combined": {
+      "url": "https://github.com/mpvkit/libshaderc-build/releases/download/2025.5.0/Libshaderc_combined.xcframework.zip",
+      "sha256": "758047b615708575b580eb960a2d083f760a29dc462d6eaa360416c946ce433b"
+    },
+    "lcms2": {
+      "url": "https://github.com/mpvkit/lcms2-build/releases/download/2.17.0/lcms2.xcframework.zip",
+      "sha256": "dc0dce0606f6ab6841a8ec5a6bd4448e2f3ef00661a050460f806c9393dc6982"
+    },
+    "Libplacebo": {
+      "url": "https://github.com/mpvkit/libplacebo-build/releases/download/7.360.1/Libplacebo.xcframework.zip",
+      "sha256": "2fa3d54cb81f302d6f11c7b2f509af30944381c3b11ee9d35096eb4637a6e2dd"
+    },
+    "Libdovi": {
+      "url": "https://github.com/mpvkit/libdovi-build/releases/download/3.3.2/Libdovi.xcframework.zip",
+      "sha256": "e693e239808350868e79c5448ef9f02e2716bc822dd8632a41a368a1eae5ca7d"
+    },
+    "Libunibreak": {
+      "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libunibreak.xcframework.zip",
+      "sha256": "940d9833cf4477d0a260d9f2b4066125bc0ff7bbc111ac3c90e774765b77a559"
+    },
+    "gmp": {
+      "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/gmp.xcframework.zip",
+      "sha256": "ad33c7a08f4cdcb9924c8f0e6d9a054dad33d7794b97667bf8b6fb2b236ae585"
+    },
+    "nettle": {
+      "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/nettle.xcframework.zip",
+      "sha256": "0fdf3ebf8bd7b8bc8eee837cf27261cb4c52ae520b6576a2f468656aa1691e02"
+    },
+    "hogweed": {
+      "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/hogweed.xcframework.zip",
+      "sha256": "25727c9fa67287fa0a4f4722f88bb8be669b23cd7e837e2d00870eb8a25d3f27"
+    },
+    "gnutls": {
+      "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/gnutls.xcframework.zip",
+      "sha256": "3dbec5809339189bf9679e218c6cff387ebf8fb72745927835afc2678f5c9f4d"
+    },
+    "Libdav1d": {
+      "url": "https://github.com/mpvkit/libdav1d-build/releases/download/1.5.3/Libdav1d.xcframework.zip",
+      "sha256": "d1a32ae6a1f0193e9f05c44c9176844af7f6d2a58cb33843f6f1b8dfd9224083"
+    },
+    "Libuavs3d": {
+      "url": "https://github.com/mpvkit/libuavs3d-build/releases/download/1.2.1-fix/Libuavs3d.xcframework.zip",
+      "sha256": "bd5256081486d16c51c868d755bf70266c424b54c895269580de44ec6707f789"
+    },
+    "Libuchardet": {
+      "url": "https://github.com/mpvkit/libuchardet-build/releases/download/0.0.8/Libuchardet.xcframework.zip",
+      "sha256": "ea4f548a230a755e059144657cc9e2ff563c1cdeae03974c38f8b6e1a40303fb"
+    },
+    "Libbluray": {
+      "url": "https://github.com/mpvkit/libbluray-build/releases/download/1.4.0/Libbluray.xcframework.zip",
+      "sha256": "bc037d34e2b0b5ab7f202fb371f5fb298136cc66fdf406c2172185d06f53f18d"
+    }
+  },
+  "source_provenance": {
+    "mpvkit": {
+      "repository": "https://github.com/mpvkit/MPVKit",
+      "references": [
+        "1.1.0-n9.0.2"
+      ]
+    },
+    "libmpv": {
+      "repository": "https://github.com/mpv-player/mpv",
+      "references": [
+        "v0.41.0"
+      ]
+    },
+    "ffmpeg": {
+      "repository": "https://github.com/FFmpeg/FFmpeg",
+      "references": [
+        "n9.0.2"
+      ]
+    },
+    "libplacebo": {
+      "repository": "https://github.com/haasn/libplacebo",
+      "references": [
+        "v7.360.1"
+      ]
+    },
+    "libbluray": {
+      "repository": "https://code.videolan.org/videolan/libbluray",
+      "references": [
+        "1.4.0"
+      ]
+    },
+    "libudfread": {
+      "repository": "https://code.videolan.org/videolan/libudfread",
+      "references": []
+    },
+    "fribidi": {
+      "repository": "https://github.com/fribidi/fribidi",
+      "references": [
+        "v1.0.16"
+      ]
+    },
+    "uchardet": {
+      "repository": "https://gitlab.freedesktop.org/uchardet/uchardet",
+      "references": [
+        "v0.0.8"
+      ]
+    },
+    "gnutls": {
+      "repository": "https://github.com/gnutls/gnutls",
+      "references": [
+        "3.8.11"
+      ]
+    },
+    "libtasn1": {
+      "repository": "https://github.com/gnutls/gnutls",
+      "references": [
+        "3.8.11"
+      ]
+    },
+    "libunistring": {
+      "repository": "https://github.com/gnutls/gnutls",
+      "references": [
+        "3.8.11"
+      ]
+    },
+    "nettle": {
+      "repository": "https://git.lysator.liu.se/nettle/nettle",
+      "references": [
+        "nettle_3.10_release_20240616"
+      ]
+    },
+    "gmp": {
+      "repository": "https://github.com/alisw/GMP",
+      "references": [
+        "v6.2.1"
+      ]
+    },
+    "amsmb2": {
+      "repository": "https://github.com/amosavian/AMSMB2",
+      "references": [
+        "4.0.3"
+      ]
+    },
+    "libsmb2": {
+      "repository": "https://github.com/sahlberg/libsmb2",
+      "references": [
+        "aff9fa6ba9f41cfd3c15d184554601ec3f6d8d03"
+      ]
+    },
+    "openssl": {
+      "repository": "https://github.com/openssl/openssl",
+      "references": [
+        "openssl-3.3.5"
+      ]
+    },
+    "libass": {
+      "repository": "https://github.com/libass/libass",
+      "references": [
+        "0.17.5"
+      ]
+    },
+    "freetype": {
+      "repository": "https://github.com/freetype/freetype",
+      "references": [
+        "VER-2-14-3"
+      ]
+    },
+    "harfbuzz": {
+      "repository": "https://github.com/harfbuzz/harfbuzz",
+      "references": [
+        "14.2.0"
+      ]
+    },
+    "moltenvk": {
+      "repository": "https://github.com/KhronosGroup/MoltenVK",
+      "references": [
+        "v1.4.2"
+      ]
+    },
+    "shaderc": {
+      "repository": "https://github.com/google/shaderc",
+      "references": [
+        "v2025.5"
+      ]
+    },
+    "spirv-tools": {
+      "repository": "https://github.com/KhronosGroup/SPIRV-Tools",
+      "references": [
+        "262bdab48146c937467f826699a40da0fdfc0f1a",
+        "0d6fd73ca73830ccab5fa1f00ed5ed40124e2c55"
+      ]
+    },
+    "spirv-headers": {
+      "repository": "https://github.com/KhronosGroup/SPIRV-Headers",
+      "references": [
+        "b824a462d4256d720bebb40e78b9eb8f78bbb305",
+        "29981f65241605e08b0ede4cfeb999fe3b723c6a"
+      ]
+    },
+    "spirv-cross": {
+      "repository": "https://github.com/KhronosGroup/SPIRV-Cross",
+      "references": [
+        "vulkan-sdk-1.4.309.0",
+        "6c09849fe88c48eaed08413aa022aaa136a3a057"
+      ]
+    },
+    "vulkan-headers": {
+      "repository": "https://github.com/KhronosGroup/Vulkan-Headers",
+      "references": [
+        "e3b1eec08173d6b825cd3ac88c885a63b621504a",
+        "450bd2232225d6c7728a4108055ac2e37cef6475"
+      ]
+    },
+    "glslang": {
+      "repository": "https://github.com/KhronosGroup/glslang",
+      "references": [
+        "7a47e2531cb334982b2a2dd8513dca0a3de4373d"
+      ]
+    },
+    "fast-float": {
+      "repository": "https://github.com/fastfloat/fast_float",
+      "references": [
+        "97b54ca9e75f5303507699d27c6b4f4efe4641a1"
+      ]
+    },
+    "glad": {
+      "repository": "https://github.com/Dav1dde/glad",
+      "references": [
+        "73db193f853e2ee079bf3ca8a64aa2eaf6459043"
+      ]
+    },
+    "lcms2": {
+      "repository": "https://github.com/mm2/Little-CMS",
+      "references": [
+        "lcms2.17"
+      ]
+    },
+    "libdovi": {
+      "repository": "https://github.com/quietvoid/dovi_tool",
+      "references": [
+        "libdovi-3.3.2"
+      ]
+    },
+    "libdovi-rust-dependencies": {
+      "repository": "https://github.com/quietvoid/dovi_tool/blob/libdovi-3.3.2/Cargo.lock",
+      "references": [
+        "libdovi-3.3.2"
+      ]
+    },
+    "rust-stdlib": {
+      "repository": "https://github.com/rust-lang/rust",
+      "references": []
+    },
+    "libunibreak": {
+      "repository": "https://github.com/adah1972/libunibreak",
+      "references": [
+        "libunibreak_6_1"
+      ]
+    },
+    "dav1d": {
+      "repository": "https://github.com/videolan/dav1d",
+      "references": [
+        "1.5.3"
+      ]
+    },
+    "uavs3d": {
+      "repository": "https://github.com/uavs3/uavs3d",
+      "references": [
+        "1.0"
+      ]
+    }
+  },
+  "build_recipes": {
+    "mpvkit": "https://github.com/mpvkit/mpvkit/tree/1.1.0-n9.0.2",
+    "libass-build": "https://github.com/mpvkit/libass-build/tree/0.17.5",
+    "gnutls-build": "https://github.com/mpvkit/gnutls-build/tree/3.8.11",
+    "openssl-build": "https://github.com/mpvkit/openssl-build/tree/3.3.5",
+    "libbluray-build": "https://github.com/mpvkit/libbluray-build/tree/1.4.0",
+    "libuavs3d-build": "https://github.com/mpvkit/libuavs3d-build/tree/1.2.1-fix",
+    "libdovi-build": "https://github.com/mpvkit/libdovi-build/tree/3.3.2",
+    "moltenvk-build": "https://github.com/mpvkit/moltenvk-build/tree/1.4.2",
+    "libshaderc-build": "https://github.com/mpvkit/libshaderc-build/tree/2025.5.0",
+    "lcms2-build": "https://github.com/mpvkit/lcms2-build/tree/2.17.0",
+    "libplacebo-build": "https://github.com/mpvkit/libplacebo-build/tree/7.360.1",
+    "libdav1d-build": "https://github.com/mpvkit/libdav1d-build/tree/1.5.3",
+    "libuchardet-build": "https://github.com/mpvkit/libuchardet-build/tree/0.0.8"
+  },
+  "build_dependency_references": {
+    "shaderc": "https://github.com/google/shaderc/blob/v2025.5/DEPS",
+    "moltenvk": "https://github.com/KhronosGroup/MoltenVK/tree/v1.4.2/ExternalRevisions"
+  },
+  "archive_evidence": {
+    "libudfread": "Resolve the embedded libbluray subproject from the exact libbluray build inputs.",
+    "libtasn1": "Include GnuTLS configured with --with-included-libtasn1.",
+    "libunistring": "Include GnuTLS configured with --with-included-unistring.",
+    "libdovi-rust-dependencies": "Record the crates, resolved features, checksums, and license notices from the actual cargo-c build.",
+    "rust-stdlib": "Record the actual rustc -vV commit, corresponding source, and license notices from that nightly toolchain.",
+    "uavs3d": "Record applicability and completion of the distribution requirements in upstream COPYING, including Section V where applicable."
+  }
+}

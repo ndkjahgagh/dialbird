@@ -13,6 +13,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
@@ -25,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -32,11 +36,23 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.NavSection
 import com.dialbird.app.ui.theme.DialbirdFavoritePill
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onAllNodesWithText
+import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.cast.CastConnectionState
+import com.dialbird.app.cast.CastMiniControllerBar
+import com.dialbird.app.cast.CastSessionUiState
+import com.dialbird.app.ui.player.PlayerScreen
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
 class AdaptiveUiTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule(order = 0) val restorePreferences = RestoreDialbirdPreferencesRule()
+    @get:Rule(order = 1) val compose = createComposeRule()
 
     @Test fun favoriteHasSpokenStateAndATouchSizedTarget() {
         val selected = mutableStateOf(false)
@@ -61,9 +77,11 @@ class AdaptiveUiTest {
     @Test fun tvOnboardingAttachesItsPrimaryFocusButtonOnEachStep() {
         compose.setContent {
             val model = viewModel<MainViewModel>()
-            OnboardingScreen(state = MainUiState(isTvDevice = true), viewModel = model)
+            OnboardingScreen(state = MainUiState(isTvDevice = true), viewModel = model.store)
         }
+        // WELCOME -> MODULES -> MARKETS -> LEAGUES
         compose.onNodeWithText("Get Started").performClick()
+        compose.onNodeWithText("Continue").performClick()
         compose.onNodeWithText("Continue").performClick()
         compose.onNodeWithText("Sports leagues").assertExists()
     }
@@ -81,6 +99,10 @@ class AdaptiveUiTest {
                 Box(Modifier.requiredSize(width.value.dp, 700.dp)) { DialbirdRootApp(model) }
             }
         }
+        compose.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
+        ).performScrollToIndex(1)
         compose.onNodeWithText("Paste or import M3U").performScrollTo().performClick()
         val field = compose.onNode(hasSetTextAction() and hasText("Source Display Name"))
         field.performScrollTo().performTextReplacement("My stadium playlist")
@@ -92,5 +114,86 @@ class AdaptiveUiTest {
             field.assertTextContains("My stadium playlist")
         }
         compose.onNodeWithText("Cancel").performClick()
+    }
+
+    @Test fun compactPhonePipHidesChromeAndCastMiniBarCoexistsWithBottomNav() {
+        val showPlayerOverlay = mutableStateOf(false)
+        val inPip = mutableStateOf(false)
+        var capturedStore: com.dialbird.app.DialbirdStore? = null
+        compose.setContent {
+            val model = viewModel<MainViewModel>()
+            capturedStore = model.store
+            LaunchedEffect(model) {
+                model.configureDeviceFormFactor(isTv = false, pipSupported = true)
+                model.finishOnboarding()
+                model.selectSection(NavSection.TV_GUIDE)
+            }
+            CompositionLocalProvider(LocalDensity provides Density(1f)) {
+                Box(Modifier.requiredSize(390.dp, 844.dp)) {
+                    if (!showPlayerOverlay.value) {
+                        Column(Modifier.fillMaxSize()) {
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                DialbirdRootApp(model)
+                            }
+                            ProvideAndroidPlatformUi(model) {
+                                CastMiniControllerBar(
+                                    castState = CastSessionUiState(
+                                        isSupported = true,
+                                        connectionState = CastConnectionState.CONNECTED,
+                                        deviceName = "Living Room TV",
+                                        activeTitle = "Night Game",
+                                    ),
+                                    onOpenRemote = {},
+                                    onTogglePlayPause = {},
+                                    onDisconnect = {},
+                                )
+                            }
+                        }
+                    } else {
+                        ProvideAndroidPlatformUi(model) {
+                            PlayerScreen(
+                                viewModel = model.store,
+                                state = MainUiState(
+                                    isTvDevice = false,
+                                    supportsHandheldPip = true,
+                                    isInPictureInPictureMode = inPip.value,
+                                    singlePlayer = ActivePlaybackState(
+                                        isSinglePlayerOpen = true,
+                                        title = "Live News",
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            compose.waitUntil(timeoutMillis = 5_000) {
+                compose.onAllNodesWithText("Guide").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Guide").assertIsDisplayed()
+            compose.onNodeWithText("More").assertIsDisplayed()
+            compose.onNodeWithText("Night Game").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Stop Casting").assertIsDisplayed()
+
+            compose.runOnIdle { showPlayerOverlay.value = true }
+            compose.onNodeWithText("PiP").assertIsDisplayed()
+            compose.onNodeWithText("Lock controls").assertIsDisplayed()
+
+            compose.runOnIdle {
+                inPip.value = true
+                capturedStore?.setInPictureInPictureMode(true)
+            }
+            compose.waitForIdle()
+            assertTrue(capturedStore!!.uiState.value.isInPictureInPictureMode)
+            compose.onNodeWithText("PiP").assertDoesNotExist()
+            compose.onNodeWithText("Lock controls").assertDoesNotExist()
+        } finally {
+            compose.runOnIdle {
+                inPip.value = false
+                capturedStore?.setInPictureInPictureMode(false)
+            }
+        }
     }
 }

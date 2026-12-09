@@ -27,7 +27,8 @@ import org.junit.Rule
 import org.junit.Test
 
 class SourceEditorWindowTest {
-    @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    @get:Rule(order = 0) val restorePreferences = RestoreDialbirdPreferencesRule()
+    @get:Rule(order = 1) val compose = createAndroidComposeRule<MainActivity>()
 
     @Test fun sourceEditorActionsFitTheActualActivitySafeAreaWhenFieldsScroll() {
         val activity = compose.activity
@@ -41,7 +42,7 @@ class SourceEditorWindowTest {
         compose.onNode(
             SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
                 SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
-        ).performScrollToIndex(0)
+        ).performScrollToIndex(1)
         val pasteM3u = compose.onNode(hasText("Paste or import M3U") and hasClickAction())
         pasteM3u.performScrollTo()
         if (isTv) {

@@ -5,12 +5,14 @@ import com.dialbird.app.NavSection
 import com.dialbird.app.SportsSubTab
 import com.dialbird.app.data.config.RemoteKeyAction
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.AbrPolicy
 import com.dialbird.app.player.AfrMode
 import com.dialbird.app.player.AfrScope
 import com.dialbird.app.player.AudioOutputMode
 import com.dialbird.app.player.BroadcastLoudnessMode
 import com.dialbird.app.player.LiveBufferProfile
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.player.VideoDecoderMode
 import com.dialbird.app.recording.Recording
@@ -30,6 +32,16 @@ import java.util.TimeZone
 object DialbirdStringMappers {
 
     private val LIVE_PREFIX_RE = Regex("""^\s*LIVE\s*[·•-]?\s*""", RegexOption.IGNORE_CASE)
+    private val ESPN_HALFTIME_RE = Regex("""\bHalftime\b""", RegexOption.IGNORE_CASE)
+    private val ESPN_END_OF_RE = Regex("""\bEnd of\b""", RegexOption.IGNORE_CASE)
+    private val ESPN_DELAYED_RE = Regex("""\bDelayed\b""", RegexOption.IGNORE_CASE)
+    private val ESPN_FINAL_OT_RE = Regex("""\bFinal/(\d*OT)\b""", RegexOption.IGNORE_CASE)
+    private val ESPN_FINAL_RE = Regex("""\bFinal\b""", RegexOption.IGNORE_CASE)
+    private val ESPN_OT_RE = Regex("""\b(\d*)OT\b""")
+    private val ESPN_QUARTER_RE = Regex("""\bQ([1-4])\b""")
+    private val ESPN_TOP_RE = Regex("""\bTop\b""")
+    private val ESPN_BOT_RE = Regex("""\bBot\b""")
+    private val ESPN_MID_RE = Regex("""\bMid\b""")
 
     /**
      * Maps canonical bucket names to string resources directly so Frame 1 UI rendering
@@ -109,7 +121,7 @@ object DialbirdStringMappers {
             "baseball" -> Res.string.sports_sport_baseball
             "hockey" -> Res.string.sports_sport_hockey
             "soccer" -> Res.string.sports_sport_soccer
-            "mma", "combat" -> Res.string.sports_league_ufc
+            "combat" -> Res.string.sports_league_ufc
             "racing", "motorsport" -> Res.string.sports_league_f1
             else -> null
         }
@@ -134,19 +146,19 @@ object DialbirdStringMappers {
     ): String {
         if (raw.isBlank()) return ""
         var s = raw.replace("•", "·").trim()
-        s = Regex("""\bHalftime\b""", RegexOption.IGNORE_CASE).replace(s, halftimeLabel)
-        s = Regex("""\bEnd of\b""", RegexOption.IGNORE_CASE).replace(s, endOfLabel)
-        s = Regex("""\bDelayed\b""", RegexOption.IGNORE_CASE).replace(s, delayedLabel)
-        s = Regex("""\bFinal/(\d*OT)\b""", RegexOption.IGNORE_CASE).replace(s) { m ->
+        s = ESPN_HALFTIME_RE.replace(s, Regex.escapeReplacement(halftimeLabel))
+        s = ESPN_END_OF_RE.replace(s, Regex.escapeReplacement(endOfLabel))
+        s = ESPN_DELAYED_RE.replace(s, Regex.escapeReplacement(delayedLabel))
+        s = ESPN_FINAL_OT_RE.replace(s) { m ->
             val otNum = m.groupValues[1].uppercase(Locale.US).replace("OT", otLabel)
             "$finalLabel/$otNum"
         }
-        s = Regex("""\bFinal\b""", RegexOption.IGNORE_CASE).replace(s, finalLabel)
-        s = Regex("""\b(\d*)OT\b""").replace(s) { m -> "${m.groupValues[1]}$otLabel" }
-        s = Regex("""\bQ([1-4])\b""").replace(s) { m -> "$quarterPrefix${m.groupValues[1]}" }
-        s = Regex("""\bTop\b""").replace(s, topLabel)
-        s = Regex("""\bBot\b""").replace(s, botLabel)
-        s = Regex("""\bMid\b""").replace(s, midLabel)
+        s = ESPN_FINAL_RE.replace(s, Regex.escapeReplacement(finalLabel))
+        s = ESPN_OT_RE.replace(s) { m -> "${m.groupValues[1]}$otLabel" }
+        s = ESPN_QUARTER_RE.replace(s) { m -> "$quarterPrefix${m.groupValues[1]}" }
+        s = ESPN_TOP_RE.replace(s, Regex.escapeReplacement(topLabel))
+        s = ESPN_BOT_RE.replace(s, Regex.escapeReplacement(botLabel))
+        s = ESPN_MID_RE.replace(s, Regex.escapeReplacement(midLabel))
         return s
     }
 
@@ -316,6 +328,32 @@ object DialbirdStringMappers {
         }
         else -> item.detail
     }
+
+    fun watchlistKindLabelRes(itemKind: String): StringResource? = when (itemKind.trim().lowercase(Locale.US)) {
+        "movie", "iptv_movie", "jellyfin_movie" -> Res.string.watchlist_kind_movie
+        "series", "show", "iptv_series", "jellyfin_series", "episode", "iptv_episode", "jellyfin_episode" ->
+            Res.string.watchlist_kind_series
+        "plex_movie" -> Res.string.watchlist_kind_plex_movie
+        "plex_show", "plex_series", "plex_episode" -> Res.string.watchlist_kind_plex_show
+        else -> null
+    }
+
+    @Composable
+    fun localizedWatchlistKind(itemKind: String): String {
+        val resId = watchlistKindLabelRes(itemKind) ?: return itemKind
+        return stringResource(resId)
+    }
+
+    fun mediaSegmentTypeRes(type: MediaSegmentType): StringResource = when (type) {
+        MediaSegmentType.OUTRO -> Res.string.player_segment_credits
+        MediaSegmentType.RECAP -> Res.string.player_segment_recap
+        MediaSegmentType.PREVIEW -> Res.string.player_segment_preview
+        MediaSegmentType.COMMERCIAL -> Res.string.player_segment_commercial
+        MediaSegmentType.INTRO, MediaSegmentType.UNKNOWN -> Res.string.player_segment_intro
+    }
+
+    @Composable
+    fun localizedMediaSegmentType(type: MediaSegmentType): String = stringResource(mediaSegmentTypeRes(type))
 }
 
 fun NavSection.titleRes(): StringResource = when (this) {
@@ -403,4 +441,10 @@ fun BroadcastLoudnessMode.labelRes(): StringResource = when (this) {
     BroadcastLoudnessMode.STANDARD -> Res.string.player_loudness_standard
     BroadcastLoudnessMode.SPEECH -> Res.string.player_loudness_speech
     BroadcastLoudnessMode.NIGHT -> Res.string.player_loudness_night
+}
+
+fun PlaybackEnginePreference.labelRes(): StringResource = when (this) {
+    PlaybackEnginePreference.AUTO -> Res.string.player_engine_auto
+    PlaybackEnginePreference.PRIMARY -> Res.string.player_engine_primary
+    PlaybackEnginePreference.COMPATIBILITY -> Res.string.player_engine_compatibility
 }

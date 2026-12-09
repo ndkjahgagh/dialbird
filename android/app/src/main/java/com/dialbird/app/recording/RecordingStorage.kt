@@ -29,7 +29,6 @@ object RecordingStorage {
 
     private val fileTimestampFormat: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT).withZone(ZoneOffset.UTC)
-    private val unsafeFilenameChars = Regex("""[\\/:*?"<>|\u0000-\u001F]+""")
 
     fun readSafTreeUri(context: Context): Uri? {
         val raw = runCatching {
@@ -155,9 +154,10 @@ object RecordingStorage {
             val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return@runCatching null
             pfd.use { descriptor ->
                 val statSize = descriptor.statSize
+                val qSize = queriedSize
                 when {
-                    statSize >= 0L -> maxOf(statSize, queriedSize ?: 0L)
-                    queriedSize != null && queriedSize!! >= 0L -> queriedSize!!
+                    statSize >= 0L -> maxOf(statSize, qSize ?: 0L)
+                    qSize != null && qSize >= 0L -> qSize
                     else -> -1L
                 }
             }
@@ -204,9 +204,9 @@ object RecordingStorage {
                 return SafDeleteResult.Deleted
             }
             null
-        } catch (e: java.io.FileNotFoundException) {
+        } catch (_: java.io.FileNotFoundException) {
             return SafDeleteResult.NotFound
-        } catch (e: SecurityException) {
+        } catch (_: SecurityException) {
             return SafDeleteResult.Failed("permission_denied")
         } catch (e: Exception) {
             e
@@ -288,21 +288,25 @@ fun Recording.isChasePlayReady(context: Context): Boolean {
         return resolvePlaybackUri(context) != null
     }
 
-fun Recording.hasSavedMedia(context: Context): Boolean {
+fun Recording.hasSavedMedia(context: Context, allowSmbProbe: Boolean = true): Boolean {
         val smbRel = smbRelativePath?.takeIf { it.isNotBlank() }
         if (smbRel != null) {
             if (RecordingService.activeBytesWritten(id) >= RecordingStorage.MIN_VALID_TS_BYTES) {
                 return true
             }
-            val smbCfg = runCatching { CredentialStore.getInstance(context).getSmbDvrConfig() }.getOrNull()
-            if (smbCfg != null && matchesSmbConfig(smbCfg)) {
-                when (val res = SmbRecordingStorage.recordingSizeResult(smbCfg, smbRel)) {
-                    is SmbSizeResult.Found -> if (res.bytes >= RecordingStorage.MIN_VALID_TS_BYTES) return true
-                    is SmbSizeResult.Unreachable -> {
-                        // Never assume an unreachable NAS deleted saved media for an existing recording.
-                        if (status == Recording.COMPLETE || status == Recording.PARTIAL || status == Recording.ACTIVE) return true
+            if (!allowSmbProbe) {
+                if (status == Recording.COMPLETE || status == Recording.PARTIAL || status == Recording.ACTIVE) return true
+            } else {
+                val smbCfg = runCatching { CredentialStore.getInstance(context).getSmbDvrConfig() }.getOrNull()
+                if (smbCfg != null && matchesSmbConfig(smbCfg)) {
+                    when (val res = SmbRecordingStorage.recordingSizeResult(smbCfg, smbRel)) {
+                        is SmbSizeResult.Found -> if (res.bytes >= RecordingStorage.MIN_VALID_TS_BYTES) return true
+                        is SmbSizeResult.Unreachable -> {
+                            // Never assume an unreachable NAS deleted saved media for an existing recording.
+                            if (status == Recording.COMPLETE || status == Recording.PARTIAL || status == Recording.ACTIVE) return true
+                        }
+                        is SmbSizeResult.NotFound -> Unit
                     }
-                    is SmbSizeResult.NotFound -> Unit
                 }
             }
         }

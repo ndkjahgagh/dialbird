@@ -53,6 +53,7 @@ class StalkerPortal(
     private suspend fun connectLocked(): StalkerPortal {
         if (connectingRef.value) throw IOException("Portal re-authentication aborted")
         connectingRef.value = true
+        connectedRef.value = false
         try {
             require(validMac(secrets.portalMac)) { "Enter the MAC address assigned by your provider" }
             val endpoints = endpointsParsed(secrets.portalUrl)
@@ -365,10 +366,11 @@ class StalkerPortal(
         val currentEndpoint = endpointRef.value ?: throw IOException("Portal endpoint not initialized")
         val fields = mapOf("type" to type, "action" to action, "JsHttpRequest" to "1-xml") + params
         val allowLan = StreamUrlResolver.isPrivateLanHostString(currentEndpoint.host)
+        val usedToken = tokenRef.value
         val hdrs = LinkedHashMap<String, String>().apply {
             put("User-Agent", agent)
             put("X-User-Agent", "Model: MAG254; Link: Ethernet")
-            if (authenticated) put("Authorization", "Bearer ${tokenRef.value}")
+            if (authenticated) put("Authorization", "Bearer $usedToken")
         }
         val targetUrl = if (post) {
             currentEndpoint.toString()
@@ -390,7 +392,7 @@ class StalkerPortal(
                 cookieHeader = "mac=" + secrets.portalMac.uppercase() + "; stb_lang=en; timezone=UTC",
             ),
         )
-        val canReauth = authenticated && allowReauth && !connectingRef.value
+        val canReauth = authenticated && allowReauth
         var needsReauth = false
         if (resp.code == 404 || resp.code == 405) throw MissingEndpoint()
         if ((resp.code == 401 || resp.code == 403) && canReauth) {
@@ -412,7 +414,9 @@ class StalkerPortal(
             }
         }
         if (needsReauth) {
-            connectAsync()
+            connectMutex.withLock {
+                if (!connectedRef.value || tokenRef.value == usedToken) connectLocked()
+            }
             return callAsync(type, action, params, authenticated = true, post = post, allowReauth = false)
         }
         throw IOException("Invalid reply to portal $action")

@@ -6,14 +6,19 @@ android/.gradle/
 android/.kotlin/
 android/build/
 android/app/build/
+android/app/libs/*.aar
 local.properties
 android/local.properties
 android/.idea/
 *.iml
 
 # Built release binaries (kept locally in dist/, never committed to Git)
+dist/
 dist/*.apk
 dist/*.aab
+.dialbird-release.lock
+__pycache__/
+*.py[cod]
 *.apk
 *.aab
 *.msix
@@ -31,6 +36,8 @@ test-media/
 # Secrets, keystores, and signing config (NEVER commit)
 secrets.env
 *.env.local
+*.local.json
+android/app/custom-seed.local.json
 *.jks
 *.keystore
 *.p12

@@ -1,0 +1,356 @@
+package com.dialbird.app.data
+
+import com.dialbird.app.data.config.PlatformTlsKeyStore
+import com.dialbird.app.data.config.PlatformTlsKeyStoreRegistry
+import com.dialbird.app.data.config.SourceSecretProvider
+import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.StoredTlsKeyMaterial
+import com.dialbird.app.data.config.StreamFieldCipher
+import com.dialbird.app.data.config.loadOrCreateTlsIdentity
+import com.dialbird.app.data.db.ClassificationMode
+import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
+import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.ingest.IptvHttpClient
+import com.dialbird.app.data.ingest.LocalDocumentOpener
+import com.dialbird.app.data.ingest.SourceGroupFilter
+import com.dialbird.app.data.ingest.SyncRepository
+import com.dialbird.app.data.desktop.DesktopCredentialStore
+import com.dialbird.app.data.windows.WindowsPlatformPaths
+import com.sun.jna.Platform
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.UnknownHostException
+import java.nio.file.Files
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import org.junit.Assume.assumeTrue
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+private class InMemorySecretProvider : SourceSecretProvider {
+    private val secrets = ConcurrentHashMap<String, SourceSecrets>()
+    private val pending = ConcurrentHashMap.newKeySet<String>()
+
+    override fun getSecrets(sourceId: String): SourceSecrets = secrets[sourceId] ?: SourceSecrets()
+    override fun setSecrets(sourceId: String, secrets: SourceSecrets) {
+        this.secrets[sourceId] = secrets
+    }
+    override fun deleteSecrets(sourceId: String) {
+        secrets.remove(sourceId)
+        pending.remove(sourceId)
+    }
+    override fun allSecrets(): Map<String, SourceSecrets> = secrets.toMap()
+    override fun markPendingDeletion(id: String) {
+        pending.add(id)
+    }
+    override fun pendingDeletions(): Set<String> = pending.toSet()
+    override fun clearPendingDeletion(id: String) {
+        pending.remove(id)
+    }
+}
+
+class CoreDataRemediationJvmTest {
+
+    @Test
+    fun windowsPlatformPathsRejectsTraversalAndControlCharacters() {
+        val tempDir = Files.createTempDirectory("dialbird-paths-").toFile()
+        try {
+            val paths = WindowsPlatformPaths.detect(overrideRootDir = tempDir)
+            val valid = paths.dvrRecordingDir("rec_2026-12-04.part")
+            assertEquals(File(paths.recordingsDir, "rec_2026-12-04.part").canonicalPath, valid.canonicalPath)
+
+            for (bad in listOf("", "   ", ".", "..", "../escape", "..\\escape", "a/b", "a\\b", "rec\u0000bad", "rec\nbad")) {
+                assertFailsWith<IllegalArgumentException>("Expected rejection for '$bad'") {
+                    paths.dvrRecordingDir(bad)
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun windowsCredentialStorePreservesKeyOnBlankWriteAndAllowsExplicitRotation() {
+        assumeTrue("Requires Windows DPAPI", Platform.isWindows())
+        val tempDir = Files.createTempDirectory("dialbird-wincred-").toFile()
+        try {
+            val store = DesktopCredentialStore(File(tempDir, "secrets.dpapi.json"))
+            val initialKey = StreamFieldCipher.newKey()
+            store.setSecrets("src-1", SourceSecrets(playlistUrl = "https://example.com/a.m3u", streamStorageKey = initialKey))
+            assertEquals(initialKey, store.getSecrets("src-1").streamStorageKey)
+
+            // Blank streamStorageKey must NOT wipe an existing non-empty key.
+            store.setSecrets("src-1", SourceSecrets(playlistUrl = "https://example.com/b.m3u", streamStorageKey = ""))
+            val afterBlank = store.getSecrets("src-1")
+            assertEquals("https://example.com/b.m3u", afterBlank.playlistUrl)
+            assertEquals(initialKey, afterBlank.streamStorageKey)
+
+            // Explicit non-blank rotation must update the key.
+            val rotatedKey = StreamFieldCipher.newKey()
+            store.setSecretsBatch(mapOf("src-1" to SourceSecrets(playlistUrl = "https://example.com/b.m3u", streamStorageKey = rotatedKey)))
+            assertEquals(rotatedKey, store.getSecrets("src-1").streamStorageKey)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pairingTlsColdInitIsThreadSafeAndReturnsSingleIdentity() {
+        val saves = ConcurrentHashMap<String, StoredTlsKeyMaterial>()
+        val store = object : PlatformTlsKeyStore {
+            override fun load(alias: String): StoredTlsKeyMaterial? = saves[alias]
+            override fun save(alias: String, material: StoredTlsKeyMaterial) {
+                saves[alias] = material
+            }
+            override fun delete(alias: String) {
+                saves.remove(alias)
+            }
+        }
+        val alias = "test-concurrent-cold-init-${System.nanoTime()}"
+        PlatformTlsKeyStoreRegistry.register(store)
+        val pool = Executors.newFixedThreadPool(8)
+        try {
+            val startGate = CountDownLatch(1)
+            val tasks = (1..8).map {
+                Callable {
+                    startGate.await(5, TimeUnit.SECONDS)
+                    loadOrCreateTlsIdentity(alias = alias, rotateKey = false)
+                }
+            }
+            val futures = tasks.map { pool.submit(it) }
+            startGate.countDown()
+            val results = futures.map { it.get(15, TimeUnit.SECONDS) }
+            val expectedDer = results.first().certificateChain.first().encoded
+            for (res in results) {
+                assertTrue(expectedDer.contentEquals(res.certificateChain.first().encoded))
+            }
+        } finally {
+            pool.shutdownNow()
+            PlatformTlsKeyStoreRegistry.unregister(store)
+        }
+    }
+
+    @Test
+    fun privateLanRedirectHostPinningAllowsSameHostPortAndBlocksCrossHostPortAndPublicBounce() {
+        fun ip(s: String): InetAddress = InetAddress.getByName(s)
+        val fakeDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = when (hostname) {
+                "192.168.1.50" -> listOf(ip("192.168.1.50"))
+                "192.168.1.99" -> listOf(ip("192.168.1.99"))
+                "lan-other.example.com" -> listOf(ip("10.0.0.5"))
+                "public-bounce.example.com" -> listOf(ip("203.0.113.10"))
+                else -> throw UnknownHostException(hostname)
+            }
+        }
+
+        fun clientWithRedirectSequence(hops: Map<String, String>) =
+            IptvHttpClient.createGuardedClient(
+                upstreamDns = fakeDns,
+                defaultAllowPrivateLan = true,
+            ).newBuilder().addInterceptor { chain ->
+                val req = chain.request()
+                val key = "${req.url.host}:${req.url.port}${req.url.encodedPath}"
+                val loc = hops[key]
+                if (loc != null) {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", loc)
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("ok".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                }
+            }.build()
+
+        // 1. Same LAN host & port redirect is allowed.
+        val sameHostClient = clientWithRedirectSequence(
+            mapOf("192.168.1.50:8080/start" to "http://192.168.1.50:8080/final"),
+        )
+        sameHostClient.newCall(Request.Builder().url("http://192.168.1.50:8080/start").build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+
+        // 2. Different LAN host is blocked.
+        val crossHostClient = clientWithRedirectSequence(
+            mapOf("192.168.1.50:8080/start" to "http://192.168.1.99:8080/admin"),
+        )
+        val crossHostErr = assertFailsWith<IOException> {
+            crossHostClient.newCall(Request.Builder().url("http://192.168.1.50:8080/start").build()).execute()
+        }
+        assertTrue(crossHostErr.message.orEmpty().contains("private-LAN", ignoreCase = true))
+
+        // 3. Different port on same LAN host is blocked.
+        val crossPortClient = clientWithRedirectSequence(
+            mapOf("192.168.1.50:8080/start" to "http://192.168.1.50:9090/admin"),
+        )
+        assertFailsWith<IOException> {
+            crossPortClient.newCall(Request.Builder().url("http://192.168.1.50:8080/start").build()).execute()
+        }
+
+        // 4. Bouncing through a public host back into LAN (even original host!) is blocked.
+        val bounceClient = clientWithRedirectSequence(
+            mapOf(
+                "192.168.1.50:8080/start" to "https://public-bounce.example.com/hop",
+                "public-bounce.example.com:443/hop" to "http://192.168.1.50:8080/secret",
+            ),
+        )
+        val bounceErr = assertFailsWith<IOException> {
+            bounceClient.newCall(Request.Builder().url("http://192.168.1.50:8080/start").build()).execute()
+        }
+        assertTrue(bounceErr.message.orEmpty().contains("bouncing", ignoreCase = true))
+    }
+
+    @Test
+    fun coroutineCancellationAbortsBlockingOkHttpCalls() = runBlocking {
+        val callStarted = CountDownLatch(1)
+        val callCancelled = CountDownLatch(1)
+        val blockingClient = IptvHttpClient.createGuardedClient(
+            upstreamDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = listOf(InetAddress.getByName("203.0.113.20"))
+            },
+        ).newBuilder()
+            .eventListener(
+                object : okhttp3.EventListener() {
+                    override fun canceled(call: okhttp3.Call) {
+                        callCancelled.countDown()
+                    }
+                },
+            )
+            .addInterceptor { chain ->
+                callStarted.countDown()
+                callCancelled.await(5, TimeUnit.SECONDS)
+                if (chain.call().isCanceled()) {
+                    throw IOException("Canceled")
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("ok".toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val httpClient = IptvHttpClient(blockingClient)
+        val job = async(Dispatchers.Default) {
+            httpClient.fetchTextAsync(url = "https://stream.example.com/test.txt")
+        }
+        assertTrue(callStarted.await(3, TimeUnit.SECONDS))
+        delay(30)
+        job.cancel()
+        assertFailsWith<CancellationException> {
+            job.await()
+        }
+        assertTrue(callCancelled.await(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun daosSanitizeFtsQueriesAndSyncRepositoryBatchesAndGuardsEmptyGroupFilterWipe() = runBlocking {
+        val tempDir = Files.createTempDirectory("dialbird-sync-test-").toFile()
+        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
+        try {
+            val playlistBody = buildString {
+                appendLine("#EXTM3U")
+                appendLine("#EXTINF:-1 tvg-id=\"espn.us\" group-title=\"Sports\",ESPN HD")
+                appendLine("https://cdn.example.com/live/espn.ts")
+                appendLine("#EXTINF:-1 tvg-id=\"uncat.1\" group-title=\"\",Local Public Access")
+                appendLine("https://cdn.example.com/live/local.ts")
+            }
+            val opener = object : LocalDocumentOpener {
+                override fun openBufferedSource(uriString: String): BufferedSource =
+                    Buffer().writeUtf8(playlistBody)
+            }
+            val secrets = InMemorySecretProvider()
+            secrets.setSecrets("src-m3u", SourceSecrets(playlistUrl = "content://local/test.m3u"))
+            db.playlistSourceDao().upsert(
+                PlaylistSourceEntity(
+                    id = "src-m3u",
+                    name = "Test M3U",
+                    sourceType = SourceType.M3U_PLAYLIST.name,
+                    classificationMode = ClassificationMode.CURATED_PASSTHROUGH.name,
+                    maxConnections = 2,
+                    includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf(SourceGroupFilter.UNGROUPED_LABEL, "Sports")),
+                ),
+            )
+
+            val repo = SyncRepository(
+                db = db,
+                secretProvider = secrets,
+                localDocumentOpener = opener,
+            )
+            val summary = repo.syncAllEnabledSources()
+            assertEquals(1, summary.syncedSources)
+            assertEquals(0, summary.failedSources)
+            assertEquals(2, summary.totalVisibleChannels)
+
+            // Verify FTS4 index was rebuilt and raw operator syntax does not crash DAOs.
+            assertEquals(1, db.channelDao().searchVisibleFts("espn*").size)
+            assertEquals(0, db.channelDao().searchVisibleFts("AND OR NOT").size)
+            assertEquals(1, db.channelDao().searchVisibleFts("\"espn\" (OR)").size)
+
+            db.epgProgramDao().insertBatch(
+                listOf(
+                    EpgProgramEntity(
+                        sourceId = "src-m3u",
+                        tvgIdLower = "espn.us",
+                        startEpochSec = 1000L,
+                        endEpochSec = 5000L,
+                        title = "Monday Night Football",
+                    ),
+                ),
+            )
+            assertEquals(1, db.epgProgramDao().searchUpcomingProgramsFts("monday* AND football*", minEndSec = 500L).size)
+            assertEquals(0, db.epgProgramDao().searchUpcomingProgramsFts("NOT \"(", minEndSec = 500L).size)
+            assertEquals(0, db.epgProgramDao().searchProgramsWithCatchupFts("title:football\"", minEndSec = 500L).size)
+            assertEquals(0, db.epgProgramDao().searchProgramsForAutoDvrFts("NEAR/2 (", windowStartSec = 0L, windowEndSec = 9999L).size)
+
+            // Now set a group filter matching 0 channels and verify guardEmptyCatalogOverwrite preserves the 2 channels!
+            val existingSource = db.playlistSourceDao().getById("src-m3u")!!
+            db.playlistSourceDao().upsert(
+                existingSource.copy(
+                    includedGroupsJson = SourceGroupFilter.encodeAllowedGroups(listOf("NonExistentGroup")),
+                ),
+            )
+            val wipeAttempt = repo.syncAllEnabledSources()
+            assertEquals(0, wipeAttempt.syncedSources)
+            assertEquals(1, wipeAttempt.failedSources)
+            assertEquals(2, db.channelDao().countForSource("src-m3u"))
+            assertFalse(wipeAttempt.errorMessages.isEmpty())
+        } finally {
+            db.close()
+            tempDir.deleteRecursively()
+        }
+    }
+}

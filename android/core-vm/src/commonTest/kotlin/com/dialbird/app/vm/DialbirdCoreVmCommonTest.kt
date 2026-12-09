@@ -2,6 +2,8 @@ package com.dialbird.app.vm
 
 import com.dialbird.app.MainUiState
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.mapping.CountryChannelFilter
 import com.dialbird.app.data.mapping.CountryFilterConfig
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.ui.theme.DialbirdPaletteTokens
@@ -18,11 +20,17 @@ class DialbirdCoreVmCommonTest {
     @Test
     fun countryFilterExcludeModePreservesUnselectedCountries() {
         val cfg = CountryFilterConfig(
-            allowedCountries = setOf("XX"),
+            allowedCountries = setOf("US"),
             includeUntagged = false,
             mode = CountryFilterMode.EXCLUDE_SELECTED,
         )
-        assertEquals(CountryFilterMode.EXCLUDE_SELECTED, cfg.mode)
+        val usChannel = ChannelEntity(channelId = "ch-us", sourceId = "s1", streamRef = "r1", title = "US| Sports", rawGroup = "US | Sports")
+        val ukChannel = ChannelEntity(channelId = "ch-uk", sourceId = "s1", streamRef = "r2", title = "UK| BBC", rawGroup = "UK | News")
+        val untaggedChannel = ChannelEntity(channelId = "ch-un", sourceId = "s1", streamRef = "r3", title = "Movie Channel", rawGroup = "Cinema")
+
+        assertFalse(CountryChannelFilter.matches(usChannel, cfg))
+        assertTrue(CountryChannelFilter.matches(ukChannel, cfg))
+        assertTrue(CountryChannelFilter.matches(untaggedChannel, cfg))
         assertFalse(DialbirdPaletteTokens.HybridTvDaylight.isDark)
         assertTrue(DialbirdPaletteTokens.HybridTvOled.isDark)
     }

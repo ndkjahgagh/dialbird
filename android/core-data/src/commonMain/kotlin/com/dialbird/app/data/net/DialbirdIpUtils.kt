@@ -17,6 +17,7 @@ object DialbirdIpUtils {
         val nums = LongArray(parts.size)
         for (i in parts.indices) {
             val p = parts[i]
+            if (p[0] !in '0'..'9') return null
             val parsed = when {
                 p.startsWith("0x", ignoreCase = true) -> p.substring(2).takeIf { it.isNotEmpty() }?.toLongOrNull(16)
                 p.length > 1 && p.startsWith("0") -> p.toLongOrNull(8)
@@ -56,6 +57,7 @@ object DialbirdIpUtils {
             host = host.substring(1, host.length - 1)
         }
         val zoneIdx = host.indexOf('%')
+        if (zoneIdx >= 0 && ':' !in host.substring(0, zoneIdx)) return null
         if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
         if (':' !in host || host.length < 2) return null
 
@@ -181,6 +183,7 @@ object DialbirdIpUtils {
             host = host.substring(1, host.length - 1)
         }
         val zoneIdx = host.indexOf('%')
+        if (zoneIdx >= 0 && ':' !in host.substring(0, zoneIdx)) return null
         if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
         if (host.isEmpty()) return null
         return parseFlexibleIpv4Literal(host) ?: if (':' in host) parseIpv6Literal(host) else null
@@ -242,6 +245,16 @@ object DialbirdIpUtils {
     fun isEmbeddedIpv4AddressBytes(bytes: ByteArray): Boolean {
         if (bytes.size != 16) return false
         return isWellKnownNat64Prefix(bytes) || isLocalUseNat64Prefix(bytes) || extractEmbeddedIpv4(bytes) != null
+    }
+
+    /**
+     * Allows well-formed RFC 6052 Well-Known NAT64 (`64:ff9b::/96`) through so [isBlockedSpecialAddressBytes]
+     * and [isPrivateLanAddressBytes] can inspect the embedded IPv4 address directly, while still rejecting
+     * IPv4-mapped, IPv4-compatible, local-use NAT64 (`64:ff9b:1::/48`), ISATAP, 6to4, and Teredo prefixes.
+     */
+    fun isNonNat64TransitionOrMappedIpv6Bytes(bytes: ByteArray): Boolean {
+        if (bytes.size != 16) return false
+        return isLocalUseNat64Prefix(bytes) || (!isWellKnownNat64Prefix(bytes) && extractEmbeddedIpv4(bytes) != null)
     }
 
     fun isBlockedSpecialAddressBytes(bytes: ByteArray): Boolean {

@@ -30,7 +30,8 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class SavedRecordingPlayerUiTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule(order = 0) val restorePreferences = RestoreDialbirdPreferencesRule()
+    @get:Rule(order = 1) val compose = createComposeRule()
 
     @Test
     fun savedPlayerHybridOsdRendersAndControlsPlaybackWithoutPlayerView() {
@@ -52,15 +53,18 @@ class SavedRecordingPlayerUiTest {
             status = Recording.COMPLETE,
         )
         val dir = recording.directory(context)
-        val tsBytes = instrument.context.assets.open("one-second.ts").use { it.readBytes() }
-        dir.mkdirs()
-        dir.resolve("stream.ts").writeBytes(tsBytes)
-        dir.resolve("stream-1.ts").writeBytes(tsBytes)
-        runBlocking {
-            db.recordingDao().upsert(recording)
-        }
-
         try {
+            val tsBytes = instrument.context.assets.open("one-second.ts").use { it.readBytes() }
+            dir.mkdirs()
+            dir.resolve("stream.ts").writeBytes(tsBytes)
+            dir.resolve("stream-1.ts").writeBytes(tsBytes)
+            runBlocking {
+                db.recordingDao().getAll().forEach { existing ->
+                    db.recordingDao().deleteIdle(existing.id)
+                    db.recordingDao().deleteSharedIndexCacheRow(existing.id)
+                }
+                db.recordingDao().upsert(recording)
+            }
             compose.setContent {
                 val model = viewModel<MainViewModel>()
                 LaunchedEffect(model) {
@@ -77,7 +81,7 @@ class SavedRecordingPlayerUiTest {
             }
             compose.onNodeWithText("Saved Smoke Game", substring = true).performScrollTo().assertIsDisplayed()
             // Collapse the overlaid TvNavigationRail by moving focus into RecordingsScreen first.
-            val playButton = compose.onNode(hasText("Play") and hasClickAction())
+            val playButton = compose.onAllNodes(hasText("Play") and hasClickAction())[0]
             playButton.performScrollTo().requestFocus()
             compose.waitForIdle()
             playButton.performClick()
@@ -91,8 +95,8 @@ class SavedRecordingPlayerUiTest {
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("Start Over")).assertExists()
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("-15s")).assertExists()
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("+15s")).assertExists()
-            compose.onNode(hasAnyAncestor(isDialog()) and hasContentDescription("1/2")).assertExists()
-            compose.onNode(hasAnyAncestor(isDialog()) and hasContentDescription("2/2")).assertExists()
+            compose.onNode(hasAnyAncestor(isDialog()) and hasText("1/2")).assertExists()
+            compose.onNode(hasAnyAncestor(isDialog()) and hasContentDescription("Next part (2 of 2)")).assertExists()
             compose.onNode(hasAnyAncestor(isDialog()) and hasText("1.0x")).assertExists()
             compose.onNode(
                 hasAnyAncestor(isDialog()) and (hasText("Pause") or hasText("Play")),

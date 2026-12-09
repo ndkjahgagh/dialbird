@@ -1,11 +1,25 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.runSuspendCatching
+import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.data.config.UxPreferenceKeys
+import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
+import com.dialbird.app.data.net.urlEncodeFormUtf8
+import kotlinx.atomicfu.atomic
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import okio.BufferedSource
 import okio.Closeable
 import okio.IOException
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 class CredentialTransportException(downgraded: Boolean) : IOException(
     if (downgraded) "Provider redirected to HTTP with credentials. Ask for an HTTPS stream URL."
@@ -42,6 +56,9 @@ class HttpBufferedResponse(
     val charsetName: String? = null,
     val contentLength: Long = -1L,
     private val closeAction: () -> Unit = {},
+    val contentRangeHeader: String? = null,
+    val etagHeader: String? = null,
+    val lastModifiedHeader: String? = null,
 ) : Closeable {
     override fun close() {
         var firstErr: Throwable? = null
@@ -87,16 +104,67 @@ data class HttpRequestSpec(
     val registerWithSyncRequests: Boolean = true,
     val forceCloseConnection: Boolean = false,
     val cookieHeader: String? = null,
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HttpRequestSpec) return false
+        return url == other.url &&
+            method == other.method &&
+            headers == other.headers &&
+            userAgent == other.userAgent &&
+            formBody == other.formBody &&
+            (if (rawBody != null) other.rawBody != null && rawBody.contentEquals(other.rawBody) else other.rawBody == null) &&
+            contentType == other.contentType &&
+            zonePolicy == other.zonePolicy &&
+            allowPrivateLan == other.allowPrivateLan &&
+            lanOnly == other.lanOnly &&
+            rootOriginHost == other.rootOriginHost &&
+            connectTimeoutMs == other.connectTimeoutMs &&
+            readTimeoutMs == other.readTimeoutMs &&
+            callTimeoutMs == other.callTimeoutMs &&
+            maxResponseBytes == other.maxResponseBytes &&
+            registerWithSyncRequests == other.registerWithSyncRequests &&
+            forceCloseConnection == other.forceCloseConnection &&
+            cookieHeader == other.cookieHeader
+    }
+
+    override fun hashCode(): Int {
+        var result = url.hashCode()
+        result = 31 * result + method.hashCode()
+        result = 31 * result + headers.hashCode()
+        result = 31 * result + (userAgent?.hashCode() ?: 0)
+        result = 31 * result + (formBody?.hashCode() ?: 0)
+        result = 31 * result + (rawBody?.contentHashCode() ?: 0)
+        result = 31 * result + (contentType?.hashCode() ?: 0)
+        result = 31 * result + (zonePolicy?.hashCode() ?: 0)
+        result = 31 * result + allowPrivateLan.hashCode()
+        result = 31 * result + lanOnly.hashCode()
+        result = 31 * result + (rootOriginHost?.hashCode() ?: 0)
+        result = 31 * result + (connectTimeoutMs?.hashCode() ?: 0)
+        result = 31 * result + (readTimeoutMs?.hashCode() ?: 0)
+        result = 31 * result + (callTimeoutMs?.hashCode() ?: 0)
+        result = 31 * result + maxResponseBytes.hashCode()
+        result = 31 * result + registerWithSyncRequests.hashCode()
+        result = 31 * result + forceCloseConnection.hashCode()
+        result = 31 * result + (cookieHeader?.hashCode() ?: 0)
+        return result
+    }
+}
 
 class HttpRawResponse(
     val code: Int,
     val finalUrl: String,
     val bodyBytes: ByteArray,
-    val bodyText: String,
+    bodyText: String? = null,
     val headers: Map<String, List<String>> = emptyMap(),
     val contentType: String? = null,
-)
+) {
+    private val precomputedBodyText: String? = bodyText
+
+    val bodyText: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        precomputedBodyText ?: bodyBytes.decodeToString()
+    }
+}
 
 fun extractCharsetNameFromContentType(contentType: String?): String? {
     val raw = contentType?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -115,7 +183,7 @@ fun extractCharsetNameFromContentType(contentType: String?): String? {
     return null
 }
 
-internal object IptvHttpSecurity {
+object IptvHttpSecurity {
     const val COIL_ACCEPT_HEADER = "image/jpeg,image/png,image/webp,image/*;q=0.8"
     const val MAX_REDIRECTS = 5
     val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
@@ -207,6 +275,16 @@ internal object IptvHttpSecurity {
         "mono.",
     )
 
+    fun normalizeHost(raw: String): String = StreamUrlResolver.normalizeHost(raw)
+
+    fun isLoopbackHttpUrl(parsed: ParsedHttpUrl): Boolean = StreamUrlResolver.isLoopbackHttpUrl(parsed)
+
+    fun stripSensitiveAuthHeaders(headers: Map<String, String>): Map<String, String> =
+        StreamUrlResolver.stripSensitiveAuthHeaders(headers)
+
+    fun formatMpvHttpHeaderFields(headers: List<Pair<String, String>>): String =
+        StreamUrlResolver.formatMpvHttpHeaderFields(headers)
+
     fun sameOrigin(a: ParsedHttpUrl, b: ParsedHttpUrl): Boolean =
         a.scheme.equals(b.scheme, ignoreCase = true) &&
             a.host.equals(b.host, ignoreCase = true) &&
@@ -261,6 +339,17 @@ internal object IptvHttpSecurity {
             if (activeSecrets.any { s -> s.length >= 3 && value.contains(s, ignoreCase = false) }) return true
         }
         return false
+    }
+
+    fun containsJsonCredentialKeys(
+        rawBody: ByteArray?,
+        activeSecrets: Collection<String>,
+    ): Boolean {
+        if (rawBody == null || rawBody.isEmpty() || rawBody.size > 65_536) return false
+        val text = rawBody.decodeToString()
+        if (activeSecrets.any { s -> s.length >= 3 && text.contains(s, ignoreCase = false) }) return true
+        val low = text.lowercase()
+        return CRED_FORM_KEYS.any { k -> "\"$k\"" in low }
     }
 
     fun checkTransport(
@@ -360,11 +449,260 @@ internal object IptvHttpSecurity {
             if (StreamUrlResolver.isValidCustomHeaderName(k)) {
                 val safeV = StreamUrlResolver.sanitizeHeaderValue(v)
                 if (safeV.isNotEmpty()) {
-                    out[k.trim()] = safeV
+                    val cleanKey = k.trim()
+                    val existingKey = out.keys.firstOrNull { it.equals(cleanKey, ignoreCase = true) }
+                    if (existingKey != null && existingKey != cleanKey) {
+                        out.remove(existingKey)
+                    }
+                    out[cleanKey] = safeV
                 }
             }
         }
         return out
+    }
+}
+
+enum class DohProvider(
+    val id: String,
+    val displayName: String,
+    val endpointUrl: String,
+    val usesWireFormat: Boolean,
+) {
+    CLOUDFLARE(
+        id = "cloudflare",
+        displayName = "Cloudflare",
+        endpointUrl = "https://cloudflare-dns.com/dns-query",
+        usesWireFormat = false,
+    ),
+    QUAD9(
+        id = "quad9",
+        displayName = "Quad9",
+        endpointUrl = "https://dns.quad9.net/dns-query",
+        usesWireFormat = true,
+    ),
+    GOOGLE(
+        id = "google",
+        displayName = "Google",
+        endpointUrl = "https://dns.google/resolve",
+        usesWireFormat = false,
+    ),
+    ;
+
+    companion object {
+        fun fromId(raw: String?): DohProvider {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.id == clean } ?: CLOUDFLARE
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin DNS-over-HTTPS (DoH) safety policy, DNS-JSON parser, and RFC 8484 wireformat codec.
+ * Strictly bypasses DoH for RFC1918, CGNAT, ULA, link-local, loopback, `.local`/LAN suffixes,
+ * single-label hostnames, numeric IP literals, and DoH provider hostnames themselves.
+ */
+object PublicDohPolicy {
+    private val DOH_ENDPOINT_HOSTS = setOf(
+        "cloudflare-dns.com",
+        "dns.quad9.net",
+        "dns.google",
+    )
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    fun shouldBypassDoh(rawHost: String): Boolean {
+        var host = StreamUrlResolver.normalizeHost(rawHost)
+        val zoneIdx = host.indexOf('%')
+        if (zoneIdx >= 0) host = host.substring(0, zoneIdx)
+        if (host.isEmpty()) return true
+        if (host in DOH_ENDPOINT_HOSTS) return true
+        if (DialbirdIpUtils.parseIpLiteralBytes(host) != null) return true
+        if ('.' !in host) return true
+        if (StreamUrlResolver.isPrivateLanHostString(host)) return true
+        return false
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    fun buildDohQueryUrl(provider: DohProvider, hostname: String, recordType: String = "A"): String {
+        val cleanHost = hostname.trim().trimEnd('.')
+        return if (provider.usesWireFormat) {
+            val qType = if (recordType.equals("AAAA", ignoreCase = true)) 28 else 1
+            val wire = encodeDnsWireQuery(cleanHost, qType)
+            val b64 = Base64.UrlSafe.encode(wire).trimEnd('=')
+            "${provider.endpointUrl}?dns=$b64"
+        } else {
+            val rType = if (recordType.equals("AAAA", ignoreCase = true)) "AAAA" else "A"
+            "${provider.endpointUrl}?name=${urlEncodeFormUtf8(cleanHost)}&type=$rType"
+        }
+    }
+
+    fun acceptHeaderFor(provider: DohProvider): String =
+        if (provider.usesWireFormat) "application/dns-message" else "application/dns-json"
+
+    internal fun isNegativeReply(provider: DohProvider, body: ByteArray): Boolean {
+        if (provider.usesWireFormat) {
+            if (body.size < 12 || (body[2].toInt() and 0x82) != 0x80) return false
+            val code = body[3].toInt() and 0x0f
+            return code == 3 || (code == 0 && body[6].toInt() == 0 && body[7].toInt() == 0)
+        }
+        val root = runCatching { json.parseToJsonElement(body.decodeToString()) as? JsonObject }.getOrNull() ?: return false
+        val status = (root["Status"] as? JsonPrimitive)?.intOrNull
+        return status == 3 || (status == 0 && (root["Answer"] == null || (root["Answer"] as? JsonArray)?.isEmpty() == true))
+    }
+
+    fun parseDohResponse(provider: DohProvider, body: ByteArray): List<ByteArray> =
+        if (provider.usesWireFormat) {
+            parseDnsWireAddresses(body)
+        } else {
+            parseDohJsonAddresses(body.decodeToString())
+        }
+
+    fun parseDohJsonAddresses(rawJson: String): List<ByteArray> {
+        val root = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull() ?: return emptyList()
+        val status = (root["Status"] as? JsonPrimitive)?.intOrNull ?: return emptyList()
+        if (status != 0) return emptyList()
+        val answers = root["Answer"] as? JsonArray ?: return emptyList()
+        val out = ArrayList<ByteArray>(answers.size)
+        for (el in answers) {
+            val obj = el as? JsonObject ?: continue
+            val rrType = (obj["type"] as? JsonPrimitive)?.intOrNull ?: continue
+            val data = (obj["data"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (data.isEmpty()) continue
+            val bytes = when (rrType) {
+                1 -> DialbirdIpUtils.parseFlexibleIpv4Literal(data)
+                28 -> DialbirdIpUtils.parseIpv6Literal(data)
+                else -> null
+            } ?: continue
+            if (!DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes) &&
+                !DialbirdIpUtils.isPrivateLanAddressBytes(bytes)
+            ) {
+                out.add(bytes)
+            }
+        }
+        return out.sortedBy { if (it.size == 4) 0 else 1 }
+    }
+
+    fun encodeDnsWireQuery(hostname: String, recordType: Int = 1): ByteArray {
+        val labels = hostname.trim().trimEnd('.').split('.').filter { it.isNotEmpty() }
+        val out = ArrayList<Byte>(32 + hostname.length)
+        // Header: ID=0 (RFC 8484 §4.1), Flags=0x0100 (RD=1), QDCOUNT=1, AN/NS/AR=0
+        out.add(0); out.add(0)
+        out.add(0x01); out.add(0x00)
+        out.add(0); out.add(1)
+        out.add(0); out.add(0)
+        out.add(0); out.add(0)
+        out.add(0); out.add(0)
+        for (label in labels) {
+            val bytes = label.encodeToByteArray()
+            val len = bytes.size.coerceAtMost(63)
+            out.add(len.toByte())
+            for (i in 0 until len) out.add(bytes[i])
+        }
+        out.add(0) // Root label
+        out.add(((recordType ushr 8) and 0xFF).toByte())
+        out.add((recordType and 0xFF).toByte())
+        // Class IN = 1
+        out.add(0); out.add(1)
+        return out.toByteArray()
+    }
+
+    fun parseDnsWireAddresses(packet: ByteArray): List<ByteArray> {
+        if (packet.size < 12) return emptyList()
+        fun u8(idx: Int): Int = packet[idx].toInt() and 0xFF
+        fun u16(idx: Int): Int = (u8(idx) shl 8) or u8(idx + 1)
+
+        val flags = u16(2)
+        val rcode = flags and 0x0F
+        if (rcode != 0) return emptyList()
+        val qdCount = u16(4)
+        val anCount = u16(6)
+        if (anCount <= 0) return emptyList()
+
+        fun skipName(startIdx: Int): Int {
+            var pos = startIdx
+            var steps = 0
+            while (pos < packet.size && steps < 128) {
+                steps++
+                val len = u8(pos)
+                if (len == 0) return pos + 1
+                if ((len and 0xC0) == 0xC0) {
+                    return if (pos + 1 < packet.size) pos + 2 else -1
+                }
+                if ((len and 0xC0) != 0) return -1
+                pos += 1 + len
+            }
+            return -1
+        }
+
+        var cursor = 12
+        for (q in 0 until qdCount) {
+            cursor = skipName(cursor)
+            if (cursor < 0 || cursor + 4 > packet.size) return emptyList()
+            cursor += 4 // QTYPE + QCLASS
+        }
+
+        val out = ArrayList<ByteArray>(anCount)
+        for (a in 0 until anCount) {
+            cursor = skipName(cursor)
+            if (cursor < 0 || cursor + 10 > packet.size) break
+            val rrType = u16(cursor)
+            val rrClass = u16(cursor + 2)
+            val rdLength = u16(cursor + 8)
+            cursor += 10
+            if (cursor + rdLength > packet.size) break
+            if (rrClass == 1) {
+                val bytes = when {
+                    rrType == 1 && rdLength == 4 -> packet.copyOfRange(cursor, cursor + 4)
+                    rrType == 28 && rdLength == 16 -> packet.copyOfRange(cursor, cursor + 16)
+                    else -> null
+                }
+                if (bytes != null &&
+                    !DialbirdIpUtils.isBlockedSpecialAddressBytes(bytes) &&
+                    !DialbirdIpUtils.isPrivateLanAddressBytes(bytes)
+                ) {
+                    out.add(bytes)
+                }
+            }
+            cursor += rdLength
+        }
+        return out.sortedBy { if (it.size == 4) 0 else 1 }
+    }
+}
+
+object PublicDohResolver {
+    private val enabledRef = atomic(false)
+    private val providerRef = atomic(DohProvider.CLOUDFLARE)
+
+    fun configure(enabled: Boolean, providerId: String = "cloudflare") {
+        enabledRef.value = enabled
+        providerRef.value = DohProvider.fromId(providerId)
+    }
+
+    fun isEnabled(): Boolean = enabledRef.value
+
+    fun currentProvider(): DohProvider = providerRef.value
+
+    fun hydrateFromPrefs(prefs: PreferencesStore) {
+        val enabled = runCatching { prefs.getBoolean(UxPreferenceKeys.KEY_DOH_ENABLED, false) }.getOrDefault(false)
+        val provider = runCatching {
+            prefs.getString(UxPreferenceKeys.KEY_DOH_PROVIDER, "cloudflare")
+        }.getOrNull()
+        configure(enabled = enabled, providerId = provider ?: "cloudflare")
+    }
+
+    suspend fun resolveHostSuspend(
+        hostname: String,
+        fetcher: suspend (url: String, acceptHeader: String) -> ByteArray?,
+    ): List<ByteArray> {
+        if (!isEnabled() || PublicDohPolicy.shouldBypassDoh(hostname)) return emptyList()
+        val provider = currentProvider()
+        val accept = PublicDohPolicy.acceptHeaderFor(provider)
+        val out = ArrayList<ByteArray>(4)
+        for (recordType in listOf("A", "AAAA")) {
+            val url = PublicDohPolicy.buildDohQueryUrl(provider, hostname, recordType)
+            val body = runSuspendCatching { fetcher(url, accept) }.getOrNull() ?: continue
+            out.addAll(PublicDohPolicy.parseDohResponse(provider, body))
+        }
+        return out.sortedBy { if (it.size == 4) 0 else 1 }
     }
 }
 
@@ -413,6 +751,9 @@ expect class IptvHttpClient() {
         fun clearJellyfinArtworkAuth()
         fun setJellyfinArtworkAuth(originUrl: String?, authHeader: String?)
         fun resolveJellyfinArtworkAuthHeader(allowedOriginUrl: String): String?
+        fun clearPlexArtworkAuth()
+        fun setPlexArtworkAuth(originUrl: String?, token: String?)
+        fun resolvePlexArtworkToken(candidateUrl: String): String?
         fun clearNegativeDnsCache()
         fun sameOrigin(aUrl: String, bUrl: String): Boolean
         fun isTrustedJellyfinAuthOrigin(candidateUrl: String, allowedOriginUrl: String): Boolean
@@ -422,5 +763,9 @@ expect class IptvHttpClient() {
             strictHttps: Boolean = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
         ): Boolean
         fun isRetryableStaleStreamIo(e: IOException): Boolean
+        fun configureDoh(enabled: Boolean, providerId: String = "cloudflare")
+        fun isDohEnabled(): Boolean
+        fun currentDohProvider(): DohProvider
+        fun hydrateDohPrefs(prefs: PreferencesStore)
     }
 }

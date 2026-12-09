@@ -1,16 +1,23 @@
 package com.dialbird.app.vm
 
+import com.dialbird.app.ActivePlaybackState
 import com.dialbird.app.ActivePlaybackTarget
+import com.dialbird.app.JellyfinSkipSegmentMode
 import com.dialbird.app.JellyfinUiState
 import com.dialbird.app.MainUiState
 import com.dialbird.app.NavSection
+import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.JellyfinConfig
 import com.dialbird.app.data.config.ParentRules
+import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.jellyfin.JellyfinClient
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinLibraryView
+import com.dialbird.app.jellyfin.JellyfinMediaSegment
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
+import com.dialbird.app.jellyfin.MediaSegmentType
 import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.vm.core.JellyfinPlatform
@@ -20,6 +27,7 @@ import com.dialbird.app.vm.core.Strings
 import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.app.vm.core.UiStateAccess
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -30,13 +38,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
-import okhttp3.HttpUrl
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -111,11 +129,13 @@ class JellyfinControllerTest {
         var loaderShutdowns = 0
         var artworkCleared = 0
         var artworkAuth: Pair<com.dialbird.app.data.net.ParsedHttpUrl, String>? = null
+        var localLanNetwork: Boolean? = null
         override fun shutdownJellyfinImageLoader() { loaderShutdowns++ }
         override fun clearJellyfinArtworkAuth() { artworkCleared++; artworkAuth = null }
         override fun setJellyfinArtworkAuth(origin: com.dialbird.app.data.net.ParsedHttpUrl, authHeader: String) { artworkAuth = origin to authHeader }
         override fun deviceModel() = model
         override fun elapsedRealtime() = 0L
+        override fun isOnLocalLanNetwork(): Boolean? = localLanNetwork
     }
 
     private class FakeSecrets(var cfg: JellyfinConfig = JellyfinConfig()) : JellyfinSecretStore {
@@ -142,8 +162,12 @@ class JellyfinControllerTest {
         val clientsCreated: () -> Int,
     )
 
-    private fun TestScope.env(initial: MainUiState = MainUiState(), secrets: FakeSecrets = FakeSecrets()): Env {
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+    private fun TestScope.env(
+        initial: MainUiState = MainUiState(),
+        secrets: FakeSecrets = FakeSecrets(),
+        prefs: PreferencesStore? = null,
+    ): Env {
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ui = FakeUi(initial); val host = FakeHost(); val playback = FakePlayback(); val platform = FakePlatform()
         val toasts = ToastController(parent, mainImmediate = dispatcher)
         var created = 0
@@ -161,6 +185,7 @@ class JellyfinControllerTest {
             clientFactory = { created++; JellyfinClient(OkHttpClient()) },
             ioDispatcher = dispatcher,
             mainImmediate = dispatcher,
+            prefs = prefs,
         )
         return Env(c, ui, host, playback, platform, secrets, toasts) { created }
     }
@@ -246,11 +271,11 @@ class JellyfinControllerTest {
     }
 
     @Test fun cancelQuickConnect_resetsStateAndBumpsAttemptGen() = runTest(dispatcher) {
-        val e = env(configuredUi { it.copy(quickConnectCode = "123456", quickConnectSecret = "s", quickConnectPolling = true, authBusy = true, authError = "x") })
+        val e = env(configuredUi { it.copy(quickConnectCode = "123456", quickConnectPolling = true, authBusy = true, authError = "x") })
         val before = e.c.jellyfinAuthAttemptGen.get()
         e.c.cancelJellyfinQuickConnect()
         val jf = e.ui.value.jellyfin
-        assertEquals("", jf.quickConnectCode); assertEquals("", jf.quickConnectSecret)
+        assertEquals("", jf.quickConnectCode)
         assertFalse(jf.quickConnectPolling); assertFalse(jf.authBusy); assertNull(jf.authError)
         assertEquals(before + 1, e.c.jellyfinAuthAttemptGen.get())
     }
@@ -333,6 +358,9 @@ class JellyfinControllerTest {
         e.c.getOrCreateJellyfinClient()
         e.c.jellyfinBackgroundResumePosMs = 5_000L
         e.c.disconnectJellyfin()
+        runCurrent()
+        assertEquals("${VmStringKey.JELLYFIN_DISCONNECTED_TOAST}", e.toasts.state.value?.message)
+        advanceUntilIdle()
         assertNull(e.c.client)
         assertEquals(PlaybackConstants.TIME_UNSET, e.c.jellyfinBackgroundResumePosMs)
         assertEquals(1L, e.c.jellyfinCredentialGen.get())
@@ -345,9 +373,6 @@ class JellyfinControllerTest {
         assertEquals("", e.ui.value.selectedOnDemandSourceKey)
         assertEquals(0, e.playback.closes)
         assertEquals(0, e.host.castDisconnects)
-        runCurrent()
-        assertEquals("${VmStringKey.JELLYFIN_DISCONNECTED_TOAST}", e.toasts.state.value?.message)
-        advanceUntilIdle()
         assertEquals(1, secrets.cleared)
         assertEquals(1, e.host.secretsRefreshed)
     }
@@ -368,10 +393,10 @@ class JellyfinControllerTest {
         e.host.activeCastTarget = target("cast")
         e.host.pendingCastTarget = target("pending")
         e.c.disconnectJellyfin()
+        advanceUntilIdle()
         assertEquals(1, e.playback.closes)
         assertEquals(1, e.host.castDisconnects)
         assertEquals(1, e.host.credentialWarningsCancelled)
-        advanceUntilIdle()
     }
 
     @Test fun browseEntryPoints_noOpWhenNotConfiguredOrReplaysLocked() = runTest(dispatcher) {
@@ -464,7 +489,7 @@ class JellyfinControllerTest {
 
     @Test fun cancelPendingPlan_bumpsGenAndCancelsJob() = runTest(dispatcher) {
         val e = env()
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val job = parent.launch { kotlinx.coroutines.awaitCancellation() }
         e.c.jellyfinPlaybackPlanJob = job
         e.c.cancelPendingJellyfinPlaybackPlan()
@@ -516,5 +541,215 @@ class JellyfinControllerTest {
         advanceUntilIdle()
         runCurrent()
         assertFalse(e.c.jellyfinHomeStale)
+    }
+
+    private fun TestScope.mockEnv(
+        initial: MainUiState = MainUiState(),
+        secrets: FakeSecrets = FakeSecrets(configured),
+        handler: (okhttp3.Request, String) -> Response,
+    ): Env {
+        // Use backgroundScope so active heartbeats never hang runTest teardown if an assertion fails.
+        val parent = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
+        val ui = FakeUi(initial)
+        val host = FakeHost()
+        val playback = FakePlayback()
+        val platform = FakePlatform()
+        val toasts = ToastController(parent, mainImmediate = dispatcher)
+        var created = 0
+        val okClient = IptvHttpClient.createGuardedClient(defaultAllowPrivateLan = true)
+            .newBuilder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                handler(req, buf.readUtf8())
+            }
+            .build()
+        val c = JellyfinController(
+            parent = parent,
+            ui = ui,
+            host = host,
+            playback = playback,
+            platform = platform,
+            secretStore = secrets,
+            configMutex = Mutex(),
+            toasts = toasts,
+            strings = FakeStrings,
+            clientFactory = { created++; JellyfinClient(IptvHttpClient(okClient)) },
+            ioDispatcher = dispatcher,
+            mainImmediate = dispatcher,
+        )
+        return Env(c, ui, host, playback, platform, secrets, toasts) { created }
+    }
+
+    private suspend fun TestScope.awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (!predicate()) {
+            runCurrent()
+            if (predicate()) return
+            if (System.nanoTime() >= deadline) break
+            withContext(Dispatchers.Default) { kotlinx.coroutines.delay(15L) }
+        }
+        runCurrent()
+    }
+
+    @Test fun activeSkipSegment_exposesCommercialRecapAndPreviewAlongsideIntroAndOutro() = runTest(dispatcher) {
+        val e = env(
+            configuredUi().copy(
+                singlePlayer = ActivePlaybackState(
+                    isSinglePlayerOpen = true,
+                    isJellyfinPlayback = true,
+                    activeMediaSegments = listOf(
+                        JellyfinMediaSegment("recap", MediaSegmentType.RECAP, 0L, 10_000L),
+                        JellyfinMediaSegment("intro", MediaSegmentType.INTRO, 10_000L, 40_000L),
+                        JellyfinMediaSegment("comm", MediaSegmentType.COMMERCIAL, 100_000L, 130_000L),
+                        JellyfinMediaSegment("outro", MediaSegmentType.OUTRO, 500_000L, 530_000L),
+                        JellyfinMediaSegment("prev", MediaSegmentType.PREVIEW, 530_000L, 560_000L),
+                        JellyfinMediaSegment("unk", MediaSegmentType.UNKNOWN, 600_000L, 620_000L),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(MediaSegmentType.RECAP, e.c.activeSkipSegment(5_000L)?.type)
+        assertEquals(MediaSegmentType.INTRO, e.c.activeSkipSegment(20_000L)?.type)
+        assertEquals(MediaSegmentType.COMMERCIAL, e.c.activeSkipSegment(115_000L)?.type)
+        assertEquals(MediaSegmentType.OUTRO, e.c.activeSkipSegment(510_000L)?.type)
+        assertEquals(MediaSegmentType.PREVIEW, e.c.activeSkipSegment(545_000L)?.type)
+        assertNull(e.c.activeSkipSegment(610_000L))
+    }
+
+    @Test fun pauseResume_sendsImmediateProgressWithIsPaused_andStateEndedSendsStoppedAndFreezesUpNext() = runTest(dispatcher) {
+        val jsonCodec = Json { ignoreUnknownKeys = true }
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        val e = mockEnv(
+            initial = configuredUi().copy(
+                singlePlayer = ActivePlaybackState(
+                    isSinglePlayerOpen = true,
+                    isJellyfinPlayback = true,
+                    isPaused = false,
+                ),
+            ),
+        ) { req, body ->
+            requests.add(req.url.encodedPath to body)
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(204)
+                .message("No Content")
+                .body(ByteArray(0).toResponseBody(null))
+                .build()
+        }
+        try {
+            e.c.getOrCreateJellyfinClient()
+            val t = target("ps-live-1").copy(
+                item = item().copy(runTimeTicks = 1_200_000_000L), // 120_000 ms
+            )
+            e.playback.activeTarget = t
+            e.playback.position = 25_000L
+            e.host.playbackStatus = SlotPlaybackStatus.READY
+
+            e.c.startJellyfinProgressHeartbeat(t)
+            runCurrent()
+
+            // Pause transition triggers immediate /Sessions/Playing/Progress via event callback without waiting 15s!
+            e.ui.update { it.copy(singlePlayer = it.singlePlayer.copy(isPaused = true)) }
+            e.c.onPlaybackPauseChanged(isPaused = true, positionMs = 25_000L)
+            awaitCondition { requests.any { it.first.endsWith("/Sessions/Playing/Progress") } }
+            assertEquals(1, requests.count { it.first.endsWith("/Sessions/Playing/Progress") })
+            val pauseObj = jsonCodec.parseToJsonElement(requests.last().second).jsonObject
+            assertEquals(true, pauseObj["IsPaused"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("DirectPlay", pauseObj["PlayMethod"]?.jsonPrimitive?.contentOrNull)
+
+            // Direct hook for resume also sends immediate /Sessions/Playing/Progress with IsPaused=false
+            e.ui.update { it.copy(singlePlayer = it.singlePlayer.copy(isPaused = false)) }
+            e.playback.position = 30_000L
+            e.c.onPlaybackPauseChanged(isPaused = false, positionMs = 30_000L)
+            awaitCondition { requests.count { it.first.endsWith("/Sessions/Playing/Progress") } >= 2 }
+            val resumeObj = jsonCodec.parseToJsonElement(requests.last().second).jsonObject
+            assertEquals(false, resumeObj["IsPaused"]?.jsonPrimitive?.booleanOrNull)
+
+            // STATE_ENDED triggers /Sessions/Playing/Stopped on the 15s heartbeat with accurate final position
+            e.playback.position = 120_000L
+            e.host.playbackStatus = SlotPlaybackStatus.ENDED
+            advanceTimeBy(15_000L)
+            awaitCondition { requests.any { it.first.endsWith("/Sessions/Playing/Stopped") } && e.c.jellyfinHomeStale }
+            val stopEntry = requests.firstOrNull { it.first.endsWith("/Sessions/Playing/Stopped") }
+            assertNotNull(stopEntry)
+            val stopObj = jsonCodec.parseToJsonElement(stopEntry!!.second).jsonObject
+            assertEquals(1_200_000_000L, stopObj["PositionTicks"]?.jsonPrimitive?.content?.toLong())
+            assertTrue(e.c.jellyfinHomeStale)
+        } finally {
+            e.c.cancelProgressHeartbeat()
+        }
+    }
+
+    @Test fun upNextCountdown_freezesProgressTicksBehindOverlay() = runTest(dispatcher) {
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        val e = mockEnv(
+            initial = configuredUi().copy(
+                singlePlayer = ActivePlaybackState(
+                    isSinglePlayerOpen = true,
+                    isJellyfinPlayback = true,
+                    upNextCountdownSec = 5,
+                ),
+            ),
+        ) { req, body ->
+            requests.add(req.url.encodedPath to body)
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(204)
+                .message("No Content")
+                .body(ByteArray(0).toResponseBody(null))
+                .build()
+        }
+        try {
+            e.c.getOrCreateJellyfinClient()
+            val t = target("ps-upnext")
+            e.playback.activeTarget = t
+            e.playback.position = 50_000L
+            e.host.playbackStatus = SlotPlaybackStatus.READY
+
+            e.c.startJellyfinProgressHeartbeat(t)
+            advanceTimeBy(20_000L)
+            runCurrent()
+            assertTrue("Expected zero progress ticks while Up-Next countdown overlay is visible", requests.isEmpty())
+        } finally {
+            e.c.cancelProgressHeartbeat()
+        }
+    }
+
+    @Test fun skipSegmentMode_persistsToPreferencesStoreAndHydratesOnInit() = runTest(dispatcher) {
+        val prefs = InMemoryPreferencesStore()
+        val first = env(prefs = prefs)
+        first.c.setSkipSegmentMode(JellyfinSkipSegmentMode.AUTO_SKIP)
+        assertEquals(JellyfinSkipSegmentMode.AUTO_SKIP, first.ui.value.jellyfinSkipMode)
+        assertEquals("AUTO_SKIP", prefs.getString("jellyfin_skip_mode", null))
+
+        val second = env(prefs = prefs)
+        assertEquals(JellyfinSkipSegmentMode.AUTO_SKIP, second.ui.value.jellyfinSkipMode)
+    }
+
+    @Test fun flushActiveSessionStops_deliversStoppedReportAndClearsClient() = runTest(dispatcher) {
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        val e = mockEnv(initial = configuredUi()) { req, body ->
+            requests.add(req.url.encodedPath to body)
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(204)
+                .message("No Content")
+                .body(ByteArray(0).toResponseBody(null))
+                .build()
+        }
+        e.c.getOrCreateJellyfinClient()
+        val active = target("ps-flush-1")
+        e.c.flushActiveSessionStops(
+            isCasting = false,
+            activeTarget = active,
+            slot0PositionMs = 42_000L,
+        )
+        assertNull(e.c.client)
+        assertTrue(requests.any { it.first.endsWith("/Sessions/Playing/Stopped") })
     }
 }

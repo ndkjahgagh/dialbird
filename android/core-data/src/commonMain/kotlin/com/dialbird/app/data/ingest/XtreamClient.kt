@@ -84,8 +84,28 @@ class XtreamClient(
         maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
         onAuthenticated: suspend (XtreamAccountInfo) -> Unit = {},
         onLiveCandidate: suspend (MappedChannelCandidate) -> Unit,
+    ): XtreamStreamingStats = fetchXtreamSourceStreamingAtDnsIndexAsync(
+        sourceId = sourceId,
+        secrets = secrets,
+        userAgent = userAgent,
+        includeSportsReplayVod = includeSportsReplayVod,
+        backupDnsIndex = if (useBackupDns) 1 else 0,
+        maxEntries = maxEntries,
+        onAuthenticated = onAuthenticated,
+        onLiveCandidate = onLiveCandidate,
+    )
+
+    suspend fun fetchXtreamSourceStreamingAtDnsIndexAsync(
+        sourceId: String,
+        secrets: SourceSecrets,
+        userAgent: String,
+        includeSportsReplayVod: Boolean,
+        backupDnsIndex: Int = 0,
+        maxEntries: Int = M3uStreamParser.DEFAULT_MAX_ENTRIES,
+        onAuthenticated: suspend (XtreamAccountInfo) -> Unit = {},
+        onLiveCandidate: suspend (MappedChannelCandidate) -> Unit,
     ): XtreamStreamingStats {
-        val apiBase = StreamUrlResolver.resolveXtreamApiUrl(secrets, useBackupDns)
+        val apiBase = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex)
         val u = urlEncodeFormUtf8(secrets.xtreamUsername)
         val p = urlEncodeFormUtf8(secrets.xtreamPassword)
         val authQs = "username=$u&password=$p"
@@ -185,8 +205,21 @@ class XtreamClient(
         userAgent: String,
         kind: VodKind,
         useBackupDns: Boolean = false,
+    ): List<VodCategory> = fetchVodCategoriesAtDnsIndexAsync(
+        secrets = secrets,
+        userAgent = userAgent,
+        kind = kind,
+        backupDnsIndex = if (useBackupDns) 1 else 0,
+    )
+
+    /** Strictly on-demand VOD category listing — NEVER called during Live TV / EPG sync. */
+    suspend fun fetchVodCategoriesAtDnsIndexAsync(
+        secrets: SourceSecrets,
+        userAgent: String,
+        kind: VodKind,
+        backupDnsIndex: Int = 0,
     ): List<VodCategory> {
-        val apiBase = StreamUrlResolver.resolveXtreamApiUrl(secrets, useBackupDns)
+        val apiBase = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex)
         val u = urlEncodeFormUtf8(secrets.xtreamUsername)
         val p = urlEncodeFormUtf8(secrets.xtreamPassword)
         val action = if (kind == VodKind.MOVIE) "get_vod_categories" else "get_series_categories"
@@ -211,8 +244,29 @@ class XtreamClient(
         categoryName: String,
         maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
         useBackupDns: Boolean = false,
+    ): VodCategoryPageResult = fetchVodItemsByCategoryAtDnsIndexAsync(
+        sourceId = sourceId,
+        secrets = secrets,
+        userAgent = userAgent,
+        kind = kind,
+        categoryId = categoryId,
+        categoryName = categoryName,
+        maxItems = maxItems,
+        backupDnsIndex = if (useBackupDns) 1 else 0,
+    )
+
+    /** Strictly on-demand per-category VOD / Series listing — NEVER called during Live TV / EPG sync. */
+    suspend fun fetchVodItemsByCategoryAtDnsIndexAsync(
+        sourceId: String,
+        secrets: SourceSecrets,
+        userAgent: String,
+        kind: VodKind,
+        categoryId: String,
+        categoryName: String,
+        maxItems: Int = DEFAULT_MAX_VOD_PER_CATEGORY,
+        backupDnsIndex: Int = 0,
     ): VodCategoryPageResult {
-        val apiBase = StreamUrlResolver.resolveXtreamApiUrl(secrets, useBackupDns)
+        val apiBase = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex)
         val u = urlEncodeFormUtf8(secrets.xtreamUsername)
         val p = urlEncodeFormUtf8(secrets.xtreamPassword)
         val action = if (kind == VodKind.MOVIE) "get_vod_streams" else "get_series"
@@ -238,9 +292,22 @@ class XtreamClient(
         secrets: SourceSecrets,
         userAgent: String,
         useBackupDns: Boolean = false,
+    ): VodDetailInfo = fetchMovieInfoAtDnsIndexAsync(
+        item = item,
+        secrets = secrets,
+        userAgent = userAgent,
+        backupDnsIndex = if (useBackupDns) 1 else 0,
+    )
+
+    /** Strictly on-demand movie metadata fetch. */
+    suspend fun fetchMovieInfoAtDnsIndexAsync(
+        item: VodCatalogItem,
+        secrets: SourceSecrets,
+        userAgent: String,
+        backupDnsIndex: Int = 0,
     ): VodDetailInfo {
         val vodId = item.providerItemId.ifBlank { return VodDetailInfo(item = item) }
-        val apiBase = StreamUrlResolver.resolveXtreamApiUrl(secrets, useBackupDns)
+        val apiBase = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex)
         val u = urlEncodeFormUtf8(secrets.xtreamUsername)
         val p = urlEncodeFormUtf8(secrets.xtreamPassword)
         val effectiveUa = userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
@@ -260,9 +327,22 @@ class XtreamClient(
         secrets: SourceSecrets,
         userAgent: String,
         useBackupDns: Boolean = false,
+    ): VodDetailInfo = fetchSeriesInfoAtDnsIndexAsync(
+        item = item,
+        secrets = secrets,
+        userAgent = userAgent,
+        backupDnsIndex = if (useBackupDns) 1 else 0,
+    )
+
+    /** Strictly on-demand series seasons & episodes fetch. */
+    suspend fun fetchSeriesInfoAtDnsIndexAsync(
+        item: VodCatalogItem,
+        secrets: SourceSecrets,
+        userAgent: String,
+        backupDnsIndex: Int = 0,
     ): VodDetailInfo {
         val seriesId = item.providerItemId.ifBlank { return VodDetailInfo(item = item) }
-        val apiBase = StreamUrlResolver.resolveXtreamApiUrl(secrets, useBackupDns)
+        val apiBase = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex)
         val u = urlEncodeFormUtf8(secrets.xtreamUsername)
         val p = urlEncodeFormUtf8(secrets.xtreamPassword)
         val effectiveUa = userAgent.ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
@@ -284,10 +364,27 @@ class XtreamClient(
         userAgent: String,
         limit: Int = 8,
         useBackupDns: Boolean = false,
+    ): List<EpgProgramEntity> = fetchShortEpgAtDnsIndexAsync(
+        sourceId = sourceId,
+        secrets = secrets,
+        streamId = streamId,
+        userAgent = userAgent,
+        limit = limit,
+        backupDnsIndex = if (useBackupDns) 1 else 0,
+    )
+
+    /** Lazy single-channel short EPG fallback when bulk XMLTV has no programs for an Xtream stream. */
+    suspend fun fetchShortEpgAtDnsIndexAsync(
+        sourceId: String,
+        secrets: SourceSecrets,
+        streamId: String,
+        userAgent: String,
+        limit: Int = 8,
+        backupDnsIndex: Int = 0,
     ): List<EpgProgramEntity> {
         val cleanId = streamId.trim()
         if (cleanId.isEmpty()) return emptyList()
-        val apiBase = StreamUrlResolver.resolveXtreamApiUrl(secrets, useBackupDns)
+        val apiBase = StreamUrlResolver.resolveXtreamApiUrlAtDnsIndex(secrets, backupDnsIndex)
         val u = urlEncodeFormUtf8(secrets.xtreamUsername)
         val p = urlEncodeFormUtf8(secrets.xtreamPassword)
         val idEnc = urlEncodeFormUtf8(cleanId)
@@ -300,6 +397,42 @@ class XtreamClient(
         ).use { resp ->
             parseShortEpg(resp.source, sourceId, fallbackTvgIdLower = "xtream:$cleanId")
         }
+    }
+
+    suspend fun fetchShortEpgWithFailoverAsync(
+        sourceId: String,
+        secrets: SourceSecrets,
+        streamId: String,
+        userAgent: String,
+        limit: Int = 8,
+        preferredDnsIndex: Int = 0,
+    ): List<EpgProgramEntity> {
+        val candidates = StreamUrlResolver.resolveXtreamBaseCandidates(secrets)
+        val totalCount = maxOf(1, candidates.size)
+        val startIdx = preferredDnsIndex.coerceIn(0, totalCount - 1)
+        val order = (startIdx until totalCount) + (0 until startIdx)
+        var lastError: Exception? = null
+        var receivedEmptySchedule = false
+        for (dnsIdx in order) {
+            try {
+                val programs = fetchShortEpgAtDnsIndexAsync(
+                    sourceId = sourceId,
+                    secrets = secrets,
+                    streamId = streamId,
+                    userAgent = userAgent,
+                    limit = limit,
+                    backupDnsIndex = dnsIdx,
+                )
+                if (programs.isNotEmpty()) return programs
+                receivedEmptySchedule = true
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        if (!receivedEmptySchedule) lastError?.let { throw it }
+        return emptyList()
     }
 
     companion object : XtreamClientCompanionBase() {
@@ -475,7 +608,7 @@ class XtreamClient(
             ) {
                 runCatching {
                     val decoded = Base64.Default.decode(clean).decodeToString().trim()
-                    if (decoded.isNotEmpty() && decoded.none { it == '\uFFFD' || (it.code < 0x20 && it != '\n' && it != '\t') }) {
+                    if (decoded.isNotEmpty() && decoded.none { it == '\uFFFD' || (it.code < 0x20 && it != '\n' && it != '\r' && it != '\t') }) {
                         return decoded
                     }
                 }
@@ -601,6 +734,7 @@ class XtreamClient(
                 }
                 reader.beginArray()
                 while (reader.hasNext()) {
+                    if ((orderIdx and 0xFF) == 0) SyncRequests.checkActive()
                     if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
                     val cand = readNextLiveCandidate(reader, categoriesById, safeExt, orderIdx)
                     if (cand != null) {
@@ -628,6 +762,7 @@ class XtreamClient(
                 }
                 reader.beginArray()
                 while (reader.hasNext()) {
+                    if ((orderIdx and 0xFF) == 0) SyncRequests.checkActive()
                     if (orderIdx >= maxEntries) throw IOException("Live catalog exceeds $maxEntries channels")
                     val cand = readNextLiveCandidate(reader, categoriesById, safeExt, orderIdx)
                     if (cand != null) {
@@ -1205,7 +1340,11 @@ class XtreamClient(
                     defaultValue
                 }
                 PureJsonToken.NUMBER -> {
-                    val raw = runCatching { reader.nextString().trim() }.getOrElse {
+                    val raw = try {
+                        reader.nextString().trim()
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: Exception) {
                         runCatching { reader.skipValue() }
                         return defaultValue
                     }

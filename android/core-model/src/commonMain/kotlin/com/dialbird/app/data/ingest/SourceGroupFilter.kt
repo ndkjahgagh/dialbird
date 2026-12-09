@@ -16,12 +16,17 @@ data class SourceGroupSummary(
 object SourceGroupFilter {
     const val MAX_ALLOWED_GROUPS = 500
     const val UNGROUPED_LABEL = "(No group)"
+    const val UNCATEGORIZED_LABEL = "Uncategorized"
     private const val UNGROUPED_KEY = "__dialbird_ungrouped__"
     private val json = Json { ignoreUnknownKeys = true }
 
     fun normalizeKey(rawGroup: String): String {
         val clean = rawGroup.trim()
-        if (clean.isEmpty() || clean.equals(UNGROUPED_LABEL, ignoreCase = true) || clean == UNGROUPED_KEY) {
+        if (clean.isEmpty() ||
+            clean.equals(UNGROUPED_LABEL, ignoreCase = true) ||
+            clean.equals(UNCATEGORIZED_LABEL, ignoreCase = true) ||
+            clean == UNGROUPED_KEY
+        ) {
             return UNGROUPED_KEY
         }
         return clean.lowercase()

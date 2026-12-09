@@ -18,6 +18,7 @@ import okio.IOException
 import okio.Source
 import okio.Timeout
 import okio.buffer
+import platform.posix.memset
 import platform.zlib.Z_DATA_ERROR
 import platform.zlib.Z_MEM_ERROR
 import platform.zlib.Z_NEED_DICT
@@ -35,7 +36,16 @@ import platform.zlib.z_stream
 private class AppleGzipSource(
     private val upstream: BufferedSource,
 ) : Source {
-    private val streamPtr = nativeHeap.alloc<z_stream>()
+    private val streamPtr = nativeHeap.alloc<z_stream>().apply {
+        memset(ptr, 0, sizeOf<z_stream>().convert())
+        zalloc = null
+        zfree = null
+        opaque = null
+        avail_in = 0u
+        next_in = null
+        avail_out = 0u
+        next_out = null
+    }
     private val inBuf = ByteArray(16_384)
     private var inPos = 0
     private var inLen = 0
@@ -47,8 +57,16 @@ private class AppleGzipSource(
     private fun ensureInit() {
         if (initialized) return
         // windowBits = 31 (15 + 16) enables gzip header + trailer decoding in Apple zlib.
-        val rc = inflateInit2_(streamPtr.ptr, 31, ZLIB_VERSION, sizeOf<z_stream>().convert())
+        val rc = try {
+            inflateInit2_(streamPtr.ptr, 31, ZLIB_VERSION, sizeOf<z_stream>().convert())
+        } catch (t: Throwable) {
+            closed = true
+            nativeHeap.free(streamPtr)
+            throw t
+        }
         if (rc != Z_OK) {
+            closed = true
+            nativeHeap.free(streamPtr)
             throw IOException("Failed to initialize gzip decompressor (code=$rc)")
         }
         initialized = true
@@ -75,7 +93,7 @@ private class AppleGzipSource(
                 inBuf.usePinned { inPinned ->
                     streamPtr.next_in = inPinned.addressOf(inPos).reinterpret()
                     streamPtr.avail_in = (inLen - inPos).convert()
-                    val maxOut = minOf(byteCount.toInt(), outBuf.size).coerceAtLeast(1)
+                    val maxOut = byteCount.coerceAtMost(outBuf.size.toLong()).toInt().coerceAtLeast(1)
                     streamPtr.next_out = outPinned.addressOf(0).reinterpret()
                     streamPtr.avail_out = maxOut.convert()
 

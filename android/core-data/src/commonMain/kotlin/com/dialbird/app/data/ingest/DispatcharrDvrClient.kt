@@ -3,6 +3,7 @@ package com.dialbird.app.data.ingest
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.db.ChannelEntity
+import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.datetime.Instant
@@ -89,6 +90,19 @@ object DispatcharrChannelMatcher {
         serverChannels: List<DispatcharrServerChannel>,
     ): Int? {
         if (serverChannels.isEmpty()) return null
+        if (channel.channelId.isNotBlank() && channel.sourceId.isNotBlank()) {
+            for (srv in serverChannels) {
+                val uuid = srv.uuid.trim().lowercase()
+                if (uuid.isNotEmpty() &&
+                    SmartChannelMapper.makeDeterministicChannelId(channel.sourceId, "dsp:$uuid") == channel.channelId
+                ) {
+                    return srv.id
+                }
+                if (SmartChannelMapper.makeDeterministicChannelId(channel.sourceId, "dsp:xc:${srv.id}") == channel.channelId) {
+                    return srv.id
+                }
+            }
+        }
         val key = DispatcharrUrls.channelKeyFromStreamUrl(channel.streamRef)
         if (!key.isNullOrBlank()) {
             if (key.startsWith("xc:")) {
@@ -190,15 +204,15 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             val hh = m.groupValues[4].toIntOrNull() ?: return 0L
             val mm = m.groupValues[5].toIntOrNull() ?: return 0L
             val ss = m.groupValues[6].toIntOrNull() ?: return 0L
-            val offset = if (m.groupValues[9].isNotEmpty()) {
-                val sign = if (m.groupValues[9] == "-") -1 else 1
-                val oh = m.groupValues[10].toIntOrNull() ?: return 0L
-                val om = m.groupValues[11].toIntOrNull() ?: return 0L
-                UtcOffset(hours = sign * oh, minutes = sign * om)
-            } else {
-                UtcOffset.ZERO
-            }
             return runCatching {
+                val offset = if (m.groupValues[9].isNotEmpty()) {
+                    val sign = if (m.groupValues[9] == "-") -1 else 1
+                    val oh = m.groupValues[10].toIntOrNull() ?: return 0L
+                    val om = m.groupValues[11].toIntOrNull() ?: return 0L
+                    UtcOffset(hours = sign * oh, minutes = sign * om)
+                } else {
+                    UtcOffset.ZERO
+                }
                 LocalDateTime(y, mo, d, hh, mm, ss).toInstant(offset).epochSeconds
             }.getOrDefault(0L)
         }
@@ -358,7 +372,14 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
                 title = title,
             )
         }
-        runCatching { findExisting() }.getOrNull()?.let { return it }
+        suspend fun findExistingSafe(): DispatcharrServerRecording? = try {
+            findExisting()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            null
+        }
+        findExistingSafe()?.let { return it }
 
         val payload = buildJsonObject {
             put("channel", channelId)
@@ -388,7 +409,7 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
             if (e is DispatcharrHttpException && e.code in setOf(400, 401, 403, 404)) {
                 throw e
             }
-            runCatching { findExisting() }.getOrNull()?.let { return it }
+            findExistingSafe()?.let { return it }
             throw e
         }
     }
@@ -462,13 +483,22 @@ class DispatcharrDvrClient(private val http: IptvHttpClient = IptvHttpClient()) 
         password: String,
         userAgent: String,
     ): String {
+        val tokenEndpoint = DispatcharrUrls.tokenUrl(cfg)
+        val parsedEndpoint = tokenEndpoint.toParsedHttpUrlOrNull()
+        if (StreamUrlResolver.isStrictHttpsCredentialsEnabled() &&
+            parsedEndpoint != null &&
+            !parsedEndpoint.isHttps &&
+            !StreamUrlResolver.isLoopbackHttpUrl(parsedEndpoint)
+        ) {
+            throw IOException("HTTPS required for Dispatcharr login credentials")
+        }
         val bodyJson = buildJsonObject {
             put("username", username)
             put("password", password)
         }.toString()
         val resp = executeRaw(
             cfg = cfg,
-            url = DispatcharrUrls.tokenUrl(cfg),
+            url = tokenEndpoint,
             method = "POST",
             jsonBody = bodyJson,
             bearerToken = null,

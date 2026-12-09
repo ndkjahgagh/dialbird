@@ -2,10 +2,58 @@ package com.dialbird.app.ui
 
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.utf16CodePoint
+import java.util.IdentityHashMap
 
-actual val KeyEvent.dialbirdRepeatCount: Int get() = 0
+private object JvmKeyRepeatTracker {
+    private const val MAX_SEEN_EVENTS = 64
+    private val lock = Any()
+    private val pressedRepeatCounts = HashMap<Long, Int>()
+    private val seenEventOrder = ArrayDeque<Any>(MAX_SEEN_EVENTS)
+    private val seenEvents = IdentityHashMap<Any, Int>()
+
+    fun repeatCountFor(event: KeyEvent): Int {
+        val code = event.key.keyCode
+        val native = event.nativeKeyEvent
+        synchronized(lock) {
+            seenEvents[native]?.let { return it }
+            val count = when (event.type) {
+                KeyEventType.KeyDown -> {
+                    val next = pressedRepeatCounts[code]?.plus(1) ?: 0
+                    pressedRepeatCounts[code] = next
+                    next
+                }
+                KeyEventType.KeyUp -> {
+                    pressedRepeatCounts.remove(code)
+                    0
+                }
+                else -> 0
+            }
+            if (seenEventOrder.size >= MAX_SEEN_EVENTS) {
+                val oldest = seenEventOrder.removeFirst()
+                seenEvents.remove(oldest)
+            }
+            seenEventOrder.addLast(native)
+            seenEvents[native] = count
+            return count
+        }
+    }
+
+    fun resetPressedKeys() {
+        synchronized(lock) {
+            pressedRepeatCounts.clear()
+        }
+    }
+}
+
+internal fun resetJvmKeyRepeatState() {
+    JvmKeyRepeatTracker.resetPressedKeys()
+}
+
+actual val KeyEvent.dialbirdRepeatCount: Int get() = JvmKeyRepeatTracker.repeatCountFor(this)
 actual val KeyEvent.dialbirdIsCanceled: Boolean get() = false
 actual val KeyEvent.dialbirdIsLongPress: Boolean get() = false
 
@@ -62,8 +110,8 @@ actual fun KeyEvent.dialbirdDigitCharOrNull(): Char? = when (key) {
 
 actual fun KeyEvent.dialbirdKeyChar(): DialbirdKeyCharResult {
     val cp = utf16CodePoint
-    return if (cp > 0 && !Character.isISOControl(cp)) {
-        DialbirdKeyCharResult.Printable(cp.toChar().toString())
+    return if (cp > 0 && !Character.isISOControl(cp) && Character.isValidCodePoint(cp)) {
+        DialbirdKeyCharResult.Printable(String(Character.toChars(cp)))
     } else {
         DialbirdKeyCharResult.None
     }

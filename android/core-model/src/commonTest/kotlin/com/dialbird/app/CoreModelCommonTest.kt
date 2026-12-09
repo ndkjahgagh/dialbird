@@ -7,9 +7,13 @@ import com.dialbird.app.data.config.PureAes256Gcm
 import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.SourceExpiryPolicy
 import com.dialbird.app.data.config.SourceExpiryStatus
+import com.dialbird.app.data.config.SourceSecretProvider
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamFieldCipher
+import com.dialbird.app.data.config.TmdbConfig
 import com.dialbird.app.data.config.UserAgentPresets
+import com.dialbird.app.data.config.UserSyncBackend
+import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.ingest.CalmWorkGate
 import com.dialbird.app.data.ingest.DispatcharrHttpException
 import com.dialbird.app.data.ingest.DispatcharrRefreshAction
@@ -106,6 +110,22 @@ class CoreModelCommonTest {
         assertTrue(SourceGroupFilter.shouldInclude("SPORTS", keys))
         assertFalse(SourceGroupFilter.shouldInclude("Movies", keys))
 
+        assertTrue(SourceGroupFilter.isUngrouped(""))
+        assertTrue(SourceGroupFilter.isUngrouped("   "))
+        assertTrue(SourceGroupFilter.isUngrouped(SourceGroupFilter.UNGROUPED_LABEL))
+        assertTrue(SourceGroupFilter.isUngrouped("Uncategorized"))
+        assertTrue(SourceGroupFilter.isUngrouped("uncategorized"))
+        assertEquals(SourceGroupFilter.normalizeKey(""), SourceGroupFilter.normalizeKey("Uncategorized"))
+        assertEquals(SourceGroupFilter.normalizeKey(SourceGroupFilter.UNGROUPED_LABEL), SourceGroupFilter.normalizeKey("Uncategorized"))
+        val ungroupedOnly = SourceGroupFilter.parseAllowedKeys(
+            SourceGroupFilter.encodeAllowedGroups(listOf(SourceGroupFilter.UNGROUPED_LABEL, "Uncategorized")),
+        )
+        assertEquals(1, ungroupedOnly.size)
+        assertTrue(SourceGroupFilter.shouldInclude("", ungroupedOnly))
+        assertTrue(SourceGroupFilter.shouldInclude("Uncategorized", ungroupedOnly))
+        assertTrue(SourceGroupFilter.shouldInclude("(No group)", ungroupedOnly))
+        assertFalse(SourceGroupFilter.shouldInclude("Sports", ungroupedOnly))
+
         assertTrue(PlaylistWriteThrottle.shouldWrite(pendingSegments = 1, writtenSegments = 0, msSinceLastWrite = 0L, targetDurationMs = 2_000L))
         assertEquals(6, HlsPlaylistDurationPolicy.initialTargetDurationSec(5_100_000L))
         assertEquals(
@@ -127,9 +147,26 @@ class CoreModelCommonTest {
     fun streamFieldCipherPureAesGcmAndExpiryPolicyWorkInCommonMain() {
         val key = StreamFieldCipher.newKey()
         val cipher = StreamFieldCipher(key)
+        val secrets = SourceSecrets(streamStorageKey = key)
         val sealed = cipher.seal("https://cdn.example/live/123.ts")
         assertTrue(sealed.startsWith(StreamFieldCipher.PREFIX))
-        assertEquals("https://cdn.example/live/123.ts", StreamFieldCipher.open(sealed, SourceSecrets(streamStorageKey = key)))
+        assertTrue(StreamFieldCipher.isSealed(sealed))
+        assertEquals("https://cdn.example/live/123.ts", StreamFieldCipher.open(sealed, secrets))
+        // Legacy v1 envelope still opens even when caller passes channel/source AAD
+        val aad = "src_1|ch_1".encodeToByteArray()
+        assertEquals("https://cdn.example/live/123.ts", StreamFieldCipher.open(sealed, secrets, aad))
+
+        // V2 AAD-bound envelope requires matching AAD
+        val sealedV2 = cipher.seal("https://cdn.example/live/123.ts", aad)
+        assertTrue(sealedV2.startsWith(StreamFieldCipher.PREFIX_V2))
+        assertTrue(StreamFieldCipher.isSealed(sealedV2))
+        assertEquals("https://cdn.example/live/123.ts", StreamFieldCipher.open(sealedV2, secrets, aad))
+        assertFailsWith<IOException> {
+            StreamFieldCipher.open(sealedV2, secrets, "src_1|ch_other".encodeToByteArray())
+        }
+        assertFailsWith<IOException> {
+            StreamFieldCipher.open(sealedV2, secrets)
+        }
 
         val pureKey = ByteArray(32) { it.toByte() }
         val pureIv = ByteArray(12) { (it + 10).toByte() }
@@ -167,5 +204,47 @@ class CoreModelCommonTest {
         val estimator = StreamBitrateEstimator { 0L }
         estimator.onMediaSegmentLoaded(bytesLoaded = 1_000_000L, mediaDurationMs = 2_000L, nowMs = 5_000L)
         assertEquals(4_000, estimator.estimateKbps(nowMs = 6_000L))
+    }
+
+    @Test
+    fun tmdbAndUserSyncConfigsValidateConfigurationAndDefaults() {
+        assertFalse(TmdbConfig().isConfigured)
+        assertFalse(TmdbConfig(enabled = true, apiReadAccessToken = "   ").isConfigured)
+        assertTrue(TmdbConfig(enabled = true, apiReadAccessToken = "user-read-token-example").isConfigured)
+
+        assertEquals(UserSyncBackend.WEBDAV, UserSyncBackend.fromString("webdav"))
+        assertEquals(UserSyncBackend.SMB_NAS, UserSyncBackend.fromString("SMB_NAS"))
+        assertEquals(UserSyncBackend.NONE, UserSyncBackend.fromString("invalid"))
+
+        assertFalse(UserSyncConfig(enabled = true, backend = UserSyncBackend.WEBDAV, webDavBaseUrl = "https://dav.example.com", syncPassphrase = "short").isConfigured)
+        assertTrue(UserSyncConfig(enabled = true, backend = UserSyncBackend.WEBDAV, webDavBaseUrl = "https://dav.example.com", syncPassphrase = "long-passphrase").isConfigured)
+        assertTrue(UserSyncConfig(enabled = true, backend = UserSyncBackend.SMB_NAS, syncPassphrase = "long-passphrase").isConfigured)
+
+        val minimalProvider = object : SourceSecretProvider {
+            override fun getSecrets(sourceId: String) = SourceSecrets()
+            override fun setSecrets(sourceId: String, secrets: SourceSecrets) {}
+            override fun deleteSecrets(sourceId: String) {}
+            override fun allSecrets(): Map<String, SourceSecrets> = emptyMap()
+        }
+        assertNull(minimalProvider.getTmdbConfig())
+        assertNull(minimalProvider.getUserSyncConfig())
+    }
+
+    @Test
+    fun plexConfigMatchesHomeTokensCaseInsensitivelyAndStreamCapacityUpgradesWatchToRecord() {
+        val cfg = com.dialbird.app.data.config.PlexConfig(
+            enabled = true,
+            accountToken = "admin-tok",
+            ownerUserUuid = "Owner-UUID",
+            homeUserTokens = mapOf("Kid-UUID" to "kid-tok"),
+        )
+        assertEquals("kid-tok", cfg.effectiveTokenForUser("kid-uuid", strict = true))
+        assertEquals("admin-tok", cfg.effectiveTokenForUser("owner-uuid", strict = true))
+
+        val cap = com.dialbird.app.recording.StreamCapacity()
+        val quota = com.dialbird.app.recording.ProviderQuota("acct", 1)
+        assertTrue(cap.watch("slot-0", quota) {})
+        // Upgrading the same owner from watch to record must not double-count against quota 1
+        assertTrue(cap.record("slot-0", quota))
     }
 }

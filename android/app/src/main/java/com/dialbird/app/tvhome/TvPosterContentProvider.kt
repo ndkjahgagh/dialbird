@@ -90,27 +90,23 @@ class TvPosterContentProvider : ContentProvider() {
                             if (!bmp.compress(fmt, 82, fos)) return@synchronized null
                             fos.fd.sync()
                         }
-                        val moved = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        val moved = runCatching {
+                            java.nio.file.Files.move(
+                                tmp.toPath(),
+                                out.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            )
+                            true
+                        }.getOrElse {
                             runCatching {
                                 java.nio.file.Files.move(
                                     tmp.toPath(),
                                     out.toPath(),
                                     java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
                                 )
                                 true
-                            }.getOrElse {
-                                runCatching {
-                                    java.nio.file.Files.move(
-                                        tmp.toPath(),
-                                        out.toPath(),
-                                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                                    )
-                                    true
-                                }.getOrDefault(false)
-                            }
-                        } else {
-                            tmp.renameTo(out)
+                            }.getOrDefault(false)
                         }
                         if (moved) out else null
                     } finally {

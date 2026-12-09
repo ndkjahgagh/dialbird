@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -21,7 +21,7 @@ button.tab.on{background:#4ADE80;color:#05100A}
 button.warn{background:#401B1B;color:#FCA5A5;border:1px solid #F87171}
 button:disabled{opacity:.5;cursor:wait}
 table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:7px 6px;border-bottom:1px solid #1E2723;text-align:left;vertical-align:middle}
+th,td{padding:7px 6px;border-bottom:1px solid #1E2723;text-align:start;vertical-align:middle}
 th{color:#A5B2AA;font-size:11px;text-transform:uppercase}
 td input,td select{width:100%;min-width:95px}
 .tag{display:inline-block;padding:2px 6px;border-radius:5px;background:#16201C;color:#4ADE80;font-size:11px;font-weight:700}
@@ -34,132 +34,270 @@ td input,td select{width:100%;min-width:95px}
 .pane{display:none}.pane.on{display:block}
 .ov{overflow-x:auto}
 </style>
+<!--DIALBIRD_I18N-->
 </head>
 <body>
 <div class="wrap">
   <div class="top">
     <div>
-      <h1>Dialbird LAN Editor</h1>
-      <div class="muted">Edit channels, groups, XMLTV EPG sources, and probe duplicates over HTTPS.</div>
+      <h1 data-i18n="heading">Dialbird LAN Editor</h1>
+      <div class="muted" data-i18n="subtitle">Edit channels, groups, XMLTV EPG sources, and probe duplicates over HTTPS.</div>
     </div>
     <div class="bar">
-      <input id="pin" type="password" inputmode="numeric" maxlength="6" placeholder="6-digit PIN" aria-label="Setup PIN" style="width:120px" />
-      <button id="loadBtn" onclick="loadCatalog()">Load Catalog</button>
-      <a class="btn sec" href="/">Source &amp; NAS Setup</a>
+      <select id="langSel" aria-label="Language" onchange="switchLanguage(this.value)">
+        <option value="en">English</option>
+        <option value="es">Español</option>
+        <option value="zh-CN">简体中文</option>
+        <option value="hi">हिन्दी</option>
+        <option value="ar">العربية</option>
+        <option value="pt-BR">Português (Brasil)</option>
+        <option value="fr">Français</option>
+      </select>
+      <input id="pin" type="password" inputmode="numeric" dir="ltr" maxlength="6" placeholder="6-digit PIN" data-i18n-ph="pinPlaceholder" aria-label="Setup PIN" style="width:120px" />
+      <button id="loadBtn" onclick="loadCatalog()" data-i18n="loadCatalog">Load Catalog</button>
+      <a id="setupLink" class="btn sec" href="/" data-i18n="backSetup">Source &amp; NAS Setup</a>
     </div>
   </div>
   <div id="statusMsg" class="msg" role="status" aria-live="polite"></div>
   <div class="tabs" style="margin-bottom:12px">
-    <button class="tab on" data-tab="ch" onclick="setTab('ch')">Channels</button>
-    <button class="tab" data-tab="grp" onclick="setTab('grp')">Groups</button>
-    <button class="tab" data-tab="epg" onclick="setTab('epg')">EPG Sources</button>
-    <button class="tab" data-tab="dup" onclick="setTab('dup')">Duplicates &amp; Probe</button>
-    <button class="tab" data-tab="undo" onclick="setTab('undo')">Undo (<span id="undoCnt">0</span>)</button>
+    <button class="tab on" data-tab="ch" onclick="setTab('ch')" data-i18n="tabChannels">Channels</button>
+    <button class="tab" data-tab="grp" onclick="setTab('grp')" data-i18n="tabGroups">Groups</button>
+    <button class="tab" data-tab="epg" onclick="setTab('epg')" data-i18n="tabEpg">EPG Sources</button>
+    <button class="tab" data-tab="dup" onclick="setTab('dup')" data-i18n="tabDups">Duplicates &amp; Probe</button>
+    <button class="tab" data-tab="undo" onclick="setTab('undo')"><span data-i18n="tabUndo">Undo</span> (<span id="undoCnt">0</span>)</button>
   </div>
 
   <div id="pane-ch" class="pane on card">
     <div class="row" style="margin-bottom:10px">
-      <input id="chSearch" placeholder="Search title, group, TVG ID..." oninput="renderChannels()" style="flex:1 1 200px" />
-      <select id="chSrc" onchange="renderChannels()"><option value="">All Sources</option></select>
-      <select id="chGrp" onchange="renderChannels()"><option value="">All Groups</option></select>
-      <label class="muted"><input id="chOnlyHidden" type="checkbox" onchange="renderChannels()" /> Hidden only</label>
-      <button class="sec" onclick="bulkHide(true)">Hide Shown</button>
-      <button class="sec" onclick="bulkHide(false)">Show Shown</button>
+      <input id="chSearch" placeholder="Search title, group, TVG ID..." data-i18n-ph="searchPlaceholder" oninput="chPage=0;renderChannels()" style="flex:1 1 200px" />
+      <select id="chSrc" onchange="chPage=0;renderChannels()"><option value="">All Sources</option></select>
+      <select id="chGrp" onchange="chPage=0;renderChannels()"><option value="">All Groups</option></select>
+      <label class="muted"><input id="chOnlyHidden" type="checkbox" onchange="chPage=0;renderChannels()" /> <span data-i18n="hiddenOnly">Hidden only</span></label>
+      <button class="sec" onclick="bulkHide(true,this)" data-i18n="hideShown">Hide Shown</button>
+      <button class="sec" onclick="bulkHide(false,this)" data-i18n="showShown">Show Shown</button>
     </div>
     <div class="muted" id="chCount" style="margin-bottom:6px">Enter PIN and click Load Catalog.</div>
     <div class="ov"><table>
-      <thead><tr><th>Channel</th><th>Custom Title</th><th>Custom Group</th><th>Custom TVG ID</th><th>Backup</th><th>Fav</th><th>Show</th><th>Save</th></tr></thead>
+      <thead><tr><th data-i18n="colChannel">Channel</th><th data-i18n="colCustomTitle">Custom Title</th><th data-i18n="colCustomGroup">Custom Group</th><th data-i18n="colCustomTvg">Custom TVG ID</th><th data-i18n="colBackup">Backup</th><th data-i18n="colFav">Fav</th><th data-i18n="colShow">Show</th><th data-i18n="colSave">Save</th></tr></thead>
       <tbody id="chBody"></tbody>
     </table></div>
     <div class="row" style="margin-top:10px;justify-content:space-between">
-      <button class="sec" id="prevPg" onclick="chPage--;renderChannels()">Prev</button>
+      <button class="sec" id="prevPg" onclick="chPage--;renderChannels()" data-i18n="prev">Prev</button>
       <span class="muted" id="pgInfo"></span>
-      <button class="sec" id="nextPg" onclick="chPage++;renderChannels()">Next</button>
+      <button class="sec" id="nextPg" onclick="chPage++;renderChannels()" data-i18n="next">Next</button>
     </div>
   </div>
 
   <div id="pane-grp" class="pane card">
-    <div class="muted" style="margin-bottom:8px">Toggle visibility, adjust group order, or rename channel custom group across a group.</div>
+    <div class="muted" style="margin-bottom:8px" data-i18n="grpHelp">Toggle visibility, adjust group order, or rename channel custom group across a group.</div>
     <div class="ov"><table>
-      <thead><tr><th>Group Key</th><th>Channels</th><th>Rename Channels To</th><th>Visible</th><th>Order</th><th>Save</th></tr></thead>
+      <thead><tr><th data-i18n="colGroupKey">Group Key</th><th data-i18n="colChannels">Channels</th><th data-i18n="colRenameTo">Rename Channels To</th><th data-i18n="colVisible">Visible</th><th data-i18n="colOrder">Order</th><th data-i18n="colSave">Save</th></tr></thead>
       <tbody id="grpBody"></tbody>
     </table></div>
   </div>
 
   <div id="pane-epg" class="pane card">
     <div class="row" style="margin-bottom:10px">
-      <input id="epgName" placeholder="EPG Name (optional)" style="flex:1 1 160px" />
+      <input id="epgName" placeholder="EPG Name (optional)" data-i18n-ph="epgNamePlaceholder" style="flex:1 1 160px" />
       <input id="epgUrl" type="url" dir="ltr" placeholder="https://example.com/guide.xml.gz" style="flex:2 1 260px" />
-      <button onclick="epgAdd()">Add XMLTV</button>
-      <button class="sec" onclick="epgAction('sync','')">Sync EPG Now</button>
+      <button onclick="epgAdd(this)" data-i18n="addXmltv">Add XMLTV</button>
+      <button class="sec" onclick="epgAction('sync','',this)" data-i18n="syncEpgNow">Sync EPG Now</button>
     </div>
     <div class="ov"><table>
-      <thead><tr><th>Name</th><th>Host</th><th>Programs</th><th>Status</th><th>Actions</th></tr></thead>
+      <thead><tr><th data-i18n="colName">Name</th><th data-i18n="colHost">Host</th><th data-i18n="colPrograms">Programs</th><th data-i18n="colStatus">Status</th><th data-i18n="colActions">Actions</th></tr></thead>
       <tbody id="epgBody"></tbody>
     </table></div>
   </div>
 
   <div id="pane-dup" class="pane card">
     <div class="row" style="margin-bottom:10px">
-      <button id="probeBtn" onclick="probeSelected()">Probe Selected (max 25)</button>
-      <button class="warn" onclick="cancelProbe()">Cancel Probe</button>
-      <button class="sec" onclick="selectDupCluster(true)">Select Unchecked</button>
+      <button id="probeBtn" onclick="probeSelected()" data-i18n="probeSelected">Probe Selected (max 25)</button>
+      <button class="warn" onclick="cancelProbe()" data-i18n="cancelProbe">Cancel Probe</button>
+      <button class="sec" onclick="selectDupCluster(true)" data-i18n="selectUnchecked">Select Unchecked</button>
       <span class="muted" id="probeSummary">Select duplicate streams to check HTTP reachability &amp; latency.</span>
     </div>
     <div class="ov"><table>
-      <thead><tr><th>Pick</th><th>Group / Cluster</th><th>Channel</th><th>Source</th><th>Quality</th><th>Probe Result</th><th>Action</th></tr></thead>
+      <thead><tr><th data-i18n="colPick">Pick</th><th data-i18n="colCluster">Group / Cluster</th><th data-i18n="colChannel">Channel</th><th data-i18n="colSource">Source</th><th data-i18n="colQuality">Quality</th><th data-i18n="colProbeResult">Probe Result</th><th data-i18n="colAction">Action</th></tr></thead>
       <tbody id="dupBody"></tbody>
     </table></div>
   </div>
 
   <div id="pane-undo" class="pane card">
     <div class="row" style="margin-bottom:10px">
-      <button onclick="undoLast()">Undo Last Change</button>
-      <span class="muted">Replays prior channel/group state to dialbird on this LAN session.</span>
+      <button id="undoBtn" onclick="undoLast()" data-i18n="undoLast">Undo Last Change</button>
+      <span class="muted" data-i18n="undoHelp">Replays prior channel/group state to dialbird on this LAN session.</span>
     </div>
     <ul id="undoList" class="muted"></ul>
   </div>
 </div>
 
 <script>
-var CAT={channels:[],groups:[],extraEpgs:[]},PROBE={},UNDO=[],chPage=0,PG_SIZE=40;
+var DEFAULT_I18N={
+  pageTitle:'Dialbird LAN Playlist & EPG Editor',
+  heading:'Dialbird LAN Editor',
+  subtitle:'Edit channels, groups, XMLTV EPG sources, and probe duplicates over HTTPS.',
+  pinPlaceholder:'6-digit PIN',
+  loadCatalog:'Load Catalog',
+  backSetup:'Source & NAS Setup',
+  tabChannels:'Channels',
+  tabGroups:'Groups',
+  tabEpg:'EPG Sources',
+  tabDups:'Duplicates & Probe',
+  tabUndo:'Undo',
+  searchPlaceholder:'Search title, group, TVG ID...',
+  allSources:'All Sources',
+  allGroups:'All Groups',
+  ungrouped:'(Ungrouped)',
+  hiddenOnly:'Hidden only',
+  hideShown:'Hide Shown',
+  showShown:'Show Shown',
+  enterPinPrompt:'Enter PIN and click Load Catalog.',
+  colChannel:'Channel',
+  colCustomTitle:'Custom Title',
+  colCustomGroup:'Custom Group',
+  colCustomTvg:'Custom TVG ID',
+  colBackup:'Backup',
+  colFav:'Fav',
+  colShow:'Show',
+  colSave:'Save',
+  prev:'Prev',
+  next:'Next',
+  grpHelp:'Toggle visibility, adjust group order, or rename channel custom group across a group.',
+  colGroupKey:'Group Key',
+  colChannels:'Channels',
+  colRenameTo:'Rename Channels To',
+  colVisible:'Visible',
+  colOrder:'Order',
+  renamePlaceholder:'Optional new custom group',
+  epgNamePlaceholder:'EPG Name (optional)',
+  addXmltv:'Add XMLTV',
+  syncEpgNow:'Sync EPG Now',
+  colName:'Name',
+  colHost:'Host',
+  colPrograms:'Programs',
+  colStatus:'Status',
+  colActions:'Actions',
+  probeSelected:'Probe Selected (max 25)',
+  cancelProbe:'Cancel Probe',
+  selectUnchecked:'Select Unchecked',
+  probeHint:'Select duplicate streams to check HTTP reachability & latency.',
+  colPick:'Pick',
+  colCluster:'Group / Cluster',
+  colSource:'Source',
+  colQuality:'Quality',
+  colProbeResult:'Probe Result',
+  colAction:'Action',
+  undoLast:'Undo Last Change',
+  undoHelp:'Replays prior channel/group state to dialbird on this LAN session.',
+  autoLabel:'(Auto)',
+  matchingChannels:'{matching} matching channels (showing {shown})',
+  pageInfo:'Page {cur} / {total}',
+  loadedSummary:'Loaded {channels} channels, {groups} groups.',
+  savedPrefix:'Saved ',
+  updatedChannels:'Updated {count} channels.',
+  savedGroupPrefix:'Saved group ',
+  enabledLabel:'Enabled',
+  pausedLabel:'Paused',
+  pauseBtn:'Pause',
+  enableBtn:'Enable',
+  removeBtn:'Remove',
+  addedEpg:'Added EPG',
+  doneLabel:'Done',
+  probeOk:'OK',
+  probeFail:'FAIL',
+  notProbed:'Not probed',
+  hideBtn:'Hide',
+  unhideBtn:'Unhide',
+  noDups:'No duplicate channel clusters detected.',
+  hidPrefix:'Hid ',
+  restoredPrefix:'Restored ',
+  selectProbeFirst:'Select up to 25 channels first.',
+  probingMsg:'Probing {count} streams (max 5s timeout)...',
+  probeDone:'Done: {up} / {total} reachable.',
+  probeCancelled:'Probe cancelled.',
+  nothingToUndo:'Nothing to undo.',
+  undidPrefix:'Undid: ',
+  editPrefix:'Edit ',
+  groupPrefix:'Group ',
+  reorderLabel:'Reorder groups',
+  visibilityLabel:'Channel visibility',
+  hideActionPrefix:'Hide ',
+  showActionPrefix:'Show ',
+  invalidResponse:'Invalid server response'
+};
+var LANG=window.__DIALBIRD_LANG__||'en';
+var T=Object.assign({},DEFAULT_I18N,window.__DIALBIRD_I18N__||{});
+var CAT={channels:[],groups:[],extraEpgs:[]},PROBE=Object.create(null),UNDO=[],chPage=0,PG_SIZE=40,busy=false;
+function fmt(s,vars){return String(s).replace(/\{(\w+)\}/g,function(_,k){return vars&&vars[k]!=null?vars[k]:'';});}
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function pinVal(){return document.getElementById('pin').value.trim();}
 function showStatus(ok,txt){var el=document.getElementById('statusMsg');el.className='msg '+(ok?'ok':'err');el.textContent=txt;}
+function applyI18n(){
+  document.title=T.pageTitle;
+  document.querySelectorAll('[data-i18n]').forEach(function(el){var k=el.dataset.i18n;if(T[k])el.textContent=T[k];});
+  document.querySelectorAll('[data-i18n-ph]').forEach(function(el){var k=el.dataset.i18nPh;if(T[k])el.placeholder=T[k];});
+  document.getElementById('chCount').textContent=T.enterPinPrompt;
+  document.getElementById('probeSummary').textContent=T.probeHint;
+  var langSel=document.getElementById('langSel');if(langSel)langSel.value=LANG;
+  var setupLink=document.getElementById('setupLink');if(setupLink)setupLink.href='/?lang='+encodeURIComponent(LANG);
+  try{var savedPin=sessionStorage.getItem('dialbird_editor_pin');if(savedPin&&!document.getElementById('pin').value)document.getElementById('pin').value=savedPin;}catch(_){}
+}
+function switchLanguage(next){
+  try{var p=pinVal();if(p)sessionStorage.setItem('dialbird_editor_pin',p);else sessionStorage.removeItem('dialbird_editor_pin');}catch(_){}
+  window.location.href='/editor?lang='+encodeURIComponent(next||'en');
+}
 function setTab(id){
   document.querySelectorAll('.tab').forEach(function(b){b.classList.toggle('on',b.dataset.tab===id);});
   document.querySelectorAll('.pane').forEach(function(p){p.classList.toggle('on',p.id==='pane-'+id);});
 }
 async function api(path,method,body){
-  var hdrs={'X-Setup-Pin':pinVal()};
+  var hdrs={'X-Setup-Pin':pinVal(),'X-Setup-Lang':LANG};
   if(body!==undefined)hdrs['Content-Type']='application/json';
-  var r=await fetch(path,{method:method||'GET',headers:hdrs,body:body!==undefined?JSON.stringify(body):undefined});
+  var sep=path.indexOf('?')>=0?'&':'?';
+  var r=await fetch(path+sep+'lang='+encodeURIComponent(LANG),{method:method||'GET',headers:hdrs,body:body!==undefined?JSON.stringify(body):undefined});
   var t=await r.text(),d={};
-  if(t){try{d=JSON.parse(t);}catch(_){if(!r.ok)throw new Error('HTTP '+r.status);throw new Error('Invalid server response');}}
+  if(t){try{d=JSON.parse(t);}catch(_){if(!r.ok)throw new Error('HTTP '+r.status);throw new Error(T.invalidResponse);}}
   if(!r.ok||d.ok===false)throw new Error(d.error||('HTTP '+r.status));
   return d;
 }
-async function postChunks(path,patches){
+async function postChunks(path,patches,onChunkCommitted){
   for(var i=0;i<patches.length;i+=250){
-    await api(path,'POST',{patches:patches.slice(i,i+250)});
+    var end=Math.min(i+250,patches.length);
+    await api(path,'POST',{patches:patches.slice(i,end)});
+    if(onChunkCommitted)onChunkCommitted(i,end);
   }
 }
+function upsertPendingUndoTop(entry,label,chList,grpList){
+  if(!entry){
+    entry={label:label,channelPatches:[],groupPatches:[]};
+    UNDO.unshift(entry);
+    if(UNDO.length>25)UNDO.pop();
+  }
+  if(chList&&chList.length)entry.channelPatches=chList.concat(entry.channelPatches);
+  if(grpList&&grpList.length)entry.groupPatches=grpList.concat(entry.groupPatches);
+  renderUndo();
+  return entry;
+}
 async function loadCatalog(){
-  var btn=document.getElementById('loadBtn');btn.disabled=true;
+  if(busy)return;
+  var btn=document.getElementById('loadBtn');btn.disabled=true;busy=true;
   try{
     var d=await api('/api/editor/catalog');
     CAT={channels:d.channels||[],groups:d.groups||[],extraEpgs:d.extraEpgs||[]};
     fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
-    showStatus(true,'Loaded '+CAT.channels.length+' channels, '+CAT.groups.length+' groups.');
+    showStatus(true,fmt(T.loadedSummary,{channels:CAT.channels.length,groups:CAT.groups.length}));
   }catch(e){showStatus(false,e.message||e);}
-  finally{btn.disabled=false;}
+  finally{busy=false;btn.disabled=false;}
 }
 function fillFilters(){
   var sEl=document.getElementById('chSrc'),gEl=document.getElementById('chGrp');
-  var srcs={},grps={};
-  CAT.channels.forEach(function(c){srcs[c.sourceId]=c.sourceName||c.sourceId;grps[c.customGroup||c.bucket||c.rawGroup]=1;});
-  sEl.innerHTML='<option value="">All Sources</option>'+Object.keys(srcs).map(function(k){return'<option value="'+esc(k)+'">'+esc(srcs[k])+'</option>';}).join('');
-  gEl.innerHTML='<option value="">All Groups</option>'+Object.keys(grps).sort().map(function(g){return'<option value="'+esc(g)+'">'+esc(g||'(Ungrouped)')+'</option>';}).join('');
+  var prevSrc=sEl.value,prevGrp=gEl.value;
+  var srcs=Object.create(null),grps=Object.create(null);
+  CAT.channels.forEach(function(c){srcs[c.sourceId]=c.sourceName||c.sourceId;grps[c.customGroup||c.bucket||c.rawGroup||'']=1;});
+  sEl.innerHTML='<option value="">'+esc(T.allSources)+'</option>'+Object.keys(srcs).map(function(k){return'<option value="'+esc(k)+'">'+esc(srcs[k])+'</option>';}).join('');
+  gEl.innerHTML='<option value="">'+esc(T.allGroups)+'</option>'+Object.keys(grps).sort().map(function(g){return'<option value="'+esc(g)+'">'+esc(g||T.ungrouped)+'</option>';}).join('');
+  sEl.value=(prevSrc&&Object.prototype.hasOwnProperty.call(srcs,prevSrc))?prevSrc:'';
+  gEl.value=(prevGrp&&Object.prototype.hasOwnProperty.call(grps,prevGrp))?prevGrp:'';
 }
 function filteredChannels(){
   var q=document.getElementById('chSearch').value.trim().toLowerCase();
@@ -167,32 +305,46 @@ function filteredChannels(){
   var hidOnly=document.getElementById('chOnlyHidden').checked;
   return CAT.channels.filter(function(c){
     if(src&&c.sourceId!==src)return false;
-    var cg=c.customGroup||c.bucket||c.rawGroup;
+    var cg=c.customGroup||c.bucket||c.rawGroup||'';
     if(grp&&cg!==grp)return false;
     if(hidOnly&&!c.hidden)return false;
-    if(q&&((c.title+' '+c.customTitle+' '+cg+' '+c.tvgId+' '+c.customTvgId).toLowerCase().indexOf(q)<0))return false;
+    if(q&&(((c.title||'')+' '+(c.customTitle||'')+' '+cg+' '+(c.tvgId||'')+' '+(c.customTvgId||'')).toLowerCase().indexOf(q)<0))return false;
     return true;
   });
 }
 function backupOptions(curId){
-  var opts='<option value="">(Auto)</option>',seen=false;
-  CAT.channels.slice(0,250).forEach(function(c){
-    if(c.channelId===curId)seen=true;
-    opts+='<option value="'+esc(c.channelId)+'"'+(c.channelId===curId?' selected':'')+'>'+esc((c.customTitle||c.title).slice(0,28))+'</option>';
-  });
-  if(curId&&!seen){
+  var opts='<option value="">'+esc(T.autoLabel)+'</option>';
+  if(curId){
     var curCh=CAT.channels.find(function(x){return x.channelId===curId;});
     var lbl=curCh?(curCh.customTitle||curCh.title).slice(0,28):curId.slice(0,28);
     opts+='<option value="'+esc(curId)+'" selected>'+esc(lbl)+'</option>';
   }
   return opts;
 }
+function hydrateBackupSelect(sel){
+  if(sel.dataset.hydrated==='1')return;
+  sel.dataset.hydrated='1';
+  var curId=sel.value,frag=document.createDocumentFragment();
+  var autoOpt=document.createElement('option');
+  autoOpt.value='';autoOpt.textContent=T.autoLabel;
+  frag.appendChild(autoOpt);
+  for(var i=0;i<CAT.channels.length;i++){
+    var c=CAT.channels[i],opt=document.createElement('option');
+    opt.value=c.channelId;
+    opt.textContent=(c.customTitle||c.title).slice(0,28);
+    if(c.channelId===curId)opt.selected=true;
+    frag.appendChild(opt);
+  }
+  sel.innerHTML='';
+  sel.appendChild(frag);
+  sel.value=curId;
+}
 function renderChannels(){
   var list=filteredChannels(),maxPg=Math.max(0,Math.ceil(list.length/PG_SIZE)-1);
   if(chPage>maxPg)chPage=maxPg;if(chPage<0)chPage=0;
   var slice=list.slice(chPage*PG_SIZE,(chPage+1)*PG_SIZE);
-  document.getElementById('chCount').textContent=list.length+' matching channels (showing '+slice.length+')';
-  document.getElementById('pgInfo').textContent='Page '+(chPage+1)+' / '+(maxPg+1);
+  document.getElementById('chCount').textContent=fmt(T.matchingChannels,{matching:list.length,shown:slice.length});
+  document.getElementById('pgInfo').textContent=fmt(T.pageInfo,{cur:chPage+1,total:maxPg+1});
   document.getElementById('prevPg').disabled=chPage<=0;
   document.getElementById('nextPg').disabled=chPage>=maxPg;
   document.getElementById('chBody').innerHTML=slice.map(function(c){
@@ -202,106 +354,189 @@ function renderChannels(){
       '<td><input class="ct" value="'+esc(c.customTitle)+'" placeholder="'+esc(c.title)+'"/></td>'+
       '<td><input class="cg" value="'+esc(c.customGroup)+'" placeholder="'+esc(c.bucket||c.rawGroup)+'"/></td>'+
       '<td><input class="tvg" value="'+esc(c.customTvgId)+'" placeholder="'+esc(c.tvgId)+'"/></td>'+
-      '<td><select class="bk">'+backupOptions(c.backupChannelId)+'</select></td>'+
+      '<td><select class="bk" onfocus="hydrateBackupSelect(this)" onmousedown="hydrateBackupSelect(this)">'+backupOptions(c.backupChannelId)+'</select></td>'+
       '<td><input class="fav" type="checkbox"'+(c.favorite?' checked':'')+' style="width:auto"/></td>'+
       '<td><input class="vis" type="checkbox"'+(!c.hidden?' checked':'')+' style="width:auto"/></td>'+
-      '<td><button class="sec" onclick="saveChannelRow(this)">Save</button></td></tr>';
+      '<td><button class="sec" onclick="saveChannelRow(this)">'+esc(T.colSave)+'</button></td></tr>';
   }).join('');
 }
 function pushUndo(lbl,chPatches,grpPatches){
   UNDO.unshift({label:lbl,channelPatches:chPatches||[],groupPatches:grpPatches||[]});
   if(UNDO.length>25)UNDO.pop();
+  renderUndo();
+}
+function renderUndo(){
   document.getElementById('undoCnt').textContent=String(UNDO.length);
   document.getElementById('undoList').innerHTML=UNDO.map(function(u,i){return'<li>#'+(i+1)+' '+esc(u.label)+'</li>';}).join('');
 }
 async function saveChannelRow(btn){
+  if(busy)return;
   var tr=btn.closest('tr'),id=tr.dataset.id,orig=CAT.channels.find(function(x){return x.channelId===id;});
   if(!orig)return;
   var patch={channelId:id,customTitle:tr.querySelector('.ct').value.trim(),customGroup:tr.querySelector('.cg').value.trim(),customTvgId:tr.querySelector('.tvg').value.trim(),backupChannelId:tr.querySelector('.bk').value,favorite:tr.querySelector('.fav').checked,hidden:!tr.querySelector('.vis').checked};
-  var prev={channelId:id,customTitle:orig.customTitle,customGroup:orig.customGroup,customTvgId:orig.customTvgId,backupChannelId:orig.backupChannelId,favorite:orig.favorite,hidden:orig.hidden};
+  var prev={channelId:id,customTitle:orig.customTitle||'',customGroup:orig.customGroup||'',customTvgId:orig.customTvgId||'',backupChannelId:orig.backupChannelId||'',favorite:!!orig.favorite,hidden:!!orig.hidden};
+  busy=true;btn.disabled=true;
   try{
+    var oldCustomGroup=orig.customGroup||'';
     await api('/api/editor/channels','POST',{patches:[patch]});
-    pushUndo('Edit '+orig.title,[prev],[]);
+    pushUndo(T.editPrefix+(orig.customTitle||orig.title),[prev],[]);
     Object.assign(orig,patch);
-    showStatus(true,'Saved '+orig.title);
+    if(oldCustomGroup!==patch.customGroup){fillFilters();}
+    showStatus(true,T.savedPrefix+(orig.customTitle||orig.title));
   }catch(e){showStatus(false,e.message||e);}
+  finally{busy=false;btn.disabled=false;}
 }
-async function bulkHide(hideVal){
-  var slice=filteredChannels().slice(0,100);
-  if(!slice.length)return;
+async function bulkHide(hideVal,btn){
+  if(busy)return;
+  var list=filteredChannels();
+  if(!list.length)return;
   var prev=[],patches=[];
-  slice.forEach(function(c){
+  list.forEach(function(c){
     if(c.hidden!==hideVal){
       prev.push({channelId:c.channelId,hidden:c.hidden});
       patches.push({channelId:c.channelId,hidden:hideVal});
     }
   });
   if(!patches.length)return;
+  busy=true;if(btn)btn.disabled=true;
+  var byId=Object.create(null);CAT.channels.forEach(function(c){byId[c.channelId]=c;});
+  var undoEntry=null,committedCount=0;
   try{
-    await api('/api/editor/channels','POST',{patches:patches});
-    pushUndo((hideVal?'Hide ':'Show ')+patches.length+' channels',prev,[]);
-    patches.forEach(function(p){var x=CAT.channels.find(function(c){return c.channelId===p.channelId;});if(x)x.hidden=p.hidden;});
-    renderChannels();showStatus(true,'Updated '+patches.length+' channels.');
-  }catch(e){showStatus(false,e.message||e);}
+    await postChunks('/api/editor/channels',patches,function(s,e){
+      var chunkPrev=prev.slice(s,e);
+      for(var k=s;k<e;k++){
+        var p=patches[k];
+        if(byId[p.channelId])byId[p.channelId].hidden=p.hidden;
+      }
+      committedCount=e;
+      undoEntry=upsertPendingUndoTop(undoEntry,(hideVal?T.hideActionPrefix:T.showActionPrefix)+committedCount,chunkPrev,[]);
+      undoEntry.label=(hideVal?T.hideActionPrefix:T.showActionPrefix)+committedCount;
+      renderUndo();
+    });
+    renderChannels();showStatus(true,fmt(T.updatedChannels,{count:patches.length}));
+  }catch(e){await refreshAfterFailure(e);}
+  finally{busy=false;if(btn)btn.disabled=false;}
+}
+async function refreshAfterFailure(err){
+  try{
+    var d=await api('/api/editor/catalog');
+    CAT={channels:d.channels||[],groups:d.groups||[],extraEpgs:d.extraEpgs||[]};
+    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+  }catch(_){}
+  showStatus(false,err&&(err.message||err));
 }
 function renderGroups(){
-  document.getElementById('grpBody').innerHTML=CAT.groups.map(function(g,idx){
-    return'<tr data-gk="'+esc(g.groupKey)+'"><td><b>'+esc(g.groupKey)+'</b></td><td>'+g.channelCount+'</td>'+
-      '<td><input class="rn" placeholder="Optional new custom group"/></td>'+
+  document.getElementById('grpBody').innerHTML=CAT.groups.map(function(g){
+    return'<tr data-gk="'+esc(g.groupKey)+'"><td><b>'+esc(g.groupKey)+'</b></td><td>'+esc(g.channelCount)+'</td>'+
+      '<td><input class="rn" placeholder="'+esc(T.renamePlaceholder)+'"/></td>'+
       '<td><input class="gvis" type="checkbox"'+(!g.hidden?' checked':'')+' style="width:auto"/></td>'+
-      '<td><button class="sec" onclick="moveGrp('+idx+',-1)">↑</button> <button class="sec" onclick="moveGrp('+idx+',1)">↓</button></td>'+
-      '<td><button class="sec" onclick="saveGroupRow(this,'+idx+')">Save</button></td></tr>';
+      '<td><button class="sec" onclick="moveGrp(this,-1)">↑</button> <button class="sec" onclick="moveGrp(this,1)">↓</button></td>'+
+      '<td><button class="sec" onclick="saveGroupRow(this)">'+esc(T.colSave)+'</button></td></tr>';
   }).join('');
 }
-async function moveGrp(idx,delta){
+async function moveGrp(btn,delta){
+  if(busy)return;
+  var tr=btn.closest('tr'),gk=tr&&tr.dataset.gk;
+  var idx=CAT.groups.findIndex(function(x){return x.groupKey===gk;});
+  if(idx<0)return;
   var ni=idx+delta;if(ni<0||ni>=CAT.groups.length)return;
-  var prev=CAT.groups.map(function(g){return{groupKey:g.groupKey,sortOrder:g.sortOrder};});
-  var item=CAT.groups.splice(idx,1)[0];CAT.groups.splice(ni,0,item);
-  var patches=CAT.groups.map(function(g,i){g.sortOrder=i;return{groupKey:g.groupKey,sortOrder:i};});
-  try{await postChunks('/api/editor/groups',patches);pushUndo('Reorder groups',[],prev);renderGroups();}
-  catch(e){showStatus(false,e.message||e);}
+  var prev=CAT.groups.map(function(g,i){return{groupKey:g.groupKey,sortOrder:g.sortOrder!=null?g.sortOrder:i};});
+  var next=CAT.groups.slice();next.splice(ni,0,next.splice(idx,1)[0]);
+  var patches=next.map(function(g,i){return{groupKey:g.groupKey,sortOrder:i};});
+  busy=true;btn.disabled=true;
+  var undoEntry=null;
+  try{
+    await postChunks('/api/editor/groups',patches,function(s,e){
+      for(var k=s;k<e;k++){
+        var gkItem=patches[k].groupKey;
+        var grpObj=CAT.groups.find(function(x){return x.groupKey===gkItem;});
+        if(grpObj)grpObj.sortOrder=patches[k].sortOrder;
+      }
+      undoEntry=upsertPendingUndoTop(undoEntry,T.reorderLabel,[],prev.slice(s,e));
+    });
+    CAT.groups=next;renderGroups();
+  }
+  catch(e){await refreshAfterFailure(e);}
+  finally{busy=false;btn.disabled=false;}
 }
-async function saveGroupRow(btn,idx){
-  var tr=btn.closest('tr'),gk=tr.dataset.gk,g=CAT.groups[idx];if(!g)return;
+async function saveGroupRow(btn){
+  if(busy)return;
+  var tr=btn.closest('tr'),gk=tr.dataset.gk,g=CAT.groups.find(function(x){return x.groupKey===gk;});
+  if(!g)return;
   var prevHid=g.hidden,hid=!tr.querySelector('.gvis').checked,rn=tr.querySelector('.rn').value.trim();
+  busy=true;btn.disabled=true;
+  var undoEntry=null;
   try{
     await api('/api/editor/groups','POST',{patches:[{groupKey:gk,hidden:hid}]});
     g.hidden=hid;
+    undoEntry=upsertPendingUndoTop(undoEntry,T.groupPrefix+gk,[],[{groupKey:gk,hidden:prevHid}]);
     var chPrev=[],chP=[];
-    if(rn){
+    if(rn&&rn!==gk){
+      var byId=Object.create(null);CAT.channels.forEach(function(c){byId[c.channelId]=c;});
       CAT.channels.forEach(function(c){
         if((c.customGroup||c.bucket||c.rawGroup)===gk){
-          chPrev.push({channelId:c.channelId,customGroup:c.customGroup});
+          chPrev.push({channelId:c.channelId,customGroup:c.customGroup||''});
           chP.push({channelId:c.channelId,customGroup:rn});
         }
       });
-      if(chP.length)await postChunks('/api/editor/channels',chP);
+      if(chP.length){
+        await postChunks('/api/editor/channels',chP,function(s,e){
+          for(var k=s;k<e;k++){
+            if(byId[chP[k].channelId])byId[chP[k].channelId].customGroup=chP[k].customGroup;
+          }
+          undoEntry=upsertPendingUndoTop(undoEntry,T.groupPrefix+gk,chPrev.slice(s,e),[]);
+        });
+      }
     }
-    pushUndo('Group '+gk,chPrev,[{groupKey:gk,hidden:prevHid}]);
-    if(rn)await loadCatalog();else showStatus(true,'Saved group '+gk);
-  }catch(e){showStatus(false,e.message||e);}
+    if(rn&&rn!==gk){
+      var d=await api('/api/editor/catalog');
+      CAT={channels:d.channels||[],groups:d.groups||[],extraEpgs:d.extraEpgs||[]};
+      fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    }else{
+      renderGroups();
+    }
+    showStatus(true,T.savedGroupPrefix+gk);
+  }catch(e){await refreshAfterFailure(e);}
+  finally{busy=false;btn.disabled=false;}
 }
 function renderEpg(){
   document.getElementById('epgBody').innerHTML=CAT.extraEpgs.map(function(e){
-    return'<tr data-eid="'+esc(e.id)+'"><td>'+esc(e.name)+'</td><td>'+esc(e.displayHost)+'</td><td>'+e.programCount+'</td><td>'+(e.enabled?'Enabled':'Paused')+(e.lastError?'<br><span class="tag err">'+esc(e.lastError)+'</span>':'')+'</td>'+
-      '<td><button class="sec" onclick="epgRowAct(this,\'toggle\')">'+(e.enabled?'Pause':'Enable')+'</button> <button class="warn" onclick="epgRowAct(this,\'remove\')">Remove</button></td></tr>';
+    return'<tr data-eid="'+esc(e.id)+'"><td>'+esc(e.name)+'</td><td>'+esc(e.displayHost)+'</td><td>'+esc(e.programCount)+'</td><td>'+esc(e.enabled?T.enabledLabel:T.pausedLabel)+(e.lastError?'<br><span class="tag err">'+esc(e.lastError)+'</span>':'')+'</td>'+
+      '<td><button class="sec" onclick="epgRowAct(this,\'toggle\')">'+esc(e.enabled?T.pauseBtn:T.enableBtn)+'</button> <button class="warn" onclick="epgRowAct(this,\'remove\')">'+esc(T.removeBtn)+'</button></td></tr>';
   }).join('');
 }
 function epgRowAct(btn,act){
   var id=btn.closest('tr').dataset.eid;
-  if(id)epgAction(act,id);
+  if(id)epgAction(act,id,btn);
 }
-async function epgAdd(){
+async function epgAdd(btn){
+  if(busy)return;
   var name=document.getElementById('epgName').value.trim(),url=document.getElementById('epgUrl').value.trim();
-  try{var d=await api('/api/editor/epg','POST',{action:'add',name:name,url:url});document.getElementById('epgUrl').value='';await loadCatalog();showStatus(true,d.message||'Added EPG');}
-  catch(e){showStatus(false,e.message||e);}
+  busy=true;if(btn)btn.disabled=true;
+  try{
+    var d=await api('/api/editor/epg','POST',{action:'add',name:name,url:url});
+    document.getElementById('epgUrl').value='';
+    var cat=await api('/api/editor/catalog');
+    CAT={channels:cat.channels||[],groups:cat.groups||[],extraEpgs:cat.extraEpgs||[]};
+    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    showStatus(true,d.message||T.addedEpg);
+  }catch(e){showStatus(false,e.message||e);}
+  finally{busy=false;if(btn)btn.disabled=false;}
 }
-async function epgAction(act,id){
-  try{var d=await api('/api/editor/epg','POST',{action:act,id:id});await loadCatalog();showStatus(true,d.message||'Done');}
-  catch(e){showStatus(false,e.message||e);}
+async function epgAction(act,id,btn){
+  if(busy)return;
+  busy=true;if(btn)btn.disabled=true;
+  try{
+    var d=await api('/api/editor/epg','POST',{action:act,id:id});
+    var cat=await api('/api/editor/catalog');
+    CAT={channels:cat.channels||[],groups:cat.groups||[],extraEpgs:cat.extraEpgs||[]};
+    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    showStatus(true,d.message||T.doneLabel);
+  }catch(e){showStatus(false,e.message||e);}
+  finally{busy=false;if(btn)btn.disabled=false;}
 }
 function dupClusters(){
-  var map={};
+  var map=Object.create(null);
   CAT.channels.forEach(function(c){
     var k=c.canonicalKey||(c.title||'').toLowerCase().replace(/[^a-z0-9]+/g,'');
     if(!k)return;(map[k]=map[k]||[]).push(c);
@@ -314,11 +549,11 @@ function renderDups(){
   var rows=dupClusters();
   document.getElementById('dupBody').innerHTML=rows.slice(0,200).map(function(x){
     var c=x.c,p=PROBE[c.channelId];
-    var pHtml=p?(p.ok?'<span class="tag">OK '+p.statusCode+' ('+p.latencyMs+'ms)</span>':'<span class="tag err">FAIL '+esc(p.statusCode||p.error)+'</span>'):'<span class="tag dim">Not probed</span>';
+    var pHtml=p?(p.ok?'<span class="tag">'+esc(T.probeOk)+' '+esc(p.statusCode)+' ('+esc(p.latencyMs)+'ms)</span>':'<span class="tag err">'+esc(T.probeFail)+' '+esc(p.statusCode||p.error)+'</span>'):'<span class="tag dim">'+esc(T.notProbed)+'</span>';
     return'<tr><td><input type="checkbox" class="dpk" value="'+esc(c.channelId)+'" style="width:auto"/></td>'+
-      '<td>'+esc(x.k)+'</td><td>'+esc(c.title)+'</td><td>'+esc(c.sourceName)+'</td><td>'+esc(c.verifiedBadge||c.heightPx||'-')+'</td>'+
-      '<td>'+pHtml+'</td><td><button class="sec" data-cid="'+esc(c.channelId)+'" onclick="quickHide(this.dataset.cid,'+!c.hidden+')">'+(c.hidden?'Unhide':'Hide')+'</button></td></tr>';
-  }).join('')||'<tr><td colspan="7" class="muted">No duplicate channel clusters detected.</td></tr>';
+      '<td>'+esc(x.k)+'</td><td>'+esc(c.customTitle||c.title)+'</td><td>'+esc(c.sourceName)+'</td><td>'+esc(c.verifiedBadge||c.heightPx||'-')+'</td>'+
+      '<td>'+pHtml+'</td><td><button class="sec" data-cid="'+esc(c.channelId)+'" data-hid="'+(c.hidden?'0':'1')+'" onclick="quickHide(this)">'+esc(c.hidden?T.unhideBtn:T.hideBtn)+'</button></td></tr>';
+  }).join('')||'<tr><td colspan="7" class="muted">'+esc(T.noDups)+'</td></tr>';
 }
 function selectDupCluster(unprobed){
   var cnt=0;
@@ -326,38 +561,65 @@ function selectDupCluster(unprobed){
     var ok=(!unprobed||!PROBE[cb.value])&&cnt<25;cb.checked=ok;if(ok)cnt++;
   });
 }
-async function quickHide(id,hid){
-  try{await api('/api/editor/channels','POST',{patches:[{channelId:id,hidden:hid}]});var c=CAT.channels.find(function(x){return x.channelId===id;});if(c)c.hidden=hid;renderDups();showStatus(true,(hid?'Hid ':'Restored ')+id);}
-  catch(e){showStatus(false,e.message||e);}
+async function quickHide(btn){
+  if(busy)return;
+  var id=btn.dataset.cid,hid=btn.dataset.hid==='1';
+  busy=true;btn.disabled=true;
+  try{
+    await api('/api/editor/channels','POST',{patches:[{channelId:id,hidden:hid}]});
+    var c=CAT.channels.find(function(x){return x.channelId===id;});
+    if(c){pushUndo(T.visibilityLabel,[{channelId:id,hidden:c.hidden}],[]);c.hidden=hid;}
+    renderChannels();renderDups();
+    var label=c?(c.customTitle||c.title):id;
+    showStatus(true,(hid?T.hidPrefix:T.restoredPrefix)+label);
+  }catch(e){showStatus(false,e.message||e);}
+  finally{busy=false;btn.disabled=false;}
 }
 async function probeSelected(){
+  if(busy)return;
   var ids=[];document.querySelectorAll('.dpk:checked').forEach(function(cb){if(ids.length<25)ids.push(cb.value);});
-  if(!ids.length){showStatus(false,'Select up to 25 channels first.');return;}
-  var btn=document.getElementById('probeBtn');btn.disabled=true;
-  document.getElementById('probeSummary').textContent='Probing '+ids.length+' streams (max 5s timeout)...';
+  if(!ids.length){showStatus(false,T.selectProbeFirst);return;}
+  var btn=document.getElementById('probeBtn');btn.disabled=true;busy=true;
+  document.getElementById('probeSummary').textContent=fmt(T.probingMsg,{count:ids.length});
   try{
     var d=await api('/api/editor/probe','POST',{channelIds:ids});
     (d.results||[]).forEach(function(r){PROBE[r.channelId]=r;});
     renderDups();
     var up=(d.results||[]).filter(function(r){return r.ok;}).length;
-    document.getElementById('probeSummary').textContent='Done: '+up+' / '+(d.results||[]).length+' reachable.';
+    document.getElementById('probeSummary').textContent=fmt(T.probeDone,{up:up,total:(d.results||[]).length});
   }catch(e){showStatus(false,e.message||e);}
-  finally{btn.disabled=false;}
+  finally{busy=false;btn.disabled=false;}
 }
 async function cancelProbe(){
-  try{await api('/api/editor/probe/cancel','POST',{});document.getElementById('probeSummary').textContent='Probe cancelled.';}
+  try{await api('/api/editor/probe/cancel','POST',{});document.getElementById('probeSummary').textContent=T.probeCancelled;}
   catch(e){showStatus(false,e.message||e);}
 }
 async function undoLast(){
-  var u=UNDO.shift();if(!u){showStatus(false,'Nothing to undo.');return;}
-  document.getElementById('undoCnt').textContent=String(UNDO.length);
-  document.getElementById('undoList').innerHTML=UNDO.map(function(x,i){return'<li>#'+(i+1)+' '+esc(x.label)+'</li>';}).join('');
+  if(busy)return;
+  var u=UNDO[0];if(!u){showStatus(false,T.nothingToUndo);return;}
+  busy=true;
+  var undoBtn=document.getElementById('undoBtn');
+  if(undoBtn)undoBtn.disabled=true;
   try{
-    if(u.channelPatches.length)await postChunks('/api/editor/channels',u.channelPatches);
-    if(u.groupPatches.length)await postChunks('/api/editor/groups',u.groupPatches);
-    await loadCatalog();showStatus(true,'Undid: '+u.label);
-  }catch(e){showStatus(false,e.message||e);}
+    while(u.channelPatches.length){
+      var chBatch=u.channelPatches.slice(0,250);
+      await api('/api/editor/channels','POST',{patches:chBatch});
+      u.channelPatches.splice(0,chBatch.length);
+    }
+    while(u.groupPatches.length){
+      var grpBatch=u.groupPatches.slice(0,250);
+      await api('/api/editor/groups','POST',{patches:grpBatch});
+      u.groupPatches.splice(0,grpBatch.length);
+    }
+    var index=UNDO.indexOf(u);if(index>=0)UNDO.splice(index,1);renderUndo();
+    var cat=await api('/api/editor/catalog');
+    CAT={channels:cat.channels||[],groups:cat.groups||[],extraEpgs:cat.extraEpgs||[]};
+    fillFilters();renderChannels();renderGroups();renderEpg();renderDups();
+    showStatus(true,T.undidPrefix+u.label);
+  }catch(e){renderUndo();await refreshAfterFailure(e);}
+  finally{busy=false;if(undoBtn)undoBtn.disabled=false;}
 }
+applyI18n();
 </script>
 </body>
 </html>

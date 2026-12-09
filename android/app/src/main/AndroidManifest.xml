@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -31,14 +32,28 @@
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data
+                android:mimeType="video/*"
+                android:scheme="http" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data
+                android:mimeType="video/*"
+                android:scheme="https" />
+        </intent>
     </queries>
 
     <application
         android:name=".DialbirdApplication"
         android:allowBackup="false"
+        android:appCategory="video"
         android:fullBackupContent="false"
         android:banner="@drawable/dialbird_banner"
         android:dataExtractionRules="@xml/data_extraction_rules"
+        android:enableOnBackInvokedCallback="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -80,6 +95,10 @@
              and live TV offers no playback resumption. -->
         <service android:name=".player.MediaPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
         <service
+            android:name=".vod.VodDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <service
             android:name=".recording.RecordingService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
@@ -103,9 +122,17 @@
                 <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
-        <receiver android:name=".tvhome.TvHomeInitializeReceiver" android:exported="true">
+        <!-- Exported strictly for Android TV system launcher / TvProvider broadcasts; TvHomeInitializeReceiver
+             validates exact TvContractCompat actions, TV support, module prefs, and positive program IDs. -->
+        <receiver
+            android:name=".tvhome.TvHomeInitializeReceiver"
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
             <intent-filter>
                 <action android:name="android.media.tv.action.INITIALIZE_PROGRAMS" />
+                <action android:name="android.media.tv.action.WATCH_NEXT_PROGRAM_BROWSABLE_DISABLED" />
+                <action android:name="android.media.tv.action.PREVIEW_PROGRAM_BROWSABLE_DISABLED" />
+                <action android:name="android.media.tv.action.PREVIEW_PROGRAM_ADDED_TO_WATCH_NEXT" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </receiver>
@@ -132,6 +159,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
@@ -140,6 +171,7 @@
                 <data android:scheme="dialbird" android:host="recording" />
                 <data android:scheme="dialbird" android:host="catchup" />
                 <data android:scheme="dialbird" android:host="home" />
+                <data android:scheme="dialbird" android:host="plex" />
             </intent-filter>
         </activity>
 

@@ -6,6 +6,7 @@ import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.mapping.MappedChannelCandidate
 import com.dialbird.app.data.mapping.SmartChannelMapper
 import com.dialbird.app.data.mapping.SportsReplayFilter
+import com.dialbird.app.player.DrmScheme
 import com.dialbird.app.vod.M3uVodCatalog
 import com.dialbird.app.vod.VodCatalogItem
 import com.dialbird.app.vod.VodCategory
@@ -15,6 +16,7 @@ import kotlinx.datetime.Clock
 import okio.Buffer
 import okio.BufferedSource
 import okio.Closeable
+import okio.EOFException
 import okio.IOException
 import okio.buffer
 import okio.use
@@ -22,11 +24,31 @@ import okio.use
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 expect open class M3uStreamParserBase()
 
+enum class M3uMediaCue {
+    LIVE,
+    VOD,
+    SERIES,
+    SPORTS,
+}
+
+data class M3uEntryExtensions(
+    val streamRef: String,
+    val tvgShiftMinutes: Int = 0,
+    val catchupCorrectionMinutes: Int = 0,
+    val groupPrimary: String = "",
+    val groupTags: List<String> = emptyList(),
+    val streamCookie: String = "",
+    val streamHeaders: Map<String, String> = emptyMap(),
+    val detectedMediaCue: M3uMediaCue = M3uMediaCue.LIVE,
+)
+
 data class M3uParseResult(
     val candidates: List<MappedChannelCandidate>,
     val discoveredEpgUrls: List<String> = emptyList(),
     val discoveredReplays: List<SportsReplayEntity> = emptyList(),
     val truncated: Boolean = false,
+    val playlistTvgShiftMinutes: Int = 0,
+    val entryExtensionsByStreamRef: Map<String, M3uEntryExtensions> = emptyMap(),
 ) {
     val discoveredEpgUrl: String
         get() = discoveredEpgUrls.firstOrNull().orEmpty()
@@ -39,6 +61,8 @@ data class M3uStreamStats(
     val truncated: Boolean = false,
     val validHeader: Boolean = false,
     val insecureLiveEntries: Int = 0,
+    val playlistTvgShiftMinutes: Int = 0,
+    val entryExtensionsByStreamRef: Map<String, M3uEntryExtensions> = emptyMap(),
 )
 
 object M3uStreamParser : M3uStreamParserBase() {
@@ -52,13 +76,125 @@ object M3uStreamParser : M3uStreamParserBase() {
     private const val MAX_LINES = 5_000_000
 
     private val KNOWN_ATTR_AFTER_COMMA_RE = Regex(
-        """^\s*(?:tvg-[a-z0-9-]+|group-title|channel-number|channel-id|tvc-[a-z0-9-]+|radio|aspect-ratio|audio-track|url-tvg|x-tvg-url|catchup[a-z0-9-]*)\s*=\s*(?:["']|[^,\s])""",
+        """^\s*(?:tvg-[a-z0-9-]+|group-title|channel-number|channel-id|tvc-[a-z0-9-]+|radio|aspect-ratio|audio-track|url-tvg|x-tvg-url|catchup[a-z0-9-]*|cookies?|user-agent|referrer?)\s*=\s*(?:["']|[^,\s])""",
         RegexOption.IGNORE_CASE,
     )
     private val STRIP_EXTINF_DUR_RE = Regex("""^#EXTINF:\s*-?\d+(?:\.\d+)?""")
     private val VOD_PATH_RE = Regex("""/(?:movie|movies|series|vod)/""", RegexOption.IGNORE_CASE)
     private val VOD_EXT_RE = Regex("""\.(?:mp4|mkv|avi|mov|wmv|flv|m4v)$""", RegexOption.IGNORE_CASE)
     private val SERIES_EPISODE_RE = Regex("""(?:^|[\s\-_.|])S(\d{1,2})\s*E(\d{1,3})\b|(?:^|[\s\-_.|])Season\s*(\d{1,2})\s*(?:Episode|Ep\.?)\s*(\d{1,3})\b""", RegexOption.IGNORE_CASE)
+    private val MULTILINGUAL_EPISODE_RE = Regex(
+        """(?:^|[\s\-_.|])(?:(?:S|T)(\d{1,2})\s*[EC](\d{1,3})\b|(\d{1,2})[xX](\d{1,3})\b|(?:Season|Temporada|Saison|Staffel)\s*(\d{1,2})\s*(?:Episode|Ep\.?|Cap(?:itulo|\.)?|Episodio|Épisode|Folge)\s*(\d{1,3})\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ARABIC_EPISODE_RE = Regex("""(?:الموسم|ج)\s*(\d{1,2})\s*(?:الحلقة|ح)\s*(\d{1,3})""")
+    private val CJK_EPISODE_RE = Regex("""(?:第\s*(\d{1,2})\s*[季部]|シーズン\s*(\d{1,2})|시즌\s*(\d{1,2}))\s*(?:第\s*(\d{1,3})\s*[集話话]|エピソード\s*(\d{1,3})|(\d{1,3})\s*화)""")
+    private val CJK_EPISODE_ONLY_RE = Regex("""第\s*(\d{1,3})\s*[集話话]""")
+    private val MULTILINGUAL_SERIES_CUE_RE = Regex(
+        """(?:\b(?:series|séries|tv\s*shows?|telenovelas?|novelas|serien|staffel|temporada|saison|episod(?:e|es|io|ios)|cap[ií]tulos?|anime)\b|مسلسلات|مسلسل|电视剧|電視劇|剧集|劇集|ドラマ|アニメ|드라마|연속극)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val MULTILINGUAL_VOD_CUE_RE = Regex(
+        """(?:\b(?:vod|movies?|films?|cinema|cin[eé]ma|pel[ií]culas?|cine|estrenos|filmes|lan[cç]amentos|filme|kino)\b|افلام|أفلام|سينما|电影|電影|映画|영화|劇場版)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val MULTILINGUAL_SPORTS_CUE_RE = Regex(
+        """(?:\b(?:sports?|deportes?|esportes?|f[uú]tbol|futebol|fu[sß]ball|bundesliga|ppv|replays?|ufc|mma|boxing|nfl|nba|nhl|mlb|mls|f1|formula\s*1|tennis|golf|soccer|cricket|rugby|beinsports?)\b|رياضة|رياضه|بي\s*ان\s*سبورت|دوري|كأس|体育|體育|スポーツ|스포츠)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val MULTILINGUAL_LIVE_CUE_RE = Regex(
+        """(?:\b(?:live(?:\s+tv)?|en\s+vivo|ao\s+vivo|en\s+direct|directo|channels?|canales|canais|cha[iî]nes|sender|fernsehen|nachrichten|24/7)\b|مباشر|بث\s+مباشر|قنوات|直播|频道|頻道|テレビ|ライブ|생방송|실시간)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SIMPLE_INLINE_NAME_RE = Regex("""^(https?://.+?)\s+#Name:\s*(.+)$""", RegexOption.IGNORE_CASE)
+
+    fun parseGroupTitleAndTags(rawGroup: String): Pair<String, List<String>> {
+        val clean = SmartChannelMapper.sanitizeMetadataField(SmartChannelMapper.normalizeDisplayText(rawGroup))
+        if (clean.isEmpty()) return "" to emptyList()
+        if (';' !in clean) return clean to listOf(clean)
+        val tags = clean.split(';')
+            .map { SmartChannelMapper.sanitizeMetadataField(it) }
+            .filter { it.isNotEmpty() }
+        if (tags.isEmpty()) return "" to emptyList()
+        return tags.first() to tags.distinct()
+    }
+
+    private data class EpisodeMatchInfo(
+        val season: Int,
+        val episode: Int,
+        val matchStart: Int,
+    )
+
+    private fun findSeriesEpisodeMatch(normTitle: String): EpisodeMatchInfo? {
+        SERIES_EPISODE_RE.find(normTitle)?.let { m ->
+            val s = m.groupValues[1].toIntOrNull() ?: m.groupValues[3].toIntOrNull()
+            val e = m.groupValues[2].toIntOrNull() ?: m.groupValues[4].toIntOrNull()
+            if (s != null && e != null) return EpisodeMatchInfo(s.coerceAtLeast(1), e.coerceAtLeast(1), m.range.first)
+        }
+        MULTILINGUAL_EPISODE_RE.find(normTitle)?.let { m ->
+            val s = m.groupValues[1].toIntOrNull()
+                ?: m.groupValues[3].toIntOrNull()
+                ?: m.groupValues[5].toIntOrNull()
+            val e = m.groupValues[2].toIntOrNull()
+                ?: m.groupValues[4].toIntOrNull()
+                ?: m.groupValues[6].toIntOrNull()
+            if (s != null && e != null) return EpisodeMatchInfo(s.coerceAtLeast(1), e.coerceAtLeast(1), m.range.first)
+        }
+        ARABIC_EPISODE_RE.find(normTitle)?.let { m ->
+            val s = m.groupValues[1].toIntOrNull()
+            val e = m.groupValues[2].toIntOrNull()
+            if (s != null && e != null) return EpisodeMatchInfo(s.coerceAtLeast(1), e.coerceAtLeast(1), m.range.first)
+        }
+        CJK_EPISODE_RE.find(normTitle)?.let { m ->
+            val s = m.groupValues[1].toIntOrNull()
+                ?: m.groupValues[2].toIntOrNull()
+                ?: m.groupValues[3].toIntOrNull()
+            val e = m.groupValues[4].toIntOrNull()
+                ?: m.groupValues[5].toIntOrNull()
+                ?: m.groupValues[6].toIntOrNull()
+            if (s != null && e != null) return EpisodeMatchInfo(s.coerceAtLeast(1), e.coerceAtLeast(1), m.range.first)
+        }
+        CJK_EPISODE_ONLY_RE.find(normTitle)?.let { m ->
+            val e = m.groupValues[1].toIntOrNull()
+            if (e != null) return EpisodeMatchInfo(1, e.coerceAtLeast(1), m.range.first)
+        }
+        return null
+    }
+
+    fun parseSeriesEpisodeHint(title: String): Pair<Int, Int>? =
+        findSeriesEpisodeMatch(SmartChannelMapper.normalizeDisplayText(title))?.let { it.season to it.episode }
+
+    fun classifyMultilingualMediaCue(
+        groupTitle: String,
+        title: String,
+        streamUrl: String = "",
+    ): M3uMediaCue {
+        val normGroup = SmartChannelMapper.normalizeDisplayText(groupTitle)
+        val normTitle = SmartChannelMapper.normalizeDisplayText(title)
+        val combined = "$normGroup $normTitle".trim()
+        val pathBeforeQuery = streamUrl.substringBefore('?')
+        if (pathBeforeQuery.contains("/series/", ignoreCase = true) ||
+            parseSeriesEpisodeHint(normTitle) != null ||
+            MULTILINGUAL_SERIES_CUE_RE.containsMatchIn(normGroup)
+        ) {
+            return M3uMediaCue.SERIES
+        }
+        if (SportsReplayFilter.isExplicitReplayCategory(normGroup) ||
+            MULTILINGUAL_SPORTS_CUE_RE.containsMatchIn(combined)
+        ) {
+            return M3uMediaCue.SPORTS
+        }
+        if (VOD_PATH_RE.containsMatchIn(pathBeforeQuery) ||
+            VOD_EXT_RE.containsMatchIn(pathBeforeQuery) ||
+            (MULTILINGUAL_VOD_CUE_RE.containsMatchIn(normGroup) && !MULTILINGUAL_LIVE_CUE_RE.containsMatchIn(normGroup))
+        ) {
+            return M3uMediaCue.VOD
+        }
+        if (MULTILINGUAL_LIVE_CUE_RE.containsMatchIn(combined)) {
+            return M3uMediaCue.LIVE
+        }
+        return M3uMediaCue.LIVE
+    }
 
     fun parse(
         text: String,
@@ -82,20 +218,32 @@ object M3uStreamParser : M3uStreamParserBase() {
         allowPrivateLan: Boolean = true,
     ): M3uParseResult {
         val candidates = ArrayList<MappedChannelCandidate>(512)
-        val stats = parseStreaming(
+        val stats = openStreamSession(
             source = source,
             redactionCtx = redactionCtx,
             maxEntries = maxEntries,
             includeSportsReplayVod = includeSportsReplayVod,
             allowPrivateLan = allowPrivateLan,
-        ) { cand ->
-            candidates.add(cand)
+            logoSanitizer = StreamUrlResolver::sanitizePublicLogoUrl,
+            channelNumberParser = ::defaultChannelNumber,
+            acceptStreamUrl = null,
+            rewriteStreamUrl = null,
+            detectVodEntries = true,
+            collectEntryExtensions = true,
+        ).use { session ->
+            while (true) {
+                val candidate = session.nextCandidate() ?: break
+                candidates.add(candidate)
+            }
+            session.finishStats()
         }
         return M3uParseResult(
             candidates = candidates,
             discoveredEpgUrls = stats.discoveredEpgUrls,
             discoveredReplays = stats.discoveredReplays,
             truncated = stats.truncated,
+            playlistTvgShiftMinutes = stats.playlistTvgShiftMinutes,
+            entryExtensionsByStreamRef = stats.entryExtensionsByStreamRef,
         )
     }
 
@@ -136,6 +284,7 @@ object M3uStreamParser : M3uStreamParserBase() {
         acceptStreamUrl: ((String) -> Boolean)?,
         rewriteStreamUrl: ((String) -> String)?,
         detectVodEntries: Boolean,
+        collectEntryExtensions: Boolean = false,
     ): M3uStreamSession {
         val isGzip = source.request(2) &&
             (source.buffer[0].toInt() and 0xFF) == 0x1F &&
@@ -153,6 +302,7 @@ object M3uStreamParser : M3uStreamParserBase() {
             acceptStreamUrl = acceptStreamUrl,
             rewriteStreamUrl = rewriteStreamUrl,
             detectVodEntries = detectVodEntries,
+            collectEntryExtensions = collectEntryExtensions,
         )
     }
 
@@ -167,10 +317,14 @@ object M3uStreamParser : M3uStreamParserBase() {
         private val acceptStreamUrl: ((String) -> Boolean)?,
         private val rewriteStreamUrl: ((String) -> String)?,
         private val detectVodEntries: Boolean,
+        private val collectEntryExtensions: Boolean,
     ) : Closeable {
         private val discoveredEpgUrls = ArrayList<String>(4)
         private val discoveredReplays = ArrayList<SportsReplayEntity>()
         private val seenReplayIds = HashSet<String>()
+        private val entryExtensionsByStreamRef =
+            if (collectEntryExtensions) LinkedHashMap<String, M3uEntryExtensions>() else null
+        private var playlistTvgShiftMinutes = 0
         private var truncated = false
         private var validHeader = false
         private var insecureLiveEntries = 0
@@ -180,6 +334,9 @@ object M3uStreamParser : M3uStreamParserBase() {
         private var pendingExtGrp = ""
         private var pendingUserAgent = ""
         private var pendingReferer = ""
+        private var pendingCookie = ""
+        private var pendingDrmLicenseType = ""
+        private var pendingDrmLicenseKey = ""
         private var orderIdx = 0
         private var lineCount = 0
         private var firstLine = true
@@ -209,6 +366,10 @@ object M3uStreamParser : M3uStreamParserBase() {
                 if (trimmed.startsWith("#EXTM3U", ignoreCase = true)) {
                     validHeader = true
                     val headerAttrs = parseAttributes(trimmed.substring(7))
+                    val rawShift = headerAttrs["tvg-shift"]
+                    if (!rawShift.isNullOrBlank()) {
+                        playlistTvgShiftMinutes = StreamUrlResolver.parseTvgShiftMinutes(rawShift)
+                    }
                     val rawHeader = headerAttrs["x-tvg-url"]?.takeIf { it.isNotBlank() }
                         ?: headerAttrs["url-tvg"]?.takeIf { it.isNotBlank() }
                         ?: ""
@@ -231,6 +392,21 @@ object M3uStreamParser : M3uStreamParserBase() {
                             pendingUserAgent = opt.substringAfter('=').trim()
                         opt.startsWith("http-referrer=", ignoreCase = true) ->
                             pendingReferer = opt.substringAfter('=').trim()
+                        opt.startsWith("http-cookie=", ignoreCase = true) ->
+                            pendingCookie = opt.substringAfter('=').trim()
+                    }
+                    continue
+                }
+                if (trimmed.startsWith("#KODIPROP:", ignoreCase = true)) {
+                    val prop = trimmed.substringAfter(':').trim()
+                    val eqIdx = prop.indexOf('=')
+                    if (eqIdx > 0) {
+                        val key = prop.substring(0, eqIdx).trim().lowercase()
+                        val value = prop.substring(eqIdx + 1).trim()
+                        when (key) {
+                            "inputstream.adaptive.license_type" -> pendingDrmLicenseType = value
+                            "inputstream.adaptive.license_key" -> pendingDrmLicenseKey = value
+                        }
                     }
                     continue
                 }
@@ -239,6 +415,9 @@ object M3uStreamParser : M3uStreamParserBase() {
                         pendingExtGrp = ""
                         pendingUserAgent = ""
                         pendingReferer = ""
+                        pendingCookie = ""
+                        pendingDrmLicenseType = ""
+                        pendingDrmLicenseKey = ""
                     }
                     val duration = trimmed.substringAfter(':').trimStart().takeWhile { it.isDigit() || it == '.' || it == '-' }
                     finiteDuration = (duration.toDoubleOrNull() ?: 0.0) > 0
@@ -249,20 +428,36 @@ object M3uStreamParser : M3uStreamParserBase() {
                 }
                 if (trimmed.startsWith("#")) continue
 
-                val attrs = pendingAttrs
-                if (attrs == null) {
+                val inlineMatch = if (pendingAttrs == null) SIMPLE_INLINE_NAME_RE.matchEntire(trimmed) else null
+                val attrs: Map<String, String>
+                val streamLine: String
+                val inlineTitle: String
+                if (pendingAttrs != null) {
+                    attrs = pendingAttrs!!
+                    streamLine = trimmed
+                    inlineTitle = ""
+                } else if (inlineMatch != null) {
+                    attrs = emptyMap()
+                    streamLine = inlineMatch.groupValues[1].trim()
+                    inlineTitle = inlineMatch.groupValues[2].trim()
+                    finiteDuration = false
+                } else {
                     pendingExtGrp = ""
                     pendingUserAgent = ""
                     pendingReferer = ""
+                    pendingCookie = ""
+                    pendingDrmLicenseType = ""
+                    pendingDrmLicenseKey = ""
                     continue
                 }
 
-                val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(trimmed)
+                val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(streamLine)
                 val rawUrl = parsedPipe.cleanUrl.let { u -> rewriteStreamUrl?.invoke(u) ?: u }
-                val rawGrp = attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pendingExtGrp
+                val rawGrpFull = attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pendingExtGrp
+                val (rawGrp, groupTags) = parseGroupTitleAndTags(rawGrpFull)
                 val tvgId = attrs["tvg-id"].orEmpty().trim()
                 val tvgName = attrs["tvg-name"].orEmpty().trim()
-                val title = pendingTitle.ifBlank { tvgName }.ifBlank { "Untitled" }
+                val title = pendingTitle.ifBlank { inlineTitle }.ifBlank { tvgName }.ifBlank { "Untitled" }
                 val rawCatchupSource = attrs["catchup-source"].orEmpty().trim()
                 val rawLogo = attrs["tvg-logo"]
                 val rawChNo = attrs["tvg-chno"] ?: attrs["channel-number"]
@@ -270,12 +465,22 @@ object M3uStreamParser : M3uStreamParserBase() {
                 val rawCatchupDays = attrs["catchup-days"] ?: attrs["tvg-rec"] ?: attrs["timeshift"]
                 val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pendingUserAgent }
                 val rawRef = parsedPipe.referer.ifBlank { attrs["referrer"] ?: attrs["referer"] ?: pendingReferer }
+                val rawCookie = parsedPipe.cookie.ifBlank { attrs["cookies"] ?: attrs["cookie"] ?: pendingCookie }
+                val tvgShiftMinutes = attrs["tvg-shift"]?.takeIf { it.isNotBlank() }
+                    ?.let(StreamUrlResolver::parseTvgShiftMinutes)
+                    ?: playlistTvgShiftMinutes
+                val catchupCorrectionMinutes = StreamUrlResolver.parseCatchupCorrectionMinutes(attrs["catchup-correction"])
+                val rawDrmType = pendingDrmLicenseType
+                val rawDrmKey = pendingDrmLicenseKey
 
                 pendingAttrs = null
                 pendingTitle = ""
                 pendingExtGrp = ""
                 pendingUserAgent = ""
                 pendingReferer = ""
+                pendingCookie = ""
+                pendingDrmLicenseType = ""
+                pendingDrmLicenseKey = ""
 
                 if (!isAllowedUrl(rawUrl) || StreamUrlResolver.containsCredentialPlaceholder(rawUrl)) continue
                 if (acceptStreamUrl != null && !acceptStreamUrl(rawUrl)) continue
@@ -297,7 +502,7 @@ object M3uStreamParser : M3uStreamParserBase() {
                                 .lowercase()
                                 .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
                                 ?: "mp4"
-                            val logoUrl = StreamUrlResolver.sanitizePublicLogoUrl(rawLogo)
+                            val logoUrl = logoSanitizer(rawLogo)
                             discoveredReplays.add(
                                 SportsReplayEntity(
                                     replayId = replayId,
@@ -345,6 +550,32 @@ object M3uStreamParser : M3uStreamParserBase() {
                 } else {
                     ""
                 }
+                val drmScheme = parseKodiDrmScheme(rawDrmType)
+                val drmLicenseRef = sanitizeKodiDrmLicenseKey(drmScheme, rawDrmKey, ::isAllowedUrl)
+                val cleanCookie = StreamUrlResolver.sanitizeHeaderValue(rawCookie)
+                if (collectEntryExtensions && entryExtensionsByStreamRef != null) {
+                    val mediaCue = classifyMultilingualMediaCue(rawGrpFull, title, rawUrl)
+                    if (tvgShiftMinutes != 0 ||
+                        catchupCorrectionMinutes != 0 ||
+                        groupTags.size > 1 ||
+                        cleanCookie.isNotEmpty() ||
+                        parsedPipe.extraHeaders.isNotEmpty() ||
+                        mediaCue != M3uMediaCue.LIVE
+                    ) {
+                        if (entryExtensionsByStreamRef.size < 25_000) {
+                            entryExtensionsByStreamRef[tokenizedRef] = M3uEntryExtensions(
+                                streamRef = tokenizedRef,
+                                tvgShiftMinutes = tvgShiftMinutes,
+                                catchupCorrectionMinutes = catchupCorrectionMinutes,
+                                groupPrimary = rawGrp,
+                                groupTags = groupTags,
+                                streamCookie = cleanCookie,
+                                streamHeaders = parsedPipe.extraHeaders,
+                                detectedMediaCue = mediaCue,
+                            )
+                        }
+                    }
+                }
 
                 return MappedChannelCandidate(
                     streamRef = tokenizedRef,
@@ -361,6 +592,8 @@ object M3uStreamParser : M3uStreamParserBase() {
                     streamUserAgent = streamUa,
                     streamReferer = streamRefUrl,
                     sortOrder = orderIdx++,
+                    drmScheme = if (drmLicenseRef.isNotEmpty()) drmScheme else "",
+                    drmLicenseRef = drmLicenseRef,
                 )
             }
             if (!truncated && lineCount >= MAX_LINES && !reader.exhausted()) truncated = true
@@ -375,6 +608,8 @@ object M3uStreamParser : M3uStreamParserBase() {
             truncated = truncated,
             validHeader = validHeader,
             insecureLiveEntries = insecureLiveEntries,
+            playlistTvgShiftMinutes = playlistTvgShiftMinutes,
+            entryExtensionsByStreamRef = entryExtensionsByStreamRef ?: emptyMap(),
         )
 
         override fun close() {
@@ -452,6 +687,31 @@ object M3uStreamParser : M3uStreamParserBase() {
             ?.toIntOrNull()
             ?.takeIf { it >= 1 }
 
+    internal fun parseKodiDrmScheme(rawType: String): String =
+        when (rawType.trim().lowercase()) {
+            "clearkey", "org.w3.clearkey" -> DrmScheme.CLEARKEY.name
+            "widevine", "com.widevine.alpha" -> DrmScheme.WIDEVINE.name
+            else -> ""
+        }
+
+    internal fun sanitizeKodiDrmLicenseKey(
+        drmScheme: String,
+        rawKey: String,
+        isAllowedUrl: (String) -> Boolean,
+    ): String {
+        if (drmScheme.isEmpty()) return ""
+        val clean = rawKey.replace("\r", "").replace("\n", "").replace("\u0000", "").trim()
+        if (clean.isEmpty() || clean.length > 8_192) return ""
+        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            val split = StreamUrlResolver.splitUrlAndPipeHeaders(clean)
+            if (!isAllowedUrl(split.cleanUrl) || StreamUrlResolver.containsCredentialPlaceholder(clean)) {
+                return ""
+            }
+            return clean
+        }
+        return if (drmScheme == DrmScheme.CLEARKEY.name) clean else ""
+    }
+
     private fun readBoundedUtf8Line(source: BufferedSource): String? {
         if (!source.request(1)) return null
         val sb = StringBuilder(256)
@@ -486,7 +746,11 @@ object M3uStreamParser : M3uStreamParserBase() {
                     sb.append(first.toChar())
                 }
             } else {
-                val cp = source.readUtf8CodePoint()
+                val cp = try {
+                    source.readUtf8CodePoint()
+                } catch (_: EOFException) {
+                    '\uFFFD'.code
+                }
                 val charCount = if (cp > 0xFFFF) 2 else 1
                 if (sb.length + charCount > MAX_LINE_CHARS) {
                     throw IOException("Playlist line exceeds $MAX_LINE_CHARS characters")
@@ -706,7 +970,8 @@ object M3uStreamParser : M3uStreamParserBase() {
 
                 val parsedPipe = StreamUrlResolver.splitUrlAndPipeHeaders(trimmed)
                 val rawUrl = parsedPipe.cleanUrl
-                val rawGrp = (attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pendingExtGrp).trim()
+                val rawGrpFull = (attrs["group-title"]?.takeIf { it.isNotBlank() } ?: pendingExtGrp).trim()
+                val (rawGrp, _) = parseGroupTitleAndTags(rawGrpFull)
                 val rawTitle = pendingTitle.ifBlank { attrs["tvg-name"].orEmpty().trim() }.ifBlank { "Untitled" }
                 val rawLogo = attrs["tvg-logo"]
                 val rawUa = parsedPipe.userAgent.ifBlank { attrs["user-agent"] ?: pendingUserAgent }
@@ -739,17 +1004,14 @@ object M3uStreamParser : M3uStreamParserBase() {
                     .takeIf { it.length in 2..6 && it.all(Char::isLetterOrDigit) }
                     ?: "mp4"
 
-                val epMatch = SERIES_EPISODE_RE.find(cleanTitle)
-                val isSeriesPath = pathBeforeQuery.contains("/series/", ignoreCase = true)
+                val epMatch = findSeriesEpisodeMatch(cleanTitle)
+                val isSeriesPath = pathBeforeQuery.contains("/series/", ignoreCase = true) ||
+                    MULTILINGUAL_SERIES_CUE_RE.containsMatchIn(rawGrp)
                 if (epMatch != null || isSeriesPath) {
-                    val seasonNum = (epMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
-                        ?: epMatch?.groupValues?.getOrNull(3)?.toIntOrNull()
-                        ?: 1).coerceAtLeast(1)
-                    val epNum = (epMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
-                        ?: epMatch?.groupValues?.getOrNull(4)?.toIntOrNull()
-                        ?: 1).coerceAtLeast(1)
+                    val seasonNum = epMatch?.season ?: 1
+                    val epNum = epMatch?.episode ?: 1
                     val seriesName = if (epMatch != null) {
-                        cleanTitle.substring(0, epMatch.range.first)
+                        cleanTitle.substring(0, epMatch.matchStart)
                             .trimEnd(' ', '-', '_', '|', ':')
                             .ifBlank { cleanTitle }
                     } else {

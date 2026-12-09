@@ -5,9 +5,9 @@ import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import androidx.room.Upsert
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.db.computeSmbTargetId
 import com.dialbird.app.data.db.generateUuid
@@ -157,7 +157,9 @@ interface RecordingDao {
     @Query("UPDATE recordings SET adMarkersJson=:adMarkersJson, failoverCount=:failoverCount WHERE id=:id")
     suspend fun updateCaptureMetadata(id: String, adMarkersJson: String?, failoverCount: Int): Int
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // Recording has no foreign-key CASCADE links and schedulers enforce slot uniqueness via findBySlot;
+    // @Upsert preserves Room v10 schema JSON while avoiding silent row deletion on secondary index collisions.
+    @Upsert
     suspend fun upsert(record: Recording)
 
     @Query("SELECT * FROM recordings WHERE smbRelativePath IS NOT NULL AND smbRelativePath != ''")
@@ -180,4 +182,7 @@ interface RecordingDao {
 
     @Query("DELETE FROM recordings WHERE id=:id AND sourceId = 'nas_shared'")
     suspend fun deleteSharedIndexCacheRow(id: String): Int
+
+    @Query("DELETE FROM recordings WHERE id=:id AND sourceId = 'nas_shared' AND status = 'Deleting'")
+    suspend fun deleteClaimedSharedIndexRow(id: String): Int
 }

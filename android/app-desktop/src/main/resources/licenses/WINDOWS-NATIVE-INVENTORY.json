@@ -1,0 +1,77 @@
+{
+  "release_channel_url": "https://github.com/ndkjahgagh/dialbird/releases",
+  "companion_source_archive_pattern": "DialbirdDesktop-{version}-windows-x86_64-lgpl-sources.zip",
+  "binary_artifact": {
+    "filename": "libmpv-2.dll",
+    "size_bytes": 102512640,
+    "sha256": "2e6f50d5ffa2d6ac2b9246aa13e0ea9d6f7ddb65d120846c7f1dbd63baefe895",
+    "linking": "dynamic-dll",
+    "build_origin": "zhongfly/mpv-winbuild",
+    "build_tag": "2026-12-03-6a98198312",
+    "upstream_archive": "mpv-dev-lgpl-x86_64-20261203-git-6a98198312.7z",
+    "configure_mode": "-Dgpl=false"
+  },
+  "notices": [
+    "Apache-2.0.txt",
+    "LGPL-2.1.txt",
+    "LGPL-3.0.txt",
+    "LGPL-3.0-GPL-reference.txt",
+    "OFL-IBM-Plex-Sans.txt",
+    "THIRD-PARTY-NOTICES.txt"
+  ],
+  "lgpl_components": {
+    "libmpv": {
+      "version": "0.42.0-239-g6a9819831",
+      "revision": "6a98198312",
+      "license": "LGPL-2.1+",
+      "upstream": "https://github.com/mpv-player/mpv",
+      "binary_marker": "0.42.0-239-g6a9819831"
+    },
+    "ffmpeg": {
+      "version": "N-129473-g979c397ce",
+      "revision": "979c397ce",
+      "license": "LGPL-3.0+",
+      "upstream": "https://github.com/FFmpeg/FFmpeg",
+      "binary_marker": "N-129473-g979c397ce"
+    },
+    "libplacebo": {
+      "version": "7.403.0",
+      "revision": "v7.387.0-208-g40a885d-dirty",
+      "license": "LGPL-2.1+",
+      "upstream": "https://code.videolan.org/videolan/libplacebo",
+      "binary_marker": "v7.387.0-208-g40a885d-dirty",
+      "notes": "Includes mpv-winbuild build-time patches producing -dirty"
+    },
+    "libbluray": {
+      "version": "1.5.2",
+      "revision": "1.5.2",
+      "license": "LGPL-2.1+",
+      "upstream": "https://code.videolan.org/videolan/libbluray",
+      "binary_marker": "1.5.2"
+    },
+    "libudfread": {
+      "version": "1.2.0",
+      "revision": "1.2.0",
+      "license": "LGPL-2.1+",
+      "upstream": "https://code.videolan.org/videolan/libudfread",
+      "binary_marker": "1.2.0"
+    },
+    "fribidi": {
+      "version": "1.0.18",
+      "revision": "1.0.18",
+      "license": "LGPL-2.1+",
+      "upstream": "https://github.com/fribidi/fribidi",
+      "binary_marker": "1.0.18"
+    }
+  },
+  "source_components": [
+    "mpv-winbuild-recipe",
+    "libmpv",
+    "ffmpeg",
+    "libplacebo",
+    "libplacebo-patches",
+    "libbluray",
+    "libudfread",
+    "fribidi"
+  ]
+}

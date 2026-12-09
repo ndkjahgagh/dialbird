@@ -25,6 +25,7 @@ import com.dialbird.app.vm.core.UiStateAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -135,7 +136,7 @@ class SportsControllerTest {
         val prefs = FakePrefs(hasLeaguesPref)
         val store = FakeStore(bundle)
         val espn = FakeEspn()
-        val parentScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val parentScope = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
         val controller = SportsController(
             parent = parentScope,
             ui = ui,

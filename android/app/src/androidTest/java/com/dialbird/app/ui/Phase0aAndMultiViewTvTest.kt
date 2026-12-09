@@ -14,13 +14,11 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -46,12 +44,11 @@ import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.data.mapping.CountryFilterMode
-import com.dialbird.app.player.IptvPlayerPool
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.ui.theme.BroadcastOledDarkPalette
 import com.dialbird.app.ui.theme.DialbirdAppTheme
 import com.dialbird.app.ui.theme.LocalIsTvDevice
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -68,14 +65,11 @@ import kotlin.concurrent.thread
 
 @RunWith(AndroidJUnit4::class)
 class Phase0aTvComposeTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule(order = 0) val restorePreferences = RestoreDialbirdPreferencesRule()
+    @get:Rule(order = 1) val compose = createComposeRule()
 
     private fun setUiState(vm: MainViewModel, transform: (MainUiState) -> MainUiState) {
-        val field = MainViewModel::class.java.getDeclaredField("_uiState")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val flow = field.get(vm) as MutableStateFlow<MainUiState>
-        flow.value = transform(flow.value)
+        vm.store.mutableUiState.update(transform)
     }
 
     private fun focusedText(): String {
@@ -89,10 +83,9 @@ class Phase0aTvComposeTest {
         }
     }
 
-    private fun pressKey(keyCode: Int, settleMs: Long = 160L): String {
+    private fun pressKey(keyCode: Int): String {
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(keyCode)
-        compose.waitForIdle()
-        Thread.sleep(settleMs)
+        InstrumentationRegistry.getInstrumentation().waitForIdleSync()
         compose.waitForIdle()
         return focusedText()
     }
@@ -118,8 +111,10 @@ class Phase0aTvComposeTest {
                 }
             }
         }
+        compose.waitUntil(timeoutMillis = 5_000L) {
+            vmRef != null && vmRef!!.uiState.value.onboardingCompleted
+        }
         compose.waitForIdle()
-        Thread.sleep(800)
         val vm = vmRef!!
         compose.runOnUiThread {
             setUiState(vm) { cur ->
@@ -134,8 +129,6 @@ class Phase0aTvComposeTest {
                 )
             }
         }
-        compose.waitForIdle()
-        Thread.sleep(250)
         compose.waitForIdle()
         return vm
     }
@@ -205,7 +198,12 @@ class Phase0aTvComposeTest {
         }
         compose.waitForIdle()
 
-        // Quick-pick User-Agent presets in Settings; focus inside Settings first so the overlaid TV nav rail collapses.
+        // Quick-pick User-Agent presets in Settings (card_bg_sync at index 3); focus inside Settings first so the overlaid TV nav rail collapses.
+        compose.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
+        ).performScrollToIndex(3)
+        compose.waitForIdle()
         val dialbirdPreset = compose.onNode(hasText("Dialbird") and hasClickAction())
         dialbirdPreset.performScrollTo().requestFocus()
         compose.waitForIdle()
@@ -224,11 +222,11 @@ class Phase0aTvComposeTest {
         compose.waitForIdle()
         assertEquals(UserAgentPresets.DIALBIRD, vm.uiState.value.defaultUserAgent)
 
-        // Country Exclude mode selector in CountryFilterDialog (card index 10 in Settings LazyVerticalGrid)
+        // Country Exclude mode selector in CountryFilterDialog (card_channel_filters at index 13 in Settings LazyVerticalGrid)
         compose.onNode(
             SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
                 SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
-        ).performScrollToIndex(10)
+        ).performScrollToIndex(13)
         compose.waitForIdle()
         val chooseCountries = compose.onNode(hasText("Choose Countries") and hasClickAction())
         chooseCountries.performScrollTo().requestFocus()
@@ -246,8 +244,12 @@ class Phase0aTvComposeTest {
         compose.onNode(hasText("Only Show Selected") and inCountryDialog).requestFocus()
         compose.waitForIdle()
         assertTrue(focusedText().contains("Only Show Selected"))
-        assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Hide Selected"))
-        pressKey(KeyEvent.KEYCODE_DPAD_CENTER, settleMs = 250L)
+        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        compose.waitUntil(timeoutMillis = 2_000L) { focusedText().contains("Hide Selected") }
+        pressKey(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.waitUntil(timeoutMillis = 2_000L) {
+            vm.uiState.value.countryFilterMode == CountryFilterMode.EXCLUDE_SELECTED
+        }
         assertEquals(CountryFilterMode.EXCLUDE_SELECTED, vm.uiState.value.countryFilterMode)
         assertTrue(
             compose.onAllNodes(hasText("Keep Untagged & Local Channels") and inCountryDialog)
@@ -268,7 +270,12 @@ class Phase0aTvComposeTest {
     fun sourceEditorUserAgentPresetsKeepDpadChainThroughEpgOffsetToSave() {
         mountTvRoot(initialSection = NavSection.SETTINGS)
 
-        // Collapse the overlaid TV nav rail by moving focus into Settings before clicking card 0.
+        // Collapse the overlaid TV nav rail by moving focus into Settings (card_sources at index 1) before clicking Add M3U.
+        compose.onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsActions.ScrollToIndex) and
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange),
+        ).performScrollToIndex(1)
+        compose.waitForIdle()
         val pasteM3u = compose.onNode(hasText("Paste or import M3U") and hasClickAction())
         pasteM3u.performScrollTo().requestFocus()
         compose.waitForIdle()
@@ -289,12 +296,20 @@ class Phase0aTvComposeTest {
         compose.onNode(hasText("Global Default") and hasClickAction() and inEditorDialog).performScrollTo().requestFocus()
         compose.waitForIdle()
         pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        compose.waitUntil(timeoutMillis = 2_000L) {
+            val cur = focusedText()
+            cur.contains("TiviMate/4.7.0") || cur.contains("User-Agent Override")
+        }
         val afterPresetDown = focusedText()
         assertTrue(
             "Expected focus on User-Agent Override field, got: $afterPresetDown",
             afterPresetDown.contains("TiviMate/4.7.0") || afterPresetDown.contains("User-Agent Override"),
         )
         pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
+        compose.waitUntil(timeoutMillis = 2_000L) {
+            val cur = focusedText()
+            cur.contains("EPG Offset") || cur.contains("Save & Sync Source")
+        }
         val afterUaDown = focusedText()
         assertTrue(
             "Expected D-pad Down from User-Agent Override to reach EPG Offset or Save, got: $afterUaDown",
@@ -306,15 +321,17 @@ class Phase0aTvComposeTest {
 
 @RunWith(AndroidJUnit4::class)
 class MultiViewPlaybackSmokeTest {
-    @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    @get:Rule(order = 0) val restorePreferences = RestoreDialbirdPreferencesRule()
+    @get:Rule(order = 1) val compose = createAndroidComposeRule<MainActivity>()
 
     private class MultiChannelHlsFeed(private val ts: ByteArray) : Closeable {
-        private val socket = ServerSocket(0)
-        private val start = SystemClock.elapsedRealtime()
         private val address = NetworkInterface.getNetworkInterfaces().toList()
             .flatMap { it.inetAddresses.toList() }
             .filterIsInstance<Inet4Address>()
-            .first { it.isSiteLocalAddress && !it.isLoopbackAddress }
+            .firstOrNull { it.isSiteLocalAddress && !it.isLoopbackAddress }
+            .also { org.junit.Assume.assumeTrue("Requires RFC1918 IPv4 interface", it != null) }!!
+        private val socket = ServerSocket(0)
+        private val start = SystemClock.elapsedRealtime()
         val base = "http://${address.hostAddress}:${socket.localPort}"
         private val worker = thread(isDaemon = true, name = "mv-smoke-hls") {
             while (!socket.isClosed) {
@@ -392,14 +409,13 @@ class MultiViewPlaybackSmokeTest {
 
             val activity = compose.activity
             val model = ViewModelProvider(activity)[MainViewModel::class.java]
-            val poolField = MainViewModel::class.java.getDeclaredField("playerPool").apply { isAccessible = true }
-            val pool = poolField.get(model) as IptvPlayerPool
+            val pool = model.playerPool
 
             try {
                 compose.runOnUiThread {
                     model.configureDeviceFormFactor(isTv = true, pipSupported = false)
                     model.finishOnboarding()
-                    model.setMultiViewDecoderCap(4)
+                    model.store.setMultiViewDecoderCap(4)
                 }
 
                 compose.waitUntil(timeoutMillis = 10_000L) {
@@ -415,8 +431,8 @@ class MultiViewPlaybackSmokeTest {
 
                 compose.runOnUiThread {
                     model.selectSection(NavSection.MULTI_VIEW)
-                    model.setMultiViewLayout("2x2")
-                    model.assignMultiViewChannels(channels)
+                    model.store.setMultiViewLayout("2x2")
+                    model.store.assignMultiViewChannels(channels)
                 }
 
                 val seenReadyOrFrame = BooleanArray(4)

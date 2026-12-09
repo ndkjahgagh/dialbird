@@ -89,8 +89,15 @@ object PairingTls {
     }
 
     fun certificateFingerprint(cert: X509Certificate): String =
+        formatFingerprint(cert, includeColons = true)
+
+    /** Full 64-character uppercase SHA-256 hex digest without colons (safe for mDNS TXT / compact tokens). */
+    fun certificateFingerprintCompact(cert: X509Certificate): String =
+        formatFingerprint(cert, includeColons = false)
+
+    private fun formatFingerprint(cert: X509Certificate, includeColons: Boolean): String =
         MessageDigest.getInstance("SHA-256").digest(cert.encoded)
-            .joinToString(":") { String.format(Locale.US, "%02X", it) }
+            .joinToString(if (includeColons) ":" else "") { String.format(Locale.US, "%02X", it) }
 
     fun loadOrCreateCompanionServerIdentity(
         alias: String = "dialbird_dvr_companion_tls_ec_p256",

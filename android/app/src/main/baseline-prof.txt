@@ -59,8 +59,6 @@ HSPLcom/dialbird/app/player/DynamicAdaptiveLoadControl;->**(**)**
 Lcom/dialbird/app/player/DynamicAdaptiveLoadControl;
 HSPLcom/dialbird/app/player/IptvPlayerPool;->**(**)**
 Lcom/dialbird/app/player/IptvPlayerPool;
-HSPLcom/dialbird/app/player/SessionTimeshiftDataSource;->**(**)**
-Lcom/dialbird/app/player/SessionTimeshiftDataSource;
 HSPLcom/dialbird/app/player/VodReplayCache;->**(**)**
 Lcom/dialbird/app/player/VodReplayCache;
 

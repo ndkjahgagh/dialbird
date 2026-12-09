@@ -1,0 +1,369 @@
+package com.dialbird.app.windows.agent
+
+import com.dialbird.app.data.desktop.DesktopOs
+import com.dialbird.app.data.desktop.detectDesktopOs
+import com.dialbird.app.data.windows.WindowsPlatformPaths
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class SchedulerReconcileResult(
+    val removedTaskIds: List<String> = emptyList(),
+    val updatedTaskIds: List<String> = emptyList(),
+    val failedTaskIds: List<String> = emptyList(),
+)
+
+/**
+ * Cross-OS closed-app DVR scheduler contract implemented by:
+ * - [WindowsTaskScheduler] (Windows Task Scheduler `schtasks`)
+ * - [LinuxSystemdScheduler] (Linux `systemd --user` timers & oneshot services)
+ * - [MacOsLaunchdScheduler] (macOS `~/Library/LaunchAgents` plists via `launchctl`)
+ */
+interface DesktopDvrScheduler {
+    fun recordingTaskName(recordingId: String, prefix: String = "DVR_"): String
+
+    fun logonRecoveryTaskName(): String
+
+    fun scheduleRecordingTask(
+        recordingId: String,
+        startEpochMs: Long,
+        taskName: String = recordingTaskName(recordingId),
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): Result<String>
+
+    fun registerLogonRecoveryTask(): Result<String>
+
+    fun runTaskNow(taskName: String): Result<Unit>
+
+    fun queryTaskExists(taskName: String): Boolean
+
+    fun deleteTask(taskName: String): Boolean
+
+    fun deleteRecordingTask(recordingId: String): Boolean =
+        deleteTask(recordingTaskName(recordingId))
+
+    /**
+     * Idempotently updates a scheduled recording's start trigger when padding or schedule window changes.
+     * If [previousStartEpochMs] matches [newStartEpochMs] and the OS task already exists, returns
+     * success without unnecessary OS scheduler churn.
+     */
+    fun updateRecordingWindow(
+        recordingId: String,
+        newStartEpochMs: Long,
+        previousStartEpochMs: Long? = null,
+        taskName: String = recordingTaskName(recordingId),
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): Result<String> {
+        val startChanged = previousStartEpochMs == null || previousStartEpochMs != newStartEpochMs
+        if (!startChanged && queryTaskExists(taskName)) {
+            return Result.success(taskName)
+        }
+        return scheduleRecordingTask(
+            recordingId = recordingId,
+            startEpochMs = newStartEpochMs,
+            taskName = taskName,
+            wakeToRun = wakeToRun,
+            allowLoopback = allowLoopback,
+        )
+    }
+
+    /** Lists recording IDs currently registered in the OS scheduler (excluding logon recovery). */
+    fun listScheduledRecordingIds(): Set<String> = emptySet()
+
+    /**
+     * Returns true when [recordingId] currently holds an active recording lock or running execution
+     * unit and must not be stopped or deleted by orphan reconciliation.
+     */
+    fun isRecordingActiveOrLocked(recordingId: String): Boolean = false
+
+    /**
+     * Removes an orphaned scheduler trigger for [recordingId] during reconciliation without
+     * stopping an active capture service unit.
+     */
+    fun deleteOrphanedTrigger(recordingId: String): Boolean = deleteRecordingTask(recordingId)
+
+    /**
+     * Reconciles OS-registered DVR tasks against [desiredSchedules] (`recordingId -> startEpochMs`),
+     * removing orphaned tasks while preserving the logon recovery task and idempotently ensuring
+     * desired tasks are registered.
+     */
+    fun reconcileRecordingTasks(
+        desiredSchedules: Map<String, Long>,
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): SchedulerReconcileResult = reconcileRecordingTasks(
+        desiredSchedules = desiredSchedules,
+        activeRecordingIds = emptySet(),
+        wakeToRun = wakeToRun,
+        allowLoopback = allowLoopback,
+    )
+
+    fun reconcileRecordingTasks(
+        desiredSchedules: Map<String, Long>,
+        activeRecordingIds: Set<String>,
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): SchedulerReconcileResult {
+        val existingIds = listScheduledRecordingIds()
+        val removed = ArrayList<String>()
+        val updated = ArrayList<String>()
+        val failed = ArrayList<String>()
+
+        for (existingId in existingIds) {
+            if (existingId !in desiredSchedules) {
+                if (existingId in activeRecordingIds || isRecordingActiveOrLocked(existingId)) {
+                    continue
+                }
+                if (runCatching { deleteOrphanedTrigger(existingId) }.getOrDefault(false)) {
+                    removed.add(existingId)
+                } else {
+                    failed.add(existingId)
+                }
+            }
+        }
+        for ((recId, startMs) in desiredSchedules) {
+            if (!WindowsTaskScheduler.isValidRecordingId(recId)) {
+                failed.add(recId)
+                continue
+            }
+            val taskName = recordingTaskName(recId)
+            val res = runCatching {
+                scheduleRecordingTask(
+                    recordingId = recId,
+                    startEpochMs = startMs,
+                    taskName = taskName,
+                    wakeToRun = wakeToRun,
+                    allowLoopback = allowLoopback,
+                )
+            }.getOrElse { Result.failure(it) }
+            if (res.isSuccess) {
+                updated.add(recId)
+            } else {
+                failed.add(recId)
+            }
+        }
+        return SchedulerReconcileResult(
+            removedTaskIds = removed,
+            updatedTaskIds = updated,
+            failedTaskIds = failed,
+        )
+    }
+
+    suspend fun scheduleRecordingTaskAsync(
+        recordingId: String,
+        startEpochMs: Long,
+        taskName: String = recordingTaskName(recordingId),
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        scheduleRecordingTask(
+            recordingId = recordingId,
+            startEpochMs = startEpochMs,
+            taskName = taskName,
+            wakeToRun = wakeToRun,
+            allowLoopback = allowLoopback,
+        )
+    }
+
+    suspend fun updateRecordingWindowAsync(
+        recordingId: String,
+        newStartEpochMs: Long,
+        previousStartEpochMs: Long? = null,
+        taskName: String = recordingTaskName(recordingId),
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        updateRecordingWindow(
+            recordingId = recordingId,
+            newStartEpochMs = newStartEpochMs,
+            previousStartEpochMs = previousStartEpochMs,
+            taskName = taskName,
+            wakeToRun = wakeToRun,
+            allowLoopback = allowLoopback,
+        )
+    }
+
+    suspend fun deleteRecordingTaskAsync(recordingId: String): Boolean = withContext(Dispatchers.IO) {
+        deleteRecordingTask(recordingId)
+    }
+
+    suspend fun reconcileRecordingTasksAsync(
+        desiredSchedules: Map<String, Long>,
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): SchedulerReconcileResult = withContext(Dispatchers.IO) {
+        reconcileRecordingTasks(
+            desiredSchedules = desiredSchedules,
+            activeRecordingIds = emptySet(),
+            wakeToRun = wakeToRun,
+            allowLoopback = allowLoopback,
+        )
+    }
+
+    suspend fun reconcileRecordingTasksAsync(
+        desiredSchedules: Map<String, Long>,
+        activeRecordingIds: Set<String>,
+        wakeToRun: Boolean = true,
+        allowLoopback: Boolean = false,
+    ): SchedulerReconcileResult = withContext(Dispatchers.IO) {
+        reconcileRecordingTasks(
+            desiredSchedules = desiredSchedules,
+            activeRecordingIds = activeRecordingIds,
+            wakeToRun = wakeToRun,
+            allowLoopback = allowLoopback,
+        )
+    }
+}
+
+internal object DesktopSchedulerProcessRunner {
+    const val DEFAULT_TIMEOUT_SECONDS = 20L
+    const val DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+
+    /**
+     * Executes a scheduler CLI command with immediate stdin EOF, bounded output capture on a daemon
+     * reader thread (preventing pipe-buffer deadlocks), and descendant-tree cleanup on timeout.
+     */
+    fun run(
+        cmd: List<String>,
+        toolLabel: String,
+        timeoutSeconds: Long = DEFAULT_TIMEOUT_SECONDS,
+        maxOutputBytes: Int = DEFAULT_MAX_OUTPUT_BYTES,
+        charset: Charset = StandardCharsets.UTF_8,
+    ): Result<String> = runCatching {
+        val process = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+        runCatching { process.outputStream.close() }
+        val captured = ByteArrayOutputStream()
+        val truncated = AtomicBoolean(false)
+        val readerThread = Thread {
+            runCatching {
+                process.inputStream.use { inp ->
+                    val buf = ByteArray(4096)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        val remaining = maxOutputBytes - captured.size()
+                        if (remaining > 0) {
+                            captured.write(buf, 0, minOf(n, remaining))
+                        }
+                        if (n > remaining) {
+                            truncated.set(true)
+                        }
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "dialbird-$toolLabel-reader"
+            start()
+        }
+
+        val finished = try {
+            process.waitFor(timeoutSeconds.coerceAtLeast(1L), TimeUnit.SECONDS)
+        } catch (ie: InterruptedException) {
+            Thread.currentThread().interrupt()
+            process.destroyForcibly()
+            runCatching { process.inputStream.close() }
+            runCatching { readerThread.join(500L) }
+            throw ie
+        }
+        if (!finished) {
+            val descendants = runCatching { process.toHandle().descendants().toList() }.getOrElse { emptyList() }
+            for (child in descendants.asReversed()) {
+                if (child.isAlive) runCatching { child.destroyForcibly() }
+            }
+            process.destroyForcibly()
+            try {
+                process.waitFor(2, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            runCatching { process.inputStream.close() }
+            try {
+                readerThread.join(500L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            error("$toolLabel timed out after ${timeoutSeconds}s: ${cmd.joinToString(" ")}")
+        }
+        try {
+            readerThread.join(1_000L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        val rawText = captured.toString(charset)
+        val output = if (truncated.get()) "$rawText\n[truncated]" else rawText
+        val code = process.exitValue()
+        if (code != 0) {
+            error("$toolLabel failed ($code): $output")
+        }
+        output
+    }
+
+    fun writeBytesAtomic(dir: File, target: File, prefix: String, bytes: ByteArray) {
+        if (!dir.exists()) dir.mkdirs()
+        val safePrefix = prefix.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file" }
+        val tmpFile = Files.createTempFile(dir.toPath(), ".$safePrefix.", ".tmp").toFile()
+        try {
+            tmpFile.writeBytes(bytes)
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Throwable) {
+                Files.move(
+                    tmpFile.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } finally {
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
+        }
+    }
+
+    /**
+     * Writes the shared JVM `@argsfile` used when schedulers invoke `DvrAgentMainKt` in dev/test
+     * runs without a standalone native launcher binary.
+     */
+    fun writeJvmAgentArgsFile(paths: WindowsPlatformPaths): File {
+        paths.ensureDirectories()
+        val argsFile = File(paths.dvrLogsDir, "dvr-agent-jvm.args")
+        val cp = System.getProperty("java.class.path").orEmpty()
+        val escapedCp = cp.replace("\\", "\\\\").replace("\"", "\\\"")
+        val escapedDataDir = paths.rootDir.absolutePath.replace("\\", "\\\\").replace("\"", "\\\"")
+        val argsContent = buildString {
+            appendLine("\"-Ddialbird.dataDir=$escapedDataDir\"")
+            appendLine("-Dfile.encoding=UTF-8")
+            appendLine("-cp")
+            appendLine("\"$escapedCp\"")
+            appendLine("com.dialbird.app.windows.agent.DvrAgentMainKt")
+        }
+        writeBytesAtomic(paths.dvrLogsDir, argsFile, "dvr-agent-jvm", argsContent.toByteArray(StandardCharsets.UTF_8))
+        return argsFile
+    }
+}
+
+object DesktopDvrSchedulers {
+    fun forCurrentOs(
+        paths: WindowsPlatformPaths,
+        os: DesktopOs = detectDesktopOs(),
+    ): DesktopDvrScheduler = when (os) {
+        DesktopOs.WINDOWS -> WindowsTaskScheduler(paths)
+        DesktopOs.LINUX -> LinuxSystemdScheduler(paths)
+        DesktopOs.MACOS -> MacOsLaunchdScheduler(paths)
+    }
+}

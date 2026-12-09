@@ -1,0 +1,348 @@
+import DialbirdCore
+import Foundation
+import Network
+
+/// The URL loading system retains the origin URL and performs system TLS validation.
+/// This proxy is limited to a single validated origin and connects only to numeric endpoints.
+final class ApplePinnedHttpProvider: NSObject, ApplePinnedHttpRouteProvider {
+    static let shared = ApplePinnedHttpProvider()
+
+    func createRoute(host: String, port: Int32, approvedAddressLiterals: [String]) -> ApplePinnedHttpRoute? {
+        guard let policy = ApplePinnedHttpPolicy(
+            host: host,
+            port: Int(port),
+            approvedAddressLiterals: approvedAddressLiterals
+        ) else { return nil }
+        return ApplePinnedHttpSocketRoute(policy: policy)
+    }
+}
+
+struct ApplePinnedHttpPolicy {
+    let host: String
+    let port: NWEndpoint.Port
+    let endpoints: [NWEndpoint.Host]
+    private let approvedIPv4: Set<Data>
+    private let approvedIPv6: Set<Data>
+
+    init?(host: String, port: Int, approvedAddressLiterals: [String]) {
+        guard !host.isEmpty, let portNumber = UInt16(exactly: port), portNumber != 0,
+              let endpointPort = NWEndpoint.Port(rawValue: portNumber)
+        else { return nil }
+
+        var endpoints: [NWEndpoint.Host] = []
+        var ipv4 = Set<Data>()
+        var ipv6 = Set<Data>()
+        for literal in approvedAddressLiterals {
+            guard !literal.contains("%") else { return nil }
+            if let address = IPv4Address(literal) {
+                if ipv4.insert(address.rawValue).inserted {
+                    endpoints.append(.ipv4(address))
+                }
+            } else if let address = IPv6Address(literal) {
+                if ipv6.insert(address.rawValue).inserted {
+                    endpoints.append(.ipv6(address))
+                }
+            } else {
+                return nil
+            }
+        }
+        guard !endpoints.isEmpty else { return nil }
+        self.host = host.lowercased()
+        self.port = endpointPort
+        self.endpoints = endpoints
+        approvedIPv4 = ipv4
+        approvedIPv6 = ipv6
+    }
+
+    /// SOCKS can encode the origin as a DNS name or a numeric address. It cannot
+    /// select a different port, name, or address outside the approved route.
+    func permits(addressType: UInt8, address: Data, portNumber: UInt16) -> Bool {
+        guard portNumber == port.rawValue else { return false }
+        switch addressType {
+        case 1:
+            return approvedIPv4.contains(address)
+        case 3:
+            return String(bytes: address, encoding: .ascii)?.lowercased() == host
+        case 4:
+            return approvedIPv6.contains(address)
+        default:
+            return false
+        }
+    }
+}
+
+private final class ApplePinnedHttpSocketRoute: NSObject, ApplePinnedHttpRoute {
+    private let listener: NWListener
+    private let listenerPort: NWEndpoint.Port
+    private let queue: DispatchQueue
+    private let username: String
+    private let password: String
+    private var flows: [UUID: ApplePinnedHttpSocketFlow] = [:]
+    private var closed = false
+
+    init?(policy: ApplePinnedHttpPolicy) {
+        let queue = DispatchQueue(label: "com.dialbird.http.pinned-route")
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        guard let listener = try? NWListener(using: parameters) else { return nil }
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready, .failed, .cancelled:
+                ready.signal()
+            default:
+                break
+            }
+        }
+        // Deny any client until the route has installed the authenticated handler.
+        listener.newConnectionHandler = { $0.cancel() }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 2) == .success, let listenerPort = listener.port else {
+            listener.cancel()
+            return nil
+        }
+
+        self.queue = queue
+        self.listener = listener
+        self.listenerPort = listenerPort
+        username = UUID().uuidString
+        password = UUID().uuidString
+        super.init()
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self, !self.closed, self.flows.count < 4 else {
+                connection.cancel()
+                return
+            }
+            let id = UUID()
+            let flow = ApplePinnedHttpSocketFlow(
+                local: connection,
+                policy: policy,
+                username: Data(self.username.utf8),
+                password: Data(self.password.utf8),
+                queue: queue,
+                didClose: { [weak self] in
+                    _ = self?.flows.removeValue(forKey: id)
+                }
+            )
+            self.flows[id] = flow
+            flow.start()
+        }
+    }
+
+    func configure(configuration: URLSessionConfiguration) -> Bool {
+        var proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: .ipv4(.loopback), port: listenerPort))
+        proxy.applyCredential(username: username, password: password)
+        proxy.allowFailover = false
+        configuration.proxyConfigurations = [proxy]
+        return true
+    }
+
+    func close() {
+        queue.async { [self] in
+            guard !closed else { return }
+            closed = true
+            listener.cancel()
+            let active = Array(flows.values)
+            flows.removeAll()
+            active.forEach { $0.stop() }
+        }
+    }
+
+    deinit {
+        listener.cancel()
+    }
+}
+
+// All state transitions and I/O completions run on the route's serial queue.
+private final class ApplePinnedHttpSocketFlow {
+    private let queue: DispatchQueue
+    private let local: NWConnection
+    private let policy: ApplePinnedHttpPolicy
+    private let username: Data
+    private let password: Data
+    private let didClose: () -> Void
+    private var remote: NWConnection?
+    private var connectTimer: DispatchWorkItem?
+    private var finishedDirections = 0
+    private var closed = false
+
+    init(
+        local: NWConnection,
+        policy: ApplePinnedHttpPolicy,
+        username: Data,
+        password: Data,
+        queue: DispatchQueue,
+        didClose: @escaping () -> Void
+    ) {
+        self.local = local
+        self.policy = policy
+        self.username = username
+        self.password = password
+        self.queue = queue
+        self.didClose = didClose
+    }
+
+    func start() {
+        local.start(queue: queue)
+        // Deadline only covers SOCKS and the upstream connect. Large HTTP
+        // responses or an idle live stream do not consume this handshake budget.
+        queue.asyncAfter(deadline: .now() + 18) { [weak self] in
+            guard let self, self.remote?.state != .ready else { return }
+            self.stop()
+        }
+        read(2) { [self] greeting in
+            guard greeting[0] == 5, greeting[1] > 0 else { stop(); return }
+            read(Int(greeting[1])) { [self] methods in
+                guard methods.contains(2) else {
+                    send([5, 255]) { [self] in stop() }
+                    return
+                }
+                send([5, 2]) { [self] in authenticate() }
+            }
+        }
+    }
+
+    private func authenticate() {
+        read(2) { [self] header in
+            guard header[0] == 1, Int(header[1]) == username.count else { stop(); return }
+            read(username.count) { [self] suppliedUser in
+                read(1) { [self] length in
+                    guard Int(length[0]) == password.count else { stop(); return }
+                    read(password.count) { [self] suppliedPassword in
+                        guard Data(suppliedUser) == username, Data(suppliedPassword) == password else {
+                            send([1, 1]) { [self] in stop() }
+                            return
+                        }
+                        send([1, 0]) { [self] in readConnectRequest() }
+                    }
+                }
+            }
+        }
+    }
+
+    private func readConnectRequest() {
+        read(4) { [self] request in
+            guard request[0] == 5, request[1] == 1, request[2] == 0 else { reject(7); return }
+            let type = request[3]
+            switch type {
+            case 1:
+                readDestination(type: type, length: 4)
+            case 3:
+                read(1) { [self] length in
+                    guard length[0] > 0 else { reject(8); return }
+                    readDestination(type: type, length: Int(length[0]))
+                }
+            case 4:
+                readDestination(type: type, length: 16)
+            default:
+                reject(8)
+            }
+        }
+    }
+
+    private func readDestination(type: UInt8, length: Int) {
+        read(length + 2) { [self] bytes in
+            let port = UInt16(bytes[length]) << 8 | UInt16(bytes[length + 1])
+            guard policy.permits(addressType: type, address: Data(bytes.prefix(length)), portNumber: port) else {
+                reject(2)
+                return
+            }
+            openEndpoint(at: 0)
+        }
+    }
+
+    private func openEndpoint(at index: Int) {
+        guard !closed else { return }
+        guard index < policy.endpoints.count else { reject(4); return }
+        let connection = NWConnection(host: policy.endpoints[index], port: policy.port, using: .tcp)
+        remote = connection
+        let timeout = DispatchWorkItem { [weak self, weak connection] in
+            guard let self, let connection, self.remote === connection, !self.closed else { return }
+            self.retryEndpoint(connection, at: index + 1)
+        }
+        connectTimer = timeout
+        queue.asyncAfter(deadline: .now() + 5, execute: timeout)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection, self.remote === connection, !self.closed else { return }
+            switch state {
+            case .ready:
+                self.connectTimer?.cancel()
+                self.connectTimer = nil
+                connection.stateUpdateHandler = nil
+                self.send([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]) { [self] in
+                    self.forward(from: self.local, to: connection)
+                    self.forward(from: connection, to: self.local)
+                }
+            case .failed, .cancelled:
+                self.retryEndpoint(connection, at: index + 1)
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    private func retryEndpoint(_ connection: NWConnection, at index: Int) {
+        connectTimer?.cancel()
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        openEndpoint(at: index)
+    }
+
+    private func read(_ count: Int, then: @escaping ([UInt8]) -> Void) {
+        local.receive(minimumIncompleteLength: count, maximumLength: count) { [self] data, _, _, error in
+            guard !closed, error == nil, let data, data.count == count else { stop(); return }
+            then(Array(data))
+        }
+    }
+
+    private func send(_ bytes: [UInt8], then: @escaping () -> Void) {
+        local.send(content: Data(bytes), completion: .contentProcessed { [self] error in
+            guard !closed, error == nil else { stop(); return }
+            then()
+        })
+    }
+
+    private func reject(_ code: UInt8) {
+        send([5, code, 0, 1, 0, 0, 0, 0, 0, 0]) { [self] in stop() }
+    }
+
+    /// The next read waits for downstream send completion, limiting each
+    /// direction to one buffered chunk.
+    private func forward(from source: NWConnection, to destination: NWConnection) {
+        guard !closed else { return }
+        source.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [self] data, _, end, error in
+            guard !closed, error == nil else { stop(); return }
+            if data == nil && !end {
+                forward(from: source, to: destination)
+                return
+            }
+            destination.send(
+                content: data,
+                contentContext: end ? .finalMessage : .defaultMessage,
+                isComplete: true,
+                completion: .contentProcessed { [self] error in
+                    guard !closed, error == nil else { stop(); return }
+                    if end {
+                        finishedDirections += 1
+                        if finishedDirections == 2 { stop() }
+                    } else {
+                        forward(from: source, to: destination)
+                    }
+                }
+            )
+        }
+    }
+
+    func stop() {
+        guard !closed else { return }
+        closed = true
+        connectTimer?.cancel()
+        connectTimer = nil
+        remote?.stateUpdateHandler = nil
+        remote?.cancel()
+        local.cancel()
+        didClose()
+    }
+}

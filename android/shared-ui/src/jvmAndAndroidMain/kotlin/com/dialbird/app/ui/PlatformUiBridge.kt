@@ -1,5 +1,7 @@
 package com.dialbird.app.ui
 
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.composed
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -340,11 +342,17 @@ fun PlatformSubtitleOverlay(
                         style = TextStyle(shadow = edgeShadow),
                         modifier = Modifier
                             .background(bgColor, RoundedCornerShape(6.dp))
-                            .border(
-                                width = if (normalized.edgeType == 1) 0.5.dp else 0.dp,
-                                color = Color.Black.copy(alpha = 0.6f),
-                                shape = RoundedCornerShape(6.dp),
-                            )
+                            .let { mod ->
+                                if (normalized.edgeType == 1) {
+                                    mod.border(
+                                        width = 0.5.dp,
+                                        color = Color.Black.copy(alpha = 0.6f),
+                                        shape = RoundedCornerShape(6.dp),
+                                    )
+                                } else {
+                                    mod
+                                }
+                            }
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
@@ -379,13 +387,16 @@ fun rememberIs24HourFormat(): Boolean {
 /** Triggers [onSecondaryClick] on mouse right-click (`PointerEventType.Press` + secondary button). */
 fun Modifier.dialbirdSecondaryClick(onSecondaryClick: (() -> Unit)?): Modifier {
     if (onSecondaryClick == null) return this
-    return this.pointerInput(onSecondaryClick) {
-        awaitPointerEventScope {
-            while (true) {
-                val event = awaitPointerEvent()
-                if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
-                    event.changes.forEach { it.consume() }
-                    onSecondaryClick()
+    return composed {
+        val currentClick = rememberUpdatedState(onSecondaryClick)
+        pointerInput(Unit) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                        event.changes.forEach { it.consume() }
+                        currentClick.value()
+                    }
                 }
             }
         }

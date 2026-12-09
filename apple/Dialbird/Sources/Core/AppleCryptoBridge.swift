@@ -31,7 +31,7 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
         return Data(buf).toKotlinByteArray()
     }
 
-    func seal(keyBytes: KotlinByteArray, iv: KotlinByteArray, plaintext: KotlinByteArray) -> KotlinByteArray {
+    func seal(keyBytes: KotlinByteArray, iv: KotlinByteArray, plaintext: KotlinByteArray) -> KotlinByteArray? {
         let keyData = Data(kotlinByteArray: keyBytes)
         let ivData = Data(kotlinByteArray: iv)
         let plainData = Data(kotlinByteArray: plaintext)
@@ -45,15 +45,15 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
             combined.append(sealed.tag)
             return combined.toKotlinByteArray()
         } catch {
-            return Data().toKotlinByteArray()
+            return nil
         }
     }
 
-    func open(keyBytes: KotlinByteArray, iv: KotlinByteArray, ciphertextWithTag: KotlinByteArray) -> KotlinByteArray {
+    func open(keyBytes: KotlinByteArray, iv: KotlinByteArray, ciphertextWithTag: KotlinByteArray) -> KotlinByteArray? {
         let keyData = Data(kotlinByteArray: keyBytes)
         let ivData = Data(kotlinByteArray: iv)
         let body = Data(kotlinByteArray: ciphertextWithTag)
-        guard body.count >= 16 else { return Data().toKotlinByteArray() }
+        guard body.count >= 16 else { return nil }
         do {
             let key = SymmetricKey(data: keyData)
             let nonce = try AES.GCM.Nonce(data: ivData)
@@ -64,7 +64,7 @@ final class AppleCryptoBridge: NSObject, AppleAesGcmDelegate {
             let opened = try AES.GCM.open(box, using: key)
             return opened.toKotlinByteArray()
         } catch {
-            return Data().toKotlinByteArray()
+            return nil
         }
     }
 

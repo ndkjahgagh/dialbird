@@ -207,14 +207,22 @@ object DispatcharrUrls : DispatcharrUrlsBase() {
         return u.newBuilder().scheme("https").port(port).build().toString()
     }
 
-    fun isSameOrigin(cfg: DispatcharrConfig, url: ParsedHttpUrl): Boolean =
-        runCatching { originPin(cfg) }.getOrNull() == LanArtworkOriginPolicy.pinOf(url.host, url.port)
+    fun isSameOrigin(cfg: DispatcharrConfig, url: ParsedHttpUrl): Boolean {
+        val base = runCatching { baseBuilder(cfg).build() }.getOrNull() ?: return false
+        if (!base.host.equals(url.host, ignoreCase = true)) return false
+        val basePin = LanArtworkOriginPolicy.pinOf(base.host, base.port)
+        val urlPin = LanArtworkOriginPolicy.pinOf(url.host, url.port)
+        if (basePin == urlPin) return true
+        // Reverse-proxied HTTPS servers on a non-443 port (e.g. :9443) commonly emit default-port HTTP URLs.
+        return base.isHttps && !url.isHttps && url.port == 80
+    }
 
     fun channelKeyFromStreamUrl(streamUrl: String): String? {
         val raw = streamUrl.trim()
         if (raw.isEmpty()) return null
         val afterScheme = if ("://" in raw) raw.substringAfter("://") else raw
-        val path = afterScheme.substringAfter('/', "").substringBefore('?').substringBefore('#')
+        val withoutQueryOrFrag = afterScheme.substringBefore('?').substringBefore('#')
+        val path = withoutQueryOrFrag.substringAfter('/', "")
         val segs = path.split('/').filter { it.isNotEmpty() }
         if (segs.isEmpty()) return null
         for (i in segs.size - 4 downTo 0) {

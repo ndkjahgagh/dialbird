@@ -1,4 +1,4 @@
-# Dialbird Windows Desktop — Microsoft Store & MSIX Certification Notes
+# Dialbird Windows Desktop — Microsoft Store & MSIX Certification Notes (`v3.4.0` / `3.4.0.0`)
 
 ## 1. Restricted Capability Justification (`runFullTrust`)
 `DialbirdDesktop.msix` declares `<rescap:Capability Name="runFullTrust" />` because Dialbird is a Kotlin/JVM + Compose Desktop Win32 media client requiring:
@@ -16,14 +16,15 @@
 - Pre-logon Windows Service (`DialbirdDvrService`) is reserved strictly for optional unpackaged enterprise/custom deployments outside the Microsoft Store MSIX package.
 
 ## 3. LGPL `libmpv-2.dll` Licensing Compliance
-- Dialbird ships strictly LGPL builds (`zhongfly/mpv-winbuild` with `-Dgpl=false`) dynamically linked as `libmpv-2.dll` next to the packaged launcher.
-- `windows/scripts/build-msix.ps1` verifies the staged `libmpv-2.dll` contains no GPL-only encoder/library symbols (`x264`, `x265`, `libx264`, `libx265`, `mpv-gpl`) prior to packing `DialbirdDesktop.msix`.
-- Full LGPL v2.1 text and third-party notices (`LGPL-2.1.txt`, `THIRD-PARTY-NOTICES.txt`) are shipped both inside the application's Settings -> Open-Source Licenses viewer and on disk in the package `licenses\` directory.
+- Dialbird ships strictly LGPL builds (`zhongfly/mpv-winbuild` with `-Dgpl=false`, staged under `windows/.tools/mpv-lgpl/libmpv-2.dll`) dynamically linked next to the packaged launcher.
+- `windows/scripts/build-msix.ps1` and `:app-desktop:verifyLgplMpvPreflight` perform a streaming scan on `libmpv-2.dll` (and any companion `.dll`/`.so`/`.dylib` files) to confirm zero GPL or nonfree markers (`libx264`, `x264_encoder_open`, `libx265`, `x265_encoder_open`, `--enable-gpl`, `--enable-nonfree`, `-Dgpl=true`, `This build of mpv is licensed under the GPL`) prior to packing `DialbirdDesktop.msix`.
+- Full licence texts and third-party notices (`LGPL-2.1.txt`, `LGPL-3.0.txt`, `LGPL-3.0-GPL-reference.txt` per LGPL v3.0 Section 4(b) for `--enable-version3` FFmpeg components, `Apache-2.0.txt`, `OFL-IBM-Plex-Sans.txt`, `THIRD-PARTY-NOTICES.txt` covering `libmpv`/`libplacebo` LGPL-2.1+, FFmpeg LGPL-3.0+, `libass` ISC, Skia BSD-3-Clause, Unicode/ICU, and OpenJDK 17 `GPL-2.0-with-classpath-exception`) are shipped both inside the application's Settings -> Open-Source Licenses viewer and on disk in the package `licenses\` directory with zero GPL-3.0 runtime components.
 
-## 4. Media Keys / SMTC Scope
-- Focused playback responds directly to keyboard shortcuts (`Space`, `F11`, `G`, `M`, Arrows, `Ch+/-`) and Windows media virtual keys (`VK_MEDIA_PLAY_PAUSE`, `VK_MEDIA_STOP`, `VK_MEDIA_NEXT_TRACK`, `VK_MEDIA_PREV_TRACK`) via AWT/Compose dispatch without fragile native WndProc subclassing or non-Store hooks.
+## 4. Media Keys & Shell Integration Scope (Decision A4)
+- Focused playback responds directly to keyboard shortcuts (`Space`, `F11`, `G`, `M`, Arrows, `Ch+/-`) via AWT/Compose dispatch, and handles hardware media virtual keys (`VK_MEDIA_PLAY_PAUSE`, `VK_MEDIA_STOP`, `VK_MEDIA_NEXT_TRACK`, `VK_MEDIA_PREV_TRACK`) via an in-process, thread-local Win32 `WH_KEYBOARD` hook (`Win32MediaKeyHook`) scoped exclusively to Dialbird's AWT thread while a Dialbird window has focus (never a global `WH_KEYBOARD_LL` hook).
+- Dialbird never spawns `powershell.exe` or `csc.exe` for runtime SMTC/C# compilation. Taskbar playback/download/DVR progress (`ITaskbarList3`) runs strictly in-process via JNA COM on a dedicated STA thread.
 
 ## 5. Store Partner Center Submission Checklist
-1. Replace `Publisher="CN=DialbirdDev"` in `AppxManifest.xml` (or pass `-Publisher` to `build-msix.ps1`) with your assigned Partner Center `CN=...` identity before uploading.
+1. Replace `Publisher="CN=DialbirdDev"` in `windows/packaging/AppxManifest.xml` (or pass `-Publisher` to `build-msix.ps1`) with your assigned Partner Center `CN=...` identity before uploading.
 2. Upload the unsigned or Partner-signed `.msix` / `.msixupload` built by `windows\scripts\build-msix.ps1` (do not submit with an untrusted test self-signed cert to Partner Center; Partner Center re-signs Store packages).
 3. Run the Windows App Certification Kit (`appcert.exe`) locally on a developer machine where WACK is installed prior to final Partner Center submission.

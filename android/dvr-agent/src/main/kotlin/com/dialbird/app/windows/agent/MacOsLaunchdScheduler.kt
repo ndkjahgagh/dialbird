@@ -1,0 +1,431 @@
+package com.dialbird.app.windows.agent
+
+import com.dialbird.app.data.windows.WindowsPlatformPaths
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.temporal.ChronoUnit
+import java.util.Locale
+
+/**
+ * Per-user macOS `launchd` LaunchAgent scheduler (`~/Library/LaunchAgents/com.dialbird.dvr.<id>.plist`).
+ *
+ * Generates XML plists with `StartCalendarInterval` and XML-escaped `<ProgramArguments>`,
+ * loaded/unloaded via `launchctl`.
+ */
+class MacOsLaunchdScheduler(
+    private val paths: WindowsPlatformPaths,
+    private val launchAgentsDirOverride: File? = null,
+    private val agentExeOverride: File? = null,
+    private val commandRunner: ((List<String>) -> Result<String>)? = null,
+    private val processTimeoutSeconds: Long = DesktopSchedulerProcessRunner.DEFAULT_TIMEOUT_SECONDS,
+    private val maxOutputBytes: Int = DesktopSchedulerProcessRunner.DEFAULT_MAX_OUTPUT_BYTES,
+    private val selfCommandProvider: () -> File? = {
+        ProcessHandle.current().info().command().orElse(null)?.let(::File)
+    },
+) : DesktopDvrScheduler {
+
+    data class ResolvedAgentCommand(
+        val command: String,
+        val baseArguments: List<String>,
+    )
+
+    val launchAgentsDir: File
+        get() = launchAgentsDirOverride ?: resolveDefaultLaunchAgentsDir()
+
+    override fun recordingTaskName(recordingId: String, prefix: String): String {
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        require(VALID_PREFIX_RE.matches(prefix)) { "Invalid task prefix: $prefix" }
+        val label = if (prefix == "DVR_") {
+            "$LABEL_PREFIX.$recordingId"
+        } else {
+            val cleanPrefix = prefix.trimEnd('_').ifEmpty { "custom" }
+            require(!cleanPrefix.equals("recovery", ignoreCase = true)) { "Reserved task prefix: $prefix" }
+            "$LABEL_PREFIX.$cleanPrefix.$recordingId"
+        }
+        require(!label.equals(RECOVERY_LABEL, ignoreCase = true)) {
+            "Recording label cannot collide with recovery label: $label"
+        }
+        return label
+    }
+
+    override fun logonRecoveryTaskName(): String = RECOVERY_LABEL
+
+    fun plistFile(label: String): File {
+        validateLabel(label)
+        val base = launchAgentsDir.toPath().normalize()
+        val resolved = base.resolve("$label.plist").normalize()
+        require(resolved.parent == base) { "Plist path escaped LaunchAgents directory: $label" }
+        return resolved.toFile()
+    }
+
+    fun resolveAgentCommand(allowJvmFallback: Boolean = true): ResolvedAgentCommand {
+        val explicitProp = System.getProperty(WindowsTaskScheduler.PROP_AGENT_EXE_OVERRIDE)
+            ?.trim()?.takeIf { it.isNotEmpty() }?.let(::File)
+        val overrideFile = agentExeOverride ?: explicitProp
+        if (overrideFile != null && overrideFile.isFile) {
+            return ResolvedAgentCommand(
+                command = overrideFile.absolutePath,
+                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
+            )
+        }
+
+        val selfDir = selfCommandProvider()?.parentFile
+        val siblingAgent = selfDir?.resolve(AGENT_BIN_NAME)
+        if (siblingAgent != null && siblingAgent.isFile) {
+            return ResolvedAgentCommand(
+                command = siblingAgent.absolutePath,
+                baseArguments = listOf("--data-dir", paths.rootDir.absolutePath),
+            )
+        }
+
+        val desktopLauncher = selfDir?.let { dir ->
+            DESKTOP_LAUNCHER_NAMES.firstNotNullOfOrNull { name ->
+                dir.resolve(name).takeIf { it.isFile }
+            }
+        }
+        if (desktopLauncher != null) {
+            return ResolvedAgentCommand(
+                command = desktopLauncher.absolutePath,
+                baseArguments = listOf("--dvr-agent", "--data-dir", paths.rootDir.absolutePath),
+            )
+        }
+
+        if (!allowJvmFallback) {
+            throw IllegalStateException("Could not locate $AGENT_BIN_NAME")
+        }
+
+        val javaHome = System.getProperty("java.home")
+        val javaBin = File(javaHome, "bin/java").absolutePath
+        val argsFile = DesktopSchedulerProcessRunner.writeJvmAgentArgsFile(paths)
+        return ResolvedAgentCommand(
+            command = javaBin,
+            baseArguments = listOf(
+                "@${argsFile.absolutePath}",
+                "--data-dir",
+                paths.rootDir.absolutePath,
+            ),
+        )
+    }
+
+    internal fun buildRecordingArguments(
+        resolved: ResolvedAgentCommand,
+        recordingId: String,
+        allowLoopback: Boolean,
+    ): List<String> {
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        return buildList {
+            add(resolved.command)
+            addAll(resolved.baseArguments)
+            add("--record")
+            add(recordingId)
+            if (allowLoopback) add("--allow-loopback")
+        }
+    }
+
+    internal fun buildRecordingPlist(
+        label: String,
+        programArguments: List<String>,
+        startEpochMs: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): String {
+        validateLabel(label)
+        require(programArguments.isNotEmpty()) { "ProgramArguments must not be empty" }
+        val fireAtMs = maxOf(startEpochMs, nowEpochMs + 1_000L)
+        val nowDt = LocalDateTime.ofInstant(Instant.ofEpochMilli(nowEpochMs), zoneId)
+        val dt = LocalDateTime.ofInstant(Instant.ofEpochMilli(fireAtMs), zoneId)
+        // launchd StartCalendarInterval only has minute granularity; same-minute, imminent
+        // (minute-boundary <= 65s), or past targets would otherwise wait ~1 year until the next occurrence.
+        val isSameOrPastMinute = (fireAtMs - nowEpochMs) <= 65_000L ||
+            !dt.truncatedTo(ChronoUnit.MINUTES).isAfter(nowDt.truncatedTo(ChronoUnit.MINUTES))
+        val outLog = File(paths.dvrLogsDir, "$label.out.log").absolutePath
+        val errLog = File(paths.dvrLogsDir, "$label.err.log").absolutePath
+        val argsXml = programArguments.joinToString("\n") { arg ->
+            "        <string>${xmlEscape(validatePlistArg(arg))}</string>"
+        }
+        return """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${xmlEscape(label)}</string>
+    <key>ProgramArguments</key>
+    <array>
+$argsXml
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Month</key>
+        <integer>${dt.monthValue}</integer>
+        <key>Day</key>
+        <integer>${dt.dayOfMonth}</integer>
+        <key>Hour</key>
+        <integer>${dt.hour}</integer>
+        <key>Minute</key>
+        <integer>${dt.minute}</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <${if (isSameOrPastMinute) "true" else "false"}/>
+    <key>StandardOutPath</key>
+    <string>${xmlEscape(outLog)}</string>
+    <key>StandardErrorPath</key>
+    <string>${xmlEscape(errLog)}</string>
+</dict>
+</plist>
+""".trimIndent() + "\n"
+    }
+
+    internal fun buildLogonRecoveryPlist(
+        programArguments: List<String>,
+    ): String {
+        require(programArguments.isNotEmpty()) { "ProgramArguments must not be empty" }
+        val outLog = File(paths.dvrLogsDir, "$RECOVERY_LABEL.out.log").absolutePath
+        val errLog = File(paths.dvrLogsDir, "$RECOVERY_LABEL.err.log").absolutePath
+        val argsXml = programArguments.joinToString("\n") { arg ->
+            "        <string>${xmlEscape(validatePlistArg(arg))}</string>"
+        }
+        return """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${xmlEscape(RECOVERY_LABEL)}</string>
+    <key>ProgramArguments</key>
+    <array>
+$argsXml
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>${xmlEscape(outLog)}</string>
+    <key>StandardErrorPath</key>
+    <string>${xmlEscape(errLog)}</string>
+</dict>
+</plist>
+""".trimIndent() + "\n"
+    }
+
+    override fun scheduleRecordingTask(
+        recordingId: String,
+        startEpochMs: Long,
+        taskName: String,
+        wakeToRun: Boolean,
+        allowLoopback: Boolean,
+    ): Result<String> {
+        require(WindowsTaskScheduler.isValidRecordingId(recordingId)) { "Invalid recording id: $recordingId" }
+        validateLabel(taskName)
+        require(!taskName.equals(RECOVERY_LABEL, ignoreCase = true)) {
+            "Recording label cannot collide with recovery label: $taskName"
+        }
+        val resolved = resolveAgentCommand()
+        val args = buildRecordingArguments(resolved, recordingId, allowLoopback)
+        val plistXml = buildRecordingPlist(
+            label = taskName,
+            programArguments = args,
+            startEpochMs = startEpochMs,
+        )
+        return installAndLoadPlist(taskName, plistXml)
+    }
+
+    override fun registerLogonRecoveryTask(): Result<String> {
+        val resolved = resolveAgentCommand()
+        val args = buildList {
+            add(resolved.command)
+            addAll(resolved.baseArguments)
+            add("--recover")
+        }
+        val plistXml = buildLogonRecoveryPlist(args)
+        return installAndLoadPlist(RECOVERY_LABEL, plistXml)
+    }
+
+    private fun installAndLoadPlist(label: String, plistXml: String): Result<String> = runCatching {
+        paths.ensureDirectories()
+        val dir = launchAgentsDir
+        if (!dir.exists()) dir.mkdirs()
+        val file = plistFile(label)
+        val previousBytes = if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
+        val existingText = previousBytes?.toString(StandardCharsets.UTF_8)
+        val wasLoaded = previousBytes != null && runLaunchctl("launchctl", "list", label).isSuccess
+        if (existingText == plistXml && wasLoaded) {
+            return@runCatching label
+        }
+        val tmpFile = File(dir, ".$label.${System.nanoTime()}.plist.tmp")
+        try {
+            // Stage replacement plist before unloading any previously active LaunchAgent.
+            tmpFile.writeText(plistXml, StandardCharsets.UTF_8)
+            if (previousBytes != null) {
+                runLaunchctl("launchctl", "unload", "-w", file.absolutePath)
+            }
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Throwable) {
+                Files.move(
+                    tmpFile.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } catch (err: Throwable) {
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
+            if (previousBytes != null) {
+                runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, file, "$label.plist", previousBytes) }
+                if (wasLoaded) {
+                    runCatching { runLaunchctl("launchctl", "load", "-w", file.absolutePath) }
+                }
+            }
+            throw err
+        } finally {
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
+        }
+        runCatching {
+            runLaunchctl("launchctl", "load", "-w", file.absolutePath).getOrThrow()
+        }.onFailure { err ->
+            if (previousBytes != null) {
+                // Restore previously working registration rather than deleting it on reload failure.
+                runCatching { DesktopSchedulerProcessRunner.writeBytesAtomic(dir, file, "$label.plist", previousBytes) }
+                if (wasLoaded) {
+                    runCatching { runLaunchctl("launchctl", "load", "-w", file.absolutePath) }
+                }
+            } else {
+                // Do not leave an unloaded/orphaned plist behind when fresh launchctl load fails.
+                runCatching { file.delete() }
+            }
+            throw err
+        }
+        label
+    }
+
+    override fun runTaskNow(taskName: String): Result<Unit> {
+        validateLabel(taskName)
+        return runLaunchctl("launchctl", "start", taskName).map { Unit }
+    }
+
+    override fun queryTaskExists(taskName: String): Boolean {
+        validateLabel(taskName)
+        val file = plistFile(taskName)
+        if (!file.isFile) return false
+        return runLaunchctl("launchctl", "list", taskName).isSuccess
+    }
+
+    override fun deleteTask(taskName: String): Boolean {
+        validateLabel(taskName)
+        val file = plistFile(taskName)
+        val existed = file.exists()
+        val unloadRes = if (existed) {
+            runLaunchctl("launchctl", "unload", "-w", file.absolutePath)
+        } else {
+            runLaunchctl("launchctl", "remove", taskName)
+        }
+        val unloadedOrAbsent = unloadRes.isSuccess ||
+            isLaunchctlAbsentError(unloadRes.exceptionOrNull()?.message.orEmpty()) ||
+            runLaunchctl("launchctl", "list", taskName).isFailure
+        if (!unloadedOrAbsent) {
+            return false
+        }
+        return !existed || file.delete()
+    }
+
+    fun cleanupCompletedRecordingPlist(recordingId: String): Boolean {
+        val label = recordingTaskName(recordingId)
+        return deleteTask(label)
+    }
+
+    private fun isLaunchctlAbsentError(rawMsg: String): Boolean {
+        val msg = rawMsg.lowercase(Locale.ROOT)
+        return "could not find" in msg ||
+            "no such process" in msg ||
+            "not found" in msg ||
+            "could not unload" in msg
+    }
+
+    override fun isRecordingActiveOrLocked(recordingId: String): Boolean =
+        WindowsRecordingStorage.isRecordingLockHeld(paths, recordingId)
+
+    override fun listScheduledRecordingIds(): Set<String> {
+        val dir = launchAgentsDir
+        if (!dir.isDirectory) return emptySet()
+        val prefix = "$LABEL_PREFIX."
+        val suffix = ".plist"
+        val ids = LinkedHashSet<String>()
+        for (file in dir.listFiles().orEmpty()) {
+            if (!file.isFile) continue
+            val name = file.name
+            if (name.equals("$RECOVERY_LABEL$suffix", ignoreCase = true)) continue
+            if (!name.startsWith(prefix) || !name.endsWith(suffix)) continue
+            val candidateId = name.removePrefix(prefix).removeSuffix(suffix)
+            if (!candidateId.startsWith("Test_", ignoreCase = true) &&
+                WindowsTaskScheduler.isValidRecordingId(candidateId)
+            ) {
+                ids.add(candidateId)
+            }
+        }
+        return ids
+    }
+
+    private fun runLaunchctl(vararg cmd: String): Result<String> {
+        commandRunner?.let { runner ->
+            return runner(cmd.toList())
+        }
+        return executeBoundedProcess(
+            cmd = cmd.toList(),
+            timeoutSeconds = processTimeoutSeconds,
+            maxOutputBytes = maxOutputBytes,
+        )
+    }
+
+    internal fun executeBoundedProcess(
+        cmd: List<String>,
+        timeoutSeconds: Long = processTimeoutSeconds,
+        maxOutputBytes: Int = this.maxOutputBytes,
+    ): Result<String> = DesktopSchedulerProcessRunner.run(
+        cmd = cmd,
+        toolLabel = "launchctl",
+        timeoutSeconds = timeoutSeconds,
+        maxOutputBytes = maxOutputBytes,
+        charset = StandardCharsets.UTF_8,
+    )
+
+    companion object {
+        const val AGENT_BIN_NAME = "dialbird-dvr-agent"
+        val DESKTOP_LAUNCHER_NAMES = listOf("DialbirdDesktop", "dialbird-desktop")
+        const val LABEL_PREFIX = "com.dialbird.dvr"
+        const val RECOVERY_LABEL = "com.dialbird.dvr.recovery"
+
+        private val VALID_PREFIX_RE = Regex("^[A-Za-z0-9_-]{1,32}$")
+        private val VALID_LABEL_RE = Regex("^[A-Za-z0-9._-]{1,128}$")
+
+        fun resolveDefaultLaunchAgentsDir(
+            homeDir: File = File(System.getProperty("user.home")),
+        ): File = File(homeDir, "Library/LaunchAgents")
+
+        internal fun validateLabel(label: String) {
+            require(VALID_LABEL_RE.matches(label) && !label.contains("..") && !label.startsWith("-")) {
+                "Invalid launchd label: $label"
+            }
+        }
+
+        private fun validatePlistArg(arg: String): String {
+            require(arg.none { it == '\r' || it == '\n' || it == '\u0000' }) {
+                "Plist ProgramArgument must not contain control/newline characters"
+            }
+            return arg
+        }
+
+        internal fun xmlEscape(text: String): String = text
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&apos;")
+    }
+}

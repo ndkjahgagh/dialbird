@@ -104,6 +104,10 @@ interface CastPrefs {
     fun putLastCastRef(json: String, sessionId: String)
     fun isCastWarningAcknowledged(): Boolean
     fun acknowledgeCastWarning()
+    fun isCastWarningAcknowledged(scopeKey: String): Boolean = isCastWarningAcknowledged()
+    fun acknowledgeCastWarning(scopeKey: String) {
+        acknowledgeCastWarning()
+    }
 }
 
 class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
@@ -122,6 +126,16 @@ class SharedPrefsCastPrefs(private val prefs: SharedPreferences) : CastPrefs {
         prefs.getBoolean("cast_credential_warning_ack", false)
     override fun acknowledgeCastWarning() {
         prefs.edit().putBoolean("cast_credential_warning_ack", true).apply()
+    }
+    override fun isCastWarningAcknowledged(scopeKey: String): Boolean {
+        val clean = scopeKey.trim()
+        if (clean.isEmpty()) return false
+        return prefs.getBoolean("cast_credential_warning_ack_v2_${clean.hashCode()}", false)
+    }
+    override fun acknowledgeCastWarning(scopeKey: String) {
+        val clean = scopeKey.trim()
+        if (clean.isEmpty()) return
+        prefs.edit().putBoolean("cast_credential_warning_ack_v2_${clean.hashCode()}", true).apply()
     }
 
     companion object {

@@ -1,18 +1,21 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.PreferencesStore
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.FormBody
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -34,6 +37,8 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 sealed class ConditionalHttpResult {
     data object NotModified : ConditionalHttpResult()
@@ -63,17 +68,19 @@ actual class IptvHttpClient(
         headers: Map<String, String>,
         longCatalogImport: Boolean,
         allowPrivateLan: Boolean,
-    ): HttpBufferedResponse = withContext(Dispatchers.IO) {
+    ): HttpBufferedResponse {
         val syncReqs = SyncRequests.currentSuspendOrNull()
-        val resp = executeStreamBlocking(
-            url = url,
-            userAgent = userAgent,
-            headers = headers,
-            longTimeout = longCatalogImport,
-            allowPrivateLan = allowPrivateLan,
-            syncReqs = syncReqs,
-        )
-        toBufferedResponse(resp)
+        val req = buildRequest(url, userAgent, headers, etag = "", lastModified = "", allowPrivateLan = allowPrivateLan)
+        val call = client.newCall(req)
+        if (longCatalogImport) call.timeout().timeout(20, TimeUnit.MINUTES)
+        val (resp, cancelHook) = awaitEnqueuedResponse(call, syncReqs)
+        if (!resp.isSuccessful) {
+            val code = resp.code
+            resp.close()
+            syncReqs?.unregisterCancel(cancelHook)
+            throw IOException("HTTP $code")
+        }
+        return toBufferedResponse(wrapUnregisterOnClose(resp, call, syncReqs, cancelHook))
     }
 
     actual suspend fun openStreamConditionalBufferedAsync(
@@ -84,27 +91,33 @@ actual class IptvHttpClient(
         lastModified: String,
         longGuideImport: Boolean,
         allowPrivateLan: Boolean,
-    ): ConditionalBufferedResult = withContext(Dispatchers.IO) {
+    ): ConditionalBufferedResult {
         val syncReqs = SyncRequests.currentSuspendOrNull()
-        when (
-            val res = executeStreamConditionalBlocking(
-                url = url,
-                userAgent = userAgent,
-                headers = headers,
-                etag = etag,
-                lastModified = lastModified,
-                longGuideImport = longGuideImport,
-                allowPrivateLan = allowPrivateLan,
-                syncReqs = syncReqs,
-            )
-        ) {
-            is ConditionalHttpResult.NotModified -> ConditionalBufferedResult.NotModified
-            is ConditionalHttpResult.Modified -> ConditionalBufferedResult.Modified(
-                response = toBufferedResponse(res.response),
-                etag = res.etag,
-                lastModified = res.lastModified,
-            )
+        val req = buildRequest(url, userAgent, headers, etag = etag, lastModified = lastModified, allowPrivateLan = allowPrivateLan)
+        val call = client.newCall(req)
+        if (longGuideImport) call.timeout().timeout(20, TimeUnit.MINUTES)
+        val (resp, cancelHook) = awaitEnqueuedResponse(call, syncReqs)
+        if (resp.code == 304) {
+            resp.close()
+            syncReqs?.unregisterCancel(cancelHook)
+            if (resp.request.header("If-None-Match").isNullOrBlank() && resp.request.header("If-Modified-Since").isNullOrBlank()) {
+                throw IOException("Unexpected 304 for an unconditional request")
+            }
+            return ConditionalBufferedResult.NotModified
         }
+        if (!resp.isSuccessful) {
+            val code = resp.code
+            resp.close()
+            syncReqs?.unregisterCancel(cancelHook)
+            throw IOException("HTTP $code")
+        }
+        val newEtag = resp.header("ETag").orEmpty().trim()
+        val newLastMod = resp.header("Last-Modified").orEmpty().trim()
+        return ConditionalBufferedResult.Modified(
+            response = toBufferedResponse(wrapUnregisterOnClose(resp, call, syncReqs, cancelHook)),
+            etag = newEtag,
+            lastModified = newLastMod,
+        )
     }
 
     actual suspend fun fetchTextAsync(
@@ -113,21 +126,23 @@ actual class IptvHttpClient(
         headers: Map<String, String>,
         maxBytes: Int,
         allowPrivateLan: Boolean,
-    ): String = withContext(Dispatchers.IO) {
+    ): String {
         val syncReqs = SyncRequests.currentSuspendOrNull()
-        executeStreamBlocking(
-            url = url,
-            userAgent = userAgent,
-            headers = headers,
-            longTimeout = false,
-            allowPrivateLan = allowPrivateLan,
+        val req = buildRequest(url, userAgent, headers, etag = "", lastModified = "", allowPrivateLan = allowPrivateLan)
+        val call = client.newCall(req)
+        return executeEnqueuedWithBodyCancellably(
+            call = call,
             syncReqs = syncReqs,
-        ).use { resp ->
+            registerWithSyncRequests = true,
+        ) { resp ->
+            if (!resp.isSuccessful) {
+                throw IOException("HTTP ${resp.code}")
+            }
             readResponseTextBounded(resp, maxBytes)
         }
     }
 
-    actual suspend fun executeRawAsync(spec: HttpRequestSpec): HttpRawResponse = withContext(Dispatchers.IO) {
+    actual suspend fun executeRawAsync(spec: HttpRequestSpec): HttpRawResponse {
         val syncReqs = if (spec.registerWithSyncRequests) SyncRequests.currentSuspendOrNull() else null
         syncReqs?.checkActive()
         val sanitizedHeaders = IptvHttpSecurity.sanitizeRequestHeaders(
@@ -150,6 +165,9 @@ actual class IptvHttpClient(
             rootOriginHost = spec.rootOriginHost,
         )
         reqBuilder.tag(OriginZonePolicy::class.java, policy)
+        if (spec.rawBody != null && spec.rawBody.isNotEmpty() && IptvHttpSecurity.containsJsonCredentialKeys(spec.rawBody, StreamUrlResolver.activeConfiguredSecrets())) {
+            reqBuilder.tag(RawBodyCredentialsTag::class.java, RawBodyCredentialsTag)
+        }
 
         val methodUpper = spec.method.trim().uppercase(Locale.ROOT)
         val body = when {
@@ -180,47 +198,76 @@ actual class IptvHttpClient(
         }
 
         val call = effectiveClient.newCall(reqBuilder.build())
-        val cancelHook = SyncCancelHandle { runCatching { call.cancel() } }
-        if (spec.registerWithSyncRequests) {
-            if (syncReqs != null) syncReqs.registerCancel(cancelHook) else SyncRequests.register(call)
-        }
-        try {
-            call.execute().use { resp ->
-                val rawBody = resp.body
-                val bytes = if (rawBody == null) {
-                    ByteArray(0)
-                } else {
-                    val src = rawBody.source()
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(16_384)
-                    var total = 0L
-                    while (true) {
-                        val n = src.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > spec.maxResponseBytes) {
-                            throw IOException("Response exceeded ${spec.maxResponseBytes} byte limit")
-                        }
-                        out.write(buf, 0, n)
+        return executeEnqueuedWithBodyCancellably(
+            call = call,
+            syncReqs = syncReqs,
+            registerWithSyncRequests = spec.registerWithSyncRequests,
+        ) { resp ->
+            val rawBody = resp.body
+            val bytes = if (rawBody == null) {
+                ByteArray(0)
+            } else {
+                val src = rawBody.source()
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16_384)
+                var total = 0L
+                while (true) {
+                    val n = src.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > spec.maxResponseBytes) {
+                        throw IOException("Response exceeded ${spec.maxResponseBytes} byte limit")
                     }
-                    out.toByteArray()
+                    out.write(buf, 0, n)
                 }
-                val text = String(bytes, Charsets.UTF_8)
-                HttpRawResponse(
-                    code = resp.code,
-                    finalUrl = resp.request.url.toString(),
-                    bodyBytes = bytes,
-                    bodyText = text,
-                    headers = resp.headers.toMultimap(),
-                    contentType = resp.body?.contentType()?.toString() ?: resp.header("Content-Type"),
-                )
+                out.toByteArray()
             }
-        } catch (t: CancellationException) {
+            HttpRawResponse(
+                code = resp.code,
+                finalUrl = resp.request.url.toString(),
+                bodyBytes = bytes,
+                headers = resp.headers.toMultimap(),
+                contentType = resp.body?.contentType()?.toString() ?: resp.header("Content-Type"),
+            )
+        }
+    }
+
+    private suspend fun awaitEnqueuedResponse(
+        call: Call,
+        syncReqs: SyncRequests?,
+    ): Pair<Response, SyncCancelHandle> {
+        val cancelHook = SyncCancelHandle { runCatching { call.cancel() } }
+        syncReqs?.registerCancel(cancelHook)
+        return try {
+            val resp = suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation {
+                    runCatching { call.cancel() }
+                    syncReqs?.unregisterCancel(cancelHook)
+                }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        syncReqs?.unregisterCancel(cancelHook)
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isCancelled) {
+                            runCatching { response.close() }
+                            syncReqs?.unregisterCancel(cancelHook)
+                            return
+                        }
+                        cont.resume(response) { _, res, _ ->
+                            runCatching { res.close() }
+                            syncReqs?.unregisterCancel(cancelHook)
+                        }
+                    }
+                })
+            }
+            resp to cancelHook
+        } catch (t: Throwable) {
+            if (t is CancellationException) runCatching { call.cancel() }
+            syncReqs?.unregisterCancel(cancelHook)
             throw t
-        } finally {
-            if (spec.registerWithSyncRequests) {
-                if (syncReqs != null) syncReqs.unregisterCancel(cancelHook) else SyncRequests.unregister(call)
-            }
         }
     }
 
@@ -304,6 +351,9 @@ actual class IptvHttpClient(
             charsetName = charsetName,
             contentLength = body.contentLength(),
             closeAction = { runCatching { resp.close() } },
+            contentRangeHeader = resp.header("Content-Range"),
+            etagHeader = resp.header("ETag"),
+            lastModifiedHeader = resp.header("Last-Modified"),
         )
     }
 
@@ -465,6 +515,7 @@ actual class IptvHttpClient(
         private val upstreamDns: Dns = Dns.SYSTEM,
         private val negativeTtlMs: Long = 10 * 60_000L,
         private val maxNegativeEntries: Int = 256,
+        private val dohExecutor: ((Request) -> ByteArray?)? = null,
     ) : Dns {
         private data class Entry(val addresses: List<InetAddress>, val expiresAtMs: Long)
         private val cache = ConcurrentHashMap<String, Entry>()
@@ -489,12 +540,17 @@ actual class IptvHttpClient(
                     negativeCache.remove(cacheKey, negUntil)
                 }
             }
+            val useDoh = shouldUseDoh(cleanHost)
             val raw = try {
-                upstreamDns.lookup(cleanHost)
+                if (useDoh) {
+                    resolveViaDohRequired(cleanHost)
+                } else {
+                    upstreamDns.lookup(cleanHost)
+                }
             } catch (e: UnknownHostException) {
                 // Bounded TTL-expiring negative cache for dead provider logo/CDN hostnames;
                 // never negative-cache IP literals and clear on connectivity change.
-                if (negativeTtlMs > 0L && !isLikelyIpLiteral(cleanHost)) {
+                if ((!useDoh || e is DohNameNotFound) && negativeTtlMs > 0L && !isLikelyIpLiteral(cleanHost)) {
                     if (negativeCache.size >= maxNegativeEntries) {
                         negativeCache.entries.removeIf { it.value <= now }
                         if (negativeCache.size >= maxNegativeEntries) {
@@ -521,6 +577,55 @@ actual class IptvHttpClient(
             }
             cache[cacheKey] = Entry(ordered, now + 90_000L)
             return ordered
+        }
+
+        private fun shouldUseDoh(cleanHost: String): Boolean =
+            upstreamDns === Dns.SYSTEM &&
+                PublicDohResolver.isEnabled() &&
+                !PublicDohPolicy.shouldBypassDoh(cleanHost)
+
+        private class DohNameNotFound(host: String) : UnknownHostException(host)
+
+        private fun resolveViaDohRequired(cleanHost: String): List<InetAddress> {
+            val provider = PublicDohResolver.currentProvider()
+            val accept = PublicDohPolicy.acceptHeaderFor(provider)
+            val resolved = ArrayList<InetAddress>(4)
+            var negativeReplies = 0
+            for (recordType in listOf("A", "AAAA")) {
+                val url = PublicDohPolicy.buildDohQueryUrl(provider, cleanHost, recordType)
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", accept)
+                    .header("User-Agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+                    .get()
+                    .build()
+                val bytes = runCatching {
+                    val custom = dohExecutor
+                    if (custom != null) {
+                        val rawBody = custom(req) ?: return@runCatching null
+                        if (rawBody.size > 65_536) return@runCatching null
+                        if (PublicDohPolicy.isNegativeReply(provider, rawBody)) negativeReplies++
+                        PublicDohPolicy.parseDohResponse(provider, rawBody)
+                    } else {
+                        dohBootstrapClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            val bodySource = resp.body?.source() ?: return@use null
+                            if (bodySource.request(65_537L)) return@use null
+                            val body = bodySource.readByteArray()
+                            if (PublicDohPolicy.isNegativeReply(provider, body)) negativeReplies++
+                            PublicDohPolicy.parseDohResponse(provider, body)
+                        }
+                    }
+                }.getOrNull() ?: continue
+                for (ipBytes in bytes) {
+                    runCatching { InetAddress.getByAddress(cleanHost, ipBytes) }.getOrNull()?.let(resolved::add)
+                }
+            }
+            if (resolved.isEmpty()) {
+                if (negativeReplies == 2) throw DohNameNotFound(cleanHost)
+                throw UnknownHostException("DoH lookup failed for host: $cleanHost")
+            }
+            return resolved
         }
 
         private fun isLikelyIpLiteral(host: String): Boolean {
@@ -617,6 +722,9 @@ actual class IptvHttpClient(
             // except for an explicitly configured private LAN root hostname (e.g. *.local / *.ts.net) resolving dual-stack.
             val initialStartedPublic = !allowPrivateLan ||
                 (!isConfiguredDualStackLanRoot && initialResolved.any { !StreamUrlResolver.isPrivateLanAddress(it) })
+            val initialLanHost = initialUrl.host
+            val initialLanPort = initialUrl.port
+            var leftLanZone = false
             val effectivePolicy = OriginZonePolicy(
                 allowPrivateLan = allowPrivateLan && !initialStartedPublic,
                 lanOnly = lanOnly,
@@ -642,9 +750,22 @@ actual class IptvHttpClient(
                     response.close()
                     throw IOException("Blocked LAN-only redirect outside private LAN")
                 }
-                if (initialStartedPublic && targetResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }) {
-                    response.close()
-                    throw IOException("Blocked cross-zone redirect from public host to LAN IP")
+                val targetHasLan = targetResolved.any { StreamUrlResolver.isPrivateLanAddress(it) }
+                if (targetHasLan) {
+                    if (initialStartedPublic) {
+                        response.close()
+                        throw IOException("Blocked cross-zone redirect from public host to LAN IP")
+                    }
+                    if (leftLanZone) {
+                        response.close()
+                        throw IOException("Blocked redirect bouncing from public host back into private LAN")
+                    }
+                    if (!nextUrl.host.equals(initialLanHost, ignoreCase = true) || nextUrl.port != initialLanPort) {
+                        response.close()
+                        throw IOException("Blocked cross-host/port private-LAN redirect")
+                    }
+                } else if (!initialStartedPublic) {
+                    leftLanZone = true
                 }
 
                 response.close()
@@ -657,13 +778,15 @@ actual class IptvHttpClient(
                     }
                     if (downgradeToHttp && (
                             chainCarriedCredentials == true ||
-                                StreamUrlResolver.containsKnownSecret(nextUrl, activeSecrets) ||
-                                (parsedNext != null && IptvHttpSecurity.reusesNonTrivialHttpsSegments(httpsOrigins, parsedNext))
+                                (parsedNext != null && (
+                                    StreamUrlResolver.containsKnownSecret(parsedNext, activeSecrets) ||
+                                        IptvHttpSecurity.reusesNonTrivialHttpsSegments(httpsOrigins, parsedNext)
+                                    ))
                             )
                     ) {
                         throw CredentialTransportException(downgraded = true)
                     }
-                    if (!sameOrigin && !nextUrl.isHttps && StreamUrlResolver.containsKnownSecret(nextUrl, httpsOnlySecrets)) {
+                    if (!sameOrigin && !nextUrl.isHttps && parsedNext != null && StreamUrlResolver.containsKnownSecret(parsedNext, httpsOnlySecrets)) {
                         throw CredentialTransportException(downgraded = true)
                     }
                 }
@@ -672,6 +795,13 @@ actual class IptvHttpClient(
                     throw IOException("Provider redirected an authenticated form to another origin")
                 }
                 val nextBuilder = currentRequest.newBuilder().url(nextUrl)
+                nextBuilder.tag(
+                    OriginZonePolicy::class.java,
+                    OriginZonePolicy(
+                        allowPrivateLan = effectivePolicy.allowPrivateLan && !leftLanZone && targetHasLan,
+                        lanOnly = lanOnly,
+                    ),
+                )
                 if (!preserveMethod && currentRequest.method != "GET" && currentRequest.method != "HEAD") {
                     nextBuilder.method("GET", null)
                 }
@@ -705,10 +835,11 @@ actual class IptvHttpClient(
         }
 
         private fun hasCredentialFormBody(
-            body: okhttp3.RequestBody?,
+            request: Request,
             activeSecrets: Collection<String>,
         ): Boolean {
-            val form = body as? FormBody ?: return false
+            if (request.tag(RawBodyCredentialsTag::class.java) != null) return true
+            val form = request.body as? FormBody ?: return false
             val pairs = ArrayList<Pair<String, String>>(form.size)
             for (i in 0 until form.size) {
                 pairs.add(form.name(i) to form.value(i))
@@ -725,7 +856,7 @@ actual class IptvHttpClient(
         ) {
             if (request.url.isHttps) return
             val hasPrivateHeaders = StreamUrlResolver.headersContainSensitiveMaterial(request.headers, activeSecrets)
-            val hasCredBody = hasCredentialFormBody(request.body, activeSecrets)
+            val hasCredBody = hasCredentialFormBody(request, activeSecrets)
             if (blockHttpsToHttpDowngrade) {
                 if (hasPrivateHeaders || hasCredBody ||
                     !StreamUrlResolver.isCredentialSafeTransport(request.url.toString(), hasPrivateHeaders, activeSecrets) ||
@@ -751,9 +882,79 @@ actual class IptvHttpClient(
         }
     }
 
+    private object RawBodyCredentialsTag
+
     actual companion object {
         actual val COIL_ACCEPT_HEADER: String = IptvHttpSecurity.COIL_ACCEPT_HEADER
+
+        internal suspend fun <T> executeEnqueuedWithBodyCancellably(
+            call: Call,
+            syncReqs: SyncRequests?,
+            registerWithSyncRequests: Boolean,
+            readBody: (Response) -> T,
+        ): T {
+            val effectiveSyncReqs = if (registerWithSyncRequests) syncReqs else null
+            val cancelHook = SyncCancelHandle { runCatching { call.cancel() } }
+            effectiveSyncReqs?.registerCancel(cancelHook)
+            val unregistered = AtomicBoolean(false)
+            fun unregisterOnce() {
+                if (unregistered.compareAndSet(false, true)) {
+                    effectiveSyncReqs?.unregisterCancel(cancelHook)
+                }
+            }
+            return try {
+                val response = suspendCancellableCoroutine<Response> { cont ->
+                    cont.invokeOnCancellation {
+                        runCatching { call.cancel() }
+                        unregisterOnce()
+                    }
+                    call.enqueue(object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            unregisterOnce()
+                            if (cont.isActive) cont.resumeWithException(e)
+                        }
+
+                        override fun onResponse(call: Call, response: Response) {
+                            if (cont.isCancelled) {
+                                runCatching { response.close() }
+                                unregisterOnce()
+                                return
+                            }
+                            cont.resume(response) { _, res, _ ->
+                                runCatching { res.close() }
+                                unregisterOnce()
+                            }
+                        }
+                    })
+                }
+                withContext(Dispatchers.IO) {
+                    val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) runCatching { call.cancel() }
+                    }
+                    try {
+                        response.use { resp -> readBody(resp) }
+                    } finally {
+                        cancelHandle?.dispose()
+                    }
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) runCatching { call.cancel() }
+                throw t
+            } finally {
+                unregisterOnce()
+            }
+        }
         private val METHODS_REQUIRING_BODY = setOf("POST", "PUT", "PATCH")
+        private val dohBootstrapClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .dns(Dns.SYSTEM)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(2_000, TimeUnit.MILLISECONDS)
+                .readTimeout(2_500, TimeUnit.MILLISECONDS)
+                .callTimeout(3_000, TimeUnit.MILLISECONDS)
+                .build()
+        }
         private val sharedDns = CachedIpv4FirstDns(negativeTtlMs = 15_000L)
         private val imageNegativeDns = CachedIpv4FirstDns(negativeTtlMs = 10 * 60_000L)
 
@@ -844,9 +1045,58 @@ actual class IptvHttpClient(
         fun resolveJellyfinArtworkAuthHeader(allowedOrigin: HttpUrl): String? =
             resolveJellyfinArtworkAuthHeader(allowedOrigin.toString())
 
+        private data class PlexArtworkAuthBinding(
+            val origin: ParsedHttpUrl,
+            val token: String,
+        )
+
+        private val plexArtworkLock = Any()
+
+        @Volatile
+        private var plexArtworkAuthRef: PlexArtworkAuthBinding? = null
+
+        actual fun setPlexArtworkAuth(originUrl: String?, token: String?) {
+            val parsed = originUrl?.toParsedHttpUrlOrNull()
+            val cleanToken = token?.let(StreamUrlResolver::sanitizeHeaderValue).orEmpty()
+            synchronized(plexArtworkLock) {
+                if (parsed == null || cleanToken.isEmpty() || !StreamUrlResolver.isSafeHttpUrl(parsed.toString())) {
+                    plexArtworkAuthRef = null
+                    return
+                }
+                plexArtworkAuthRef = PlexArtworkAuthBinding(origin = parsed, token = cleanToken)
+            }
+        }
+
+        actual fun clearPlexArtworkAuth() {
+            synchronized(plexArtworkLock) {
+                plexArtworkAuthRef = null
+            }
+        }
+
+        actual fun resolvePlexArtworkToken(candidateUrl: String): String? {
+            val candidate = candidateUrl.toParsedHttpUrlOrNull() ?: return null
+            val binding = plexArtworkAuthRef ?: return null
+            if (!IptvHttpSecurity.sameOrigin(binding.origin, candidate)) return null
+            return binding.token.takeIf { it.isNotBlank() }
+        }
+
         actual fun clearNegativeDnsCache() {
             sharedDns.clearNegativeCache()
             imageNegativeDns.clearNegativeCache()
+        }
+
+        actual fun configureDoh(enabled: Boolean, providerId: String) {
+            PublicDohResolver.configure(enabled = enabled, providerId = providerId)
+            clearNegativeDnsCache()
+        }
+
+        actual fun isDohEnabled(): Boolean = PublicDohResolver.isEnabled()
+
+        actual fun currentDohProvider(): DohProvider = PublicDohResolver.currentProvider()
+
+        actual fun hydrateDohPrefs(prefs: PreferencesStore) {
+            PublicDohResolver.hydrateFromPrefs(prefs)
+            clearNegativeDnsCache()
         }
 
         actual fun isRetryableStaleStreamIo(e: IOException): Boolean =
@@ -1039,6 +1289,15 @@ actual class IptvHttpClient(
                     } else {
                         builder.tag(OriginZonePolicy::class.java, OriginZonePolicy(allowPrivateLan = false))
                     }
+                    val plexToken = resolvePlexArtworkToken(original.url.toString())
+                    val strictHttps = StreamUrlResolver.isStrictHttpsCredentialsEnabled()
+                    if (plexToken != null && (original.url.isHttps || !strictHttps)) {
+                        if (original.header("X-Plex-Token").isNullOrBlank()) {
+                            builder.header("X-Plex-Token", plexToken)
+                        }
+                    } else if (!original.header("X-Plex-Token").isNullOrBlank()) {
+                        builder.removeHeader("X-Plex-Token")
+                    }
                     chain.proceed(builder.build())
                 }
                 .addInterceptor(
@@ -1048,6 +1307,17 @@ actual class IptvHttpClient(
                         blockHttpsToHttpDowngradeProvider = { false },
                     ),
                 )
+                .addNetworkInterceptor { chain ->
+                    val req = chain.request()
+                    if (!req.header("X-Plex-Token").isNullOrBlank()) {
+                        val trusted = resolvePlexArtworkToken(req.url.toString()) != null &&
+                            (req.url.isHttps || !StreamUrlResolver.isStrictHttpsCredentialsEnabled())
+                        if (!trusted) {
+                            throw IOException("Blocked unauthorized cross-origin Plex artwork token")
+                        }
+                    }
+                    chain.proceed(req)
+                }
                 .addNetworkInterceptor(LanArtworkOriginPolicy.hopGuardNetworkInterceptor())
                 .addNetworkInterceptor(SocketZoneGuardInterceptor(defaultAllowPrivateLan = false))
                 .followRedirects(false)

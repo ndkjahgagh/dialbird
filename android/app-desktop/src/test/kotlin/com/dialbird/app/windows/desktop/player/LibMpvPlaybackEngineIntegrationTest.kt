@@ -23,7 +23,8 @@ class LibMpvPlaybackEngineIntegrationTest {
 
     private fun resolveTestMediaFiles(tempDir: File): List<File> {
         val mediaDir = System.getProperty("dialbird.testMedia.dir")?.let(::File)
-            ?: File("spikes/windows-mpv-dvr/test-media").takeIf { it.isDirectory }
+            ?: File("windows/.tools/test-media").takeIf { it.isDirectory }
+            ?: File("../windows/.tools/test-media").takeIf { it.isDirectory }
         if (mediaDir != null && mediaDir.isDirectory) {
             val found = (1..4).mapNotNull { idx ->
                 File(mediaDir, "test_1080p60_ch$idx.ts").takeIf { it.isFile && it.length() > 1024L }
@@ -32,9 +33,18 @@ class LibMpvPlaybackEngineIntegrationTest {
         }
         // Fallback: look for cached FFmpeg next to mpv tool dir or synthesize short testsrc clip if absent.
         val mpvDir = LibMpvNative.findLibMpvDirectory()
-        val ffmpeg = mpvDir?.parentFile?.resolve("ffmpeg/ffmpeg-n8.1.4-win64-lgpl-shared-8.1/bin/ffmpeg.exe")
-            ?.takeIf { it.isFile }
-            ?: File("spikes/windows-mpv-dvr/.tools/ffmpeg/ffmpeg-n8.1.4-win64-lgpl-shared-8.1/bin/ffmpeg.exe").takeIf { it.isFile }
+        fun findFfmpegExe(baseDir: File): File? {
+            val ffmpegRoot = File(baseDir, "ffmpeg")
+            if (!ffmpegRoot.isDirectory) return null
+            val preferred = File(ffmpegRoot, "ffmpeg-n8.1.4-win64-lgpl-shared-8.1/bin/ffmpeg.exe")
+            if (preferred.isFile) return preferred
+            return ffmpegRoot.walkTopDown().maxDepth(4).firstOrNull {
+                it.isFile && it.name.equals("ffmpeg.exe", ignoreCase = true)
+            }
+        }
+        val ffmpeg = mpvDir?.parentFile?.let(::findFfmpegExe)
+            ?: File("windows/.tools").takeIf { it.isDirectory }?.let(::findFfmpegExe)
+            ?: File("../windows/.tools").takeIf { it.isDirectory }?.let(::findFfmpegExe)
         require(ffmpeg != null) { "Neither test-media/*.ts nor cached ffmpeg.exe found" }
         val clip = File(tempDir, "synth_720p.ts")
         val proc = ProcessBuilder(
@@ -47,8 +57,15 @@ class LibMpvPlaybackEngineIntegrationTest {
             "-c:a", "mp2",
             clip.absolutePath,
         ).redirectErrorStream(true).start()
-        val rc = proc.waitFor()
-        check(rc == 0 && clip.isFile && clip.length() > 10_000L) { "ffmpeg failed creating synthetic clip ($rc)" }
+        val output = proc.inputStream.use { it.bufferedReader().readText() }
+        val finished = proc.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+        }
+        val rc = if (finished) proc.exitValue() else -1
+        check(finished && rc == 0 && clip.isFile && clip.length() > 10_000L) {
+            "ffmpeg failed creating synthetic clip (finished=$finished rc=$rc): $output"
+        }
         return listOf(clip, clip, clip, clip)
     }
 
@@ -57,10 +74,17 @@ class LibMpvPlaybackEngineIntegrationTest {
         assumeTrue("libmpv Windows test requires Windows + libmpv-2.dll", Platform.isWindows() && LibMpvNative.isAvailable())
 
         val tempDir = Files.createTempDirectory("dialbird-mpv-integ-").toFile()
-        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
-        val clips = resolveTestMediaFiles(tempDir)
-        val engine = LibMpvPlaybackEngine(paths = paths)
+        var engineRef: LibMpvPlaybackEngine? = null
         try {
+            val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+            val clips = resolveTestMediaFiles(paths.recordingsDir).mapIndexed { index, src ->
+                if (src.canonicalFile.parentFile == paths.recordingsDir.canonicalFile) {
+                    src
+                } else {
+                    File(paths.recordingsDir, "integ_clip_$index.ts").also { src.copyTo(it, overwrite = true) }
+                }
+            }
+            val engine = LibMpvPlaybackEngine(paths = paths).also { engineRef = it }
             // 1. Single player slot 0 + properties + diagnostics
             val slot0 = engine.acquireSlot(0)
             slot0.open(
@@ -129,7 +153,7 @@ class LibMpvPlaybackEngineIntegrationTest {
                 assertTrue(f!!.width > 0 && f.height > 0)
             }
         } finally {
-            engine.releaseAll()
+            engineRef?.releaseAll()
             tempDir.deleteRecursively()
         }
     }

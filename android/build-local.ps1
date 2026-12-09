@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$SkipTests,
     [switch]$Clean
 )
@@ -89,6 +89,21 @@ $env:ANDROID_SDK_ROOT = $SdkRoot
 $env:DIALBIRD_KEYSTORE_PROPS = $KeystoreProps
 $env:PATH = "$JdkHome\bin;$BuildToolsDir;$SdkRoot\cmdline-tools\latest\bin;$SdkRoot\platform-tools;$env:PATH"
 
+$Apksigner = Join-Path $BuildToolsDir "apksigner.bat"
+$Zipalign = Join-Path $BuildToolsDir "zipalign.exe"
+$Aapt2 = Join-Path $BuildToolsDir "aapt2.exe"
+$Apkanalyzer = Join-Path $SdkRoot "cmdline-tools\latest\bin\apkanalyzer.bat"
+$Jarsigner = Join-Path $JdkHome "bin\jarsigner.exe"
+$keyTool = Join-Path $JdkHome "bin\keytool.exe"
+$ndkBin = Join-Path $SdkRoot "ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin"
+foreach ($requiredTool in @($Apksigner, $Zipalign, $Aapt2, $Apkanalyzer, $Jarsigner, $keyTool, (Join-Path $ndkBin "llvm-strip.exe"), (Join-Path $ndkBin "llvm-objcopy.exe"), (Join-Path $ndkBin "llvm-readelf.exe"))) {
+    if (-not (Test-Path -LiteralPath $requiredTool -PathType Leaf)) {
+        throw "Required build/verification tool missing at $requiredTool (ensure Android SDK build-tools, cmdline-tools, JDK 17, and NDK 30.0.16248370 are installed)"
+    }
+}
+. (Join-Path $AndroidDir "scripts\Publish-VerifiedRelease.ps1")
+$PythonExe = Get-ReleasePython
+
 Write-Host "[1/4] Checking local toolchain..."
 $javaVerOut = Invoke-NativeChecked { & "$JdkHome\bin\java.exe" -version } "java -version failed"
 $javaVerOut | Select-Object -First 2 | Write-Host
@@ -98,8 +113,26 @@ Write-Host "      KEYSTORE_PROPS=$KeystoreProps"
 
 $GradleTasks = @()
 if ($Clean) { $GradleTasks += "clean" }
-if (-not $SkipTests) { $GradleTasks += "testReleaseUnitTest" }
-$GradleTasks += @("lintRelease", "assembleRelease", "bundleRelease")
+if (-not $SkipTests) {
+    $GradleTasks += @(
+        ":core-model:jvmTest",
+        ":core-player-api:jvmTest",
+        ":core-data:jvmTest",
+        ":core-vm:jvmTest",
+        ":shared-ui:jvmTest",
+        ":dvr-agent:test",
+        ":app-desktop:test",
+        ":app:testReleaseUnitTest"
+    )
+}
+$GradleTasks += @(
+    ":core-data:lintDebug",
+    ":core-vm:lintDebug",
+    ":shared-ui:lintDebug",
+    ":app:lintRelease",
+    ":app:assembleRelease",
+    ":app:bundleRelease"
+)
 
 function Invoke-GradleInSubst {
     param(
@@ -112,12 +145,13 @@ function Invoke-GradleInSubst {
         if ($AndroidDir.Contains(",")) {
             $usedLetters = [System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() }
             $freeLetter = @('Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S') | Where-Object { $_ -notin $usedLetters } | Select-Object -First 1
-            if ($freeLetter) {
-                $substDrive = "${freeLetter}:"
-                [void](Invoke-NativeChecked { & cmd.exe /c "subst $substDrive ""$RepoDir""" } "subst $substDrive failed")
-                $workDir = "$substDrive\android"
-                Write-Host "      Mapped comma-free build root $substDrive -> $RepoDir"
+            if (-not $freeLetter) {
+                throw "Build path '$AndroidDir' contains a comma, and no free drive letter (Z:-S:) is available for temporary subst mount."
             }
+            $substDrive = "${freeLetter}:"
+            [void](Invoke-NativeChecked { & cmd.exe /c "subst $substDrive ""$RepoDir""" } "subst $substDrive failed")
+            $workDir = "$substDrive\android"
+            Write-Host "      Mapped comma-free build root $substDrive -> $RepoDir"
         }
         Push-Location $workDir
         try {
@@ -127,7 +161,7 @@ function Invoke-GradleInSubst {
             $prevPref = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
-                & $gradleExe --no-daemon @Tasks
+                & $gradleExe --no-daemon --max-workers=2 @Tasks
                 $rc = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevPref
@@ -143,6 +177,28 @@ function Invoke-GradleInSubst {
     }
 }
 
+if (-not [string]::IsNullOrWhiteSpace($env:ORG_GRADLE_PROJECT_dialbirdCustomSeedFile)) {
+    throw "Refusing standard release build while ORG_GRADLE_PROJECT_dialbirdCustomSeedFile is set in the environment."
+}
+$customSeedAssetsPath = Join-Path $AndroidDir "app\build\generated\customSeedAssets"
+if (Test-Path -LiteralPath $customSeedAssetsPath) {
+    Remove-Item -LiteralPath $customSeedAssetsPath -Recurse -Force
+}
+foreach ($staleDir in @(
+    (Join-Path $AndroidDir "app\build\outputs\apk\release"),
+    (Join-Path $AndroidDir "app\build\outputs\bundle\release")
+)) {
+    if (Test-Path -LiteralPath $staleDir) {
+        Get-ChildItem -LiteralPath $staleDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in @(".apk", ".aab") -or $_.Name -eq "output-metadata.json" } |
+            Remove-Item -Force
+    }
+}
+$GradleTasks += @(
+    "-PdialbirdCustomSeedFile=",
+    "-PdialbirdAllowCustomSeedApk=false"
+)
+
 Write-Host "[2/4] Running Gradle ($($GradleTasks -join ' '))..."
 Invoke-GradleInSubst -Tasks $GradleTasks -FailureLabel "Gradle build failed"
 
@@ -152,10 +208,6 @@ if (-not (Test-Path $ApkOut)) { throw "Release APK not found at $ApkOut" }
 if (-not (Test-Path $AabOut)) { throw "Release AAB not found at $AabOut" }
 
 Write-Host "[3/4] Running APK + AAB binary, signer, 16KB ELF, and manifest verification gates..."
-$Apksigner = Join-Path $BuildToolsDir "apksigner.bat"
-$Zipalign = Join-Path $BuildToolsDir "zipalign.exe"
-$Apkanalyzer = Join-Path $SdkRoot "cmdline-tools\latest\bin\apkanalyzer.bat"
-$Jarsigner = Join-Path $JdkHome "bin\jarsigner.exe"
 
 Write-Host "--- apksigner verify ---"
 $signOut = Invoke-NativeChecked { & $Apksigner verify --print-certs --verbose $ApkOut } "apksigner verify failed"
@@ -185,10 +237,10 @@ if ($manifestRoot.GetAttribute("package") -ne "com.dialbird.app" -or $targetApi 
 }
 $manifestVersionName = $manifestRoot.GetAttribute("versionName", $androidNamespace)
 $usesPermissions = @($manifestRoot.SelectNodes("uses-permission") | ForEach-Object { $_.GetAttribute("name", $androidNamespace) })
-foreach ($required in @("SCHEDULE_EXACT_ALARM", "FOREGROUND_SERVICE_SPECIAL_USE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "RECEIVE_BOOT_COMPLETED")) {
+foreach ($required in @("SCHEDULE_EXACT_ALARM", "FOREGROUND_SERVICE_SPECIAL_USE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "FOREGROUND_SERVICE_DATA_SYNC", "RECEIVE_BOOT_COMPLETED")) {
     if ("android.permission.$required" -notin $usesPermissions) { throw "Missing recording/playback permission: $required" }
 }
-foreach ($forbiddenPerm in @("USE_EXACT_ALARM", "SYSTEM_ALERT_WINDOW", "REQUEST_INSTALL_PACKAGES", "FOREGROUND_SERVICE_DATA_SYNC", "ACCESS_FINE_LOCATION", "NEARBY_WIFI_DEVICES")) {
+foreach ($forbiddenPerm in @("USE_EXACT_ALARM", "SYSTEM_ALERT_WINDOW", "REQUEST_INSTALL_PACKAGES", "ACCESS_FINE_LOCATION", "NEARBY_WIFI_DEVICES")) {
     if ("android.permission.$forbiddenPerm" -in $usesPermissions) {
         throw "Forbidden Play Store / TV-blocking permission found in manifest: $forbiddenPerm"
     }
@@ -203,25 +255,213 @@ $requiredFeatures = @($manifestRoot.SelectNodes("uses-feature") | Where-Object {
 if ($requiredFeatures.Count -gt 0) {
     throw "TV-blocking required <uses-feature> found in merged manifest: $($requiredFeatures -join ', ')"
 }
+foreach ($queryIntent in $manifestRoot.SelectNodes("queries/intent")) {
+    $actions = @($queryIntent.SelectNodes("action"))
+    if ($actions.Count -ne 1) {
+        throw "Invalid <queries>/<intent> in merged manifest: expected exactly 1 <action>, found $($actions.Count)"
+    }
+    $dataNodes = @($queryIntent.SelectNodes("data"))
+    if ($dataNodes.Count -gt 1) {
+        throw "Invalid <queries>/<intent> in merged manifest: Android ParsingPackageUtils allows at most 1 <data> element per <queries>/<intent> (found $($dataNodes.Count))"
+    }
+    if ($dataNodes.Count -eq 1) {
+        foreach ($forbiddenAttr in @("port", "path", "pathPrefix", "pathPattern", "pathSuffix", "pathAdvancedPattern")) {
+            if ($dataNodes[0].HasAttribute($forbiddenAttr, $androidNamespace)) {
+                throw "Invalid <queries>/<intent>/<data> in merged manifest: forbidden attribute android:$forbiddenAttr"
+            }
+        }
+    }
+}
 
 Write-Host "--- jarsigner verify AAB ---"
 $jarVerify = Invoke-NativeChecked { & $Jarsigner -verify -verbose -certs $AabOut } "jarsigner AAB verification failed"
 $jarVerify | Select-String -Pattern "jar verified|CN=" | Select-Object -First 6 | Write-Host
 
-$keyTool = Join-Path $JdkHome "bin\keytool.exe"
 $bundleCert = Invoke-NativeChecked { & $keyTool "-J-Duser.language=en" -printcert -jarfile $AabOut } "Could not read signed AAB certificate"
 $bundleSha = $bundleCert | Select-String -Pattern "SHA256:\s*([A-Fa-f0-9:]+)" | Select-Object -First 1
 if (-not $bundleSha -or $bundleSha.Matches[0].Groups[1].Value.Replace(":", "").ToLowerInvariant() -ne $actualSha) {
     throw "Release AAB signer does not match the verified APK signer"
 }
 
-Write-Host "--- Dual-ABI 16KB ELF PT_LOAD + ZIP STORED + DEX R8 size check ---"
+Write-Host "--- Dual-ABI 16KB ELF PT_LOAD + ZIP STORED + LGPL native/license audit + 7-locale filter + DEX R8 + AAB symbols/mapping ---"
+$aaptConfigs = Invoke-NativeChecked { & $Aapt2 dump configurations $ApkOut } "aapt2 dump configurations failed"
+$droppedLocales = @("de", "el", "it", "ja", "ko", "nl", "pl", "ru", "sv", "tr", "uk")
+$leakedLocales = @()
+foreach ($cfg in $aaptConfigs) {
+    $langToken = ($cfg.Trim() -split '-')[0].ToLowerInvariant()
+    if ($langToken -in $droppedLocales) {
+        $leakedLocales += $cfg.Trim()
+    }
+}
+if ($leakedLocales.Count -gt 0) {
+    throw "FATAL: Dropped locale configurations leaked into release APK: $($leakedLocales -join ', ')"
+}
+$trimmedConfigs = @($aaptConfigs | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$requiredLocaleGroups = @(
+    @{ Name = "es";     Pattern = '^(es)\b' },
+    @{ Name = "fr";     Pattern = '^(fr)\b' },
+    @{ Name = "pt-rBR"; Pattern = '^(pt-rBR|b\+pt\+BR)\b' },
+    @{ Name = "zh-rCN"; Pattern = '^(zh-rCN|b\+zh\+Hans(\+CN)?)\b' },
+    @{ Name = "hi";     Pattern = '^(hi)\b' },
+    @{ Name = "ar";     Pattern = '^(ar)\b' }
+)
+$missingLocales = @()
+foreach ($locGroup in $requiredLocaleGroups) {
+    $matchedLoc = @($trimmedConfigs | Where-Object { $_ -match $locGroup.Pattern })
+    if ($matchedLoc.Count -eq 0) {
+        $missingLocales += $locGroup.Name
+    }
+}
+if ($missingLocales.Count -gt 0) {
+    throw "FATAL: Missing required translated locale configuration(s) in release APK: $($missingLocales -join ', ') (found: $($trimmedConfigs -join ', '))"
+}
+Write-Host "Verified 7-locale resource filter (en default + all 6 translations present; zero dropped locales leaked)."
+
+$nativeHashes = @{}
+$armv7Overrides = @("libass.so", "libasskt.so", "libc++_shared.so", "libdovi_android.so", "libplayer.so")
+$armv7BuildIds = @{}
+
+function Get-Armv7ReferenceHash {
+    param([string]$Soname, [switch]$Symbols)
+    $source = Join-Path $AndroidDir "app/src/main/jniLibs/armeabi-v7a/$Soname"
+    $tmp = [IO.Path]::GetTempFileName()
+    try {
+        if ($Symbols) {
+            Invoke-NativeChecked { & "$ndkBin\llvm-objcopy.exe" --strip-debug $source $tmp } "Cannot extract symbols for $Soname" | Out-Null
+        } else {
+            Invoke-NativeChecked { & "$ndkBin\llvm-strip.exe" --strip-unneeded -o $tmp $source } "Cannot strip $Soname" | Out-Null
+        }
+        $elf = Invoke-NativeChecked { & "$ndkBin\llvm-readelf.exe" -n -SW $tmp } "Cannot inspect $Soname"
+        $note = $elf | Select-String -Pattern '^\s*Build ID:\s*([0-9a-fA-F]{40})\s*$' | Select-Object -First 1
+        if (-not $note) { throw "Missing GNU build ID for $Soname" }
+        $buildId = $note.Matches[0].Groups[1].Value
+        if ($Symbols) {
+            if ($buildId -ne $armv7BuildIds[$Soname] -or -not ($elf -match '\.symtab\s+SYMTAB\s')) {
+                throw "Missing or mismatched symbol table for $Soname"
+            }
+        } else {
+            $armv7BuildIds[$Soname] = $buildId
+        }
+        return (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force
+    }
+}
+
+function Test-ApkNativeEntry {
+    param(
+        [Parameter(Mandatory = $true)]$Entry,
+        [Parameter(Mandatory = $true)][bool]$Is64Bit,
+        [Parameter(Mandatory = $true)][string[]]$ForbiddenMarkers
+    )
+    $name = $Entry.FullName
+    if ($Entry.CompressedLength -ne $Entry.Length) {
+        throw "FATAL: $name is compressed ($($Entry.CompressedLength) != $($Entry.Length)); expected STORED"
+    }
+    $ms = $null
+    $s = $null
+    try {
+        $ms = New-Object System.IO.MemoryStream
+        $s = $Entry.Open()
+        $s.CopyTo($ms)
+        $bytes = $ms.ToArray()
+        $ms.Position = 0
+        $digest = (Get-FileHash -InputStream $ms -Algorithm SHA256).Hash
+    } finally {
+        if ($null -ne $s) { $s.Dispose() }
+        if ($null -ne $ms) { $ms.Dispose() }
+    }
+    $nativeHashes.Add($name, $digest)
+    $soname = [IO.Path]::GetFileName($name)
+    if (-not $Is64Bit -and $armv7Overrides -contains $soname) {
+        if ($digest -ne (Get-Armv7ReferenceHash $soname)) {
+            throw "FATAL: $name differs from the stripped project JNI library"
+        }
+    }
+    $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+    foreach ($gplMarker in $ForbiddenMarkers) {
+        if ($ascii.IndexOf($gplMarker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "FATAL: LGPL compliance violation — forbidden GPL/nonfree marker '$gplMarker' found in $name"
+        }
+    }
+    if ($Is64Bit) {
+        if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x7F -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4C -or $bytes[3] -ne 0x46 -or $bytes[4] -ne 2) {
+            throw "FATAL: $name is not a 64-bit ELF"
+        }
+        $machine = [BitConverter]::ToUInt16($bytes, 18)
+        if ($machine -ne 183) { throw "FATAL: $name e_machine=$machine (expected EM_AARCH64=183)" }
+        $phoff = [BitConverter]::ToUInt64($bytes, 32)
+        $phentsize = [BitConverter]::ToUInt16($bytes, 54)
+        $phnum = [BitConverter]::ToUInt16($bytes, 56)
+        $minPhentSize = 56
+        $alignFieldOffset = 48
+    } else {
+        if ($bytes.Length -lt 52 -or $bytes[0] -ne 0x7F -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4C -or $bytes[3] -ne 0x46 -or $bytes[4] -ne 1) {
+            throw "FATAL: $name is not a 32-bit ELF"
+        }
+        $machine = [BitConverter]::ToUInt16($bytes, 18)
+        if ($machine -ne 40) { throw "FATAL: $name e_machine=$machine (expected EM_ARM=40)" }
+        $phoff = [BitConverter]::ToUInt32($bytes, 28)
+        $phentsize = [BitConverter]::ToUInt16($bytes, 42)
+        $phnum = [BitConverter]::ToUInt16($bytes, 44)
+        $minPhentSize = 32
+        $alignFieldOffset = 28
+    }
+    if ($phentsize -lt $minPhentSize -or $phoff -gt [uint64]$bytes.LongLength -or ([decimal]$phoff + ([decimal]$phnum * [decimal]$phentsize)) -gt [decimal]$bytes.LongLength) {
+        throw "FATAL: $name has invalid ELF program header table bounds (phoff=$phoff, phentsize=$phentsize, phnum=$phnum, len=$($bytes.LongLength))"
+    }
+    $aligns = @()
+    for ($i = 0; $i -lt $phnum; $i++) {
+        $off = [int]$phoff + ($i * $phentsize)
+        $ptype = [BitConverter]::ToUInt32($bytes, $off)
+        if ($ptype -eq 1) {
+            $palign = if ($Is64Bit) { [BitConverter]::ToUInt64($bytes, $off + $alignFieldOffset) } else { [BitConverter]::ToUInt32($bytes, $off + $alignFieldOffset) }
+            $aligns += $palign
+            $fileOffset = if ($Is64Bit) { [BitConverter]::ToUInt64($bytes, $off + 8) } else { [BitConverter]::ToUInt32($bytes, $off + 4) }
+            $vaddr = if ($Is64Bit) { [BitConverter]::ToUInt64($bytes, $off + 16) } else { [BitConverter]::ToUInt32($bytes, $off + 8) }
+            if ($palign -lt 0x4000 -or ($palign -band ($palign - 1)) -ne 0 -or ($vaddr % $palign) -ne ($fileOffset % $palign)) {
+                throw "FATAL: $name PT_LOAD has invalid mapping (alignment=$palign, offset=$fileOffset, vaddr=$vaddr)"
+            }
+        }
+    }
+    if ($aligns.Count -eq 0) { throw "FATAL: $name has no PT_LOAD segments" }
+    $label = if ($Is64Bit) { "16KB arm64 ELF" } else { "16KB armv7 ELF" }
+    Write-Host ("  OK {0} (LGPL clean): {1} PT_LOAD=({2})" -f $label, $name, (($aligns | ForEach-Object { "0x{0:x}" -f $_ }) -join ', '))
+}
+
+function Test-MatchingNativePayload {
+    param($Archive, [string]$Prefix, [string]$Abi = "*")
+    $expected = @($nativeHashes.Keys | Where-Object { $_ -like "lib/$Abi/*.so" })
+    $seen = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($entry in $Archive.Entries) {
+        if (-not $entry.FullName.StartsWith("${Prefix}lib/") -or -not $entry.FullName.EndsWith(".so")) { continue }
+        $path = $entry.FullName.Substring($Prefix.Length)
+        if ($path -notin $expected -or -not $seen.Add($path)) { throw "FATAL: unexpected native payload $path" }
+        $stream = $entry.Open()
+        try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
+        if ($hash -ne $nativeHashes[$path]) { throw "FATAL: native payload $path differs from the universal APK" }
+    }
+    if ($seen.Count -ne $expected.Count) { throw "FATAL: incomplete $Abi native payload ($($seen.Count)/$($expected.Count))" }
+}
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [System.IO.Compression.ZipFile]::OpenRead($ApkOut)
 try {
-    $requiredLibs = @("libandroidx.graphics.path.so", "libffmpegJNI.so")
+    $requiredLibs = @("libandroidx.graphics.path.so", "libffmpegJNI.so", "libmpv.so", "libdovi_android.so", "libass.so", "libasskt.so", "libplayer.so", "libc++_shared.so")
+    $requiredLicenses = @("Apache-2.0.txt", "LGPL-2.1.txt", "LGPL-3.0.txt", "LGPL-3.0-GPL-reference.txt", "OFL-IBM-Plex-Sans.txt", "THIRD-PARTY-NOTICES.txt")
+    $forbiddenGplMarkers = @(
+        "--enable-gpl",
+        "--enable-nonfree",
+        "-Dgpl=true",
+        "libx264",
+        "x264_encoder_open",
+        "libx265",
+        "x265_encoder_open",
+        "This build of mpv is licensed under the GPL"
+    )
     $foundV7a = [System.Collections.Generic.HashSet[string]]::new()
     $foundV8a = [System.Collections.Generic.HashSet[string]]::new()
+    $foundLicenses = [System.Collections.Generic.HashSet[string]]::new()
     $totalDexBytes = [long]0
     $dexCount = 0
 
@@ -232,70 +472,25 @@ try {
             $totalDexBytes += $entry.Length
             Write-Host ("  DEX {0}: {1:N0} B uncomp ({2:N0} B comp)" -f $name, $entry.Length, $entry.CompressedLength)
         }
+        if ($name.StartsWith("assets/licenses/")) {
+            $licName = [IO.Path]::GetFileName($name)
+            if ($licName -eq "GPL-3.0.txt") {
+                throw "FATAL: Forbidden GPL-3.0.txt found in release APK assets: $name"
+            }
+            if ($entry.Length -le 0) {
+                throw "FATAL: Empty license asset found in release APK: $name"
+            }
+            [void]$foundLicenses.Add($licName)
+        }
+        if (($name.StartsWith("lib/x86/") -or $name.StartsWith("lib/x86_64/")) -and $name.EndsWith(".so")) {
+            throw "FATAL: Unexpected x86/x86_64 native library in release APK: $name"
+        }
         if ($name.StartsWith("lib/armeabi-v7a/") -and $name.EndsWith(".so")) {
-            $lib = [IO.Path]::GetFileName($name)
-            [void]$foundV7a.Add($lib)
-            if ($entry.CompressedLength -ne $entry.Length) {
-                throw "FATAL: $name is compressed ($($entry.CompressedLength) != $($entry.Length)); expected STORED"
-            }
-            $ms = New-Object System.IO.MemoryStream
-            $s = $entry.Open()
-            $s.CopyTo($ms)
-            $s.Dispose()
-            $bytes = $ms.ToArray()
-            $ms.Dispose()
-            if ($bytes.Length -lt 52 -or $bytes[0] -ne 0x7F -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4C -or $bytes[3] -ne 0x46 -or $bytes[4] -ne 1) {
-                throw "FATAL: $name is not a 32-bit ELF"
-            }
-            $machine = [BitConverter]::ToUInt16($bytes, 18)
-            if ($machine -ne 40) { throw "FATAL: $name e_machine=$machine (expected EM_ARM=40)" }
-            $phoff = [BitConverter]::ToUInt32($bytes, 28)
-            $phentsize = [BitConverter]::ToUInt16($bytes, 42)
-            $phnum = [BitConverter]::ToUInt16($bytes, 44)
-            $aligns = @()
-            for ($i = 0; $i -lt $phnum; $i++) {
-                $off = $phoff + ($i * $phentsize)
-                $ptype = [BitConverter]::ToUInt32($bytes, $off)
-                if ($ptype -eq 1) {
-                    $palign = [BitConverter]::ToUInt32($bytes, $off + 28)
-                    $aligns += $palign
-                    if ($palign -lt 0x4000) { throw "FATAL: $name PT_LOAD alignment $palign < 0x4000" }
-                }
-            }
-            if ($aligns.Count -eq 0) { throw "FATAL: $name has no PT_LOAD segments" }
-            Write-Host ("  OK 16KB 32-bit ARM ELF: {0} PT_LOAD=({1})" -f $name, (($aligns | ForEach-Object { "0x{0:x}" -f $_ }) -join ', '))
+            [void]$foundV7a.Add([IO.Path]::GetFileName($name))
+            Test-ApkNativeEntry -Entry $entry -Is64Bit $false -ForbiddenMarkers $forbiddenGplMarkers
         } elseif ($name.StartsWith("lib/arm64-v8a/") -and $name.EndsWith(".so")) {
-            $lib = [IO.Path]::GetFileName($name)
-            [void]$foundV8a.Add($lib)
-            if ($entry.CompressedLength -ne $entry.Length) {
-                throw "FATAL: $name is compressed ($($entry.CompressedLength) != $($entry.Length)); expected STORED"
-            }
-            $ms = New-Object System.IO.MemoryStream
-            $s = $entry.Open()
-            $s.CopyTo($ms)
-            $s.Dispose()
-            $bytes = $ms.ToArray()
-            $ms.Dispose()
-            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x7F -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4C -or $bytes[3] -ne 0x46 -or $bytes[4] -ne 2) {
-                throw "FATAL: $name is not a 64-bit ELF"
-            }
-            $machine = [BitConverter]::ToUInt16($bytes, 18)
-            if ($machine -ne 183) { throw "FATAL: $name e_machine=$machine (expected EM_AARCH64=183)" }
-            $phoff = [BitConverter]::ToUInt64($bytes, 32)
-            $phentsize = [BitConverter]::ToUInt16($bytes, 54)
-            $phnum = [BitConverter]::ToUInt16($bytes, 56)
-            $aligns = @()
-            for ($i = 0; $i -lt $phnum; $i++) {
-                $off = [int]$phoff + ($i * $phentsize)
-                $ptype = [BitConverter]::ToUInt32($bytes, $off)
-                if ($ptype -eq 1) {
-                    $palign = [BitConverter]::ToUInt64($bytes, $off + 48)
-                    $aligns += $palign
-                    if ($palign -lt 0x4000) { throw "FATAL: $name PT_LOAD alignment $palign < 0x4000" }
-                }
-            }
-            if ($aligns.Count -eq 0) { throw "FATAL: $name has no PT_LOAD segments" }
-            Write-Host ("  OK 16KB arm64 ELF: {0} PT_LOAD=({1})" -f $name, (($aligns | ForEach-Object { "0x{0:x}" -f $_ }) -join ', '))
+            [void]$foundV8a.Add([IO.Path]::GetFileName($name))
+            Test-ApkNativeEntry -Entry $entry -Is64Bit $true -ForbiddenMarkers $forbiddenGplMarkers
         }
     }
 
@@ -303,51 +498,117 @@ try {
         if (-not $foundV7a.Contains($req)) { throw "Missing $req in armeabi-v7a" }
         if (-not $foundV8a.Contains($req)) { throw "Missing $req in arm64-v8a" }
     }
+    foreach ($lic in $requiredLicenses) {
+        if (-not $foundLicenses.Contains($lic)) { throw "Missing required license asset in APK: assets/licenses/$lic" }
+    }
     Write-Host ("Total DEX: {0} files, {1:N0} bytes ({2:N2} MB)" -f $dexCount, $totalDexBytes, ($totalDexBytes / 1MB))
 } finally {
     $zip.Dispose()
 }
 
-$DestApk = Join-Path $DistDir "dialbird-release.apk"
-Copy-Item -LiteralPath $ApkOut -Destination $DestApk -Force
-if ($manifestVersionName) {
-    Copy-Item -LiteralPath $ApkOut -Destination (Join-Path $DistDir "Dialbird-$manifestVersionName.apk") -Force
-}
-
-Write-Host "[3b/4] Building and verifying per-ABI sideload APKs (arm64-v8a / armeabi-v7a)..."
-$SplitApksToPublish = @()
-Invoke-GradleInSubst -Tasks @("assembleRelease", "-PdialbirdAbiSplits=true") -FailureLabel "Per-ABI split assembleRelease failed"
-
-foreach ($abi in @("arm64-v8a", "armeabi-v7a")) {
-    $splitApk = Get-ChildItem (Join-Path $AndroidDir "app\build\outputs\apk\release") -Filter "*$abi*-release.apk" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $splitApk) { throw "Expected per-ABI release APK for $abi not found" }
-    $splitSignOut = Invoke-NativeChecked { & $Apksigner verify --print-certs --verbose $splitApk.FullName } "apksigner verify failed for $($splitApk.Name)"
-    $splitShaLine = $splitSignOut | Select-String -Pattern "Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)" | Select-Object -First 1
-    if (-not $splitShaLine -or ($ExpectedSignerSha256 -and $splitShaLine.Matches[0].Groups[1].Value.ToLowerInvariant() -ne $actualSha)) {
-        throw "Per-ABI APK signer SHA-256 mismatch on $($splitApk.Name)"
+$aabZip = [System.IO.Compression.ZipFile]::OpenRead($AabOut)
+try {
+    Test-MatchingNativePayload -Archive $aabZip -Prefix "base/"
+    $proguardMap = $aabZip.GetEntry("BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map")
+    if (-not $proguardMap -or $proguardMap.Length -le 0) {
+        throw "FATAL: Release AAB is missing R8 obfuscation mapping (BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map)"
     }
-    [void](Invoke-NativeChecked { & $Zipalign -c -P 16 4 $splitApk.FullName } "zipalign -c -P 16 4 failed for $($splitApk.Name)")
-    $SplitApksToPublish += [PSCustomObject]@{ Abi = $abi; Source = $splitApk.FullName }
+    $debugSymV8a = @($aabZip.Entries | Where-Object { $_.FullName -like "BUNDLE-METADATA/com.android.tools.build.debugsymbols/arm64-v8a/*.sym" -and $_.Length -gt 0 })
+    $debugSymV7a = @($aabZip.Entries | Where-Object { $_.FullName -like "BUNDLE-METADATA/com.android.tools.build.debugsymbols/armeabi-v7a/*.sym" -and $_.Length -gt 0 })
+    if ($debugSymV8a.Count -eq 0 -or $debugSymV7a.Count -eq 0) {
+        throw "FATAL: Release AAB is missing SYMBOL_TABLE native debug symbols (arm64-v8a=$($debugSymV8a.Count), armeabi-v7a=$($debugSymV7a.Count))"
+    }
+    foreach ($soname in $armv7Overrides) {
+        $sym = $aabZip.GetEntry("BUNDLE-METADATA/com.android.tools.build.debugsymbols/armeabi-v7a/$soname.sym")
+        if (-not $sym) { throw "FATAL: No ARMv7 symbols for $soname" }
+        $stream = $sym.Open()
+        try { $symbolHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+        finally { $stream.Dispose() }
+        if ($symbolHash -ne (Get-Armv7ReferenceHash $soname -Symbols)) {
+            throw "FATAL: ARMv7 symbols differ from the linked symbol table for $soname"
+        }
+        Write-Host "Verified matching ARMv7 runtime and symbol table for $soname (build ID $($armv7BuildIds[$soname]))"
+    }
+    Write-Host ("Verified AAB metadata: proguard.map={0:N0} B | debugsymbols arm64-v8a={1} | armeabi-v7a={2}" -f $proguardMap.Length, $debugSymV8a.Count, $debugSymV7a.Count)
+} finally {
+    $aabZip.Dispose()
 }
 
-Write-Host "[4/4] Publishing artifacts to $DistDir..."
+Write-Host "[3b/4] Staging verified universal artifacts, then building and verifying per-ABI sideload APKs (arm64-v8a / armeabi-v7a)..."
+$txId = [System.Guid]::NewGuid().ToString("N")
+$StageDir = Join-Path $DistDir ".staging-$txId"
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+
+$stagedFiles = @()
+try {
+    function Stage-VerifiedArtifact {
+        param(
+            [Parameter(Mandatory = $true)][string]$SourcePath,
+            [Parameter(Mandatory = $true)][string]$TargetFileName
+        )
+        $srcHash = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $stagePath = Join-Path $StageDir $TargetFileName
+        Copy-Item -LiteralPath $SourcePath -Destination $stagePath -Force
+        $stageHash = (Get-FileHash -LiteralPath $stagePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($stageHash -ne $srcHash) {
+            throw "Staging hash mismatch for $TargetFileName ($stageHash != $srcHash)"
+        }
+        return [PSCustomObject]@{
+            StagePath = $stagePath
+            DestPath  = (Join-Path $DistDir $TargetFileName)
+            Sha256    = $srcHash
+        }
+    }
+
+    # Copy universal APK + AAB into staging BEFORE split assembleRelease touches app\build\outputs\apk\release\.
+    $stagedFiles += Stage-VerifiedArtifact -SourcePath $ApkOut -TargetFileName "dialbird-release.apk"
+    $stagedFiles += Stage-VerifiedArtifact -SourcePath $AabOut -TargetFileName "dialbird-release.aab"
+    if ($manifestVersionName) {
+        $stagedFiles += Stage-VerifiedArtifact -SourcePath $ApkOut -TargetFileName "Dialbird-$manifestVersionName.apk"
+        $stagedFiles += Stage-VerifiedArtifact -SourcePath $AabOut -TargetFileName "Dialbird-$manifestVersionName.aab"
+    }
+
+    $releaseApkDir = Join-Path $AndroidDir "app\build\outputs\apk\release"
+    if (Test-Path -LiteralPath $releaseApkDir) {
+        Get-ChildItem -LiteralPath $releaseApkDir -Filter "*-release.apk" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+    }
+    Invoke-GradleInSubst -Tasks @(":app:assembleRelease", "-PdialbirdAbiSplits=true", "-PdialbirdCustomSeedFile=", "-PdialbirdAllowCustomSeedApk=false") -FailureLabel "Per-ABI split assembleRelease failed"
+
+    foreach ($abi in @("arm64-v8a", "armeabi-v7a")) {
+        $splitApk = Get-ChildItem $releaseApkDir -Filter "*$abi*-release.apk" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $splitApk) { throw "Expected per-ABI release APK for $abi not found" }
+        $splitSignOut = Invoke-NativeChecked { & $Apksigner verify --print-certs --verbose $splitApk.FullName } "apksigner verify failed for $($splitApk.Name)"
+        $splitShaLine = $splitSignOut | Select-String -Pattern "Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)" | Select-Object -First 1
+        if (-not $splitShaLine -or ($ExpectedSignerSha256 -and $splitShaLine.Matches[0].Groups[1].Value.ToLowerInvariant() -ne $actualSha)) {
+            throw "Per-ABI APK signer SHA-256 mismatch on $($splitApk.Name)"
+        }
+        [void](Invoke-NativeChecked { & $Zipalign -c -P 16 4 $splitApk.FullName } "zipalign -c -P 16 4 failed for $($splitApk.Name)")
+        $splitZip = [System.IO.Compression.ZipFile]::OpenRead($splitApk.FullName)
+        try { Test-MatchingNativePayload -Archive $splitZip -Prefix "" -Abi $abi } finally { $splitZip.Dispose() }
+        $stagedFiles += Stage-VerifiedArtifact -SourcePath $splitApk.FullName -TargetFileName "dialbird-release-$abi.apk"
+    }
+
+    Write-Host "[4/4] Verifying staged release archives before publishing to $DistDir..."
+    Publish-VerifiedRelease -Artifacts $stagedFiles -PythonExe $PythonExe
+} finally {
+    if (Test-Path -LiteralPath $StageDir) {
+        Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$DestApk = Join-Path $DistDir "dialbird-release.apk"
 $DestAab = Join-Path $DistDir "dialbird-release.aab"
-Copy-Item -LiteralPath $AabOut -Destination $DestAab -Force
-if ($manifestVersionName) {
-    Copy-Item -LiteralPath $AabOut -Destination (Join-Path $DistDir "Dialbird-$manifestVersionName.aab") -Force
-}
-foreach ($sp in $SplitApksToPublish) {
-    $destSplit = Join-Path $DistDir "dialbird-release-$($sp.Abi).apk"
-    Copy-Item -LiteralPath $sp.Source -Destination $destSplit -Force
-    $spInfo = Get-Item $destSplit
-    $spHash = (Get-FileHash -Algorithm SHA256 $destSplit).Hash.ToLowerInvariant()
-    Write-Host ("APK ($($sp.Abi)): {0} | {1:N0} bytes ({2:N2} MB) | SHA256: {3}" -f $spInfo.FullName, $spInfo.Length, ($spInfo.Length / 1MB), $spHash)
+foreach ($abi in @("arm64-v8a", "armeabi-v7a")) {
+    $destSplit = Join-Path $DistDir "dialbird-release-$abi.apk"
+    $spInfo = Get-Item -LiteralPath $destSplit
+    $spHash = (Get-FileHash -LiteralPath $destSplit -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host ("APK ({0}): {1} | {2:N0} bytes ({3:N2} MB) | SHA256: {4}" -f $abi, $spInfo.FullName, $spInfo.Length, ($spInfo.Length / 1MB), $spHash)
 }
 
-$apkHash = (Get-FileHash -Algorithm SHA256 $DestApk).Hash.ToLowerInvariant()
-$aabHash = (Get-FileHash -Algorithm SHA256 $DestAab).Hash.ToLowerInvariant()
-$apkInfo = Get-Item $DestApk
-$aabInfo = Get-Item $DestAab
+$apkHash = (Get-FileHash -LiteralPath $DestApk -Algorithm SHA256).Hash.ToLowerInvariant()
+$aabHash = (Get-FileHash -LiteralPath $DestAab -Algorithm SHA256).Hash.ToLowerInvariant()
+$apkInfo = Get-Item -LiteralPath $DestApk
+$aabInfo = Get-Item -LiteralPath $DestAab
 Write-Host ("APK: {0} | {1:N0} bytes ({2:N2} MB) | SHA256: {3}" -f $apkInfo.FullName, $apkInfo.Length, ($apkInfo.Length / 1MB), $apkHash)
 Write-Host ("AAB: {0} | {1:N0} bytes ({2:N2} MB) | SHA256: {3}" -f $aabInfo.FullName, $aabInfo.Length, ($aabInfo.Length / 1MB), $aabHash)
 Write-Host "LOCAL PLAY STORE BUILD & VERIFICATION COMPLETE!"

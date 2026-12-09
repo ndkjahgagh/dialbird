@@ -179,7 +179,13 @@ class DispatcharrClient(internal val http: IptvHttpClient = IptvHttpClient()) : 
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
         timeoutMs: Long = 1_500L,
     ): List<DiscoveredDispatcharr> {
-        val udpHosts = runCatching { discoverHdhrResponderHostsAsync(1_200L) }.getOrDefault(emptyList())
+        val udpHosts = try {
+            discoverHdhrResponderHostsAsync(1_200L)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            emptyList()
+        }
         val targets = buildDiscoveryTargets(udpHosts + extraCandidateHosts)
         if (targets.isEmpty()) return emptyList()
         val perCall = timeoutMs.coerceIn(300L, 5_000L)
@@ -205,7 +211,13 @@ class DispatcharrClient(internal val http: IptvHttpClient = IptvHttpClient()) : 
         val cfg = DispatcharrConfig(baseUrl = baseUrl)
         val version = runCatching { fetchVersionAsync(cfg, userAgent, timeoutMs) }
         if (version.exceptionOrNull() is CancellationException) throw version.exceptionOrNull()!!
-        val info = runCatching { fetchDiscoverAsync(cfg, userAgent, timeoutMs) }.getOrNull()
+        val info = try {
+            fetchDiscoverAsync(cfg, userAgent, timeoutMs)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            null
+        }
         val friendly = info?.friendlyName.orEmpty()
         if (version.isFailure && !DispatcharrUrls.looksLikeDispatcharr(friendly)) return null
         return DiscoveredDispatcharr(

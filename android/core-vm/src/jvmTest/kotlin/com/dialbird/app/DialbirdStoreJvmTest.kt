@@ -2,15 +2,23 @@ package com.dialbird.app
 
 import com.dialbird.app.data.config.InMemoryPreferencesStore
 import com.dialbird.app.data.config.InMemorySecretStore
+import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.SportsReplayEntity
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.player.BroadcastLoudnessMode
+import com.dialbird.app.player.MultiViewBudget
+import com.dialbird.app.player.PlaybackErrorCode
+import com.dialbird.app.player.PlaybackFailureCategory
+import com.dialbird.app.player.PlaybackRecoveryHint
+import com.dialbird.app.player.PlaybackRecoveryPolicy
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
 import com.dialbird.app.player.TrackType
 import com.dialbird.app.player.VideoDecoderMode
@@ -18,17 +26,22 @@ import com.dialbird.app.player.api.PlaybackEngine
 import com.dialbird.app.player.api.PlaybackEngineListener
 import com.dialbird.app.player.api.PlayerSlotHandle
 import com.dialbird.app.player.api.PlayerSlotState
+import com.dialbird.app.player.api.SlotErrorEvent
 import com.dialbird.app.player.api.SlotPlaybackConfig
 import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.JvmStorePlatformHost
+import com.dialbird.app.vm.core.VmStringKey
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,6 +50,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -58,9 +72,14 @@ class DialbirdStoreJvmTest {
     private class FakePlaybackEngine : PlaybackEngine {
         val openedCalls = CopyOnWriteArrayList<OpenedSlotCall>()
         val releasedSlots = CopyOnWriteArrayList<Int>()
+        val focusedAudioCalls = CopyOnWriteArrayList<Pair<Int, String>>()
+        val speedCalls = CopyOnWriteArrayList<Pair<Int, Float>>()
+        val openGates = HashMap<String, CompletableDeferred<Unit>>()
+        val openGateStarted = HashMap<String, CompletableDeferred<Unit>>()
         private val listeners = CopyOnWriteArrayList<PlaybackEngineListener>()
         private val handles = HashMap<Int, FakeSlotHandle>()
         private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
+        private var nextPrepGen = 1L
         override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
 
         override fun acquireSlot(slotId: Int): PlayerSlotHandle =
@@ -71,6 +90,10 @@ class DialbirdStoreJvmTest {
             releasedSlots.add(slotId)
             _slots.update { it - slotId }
             listeners.forEach { it.onPoolChanged() }
+        }
+
+        override fun setFocusedAudioSlot(slotId: Int) {
+            focusedAudioCalls.add(slotId to Thread.currentThread().name)
         }
 
         override fun supportsSoftwareVideoDecoder(): Boolean = false
@@ -85,10 +108,24 @@ class DialbirdStoreJvmTest {
             listeners.remove(listener)
         }
 
+        fun emitSlotError(slotId: Int, event: SlotErrorEvent) {
+            listeners.forEach { it.onSlotError(slotId, event) }
+        }
+
+        fun emitStreamUnavailable(slotId: Int, code: PlaybackErrorCode, message: String) {
+            listeners.forEach { it.onStreamUnavailable(slotId, code, message) }
+        }
+
         private inner class FakeSlotHandle(private val slotId: Int) : PlayerSlotHandle {
             override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+                openGates[config.channelId]?.let { gate ->
+                    openGateStarted[config.channelId]?.complete(Unit)
+                    gate.await()
+                }
                 openedCalls.add(OpenedSlotCall(slotId, request, config))
+                val gen = nextPrepGen++
                 _slots.update { cur ->
+                    val prev = cur[slotId]
                     cur + (
                         slotId to PlayerSlotState(
                             slotId = slotId,
@@ -99,9 +136,14 @@ class DialbirdStoreJvmTest {
                             status = SlotPlaybackStatus.READY,
                             playWhenReady = config.playWhenReady,
                             isPlaying = config.playWhenReady,
+                            prepGen = gen,
                             currentStreamUrl = request.url,
                             hasMediaItem = true,
                             hasMediaSession = config.enableMediaSession,
+                            formatFlipAttempted = prev?.formatFlipAttempted ?: false,
+                            audioExtensionRetryAttempted = prev?.audioExtensionRetryAttempted ?: false,
+                            codecRetryAttempted = prev?.codecRetryAttempted ?: false,
+                            jellyfinTranscodeFallbackAttempted = prev?.jellyfinTranscodeFallbackAttempted ?: false,
                         )
                     )
                 }
@@ -138,12 +180,45 @@ class DialbirdStoreJvmTest {
             }
 
             override fun setVolume(volume: Float) {}
-            override fun setPlaybackSpeed(speed: Float) {}
+            override fun setPlaybackSpeed(speed: Float) {
+                speedCalls.add(slotId to speed)
+            }
             override fun setAudioDelayMs(delayMs: Long) {}
             override fun setLoudnessMode(mode: BroadcastLoudnessMode) {}
             override fun selectTrack(type: TrackType, trackId: String?) {}
             override fun setVideoDecoderOverride(mode: VideoDecoderMode?) {}
             override fun snapshotDiagnostics(): StreamDiagnosticsSnapshot = StreamDiagnosticsSnapshot.EMPTY
+            override fun markFormatFlipAttempted() {
+                _slots.update { cur ->
+                    val existing = cur[slotId] ?: return@update cur
+                    cur + (slotId to existing.copy(formatFlipAttempted = true))
+                }
+            }
+            override fun markAudioExtensionRetryAttempted() {
+                _slots.update { cur ->
+                    val existing = cur[slotId] ?: return@update cur
+                    cur + (slotId to existing.copy(audioExtensionRetryAttempted = true))
+                }
+            }
+            override fun markCodecRetryAttempted() {
+                _slots.update { cur ->
+                    val existing = cur[slotId] ?: return@update cur
+                    cur + (slotId to existing.copy(codecRetryAttempted = true))
+                }
+            }
+            override fun resetRetryFlags() {
+                _slots.update { cur ->
+                    val existing = cur[slotId] ?: return@update cur
+                    cur + (
+                        slotId to existing.copy(
+                            formatFlipAttempted = false,
+                            audioExtensionRetryAttempted = false,
+                            codecRetryAttempted = false,
+                            jellyfinTranscodeFallbackAttempted = false,
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -151,13 +226,16 @@ class DialbirdStoreJvmTest {
     fun initializesUpdatesStateAndOpensSlotOnPureJvm() = runBlocking {
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-store-jvm-main") }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        Dispatchers.setMain(mainDispatcher)
-        val tempDir = Files.createTempDirectory("dialbird-store-jvm-").toFile()
-        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
-        val parentScope = CoroutineScope(SupervisorJob() + mainDispatcher)
-        val fakeEngine = FakePlaybackEngine()
+        var tempDir: java.io.File? = null
+        var db: DialbirdDatabase? = null
+        var parentScope: CoroutineScope? = null
         var store: DialbirdStore? = null
         try {
+            Dispatchers.setMain(mainDispatcher)
+            val dir = Files.createTempDirectory("dialbird-store-jvm-").toFile().also { tempDir = it }
+            val openedDb = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db")).also { db = it }
+            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
+            val fakeEngine = FakePlaybackEngine()
             val source = PlaylistSourceEntity(
                 id = "src-1",
                 name = "Test Source",
@@ -173,8 +251,8 @@ class DialbirdStoreJvmTest {
                 title = "Example Channel HD",
                 visibility = "visible",
             )
-            db.playlistSourceDao().upsert(source)
-            db.channelDao().insertBatch(listOf(channel))
+            openedDb.playlistSourceDao().upsert(source)
+            openedDb.channelDao().insertBatch(listOf(channel))
 
             val prefs = InMemoryPreferencesStore()
             val secretStore = InMemorySecretStore()
@@ -188,11 +266,11 @@ class DialbirdStoreJvmTest {
                 )
             }
             val createdStore = DialbirdStore(
-                parentScope = parentScope,
+                parentScope = activeScope,
                 prefs = prefs,
                 parental = ParentalControls(prefs),
                 secretStore = secretStore,
-                dbProvider = { db },
+                dbProvider = { openedDb },
                 playbackEngine = fakeEngine,
                 storePlatform = JvmStorePlatformHost(),
                 espnFetcher = noOpEspn,
@@ -231,7 +309,7 @@ class DialbirdStoreJvmTest {
             }
             withTimeout(10_000) {
                 while (fakeEngine.openedCalls.isEmpty()) {
-                    kotlinx.coroutines.delay(20L)
+                    kotlinx.coroutines.yield()
                 }
             }
 
@@ -244,12 +322,366 @@ class DialbirdStoreJvmTest {
             assertTrue(createdStore.uiState.value.singlePlayer.isSinglePlayerOpen)
             assertEquals("ch-1", createdStore.uiState.value.singlePlayer.activeChannelId)
         } finally {
-            store?.onCleared()
-            parentScope.cancel()
-            db.close()
+            runCatching {
+                withContext(NonCancellable) {
+                    store?.onCleared()
+                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                }
+            }
+            runCatching { db?.close() }
             Dispatchers.resetMain()
             mainExecutor.shutdownNow()
-            tempDir.deleteRecursively()
+            runCatching { tempDir?.deleteRecursively() }
+        }
+    }
+
+    private fun withStoreTestEnv(
+        channels: List<ChannelEntity> = listOf(
+            ChannelEntity(
+                channelId = "ch-1",
+                sourceId = "src-1",
+                streamRef = "https://example.invalid/live/demo/tok/101.ts",
+                title = "Example Channel HD",
+                visibility = "visible",
+                bucket = "Sports",
+            ),
+        ),
+        maxConnections: Int = 4,
+        includeSportsReplayVod: Boolean = false,
+        block: suspend (
+            store: DialbirdStore,
+            engine: FakePlaybackEngine,
+            db: DialbirdDatabase,
+            prefs: InMemoryPreferencesStore,
+            parentScope: CoroutineScope,
+        ) -> Unit,
+    ) = runBlocking {
+        val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-store-jvm-main") }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
+        var tempDir: java.io.File? = null
+        var db: DialbirdDatabase? = null
+        var parentScope: CoroutineScope? = null
+        var store: DialbirdStore? = null
+        try {
+            Dispatchers.setMain(mainDispatcher)
+            val dir = Files.createTempDirectory("dialbird-store-jvm-").toFile().also { tempDir = it }
+            val openedDb = DialbirdDatabase.buildJvmDatabase(dir.resolve("dialbird.db")).also { db = it }
+            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
+            val fakeEngine = FakePlaybackEngine()
+            val source = PlaylistSourceEntity(
+                id = "src-1",
+                name = "Test Source",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+                maxConnections = maxConnections,
+                includeSportsReplayVod = includeSportsReplayVod,
+                enabled = true,
+            )
+            openedDb.playlistSourceDao().upsert(source)
+            if (channels.isNotEmpty()) {
+                openedDb.channelDao().insertBatch(channels)
+            }
+            val prefs = InMemoryPreferencesStore()
+            val secretStore = InMemorySecretStore()
+            val noOpEspn = EspnFetcher { _, _, _, _, _ ->
+                EspnFetchSnapshot(emptyMap(), emptyMap(), emptyList(), false, 0.0)
+            }
+            val createdStore = DialbirdStore(
+                parentScope = activeScope,
+                prefs = prefs,
+                parental = ParentalControls(prefs),
+                secretStore = secretStore,
+                dbProvider = { openedDb },
+                playbackEngine = fakeEngine,
+                storePlatform = JvmStorePlatformHost(),
+                espnFetcher = noOpEspn,
+                mainImmediate = mainDispatcher,
+            )
+            store = createdStore
+            withTimeout(10_000) {
+                createdStore.uiState.first { st ->
+                    st.hasLoadedCatalog &&
+                        st.sources.any { it.id == "src-1" && it.enabled } &&
+                        (channels.isEmpty() || st.allEnabledChannels.size >= channels.size)
+                }
+            }
+            if (maxConnections >= 2 && channels.size >= 2) {
+                withTimeout(10_000) {
+                    createdStore.uiState.first { it.multiViewBudget.isMultiViewSupported }
+                }
+            }
+            createdStore.onForegroundStart()
+            block(createdStore, fakeEngine, openedDb, prefs, activeScope)
+        } finally {
+            runCatching {
+                withContext(NonCancellable) {
+                    store?.onCleared()
+                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                }
+            }
+            runCatching { db?.close() }
+            Dispatchers.resetMain()
+            mainExecutor.shutdownNow()
+            runCatching { tempDir?.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun handleSlotPlayerErrorMapsHttp456ToProviderBlockedAndLocalizedRefused() {
+        withStoreTestEnv { store, engine, _, _, _ ->
+            val ch = store.uiState.value.allEnabledChannels.first()
+            store.openChannelInSinglePlayer(ch)
+            withTimeout(10_000) {
+                while (engine.openedCalls.isEmpty()) kotlinx.coroutines.delay(20L)
+            }
+
+            // Exhaust circuit breaker hops with HTTP 456 so singlePlayer enters terminal failure state.
+            repeat(5) {
+                if (store.uiState.value.singlePlayer.errorMessage != null) return@repeat
+                val opensBefore = engine.openedCalls.size
+                engine.emitSlotError(
+                    0,
+                    SlotErrorEvent(
+                        errorCode = PlaybackErrorCode.UNAVAILABLE,
+                        httpStatusCode = 456,
+                    ),
+                )
+                withTimeout(5_000) {
+                    while (engine.openedCalls.size == opensBefore &&
+                        store.uiState.value.singlePlayer.errorMessage == null
+                    ) {
+                        kotlinx.coroutines.yield()
+                    }
+                }
+            }
+
+            withTimeout(10_000) {
+                store.uiState.first { it.singlePlayer.errorMessage != null }
+            }
+            val sp = store.uiState.value.singlePlayer
+            assertEquals(456, sp.lastFailureHttpCode)
+            assertEquals("${VmStringKey.ERR_HTTP_REFUSED}", sp.errorMessage)
+            val category = PlaybackRecoveryPolicy.classifyFailure(sp.errorCode, sp.lastFailureHttpCode, sp.isDecoderFailure)
+            assertEquals(PlaybackFailureCategory.PROVIDER_BLOCKED, category)
+            assertEquals(
+                PlaybackRecoveryHint.PROVIDER_HTTP_456,
+                PlaybackRecoveryPolicy.resolveRecoveryHint(category, sp.lastFailureHttpCode),
+            )
+        }
+    }
+
+    @Test
+    fun onStreamUnavailableDispatchesOffThreadCallsOntoMainImmediate() {
+        val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "https://example.invalid/1.ts", title = "Ch 1", visibility = "visible")
+        val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src-1", streamRef = "https://example.invalid/2.ts", title = "Ch 2", visibility = "visible")
+        withStoreTestEnv(channels = listOf(ch1, ch2)) { store, engine, _, _, _ ->
+            store.selectSection(NavSection.MULTI_VIEW)
+            store.assignMultiViewChannels(listOf(ch1, ch2))
+            withTimeout(10_000) {
+                while (engine.openedCalls.size < 2) kotlinx.coroutines.delay(20L)
+            }
+            engine.focusedAudioCalls.clear()
+
+            val bgExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "bg-player-callback") }
+            try {
+                bgExecutor.submit {
+                    engine.emitStreamUnavailable(0, PlaybackErrorCode.UNAVAILABLE, "Stream failed")
+                }.get()
+                withTimeout(10_000) {
+                    store.uiState.first { 0 in it.multiView.tileErrors }
+                }
+                val audioCall = engine.focusedAudioCalls.last()
+                assertEquals(1, audioCall.first)
+                assertTrue(
+                    "setFocusedAudioSlot must run on mainImmediate, was ${audioCall.second}",
+                    audioCall.second.startsWith("dialbird-store-jvm-main"),
+                )
+            } finally {
+                bgExecutor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun openSlot0FencesStaleSuspendedOpensOnChannelSwitch() {
+        val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "https://example.invalid/1.ts", title = "Ch 1", visibility = "visible")
+        val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src-1", streamRef = "https://example.invalid/2.ts", title = "Ch 2", visibility = "visible")
+        withStoreTestEnv(channels = listOf(ch1, ch2)) { store, engine, _, _, _ ->
+            val gate1Started = CompletableDeferred<Unit>()
+            val gate1 = CompletableDeferred<Unit>()
+            engine.openGateStarted["ch-1"] = gate1Started
+            engine.openGates["ch-1"] = gate1
+
+            store.openChannelInSinglePlayer(ch1)
+            withTimeout(10_000) { gate1Started.await() }
+            store.openChannelInSinglePlayer(ch2)
+
+            withTimeout(10_000) {
+                while (engine.openedCalls.none { it.config.channelId == "ch-2" }) kotlinx.coroutines.yield()
+            }
+            gate1.complete(Unit)
+            // Drain main dispatcher deterministically so any resumed stale continuation for ch-1 would run here.
+            repeat(2) { kotlinx.coroutines.yield() }
+
+            assertFalse(
+                "stale openSlot0 for ch-1 must be cancelled/fenced before calling handle.open",
+                engine.openedCalls.any { it.config.channelId == "ch-1" },
+            )
+            assertEquals("ch-2", store.uiState.value.singlePlayer.activeChannelId)
+        }
+    }
+
+    @Test
+    fun replayTargetGetsBackoffRetryOnFailoverDisposition() {
+        withStoreTestEnv(includeSportsReplayVod = true) { store, engine, _, _, _ ->
+            val replay = SportsReplayEntity(
+                replayId = "rep-1",
+                sourceId = "src-1",
+                categoryName = "Sports Replays",
+                title = "Lakers vs Celtics",
+                streamRef = "https://example.invalid/replay/rep1.mp4",
+            )
+            store.openSportsReplay(replay)
+            withTimeout(10_000) {
+                while (engine.openedCalls.isEmpty()) kotlinx.coroutines.delay(20L)
+            }
+            assertEquals(1, engine.openedCalls.size)
+
+            engine.emitSlotError(
+                0,
+                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, httpStatusCode = 500),
+            )
+            withTimeout(10_000) {
+                while (engine.openedCalls.size < 2) kotlinx.coroutines.delay(30L)
+            }
+            assertEquals("rep-1", engine.openedCalls[1].config.channelId)
+        }
+    }
+
+    @Test
+    fun flippedLiveUrlIsPreservedAcrossReloadAndRateLimitCircuitHold() {
+        withStoreTestEnv { store, engine, _, _, _ ->
+            val ch = store.uiState.value.allEnabledChannels.first()
+            store.openChannelInSinglePlayer(ch)
+            withTimeout(10_000) {
+                while (engine.openedCalls.isEmpty()) kotlinx.coroutines.delay(20L)
+            }
+            assertEquals("https://example.invalid/live/demo/tok/101.ts", engine.openedCalls.last().request.url)
+
+            // Unrecognized format triggers .ts -> .m3u8 format flip.
+            engine.emitSlotError(
+                0,
+                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, isUnrecognizedFormat = true),
+            )
+            withTimeout(10_000) {
+                while (engine.openedCalls.size < 2) kotlinx.coroutines.delay(20L)
+            }
+            assertEquals("https://example.invalid/live/demo/tok/101.m3u8", engine.openedCalls[1].request.url)
+
+            // Subsequent BehindLiveWindow reload must preserve the flipped .m3u8 URL.
+            engine.emitSlotError(
+                0,
+                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, isBehindLiveWindow = true),
+            )
+            withTimeout(10_000) {
+                while (engine.openedCalls.size < 3) kotlinx.coroutines.delay(30L)
+            }
+            assertEquals("https://example.invalid/live/demo/tok/101.m3u8", engine.openedCalls[2].request.url)
+
+            // Subsequent HTTP 429 Retry-After: 1 must also hold and preserve the flipped .m3u8 URL.
+            engine.emitSlotError(
+                0,
+                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, httpStatusCode = 429, retryAfterHeader = "1"),
+            )
+            withTimeout(15_000) {
+                while (engine.openedCalls.size < 4) kotlinx.coroutines.delay(50L)
+            }
+            assertEquals("https://example.invalid/live/demo/tok/101.m3u8", engine.openedCalls[3].request.url)
+        }
+    }
+
+    @Test
+    fun multiViewFormatFlipAndRateLimit429ScheduleDelayedRetryAndEmptyTileAddWorks() {
+        val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "https://example.invalid/live/demo/tok/101.ts", title = "Ch 1", visibility = "visible")
+        val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src-1", streamRef = "https://example.invalid/live/demo/tok/102.ts", title = "Ch 2", visibility = "visible")
+        withStoreTestEnv(channels = listOf(ch1, ch2)) { store, engine, _, _, _ ->
+            store.selectSection(NavSection.MULTI_VIEW)
+            assertTrue(store.uiState.value.multiView.tileChannels.isEmpty())
+
+            // Choosing a channel from empty Multi-View state assigns it cleanly.
+            store.addOrSwapMultiViewTile(0, ch1)
+            withTimeout(10_000) {
+                while (engine.openedCalls.isEmpty()) kotlinx.coroutines.delay(20L)
+            }
+            assertEquals(listOf("ch-1"), store.uiState.value.multiView.tileChannels.map { it.channelId })
+
+            // Unrecognized format on tile 0 must rewrite .ts -> .m3u8 via alternateXtreamLiveUrl.
+            engine.emitSlotError(
+                0,
+                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, isUnrecognizedFormat = true),
+            )
+            withTimeout(10_000) {
+                while (engine.openedCalls.size < 2) kotlinx.coroutines.delay(20L)
+            }
+            assertEquals("https://example.invalid/live/demo/tok/101.m3u8", engine.openedCalls[1].request.url)
+
+            // HTTP 429 on tile 0 must schedule delayed retry (preserving .m3u8) instead of immediately marking tile failed.
+            engine.emitSlotError(
+                0,
+                SlotErrorEvent(errorCode = PlaybackErrorCode.UNAVAILABLE, httpStatusCode = 429, retryAfterHeader = "1"),
+            )
+            withContext(Dispatchers.Main) { kotlinx.coroutines.yield() }
+            assertFalse("429 should hold and schedule retry, not markTileFailed", 0 in store.uiState.value.multiView.tileErrors)
+            withTimeout(15_000) {
+                while (engine.openedCalls.size < 3) kotlinx.coroutines.delay(50L)
+            }
+            assertEquals("ch-1", engine.openedCalls[2].config.channelId)
+            assertEquals("https://example.invalid/live/demo/tok/101.m3u8", engine.openedCalls[2].request.url)
+        }
+    }
+
+    @Test
+    fun parentalControlsGateSportsReplayCategoryAndFavoriteReorderAndOnClearedCancelsControllers() {
+        val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "https://example.invalid/1.ts", title = "Ch 1", visibility = "visible")
+        val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src-1", streamRef = "https://example.invalid/2.ts", title = "Ch 2", visibility = "visible")
+        withStoreTestEnv(channels = listOf(ch1, ch2)) { store, _, db, _, _ ->
+            db.favoriteDao().upsert(FavoriteChannelEntity(channelId = "ch-1", addedEpochSec = 100L, sortOrder = 0))
+            db.favoriteDao().upsert(FavoriteChannelEntity(channelId = "ch-2", addedEpochSec = 101L, sortOrder = 1))
+            assertEquals(null, store.submitParentPin("1234", create = true))
+            store.changeParentRules(
+                ParentRules(
+                    enabled = true,
+                    unlocked = true,
+                    groups = setOf("Adult"),
+                    lockReplays = false,
+                ),
+            )
+            store.lockParentalControls()
+            withTimeout(10_000) {
+                store.uiState.first { it.parent.restricted }
+            }
+
+            // Replay in blocked group "Adult" must be blocked even when lockReplays == false.
+            val blockedReplay = SportsReplayEntity(
+                replayId = "rep-adult",
+                sourceId = "src-1",
+                categoryName = "Adult",
+                title = "Restricted Replay",
+                streamRef = "https://example.invalid/adult.mp4",
+            )
+            store.openSportsReplay(blockedReplay)
+            assertEquals(NavSection.SETTINGS, store.uiState.value.activeSection)
+            assertFalse(store.uiState.value.singlePlayer.isSinglePlayerOpen)
+
+            // moveFavoriteOrder must no-op when restricted.
+            store.moveFavoriteOrder("ch-1", 1)
+            withContext(Dispatchers.Main) { kotlinx.coroutines.yield() }
+            assertEquals(0, db.favoriteDao().getAll().first { it.channelId == "ch-1" }.sortOrder)
+
+            // Verify onCleared cancels sync, dvr, sports, and toasts controllers.
+            store.toasts.showToast("Active toast")
+            store.onCleared()
+            assertEquals(null, store.toastState.value)
         }
     }
 }

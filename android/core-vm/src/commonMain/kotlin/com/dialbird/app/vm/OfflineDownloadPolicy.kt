@@ -1,0 +1,153 @@
+package com.dialbird.app.vm
+
+import com.dialbird.app.MainUiState
+import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.db.VodDownloadEntity
+import com.dialbird.app.vod.OfflineDownloadMetadataCodec
+import com.dialbird.app.vod.VodKind
+
+/**
+ * Single authoritative offline-download access, mutation, and enqueue gate across
+ * core-vm and shared-ui (`A01`, `A02`, `A05`, `B055`).
+ */
+object OfflineDownloadPolicy {
+    fun canAccess(entry: VodDownloadEntity, state: MainUiState): Boolean {
+        if (entry.profileId != state.activeProfile.id) return false
+        val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
+        if (effRules.restricted && effRules.lockReplays) return false
+
+        val env = OfflineDownloadMetadataCodec.decode(entry.markersJson)
+        val resolvedRating = if (effRules.restricted) {
+            resolveRating(entry = entry, envelopeRating = env.contentRating, ratingKnown = env.ratingKnown, state = state)
+        } else {
+            null
+        }
+        if (effRules.restricted) {
+            val hasRatingCeiling = !effRules.maxRating.isNullOrBlank()
+            if (resolvedRating.isNullOrBlank() && hasRatingCeiling) {
+                return false
+            }
+            if (!resolvedRating.isNullOrBlank()) {
+                if (!ParentalGate.allowsRating(resolvedRating, effRules)) return false
+                if (effRules.blockAdult && ParentalGate.isAdultCategory(resolvedRating)) return false
+            }
+        }
+        if (!ParentalGate.allowsVodCategory(entry.subtitle, effRules, resolvedRating) ||
+            !ProfileController.allowsVodCategory(entry.subtitle, state.activeProfile)
+        ) {
+            return false
+        }
+
+        when (entry.sourceId) {
+            "plex" -> {
+                if (!state.plex.isConfigured || state.plex.homeSessionLocked) return false
+                val activeServer = state.plex.serverMachineId.trim()
+                val entryServer = entry.plexServerMachineId.trim().ifBlank { env.serverIdentity.trim() }
+                if (activeServer.isNotEmpty() && entryServer != activeServer) return false
+                if (activeServer.isEmpty() && entryServer.isNotEmpty()) return false
+
+                val activeUser = state.plex.activeHomeUserUuid.trim()
+                val entryUser = entry.plexUserUuid.trim().ifBlank { env.userIdentity.trim() }
+                if (activeUser.isNotEmpty()) {
+                    if (!entryUser.equals(activeUser, ignoreCase = true)) return false
+                } else if (entryUser.isNotEmpty()) {
+                    return false
+                }
+            }
+            "jellyfin" -> {
+                if (!state.jellyfin.isConfigured) return false
+                val activeServer = OfflineDownloadMetadataCodec.canonicalizeServerUrl(state.jellyfin.serverUrl)
+                val entryServer = OfflineDownloadMetadataCodec.canonicalizeServerUrl(env.serverIdentity)
+                if (activeServer.isEmpty() || entryServer != activeServer) return false
+
+                val activeUser = state.jellyfin.userId.trim()
+                val entryUser = env.userIdentity.trim()
+                if (activeUser.isNotEmpty()) {
+                    if (!entryUser.equals(activeUser, ignoreCase = true)) return false
+                } else if (entryUser.isNotEmpty()) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fun canMutate(entry: VodDownloadEntity, state: MainUiState): Boolean =
+        canAccess(entry, state)
+
+    fun canDeleteOrPause(entry: VodDownloadEntity, state: MainUiState): Boolean =
+        entry.profileId == state.activeProfile.id && !state.isMutationRestricted
+
+    fun allowsEnqueue(
+        categoryName: String,
+        contentRating: String,
+        state: MainUiState,
+    ): Boolean {
+        val effRules = ParentalGate.effectiveRules(state.parent, state.activeProfile)
+        if (effRules.restricted && effRules.lockReplays) return false
+        if (effRules.restricted && !effRules.maxRating.isNullOrBlank() && contentRating.isBlank()) return false
+        if (!ParentalGate.allowsVodCategory(categoryName, effRules, contentRating)) return false
+        if (!ProfileController.allowsVodCategory(categoryName, state.activeProfile)) return false
+        if (effRules.restricted && effRules.blockAdult && contentRating.isNotBlank() &&
+            ParentalGate.isAdultCategory(contentRating)
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun resolveRating(
+        entry: VodDownloadEntity,
+        envelopeRating: String,
+        ratingKnown: Boolean,
+        state: MainUiState,
+    ): String? {
+        if (ratingKnown && envelopeRating.isNotBlank()) return envelopeRating.trim()
+        val fromCatalog = lookupCatalogRating(entry, state)?.trim().takeIf { !it.isNullOrBlank() }
+        return fromCatalog ?: envelopeRating.trim().takeIf { ratingKnown && it.isNotEmpty() }
+    }
+
+    private fun lookupCatalogRating(entry: VodDownloadEntity, state: MainUiState): String? {
+        val itemId = entry.itemId.trim()
+        val seriesId = entry.seriesId?.trim().orEmpty()
+        return when (entry.sourceId) {
+            "plex" -> {
+                val plexItems = sequenceOf(
+                    state.plex.detailItem?.let(::listOf).orEmpty().asSequence(),
+                    state.plex.sectionItems.asSequence(),
+                    state.plex.searchResults.asSequence(),
+                    state.plex.hubs.asSequence().flatMap { it.items.asSequence() },
+                    state.unifiedContinueWatching.asSequence().mapNotNull { it.plexItem },
+                ).flatten()
+                val match = plexItems.firstOrNull { it.ratingKey == itemId }
+                    ?: plexItems.firstOrNull { seriesId.isNotEmpty() && it.ratingKey == seriesId }
+                match?.contentRating
+            }
+            "jellyfin" -> {
+                val jfItems = sequenceOf(
+                    state.jellyfin.resumeItems.asSequence(),
+                    state.jellyfin.nextUpItems.asSequence(),
+                    state.jellyfin.latestItems.asSequence(),
+                    state.jellyfin.browseItems.asSequence(),
+                    state.unifiedContinueWatching.asSequence().mapNotNull { it.jellyfinItem },
+                ).flatten()
+                val match = jfItems.firstOrNull { it.id == itemId }
+                    ?: jfItems.firstOrNull { seriesId.isNotEmpty() && it.id == seriesId }
+                match?.officialRating
+            }
+            else -> {
+                // The IPTV catalog contains movies and series. Episode rows reference their parent series.
+                val (kind, catalogId) = when (entry.itemKind.lowercase()) {
+                    "iptv_movie", "movie" -> VodKind.MOVIE to itemId
+                    "iptv_episode", "episode" -> VodKind.SERIES to seriesId
+                    "iptv_series", "series" -> VodKind.SERIES to itemId
+                    else -> return null
+                }
+                if (catalogId.isEmpty()) return null
+                val items = state.iptvVod.items.asSequence().filter { it.sourceId == entry.sourceId && it.kind == kind }
+                val match = items.firstOrNull { it.id == catalogId } ?: items.firstOrNull { it.providerItemId == catalogId }
+                match?.rating
+            }
+        }
+    }
+}

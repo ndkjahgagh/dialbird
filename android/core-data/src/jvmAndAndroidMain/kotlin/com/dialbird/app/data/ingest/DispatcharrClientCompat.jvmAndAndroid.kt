@@ -24,17 +24,15 @@ internal actual fun platformClassifyDispatcharrNetworkError(e: Throwable): Dispa
 }
 
 internal actual suspend fun discoverHdhrResponderHostsAsync(timeoutMs: Long): List<String> =
-    HdHomeRunClient().discoverLanTuners(timeoutMs).map { it.host }
+    platformDiscoverHdHomeRunIps(
+        queryPacket = HdHomeRunClient.buildDiscoveryRequestPacket(),
+        port = HdHomeRunClient.HDHR_DISCOVERY_PORT,
+        timeoutMs = timeoutMs.coerceIn(400L, 3_500L),
+    )
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual open class DispatcharrClientBase actual constructor() {
     private val selfClient: DispatcharrClient get() = this as DispatcharrClient
-
-    fun fetchVersion(cfg: DispatcharrConfig, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): String =
-        runBlocking { selfClient.fetchVersionAsync(cfg, userAgent) }
-
-    fun fetchDiscover(cfg: DispatcharrConfig, userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT): HdHomeRunDiscoverInfo =
-        runBlocking { selfClient.fetchDiscoverAsync(cfg, userAgent) }
 
     fun fetchPlaylistBytes(
         cfg: DispatcharrConfig,
@@ -49,10 +47,4 @@ actual open class DispatcharrClientBase actual constructor() {
         password: String,
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
     ): DispatcharrProbeResult = runBlocking { selfClient.probeAsync(rawUrl, profile, username, password, userAgent) }
-
-    fun discoverOnLan(
-        extraCandidateHosts: Collection<String>,
-        userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
-        timeoutMs: Long = 1_500L,
-    ): List<DiscoveredDispatcharr> = runBlocking { selfClient.discoverOnLanAsync(extraCandidateHosts, userAgent, timeoutMs) }
 }

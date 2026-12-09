@@ -3,26 +3,25 @@ package com.dialbird.app.ui.settings
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.layout.Layout
-import org.jetbrains.compose.resources.pluralStringResource
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.material3.Switch
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import com.dialbird.app.data.config.LanOnboardingServer
 import com.dialbird.app.data.config.LanTvCloneClient
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.ui.AdaptiveDialog
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdConfirmDialog
@@ -30,19 +29,14 @@ import com.dialbird.app.ui.DialbirdDatePickerDialog
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
 import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.QrMatrixCanvas
+import com.dialbird.app.ui.normalizedPinOrNull
 import com.dialbird.app.ui.rememberPlatformOpenDocumentUriLauncher
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -60,8 +54,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -74,17 +66,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.getString
@@ -111,11 +98,10 @@ import com.dialbird.app.data.ingest.SourceGroupFilter
 import com.dialbird.app.data.ingest.SourceGroupSummary
 import com.dialbird.app.data.ingest.StalkerPortal
 import com.dialbird.app.data.db.SourceType
-import com.dialbird.app.recording.SmbRecordingStorage
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import com.dialbird.app.data.config.SourceExpiryPolicy
@@ -145,14 +131,11 @@ import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import com.dialbird.app.ui.theme.clubhouseFieldColors
-import com.dialbird.app.ui.theme.dialbirdSwitchColors
 import com.dialbird.app.ui.theme.rememberActiveDialbirdLocale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import kotlinx.coroutines.delay
-import java.time.Instant
-import java.time.LocalDate
 import java.util.TimeZone
 import java.util.UUID
 
@@ -189,12 +172,62 @@ private fun SourceFormSection(
     )
 }
 
+internal fun parseXtreamMirrorInputs(raw: String): List<String> =
+    StreamUrlResolver.parseXtreamEditorFallbackUrls(raw)
+        .asSequence()
+        .map { StreamUrlResolver.normalizeXtreamBaseUrl(it) }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .toList()
+
+internal fun formatXtreamMirrorInputs(
+    backupUrl: String,
+    fallbackUrls: List<String>,
+): String = buildList {
+    add(backupUrl)
+    addAll(fallbackUrls)
+}
+    .asSequence()
+    .map { StreamUrlResolver.normalizeXtreamBaseUrl(it) }
+    .filter { it.isNotEmpty() }
+    .distinct()
+    .joinToString(", ")
+
+internal fun resolveCleanXtreamMirrorsForSave(
+    rawMirrors: String,
+    primaryBaseUrl: String,
+): List<String> {
+    val cleanPrimary = StreamUrlResolver.normalizeXtreamBaseUrl(primaryBaseUrl)
+    return parseXtreamMirrorInputs(rawMirrors)
+        .filter { it != cleanPrimary }
+        .distinct()
+}
+
+internal fun shouldAutoClearUneditedXtreamMirrors(
+    hasExistingSource: Boolean,
+    xtreamMirrorsEditedByUser: Boolean,
+    savedPrimaryUrl: String,
+    savedUsername: String,
+    savedPassword: String,
+    nextPrimaryUrl: String,
+    nextUsername: String,
+    nextPassword: String,
+): Boolean {
+    if (!hasExistingSource || xtreamMirrorsEditedByUser) return false
+    val prevPrimary = StreamUrlResolver.normalizeXtreamBaseUrl(savedPrimaryUrl)
+    val nextPrimary = StreamUrlResolver.normalizeXtreamBaseUrl(nextPrimaryUrl)
+    return nextPrimary != prevPrimary ||
+        nextUsername.trim() != savedUsername.trim() ||
+        nextPassword != savedPassword
+}
+
 data class SourceEditorTarget(
     val existing: PlaylistSourceEntity?,
     val presetType: SourceType,
 )
 
 data class SourceEditorDraft(
+    val existingSourceId: String? = null,
     val sourceType: SourceType,
     val classificationMode: ClassificationMode,
     val name: String,
@@ -216,6 +249,8 @@ data class SourceEditorDraft(
     val portalPassword: String,
     val xtreamBase: String,
     val xtreamBackup: String,
+    val xtreamMirrors: String = "",
+    val xtreamMirrorsEditedByUser: Boolean = false,
     val xtreamUser: String,
     val xtreamPass: String,
     val sharedConnectionAccount: String,
@@ -330,7 +365,7 @@ fun SourceEditorDialog(
     var epgOffset by remember(existingId, presetType) {
         mutableStateOf(initialDraft?.epgOffset ?: (existing?.epgOffsetMinutes ?: 0).toString())
     }
-    var catchupOffset by remember(existingId, presetType, initialCatchupOffsetMinutes) {
+    var catchupOffset by remember(existingId, presetType) {
         mutableStateOf(
             initialDraft?.catchupOffset?.takeIf { it.isNotEmpty() }
                 ?: initialCatchupOffsetMinutes.toString(),
@@ -355,6 +390,22 @@ fun SourceEditorDialog(
         .takeIf { existing?.let { e -> SourceType.fromString(e.sourceType) } == SourceType.HDHOMERUN }
     val existingXtreamUser = if (existingIsDispatcharr) "" else existingSecrets.xtreamUsername
     val existingXtreamPass = if (existingIsDispatcharr) "" else existingSecrets.xtreamPassword
+    val savedPrimaryNorm = remember(existingId) { StreamUrlResolver.normalizeXtreamBaseUrl(existingSecrets.xtreamBaseUrl) }
+    val savedXtreamUserNorm = remember(existingId) { existingXtreamUser.trim() }
+    val savedXtreamPass = remember(existingId) { existingXtreamPass }
+    val initialMirrorsList = remember(existingId, existingSecrets.xtreamBackupBaseUrl, existingSecrets.xtreamFallbackBaseUrls) {
+        parseXtreamMirrorInputs(
+            formatXtreamMirrorInputs(existingSecrets.xtreamBackupBaseUrl, existingSecrets.xtreamFallbackBaseUrls),
+        )
+    }
+    val initialMirrorsText = remember(existingId, presetType, initialDraft) {
+        initialDraft?.xtreamMirrors
+            ?: formatXtreamMirrorInputs(existingSecrets.xtreamBackupBaseUrl, existingSecrets.xtreamFallbackBaseUrls)
+    }
+    var xtreamMirrors by remember(existingId, presetType) { mutableStateOf(initialMirrorsText) }
+    var xtreamMirrorsEditedByUser by remember(existingId, presetType) {
+        mutableStateOf(initialDraft?.xtreamMirrorsEditedByUser ?: false)
+    }
     val existingDispatcharrUser = if (existingIsDispatcharr) existingSecrets.xtreamUsername else ""
     val existingDispatcharrPass = if (existingIsDispatcharr) existingSecrets.xtreamPassword else ""
     val existingDispatcharrApiUser = if (existingIsDispatcharr) existingSecrets.dispatcharrApiUsername else ""
@@ -363,6 +414,26 @@ fun SourceEditorDialog(
     val existingDispatcharrAuto = !existingIsDispatcharr || existingSecrets.configuredMaxConnections == null
     var xtreamUser by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamUser ?: existingXtreamUser) }
     var xtreamPass by remember(existingId, presetType) { mutableStateOf(initialDraft?.xtreamPass ?: existingXtreamPass) }
+    fun maybeClearUneditedXtreamMirrors(
+        nextBase: String = xtreamBase,
+        nextUser: String = xtreamUser,
+        nextPass: String = xtreamPass,
+    ) {
+        if (shouldAutoClearUneditedXtreamMirrors(
+                hasExistingSource = existing != null,
+                xtreamMirrorsEditedByUser = xtreamMirrorsEditedByUser,
+                savedPrimaryUrl = savedPrimaryNorm,
+                savedUsername = savedXtreamUserNorm,
+                savedPassword = savedXtreamPass,
+                nextPrimaryUrl = nextBase,
+                nextUsername = nextUser,
+                nextPassword = nextPass,
+            )
+        ) {
+            xtreamBackup = ""
+            xtreamMirrors = ""
+        }
+    }
     var dispatcharrUrl by remember(existingId, presetType) {
         mutableStateOf(initialDraft?.dispatcharrUrl ?: existingSecrets.dispatcharrUrl)
     }
@@ -380,6 +451,7 @@ fun SourceEditorDialog(
     }
     var showDispatcharrPass by remember(existingId, presetType) { mutableStateOf(false) }
     var testingDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
+    var dispatcharrTestSeq by remember(existingId, presetType) { mutableIntStateOf(0) }
     var dispatcharrTestMessage by remember(existingId, presetType) { mutableStateOf<String?>(null) }
     var dispatcharrTestOk by remember(existingId, presetType) { mutableStateOf(false) }
     var findingDispatcharr by remember(existingId, presetType) { mutableStateOf(false) }
@@ -414,53 +486,72 @@ fun SourceEditorDialog(
     var validationError by remember(existingId, presetType) { mutableStateOf<String?>(null) }
     var showDiscardConfirm by remember(existingId, presetType) { mutableStateOf(false) }
     var showExpiryDatePicker by remember(existingId, presetType) { mutableStateOf(false) }
+    var skipDraftPersist by remember(existingId, presetType) { mutableStateOf(false) }
 
-    if (onDraftChanged != null) {
-        val currentDraft = SourceEditorDraft(
-            sourceType = sourceType,
-            classificationMode = classificationMode,
-            name = name,
-            nameEditedByUser = nameEditedByUser,
-            showAdvanced = showAdvanced,
-            priority = priority,
-            maxConnections = maxConnections,
-            includeUnmatched = includeUnmatched,
-            includeSportsVod = includeSportsVod,
-            userAgent = userAgent,
-            epgOffset = epgOffset,
-            playlistUrl = playlistUrl,
-            xmltvUrl = xmltvUrl,
-            authHeaderName = authHeaderName,
-            authHeaderValue = authHeaderValue,
-            portalUrl = portalUrl,
-            portalMac = portalMac,
-            portalUser = portalUser,
-            portalPassword = portalPassword,
-            xtreamBase = xtreamBase,
-            xtreamBackup = xtreamBackup,
-            xtreamUser = xtreamUser,
-            xtreamPass = xtreamPass,
-            sharedConnectionAccount = sharedConnectionAccount,
-            selectedDocument = selectedDocument,
-            hdhomerunHost = hdhomerunHost,
-            manualExpiryDate = manualExpiryDate,
-            catchupOffset = catchupOffset,
-            dispatcharrUrl = dispatcharrUrl,
-            dispatcharrProfile = dispatcharrProfile,
-            dispatcharrUser = dispatcharrUser,
-            dispatcharrPass = dispatcharrPass,
-            dispatcharrApiUser = dispatcharrApiUser,
-            dispatcharrApiPass = dispatcharrApiPass,
-            dispatcharrApiToken = dispatcharrApiToken,
-            dispatcharrAutoConnections = dispatcharrAutoConnections,
-        )
-        SideEffect {
-            onDraftChanged(currentDraft)
+    fun dismissCleanly() {
+        skipDraftPersist = true
+        onDismiss()
+    }
+
+    val currentOnDraftChanged by rememberUpdatedState(onDraftChanged)
+    val buildDraft by rememberUpdatedState(
+        newValue = {
+            SourceEditorDraft(
+                existingSourceId = existingId,
+                sourceType = sourceType,
+                classificationMode = classificationMode,
+                name = name,
+                nameEditedByUser = nameEditedByUser,
+                showAdvanced = showAdvanced,
+                priority = priority,
+                maxConnections = maxConnections,
+                includeUnmatched = includeUnmatched,
+                includeSportsVod = includeSportsVod,
+                userAgent = userAgent,
+                epgOffset = epgOffset,
+                playlistUrl = playlistUrl,
+                xmltvUrl = xmltvUrl,
+                authHeaderName = authHeaderName,
+                authHeaderValue = authHeaderValue,
+                portalUrl = portalUrl,
+                portalMac = portalMac,
+                portalUser = portalUser,
+                portalPassword = portalPassword,
+                xtreamBase = xtreamBase,
+                xtreamBackup = parseXtreamMirrorInputs(xtreamMirrors).firstOrNull().orEmpty(),
+                xtreamMirrors = xtreamMirrors,
+                xtreamMirrorsEditedByUser = xtreamMirrorsEditedByUser,
+                xtreamUser = xtreamUser,
+                xtreamPass = xtreamPass,
+                sharedConnectionAccount = sharedConnectionAccount,
+                selectedDocument = selectedDocument,
+                hdhomerunHost = hdhomerunHost,
+                manualExpiryDate = manualExpiryDate,
+                catchupOffset = catchupOffset,
+                dispatcharrUrl = dispatcharrUrl,
+                dispatcharrProfile = dispatcharrProfile,
+                dispatcharrUser = dispatcharrUser,
+                dispatcharrPass = dispatcharrPass,
+                dispatcharrApiUser = dispatcharrApiUser,
+                dispatcharrApiPass = dispatcharrApiPass,
+                dispatcharrApiToken = dispatcharrApiToken,
+                dispatcharrAutoConnections = dispatcharrAutoConnections,
+            )
+        },
+    )
+    DisposableEffect(existingId, presetType) {
+        onDispose {
+            if (!skipDraftPersist) {
+                currentOnDraftChanged?.invoke(buildDraft())
+            }
         }
     }
 
     val isDirty = if (existing == null) {
-        nameEditedByUser ||
+        nameEditedByUser || sourceType != presetType ||
+            classificationMode != ClassificationMode.RAW_PROVIDER_SMART_FILTER ||
+            priority != 10 || maxConnections != 1 || includeUnmatched || !includeSportsVod ||
+            !dispatcharrAutoConnections ||
             playlistUrl.isNotBlank() ||
             xmltvUrl.isNotBlank() ||
             authHeaderName.isNotBlank() ||
@@ -471,6 +562,7 @@ fun SourceEditorDialog(
             portalPassword.isNotBlank() ||
             xtreamBase.isNotBlank() ||
             xtreamBackup.isNotBlank() ||
+            xtreamMirrors.isNotBlank() ||
             xtreamUser.isNotBlank() ||
             xtreamPass.isNotBlank() ||
             hdhomerunHost.isNotBlank() ||
@@ -506,7 +598,7 @@ fun SourceEditorDialog(
             portalUser != existingSecrets.portalUser ||
             portalPassword != existingSecrets.portalPassword ||
             xtreamBase != existingSecrets.xtreamBaseUrl ||
-            xtreamBackup != existingSecrets.xtreamBackupBaseUrl ||
+            parseXtreamMirrorInputs(xtreamMirrors) != initialMirrorsList ||
             xtreamUser != existingXtreamUser ||
             xtreamPass != existingXtreamPass ||
             hdhomerunHost != existingSecrets.hdhomerunHost ||
@@ -524,7 +616,7 @@ fun SourceEditorDialog(
 
     val requestClose = {
         if (!saving) {
-            if (isDirty) showDiscardConfirm = true else onDismiss()
+            if (isDirty) showDiscardConfirm = true else dismissCleanly()
         }
     }
 
@@ -583,9 +675,12 @@ fun SourceEditorDialog(
                             lbl,
                             selected = sourceType == st,
                             selectable = true,
+                            enabled = !saving && !testingDispatcharr,
                             focusRequester = if (sourceType == st) selectedTypeFocus else null,
                         ) {
                             sourceType = st
+                            validationError = null
+                            dispatcharrTestSeq++
                             if (existing == null && !nameEditedByUser) {
                                 name = defaultNamesByType.getValue(st)
                             }
@@ -617,7 +712,10 @@ fun SourceEditorDialog(
                 if (sourceType == SourceType.XTREAM) {
                     SourceTextField(
                         value = xtreamBase,
-                        onValueChange = { xtreamBase = it },
+                        onValueChange = {
+                            xtreamBase = it
+                            maybeClearUneditedXtreamMirrors(nextBase = it)
+                        },
                         label = { Text(stringResource(Res.string.source_field_server_url)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         singleLine = true,
@@ -631,7 +729,10 @@ fun SourceEditorDialog(
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         SourceTextField(
                             value = xtreamUser,
-                            onValueChange = { xtreamUser = it },
+                            onValueChange = {
+                                xtreamUser = it
+                                maybeClearUneditedXtreamMirrors(nextUser = it)
+                            },
                             label = { Text(stringResource(Res.string.source_field_username)) },
                             singleLine = true,
                             forceLtr = true,
@@ -643,9 +744,12 @@ fun SourceEditorDialog(
                         )
                         SourceTextField(
                             value = xtreamPass,
-                            onValueChange = { xtreamPass = it },
+                            onValueChange = {
+                                xtreamPass = it
+                                maybeClearUneditedXtreamMirrors(nextPass = it)
+                            },
                             label = { Text(stringResource(Res.string.source_field_password)) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
                             singleLine = true,
                             forceLtr = true,
                             visualTransformation = if (showXtreamPass) VisualTransformation.None else PasswordVisualTransformation(),
@@ -658,8 +762,12 @@ fun SourceEditorDialog(
                         selected = showXtreamPass,
                     ) { showXtreamPass = !showXtreamPass }
                     SourceTextField(
-                        value = xtreamBackup,
-                        onValueChange = { xtreamBackup = it },
+                        value = xtreamMirrors,
+                        onValueChange = {
+                            xtreamMirrors = it
+                            xtreamMirrorsEditedByUser = true
+                            xtreamBackup = parseXtreamMirrorInputs(it).firstOrNull().orEmpty()
+                        },
                         label = { Text(stringResource(Res.string.source_field_backup_dns)) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         singleLine = true,
@@ -681,16 +789,15 @@ fun SourceEditorDialog(
                             .focusProperties { down = smartClassifierFocus },
                     )
                 } else if (sourceType == SourceType.STALKER) {
-                    val field = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight)
-                    SourceTextField(portalUrl, { portalUrl = it }, modifier = field, singleLine = true,
+                    SourceTextField(portalUrl, { portalUrl = it }, modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight), singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), forceLtr = true,
                         label = { Text(stringResource(Res.string.source_field_portal_url)) }, colors = editorFieldColors())
-                    SourceTextField(portalMac, { portalMac = it }, modifier = field, singleLine = true, forceLtr = true,
+                    SourceTextField(portalMac, { portalMac = it }, modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight), singleLine = true, forceLtr = true,
                         label = { Text(stringResource(Res.string.source_field_portal_mac)) }, placeholder = { Text(stringResource(Res.string.source_mac_placeholder)) }, colors = editorFieldColors())
-                    SourceTextField(portalUser, { portalUser = it }, modifier = field, singleLine = true, forceLtr = true,
+                    SourceTextField(portalUser, { portalUser = it }, modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight), singleLine = true, forceLtr = true,
                         label = { Text(stringResource(Res.string.source_field_portal_user)) }, colors = editorFieldColors())
-                    SourceTextField(portalPassword, { portalPassword = it }, modifier = field, singleLine = true, forceLtr = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    SourceTextField(portalPassword, { portalPassword = it }, modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight), singleLine = true, forceLtr = true,
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
                         visualTransformation = if (showPortalPass) VisualTransformation.None else PasswordVisualTransformation(),
                         label = { Text(stringResource(Res.string.source_field_portal_password)) }, colors = editorFieldColors())
                     DialbirdActionPill(
@@ -698,11 +805,10 @@ fun SourceEditorDialog(
                         selected = showPortalPass,
                     ) { showPortalPass = !showPortalPass }
                     SourceTextField(xmltvUrl, { xmltvUrl = it },
-                        modifier = field.focusProperties { down = smartClassifierFocus },
+                        modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight).focusProperties { down = smartClassifierFocus },
                         singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), forceLtr = true,
                         label = { Text(stringResource(Res.string.source_field_xmltv_override)) }, colors = editorFieldColors())
                 } else if (sourceType == SourceType.DISPATCHARR) {
-                    val field = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight)
                     Text(
                         text = stringResource(Res.string.source_dispatcharr_description),
                         color = DialbirdTextMuted,
@@ -712,6 +818,8 @@ fun SourceEditorDialog(
                         value = dispatcharrUrl,
                         onValueChange = {
                             dispatcharrUrl = it
+                            dispatcharrTestSeq++
+                            testingDispatcharr = false
                             dispatcharrTestMessage = null
                             validationError = null
                         },
@@ -723,25 +831,29 @@ fun SourceEditorDialog(
                         singleLine = true,
                         forceLtr = true,
                         colors = editorFieldColors(),
-                        modifier = field,
+                        modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
                     )
                     SourceTextField(
                         value = dispatcharrProfile,
                         onValueChange = {
                             dispatcharrProfile = it
+                            dispatcharrTestSeq++
+                            testingDispatcharr = false
                             dispatcharrTestMessage = null
                         },
                         label = { Text(stringResource(Res.string.source_dispatcharr_profile_label)) },
                         supportingText = { Text(stringResource(Res.string.source_dispatcharr_profile_hint)) },
                         singleLine = true,
                         colors = editorFieldColors(),
-                        modifier = field,
+                        modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
                     )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         SourceTextField(
                             value = dispatcharrUser,
                             onValueChange = {
                                 dispatcharrUser = it
+                                dispatcharrTestSeq++
+                                testingDispatcharr = false
                                 dispatcharrTestMessage = null
                                 validationError = null
                             },
@@ -755,11 +867,13 @@ fun SourceEditorDialog(
                             value = dispatcharrPass,
                             onValueChange = {
                                 dispatcharrPass = it
+                                dispatcharrTestSeq++
+                                testingDispatcharr = false
                                 dispatcharrTestMessage = null
                                 validationError = null
                             },
                             label = { Text(stringResource(Res.string.source_dispatcharr_xc_pass_label)) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
                             singleLine = true,
                             forceLtr = true,
                             visualTransformation = if (showDispatcharrPass) VisualTransformation.None else PasswordVisualTransformation(),
@@ -780,6 +894,8 @@ fun SourceEditorDialog(
                             value = dispatcharrApiUser,
                             onValueChange = {
                                 dispatcharrApiUser = it
+                                dispatcharrTestSeq++
+                                testingDispatcharr = false
                                 dispatcharrTestMessage = null
                                 validationError = null
                             },
@@ -793,11 +909,13 @@ fun SourceEditorDialog(
                             value = dispatcharrApiPass,
                             onValueChange = {
                                 dispatcharrApiPass = it
+                                dispatcharrTestSeq++
+                                testingDispatcharr = false
                                 dispatcharrTestMessage = null
                                 validationError = null
                             },
                             label = { Text(stringResource(Res.string.source_dispatcharr_api_pass_label)) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
                             singleLine = true,
                             forceLtr = true,
                             visualTransformation = if (showDispatcharrApiSecrets) VisualTransformation.None else PasswordVisualTransformation(),
@@ -809,16 +927,19 @@ fun SourceEditorDialog(
                         value = dispatcharrApiToken,
                         onValueChange = {
                             dispatcharrApiToken = it
+                            dispatcharrTestSeq++
+                            testingDispatcharr = false
                             dispatcharrTestMessage = null
                             validationError = null
                         },
                         label = { Text(stringResource(Res.string.source_dispatcharr_api_token_label)) },
                         supportingText = { Text(stringResource(Res.string.source_dispatcharr_dvr_hint)) },
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
                         singleLine = true,
                         forceLtr = true,
                         visualTransformation = if (showDispatcharrApiSecrets) VisualTransformation.None else PasswordVisualTransformation(),
                         colors = editorFieldColors(),
-                        modifier = field,
+                        modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
                     )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         DialbirdActionPill(
@@ -851,6 +972,7 @@ fun SourceEditorDialog(
                                     dispatcharrTestMessage = getString(inputError)
                                     return@launch
                                 }
+                                val testSeq = dispatcharrTestSeq
                                 testingDispatcharr = true
                                 dispatcharrTestMessage = null
                                 val url = dispatcharrUrl
@@ -863,10 +985,12 @@ fun SourceEditorDialog(
                                 val result = try {
                                     onTestDispatcharr(url, profile, user, pass, apiUser, apiPass, apiToken)
                                 } catch (c: kotlinx.coroutines.CancellationException) {
+                                    if (testSeq == dispatcharrTestSeq) testingDispatcharr = false
                                     throw c
                                 } catch (_: Exception) {
                                     DispatcharrProbeResult(ok = false, error = com.dialbird.app.data.ingest.DispatcharrProbeError.UNREACHABLE)
                                 }
+                                if (testSeq != dispatcharrTestSeq) return@launch
                                 testingDispatcharr = false
                                 dispatcharrTestOk = result.ok
                                 dispatcharrTestMessage = if (result.ok) {
@@ -934,6 +1058,8 @@ fun SourceEditorDialog(
                                     accentTint = DialbirdGold,
                                 ) {
                                     dispatcharrUrl = server.baseUrl
+                                    dispatcharrTestSeq++
+                                    testingDispatcharr = false
                                     dispatcharrTestMessage = null
                                     validationError = null
                                 }
@@ -969,7 +1095,7 @@ fun SourceEditorDialog(
                                 scanningHdhr = true
                                 hdhrScanNotice = null
                                 editorScope.launch {
-                                    val found = runCatching { onDiscoverHdHomeRun() }.getOrDefault(emptyList())
+                                    val found = runSuspendCatching { onDiscoverHdHomeRun() }.getOrDefault(emptyList())
                                     discoveredTuners = found
                                     scanningHdhr = false
                                     if (found.isEmpty()) {
@@ -1265,7 +1391,7 @@ fun SourceEditorDialog(
                                     value = authHeaderValue,
                                     onValueChange = { authHeaderValue = it },
                                     label = { Text(stringResource(Res.string.source_header_value_label)) },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
                                     singleLine = true,
                                     forceLtr = true,
                                     visualTransformation = if (showAuthHeaderVal) VisualTransformation.None else PasswordVisualTransformation(),
@@ -1370,7 +1496,7 @@ fun SourceEditorDialog(
                     SourceType.M3U_PLAYLIST -> playlistUrl.trim().startsWith("http://", ignoreCase = true) ||
                         xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                     SourceType.XTREAM -> xtreamBase.trim().startsWith("http://", ignoreCase = true) ||
-                        xtreamBackup.trim().startsWith("http://", ignoreCase = true) ||
+                        parseXtreamMirrorInputs(xtreamMirrors).any { it.startsWith("http://", ignoreCase = true) } ||
                         xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                     SourceType.STALKER, SourceType.HDHOMERUN -> xmltvUrl.trim().startsWith("http://", ignoreCase = true)
                     // Plain http to a LAN Dispatcharr is the normal setup; only public cleartext warns.
@@ -1419,8 +1545,8 @@ fun SourceEditorDialog(
                             validationError = getString(Res.string.source_err_xtream_fields)
                             return
                         }
-                        val backupNorm = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBackup)
-                        if (xtreamBackup.isNotBlank() && !StreamUrlResolver.isSafeHttpUrl(backupNorm)) {
+                        val mirrorCandidates = parseXtreamMirrorInputs(xtreamMirrors)
+                        if (mirrorCandidates.any { !StreamUrlResolver.isSafeHttpUrl(it) }) {
                             validationError = getString(Res.string.source_err_xtream_backup)
                             return
                         }
@@ -1462,8 +1588,12 @@ fun SourceEditorDialog(
                                     throw c
                                 } catch (_: Exception) {
                                     null
+                                } finally {
+                                    saving = false
                                 }
-                                saving = false
+                                if (cleanHdhr != HdHomeRunClient.normalizeBase(hdhomerunHost)) {
+                                    return@launch
+                                }
                                 if (info != null && DispatcharrUrls.looksLikeDispatcharr(info.friendlyName)) {
                                     hdhrLooksLikeDispatcharr = true
                                     validationError = getString(Res.string.source_hdhr_dispatcharr_hint)
@@ -1568,6 +1698,7 @@ fun SourceEditorDialog(
                     val cleanHdhrSave = HdHomeRunClient.normalizeBase(hdhomerunHost)
                     val dispatcharrSecrets = if (isDispatcharr) {
                         DispatcharrEditorValidation.buildSecrets(
+                            strictHttpsCredentials = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
                             url = dispatcharrUrl,
                             profile = dispatcharrProfile,
                             user = dispatcharrUser,
@@ -1585,6 +1716,25 @@ fun SourceEditorDialog(
                     } else {
                         null
                     }
+                    val cleanMirrors = if (sourceType == SourceType.XTREAM) {
+                        if (shouldAutoClearUneditedXtreamMirrors(
+                                hasExistingSource = existing != null,
+                                xtreamMirrorsEditedByUser = xtreamMirrorsEditedByUser,
+                                savedPrimaryUrl = savedPrimaryNorm,
+                                savedUsername = savedXtreamUserNorm,
+                                savedPassword = savedXtreamPass,
+                                nextPrimaryUrl = xtreamBase,
+                                nextUsername = xtreamUser,
+                                nextPassword = xtreamPass,
+                            )
+                        ) {
+                            emptyList()
+                        } else {
+                            resolveCleanXtreamMirrorsForSave(xtreamMirrors, xtreamBase)
+                        }
+                    } else {
+                        emptyList()
+                    }
                     val secrets = dispatcharrSecrets ?: SourceSecrets(
                         portalUrl = portalUrl.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
                         portalMac = portalMac.trim().takeIf { sourceType == SourceType.STALKER }.orEmpty(),
@@ -1595,7 +1745,8 @@ fun SourceEditorDialog(
                         playlistUrl = playlistUrl.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
                         epgUrl = xmltvUrl.trim(),
                         xtreamBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBase).takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
-                        xtreamBackupBaseUrl = StreamUrlResolver.normalizeXtreamBaseUrl(xtreamBackup).takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
+                        xtreamBackupBaseUrl = cleanMirrors.firstOrNull().orEmpty(),
+                        xtreamFallbackBaseUrls = cleanMirrors.drop(1),
                         xtreamUsername = xtreamUser.trim().takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
                         xtreamPassword = xtreamPass.takeIf { sourceType == SourceType.XTREAM }.orEmpty(),
                         exportHeaderName = authHeaderName.trim().takeIf { sourceType == SourceType.M3U_PLAYLIST }.orEmpty(),
@@ -1607,7 +1758,7 @@ fun SourceEditorDialog(
                         saving = false
                         if (success) {
                             onCatchupOffsetSaved(entity.id, clampedCatchupOffset)
-                            onDismiss()
+                            dismissCleanly()
                         } else {
                             editorScope.launch {
                                 validationError = getString(Res.string.source_err_save_failed)
@@ -1677,7 +1828,7 @@ fun SourceEditorDialog(
             destructive = true,
             onConfirm = {
                 showDiscardConfirm = false
-                onDismiss()
+                dismissCleanly()
             },
             onDismiss = { showDiscardConfirm = false },
         )
@@ -1769,7 +1920,7 @@ private fun SourceExpirySection(
             colors = editorFieldColors(),
             modifier = Modifier.fillMaxWidth().followEditorFocus(viewportWidth, viewportHeight),
         )
-        val todayLocal = remember(minuteClockSec / 86_400L, activeKotlinZone) {
+        val todayLocal = remember(minuteClockSec, activeKotlinZone) {
             kotlinx.datetime.Instant.fromEpochSeconds(minuteClockSec).toLocalDateTime(activeKotlinZone).date
         }
         val preset30d = remember(todayLocal) { SourceExpiryPolicy.presetDateIso(todayLocal, days = 30) }
@@ -2086,7 +2237,7 @@ fun SourceGroupFilterDialog(
     LaunchedEffect(source.id) {
         loading = true
         loadError = null
-        val res = runCatching { onLoadGroups() }
+        val res = runSuspendCatching { onLoadGroups() }
         res.onSuccess { list ->
             groups = list
             loading = false
@@ -2119,7 +2270,7 @@ fun SourceGroupFilterDialog(
                     accentTint = DialbirdGold,
                     enabled = !loading,
                 ) {
-                    val chosenDisplay = selectedKeys.mapNotNull { displayByKey[it] ?: it }
+                    val chosenDisplay = selectedKeys.map { displayByKey[it] ?: it }
                     onSaveGroups(chosenDisplay)
                     onDismiss()
                 }
@@ -2173,7 +2324,7 @@ fun SourceGroupFilterDialog(
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 320.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    items(filtered, key = { it.groupName }, contentType = { "source_group" }) { g ->
+                    itemsIndexed(filtered, key = { idx, g -> "${idx}_${g.groupName}" }, contentType = { _, _ -> "source_group" }) { _, g ->
                         val key = SourceGroupFilter.normalizeKey(g.groupName)
                         val isSelected = key in selectedKeys
                         DialbirdActionPill(
@@ -2206,6 +2357,7 @@ fun TvCloneImportDialog(
     val scanBtnFocus = remember { FocusRequester() }
     var scanning by remember { mutableStateOf(false) }
     var probing by remember { mutableStateOf(false) }
+    var probeSeq by remember { mutableIntStateOf(0) }
     var pulling by remember { mutableStateOf(false) }
     var discovered by remember { mutableStateOf<List<DiscoveredCloneTv>>(emptyList()) }
     var host by remember { mutableStateOf("") }
@@ -2226,6 +2378,7 @@ fun TvCloneImportDialog(
     fun launchCertProbe(targetHost: String, targetPort: Int) {
         val probe = onProbeFingerprint ?: return
         if (targetHost.isBlank()) return
+        val seq = ++probeSeq
         probing = true
         probedCertHex = null
         sasConfirmed = false
@@ -2234,12 +2387,12 @@ fun TvCloneImportDialog(
         fingerprint = ""
         errorText = null
         scope.launch {
-            val res = runCatching { probe(targetHost.trim(), targetPort) }
-            probing = false
-            // Drop a late result if the user switched to another endpoint while the probe was running.
-            if (host.trim() != targetHost.trim() || (port.toIntOrNull() ?: LanOnboardingServer.DEFAULT_PORT) != targetPort) {
+            val res = runSuspendCatching { probe(targetHost.trim(), targetPort) }
+            // Drop a late result if the user switched to another endpoint or started another probe.
+            if (seq != probeSeq || host.trim() != targetHost.trim() || (port.toIntOrNull() ?: LanOnboardingServer.DEFAULT_PORT) != targetPort) {
                 return@launch
             }
+            probing = false
             res.onSuccess { certHex ->
                 probedCertHex = certHex
             }.onFailure { err ->
@@ -2251,6 +2404,8 @@ fun TvCloneImportDialog(
 
     // Any endpoint change invalidates the probed certificate and a fingerprint pinned from it.
     fun clearProbedVerification() {
+        probeSeq++
+        probing = false
         if (sasConfirmed) fingerprint = ""
         probedCertHex = null
         sasConfirmed = false
@@ -2281,10 +2436,10 @@ fun TvCloneImportDialog(
 
     LaunchedEffect(Unit) {
         scanning = true
-        discovered = runCatching { onDiscoverTvs() }.getOrDefault(emptyList())
+        discovered = runSuspendCatching { onDiscoverTvs() }.getOrDefault(emptyList())
         scanning = false
         // P1-LAN-01: Never auto-select or auto-probe when multiple LAN responders answer discovery.
-        if (discovered.size == 1) {
+        if (discovered.size == 1 && host.isBlank()) {
             val only = discovered.first()
             host = only.hostIp
             port = only.port.toString()
@@ -2325,7 +2480,7 @@ fun TvCloneImportDialog(
                     errorText = null
                     statusText = null
                     scope.launch {
-                        val res = runCatching {
+                        val res = runSuspendCatching {
                             onPullAndImport(host.trim(), parsedPort, pin.trim(), fingerprint.trim())
                         }
                         pulling = false
@@ -2357,7 +2512,7 @@ fun TvCloneImportDialog(
                     scanning = true
                     errorText = null
                     scope.launch {
-                        discovered = runCatching { onDiscoverTvs() }.getOrDefault(emptyList())
+                        discovered = runSuspendCatching { onDiscoverTvs() }.getOrDefault(emptyList())
                         scanning = false
                     }
                 }
@@ -2457,70 +2612,22 @@ fun TvCloneImportDialog(
                 }
             }
             val isTvClone = LocalIsTvDevice.current
-            if (isTvClone) {
-                ClubhouseTextField(
-                    value = host,
-                    onValueChange = {
-                        host = it
+            TvCloneHostPortFields(
+                host = host,
+                port = port,
+                isTv = isTvClone,
+                onHostChange = {
+                    host = it
+                    clearProbedVerification()
+                    errorText = null
+                },
+                onPortChange = {
+                    if (it.length <= 5 && it.all(Char::isDigit)) {
+                        port = it
                         clearProbedVerification()
-                        errorText = null
-                    },
-                    label = { Text(stringResource(Res.string.tv_clone_host_label)) },
-                    placeholder = { Text(stringResource(Res.string.tv_clone_host_placeholder)) },
-                    singleLine = true,
-                    forceLtr = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                ClubhouseTextField(
-                    value = port,
-                    onValueChange = {
-                        if (it.length <= 5 && it.all(Char::isDigit)) {
-                            port = it
-                            clearProbedVerification()
-                        }
-                    },
-                    label = { Text(stringResource(Res.string.tv_clone_port_label)) },
-                    singleLine = true,
-                    forceLtr = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ClubhouseTextField(
-                        value = host,
-                        onValueChange = {
-                            host = it
-                            clearProbedVerification()
-                            errorText = null
-                        },
-                        label = { Text(stringResource(Res.string.tv_clone_host_label)) },
-                        placeholder = { Text(stringResource(Res.string.tv_clone_host_placeholder)) },
-                        singleLine = true,
-                        forceLtr = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        modifier = Modifier.weight(0.68f),
-                    )
-                    ClubhouseTextField(
-                        value = port,
-                        onValueChange = {
-                            if (it.length <= 5 && it.all(Char::isDigit)) {
-                                port = it
-                                clearProbedVerification()
-                            }
-                        },
-                        label = { Text(stringResource(Res.string.tv_clone_port_label)) },
-                        singleLine = true,
-                        forceLtr = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(0.32f),
-                    )
-                }
-            }
+                    }
+                },
+            )
             if (onProbeFingerprint != null) {
                 DialbirdActionPill(
                     label = stringResource(if (showManualFingerprint) Res.string.tv_clone_hide_manual_fp else Res.string.tv_clone_manual_fp_toggle),
@@ -2544,11 +2651,16 @@ fun TvCloneImportDialog(
             }
             ClubhouseTextField(
                 value = pin,
-                onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) { pin = it; errorText = null } },
+                onValueChange = { input ->
+                    input.normalizedPinOrNull(6)?.let {
+                        pin = it
+                        errorText = null
+                    }
+                },
                 label = { Text(stringResource(Res.string.tv_clone_pin_label)) },
                 singleLine = true,
                 forceLtr = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.NumberPassword),
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -2570,6 +2682,52 @@ fun TvCloneImportDialog(
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
+        }
+    }
+}
+
+/** Shared Host and Port input fields for TV Clone import (stacked on TV, side-by-side on handheld). */
+@Composable
+private fun TvCloneHostPortFields(
+    host: String,
+    port: String,
+    isTv: Boolean,
+    onHostChange: (String) -> Unit,
+    onPortChange: (String) -> Unit,
+) {
+    val hostField: @Composable (Modifier) -> Unit = { mod ->
+        ClubhouseTextField(
+            value = host,
+            onValueChange = onHostChange,
+            label = { Text(stringResource(Res.string.tv_clone_host_label)) },
+            placeholder = { Text(stringResource(Res.string.tv_clone_host_placeholder)) },
+            singleLine = true,
+            forceLtr = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            modifier = mod,
+        )
+    }
+    val portField: @Composable (Modifier) -> Unit = { mod ->
+        ClubhouseTextField(
+            value = port,
+            onValueChange = onPortChange,
+            label = { Text(stringResource(Res.string.tv_clone_port_label)) },
+            singleLine = true,
+            forceLtr = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = mod,
+        )
+    }
+    if (isTv) {
+        hostField(Modifier.fillMaxWidth())
+        portField(Modifier.fillMaxWidth())
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            hostField(Modifier.weight(0.68f))
+            portField(Modifier.weight(0.32f))
         }
     }
 }

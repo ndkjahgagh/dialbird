@@ -30,6 +30,10 @@ class LanLockoutMessageTest {
         assertEquals("4 मिनट", LanOnboardingServer.lockoutWaitLabel("hi-IN", 240_000L))
         assertEquals("45 s", LanOnboardingServer.lockoutWaitLabel("pt-BR", 45_000L))
         assertEquals("10 min", LanOnboardingServer.lockoutWaitLabel("fr", 600_000L))
+    }
+
+    @Test
+    fun unsupportedLocaleFallsBackToEnglishWaitLabel() {
         assertEquals("60s", LanOnboardingServer.lockoutWaitLabel("de", 60_000L))
     }
 

@@ -1,3 +1,5 @@
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
 plugins {
@@ -40,17 +42,114 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.swing)
 }
 
-val repoRootDir = rootProject.layout.projectDirectory.asFile.parentFile
+val repoRootDir: File? = rootProject.layout.projectDirectory.asFile.canonicalFile.parentFile
+    ?: runCatching { rootProject.layout.projectDirectory.asFile.toPath().toRealPath().parent?.toFile() }.getOrNull()
 
-fun resolveCachedMpvDir(): File? = listOf(
-    File(repoRootDir, "windows/.tools/mpv-lgpl"),
-    File(repoRootDir, "spikes/windows-mpv-dvr/.tools/mpv-lgpl"),
-).firstOrNull { File(it, "libmpv-2.dll").isFile }
+fun expectedMpvLibraryNames(os: org.gradle.internal.os.OperatingSystem = org.gradle.internal.os.OperatingSystem.current()): List<String> = when {
+    os.isWindows -> listOf("libmpv-2.dll")
+    os.isMacOsX -> listOf("libmpv.2.dylib", "libmpv.dylib")
+    else -> listOf("libmpv.so.2", "libmpv.so")
+}
 
-fun resolveCachedTestMediaDir(): File? = listOf(
-    File(repoRootDir, "windows/test-media"),
-    File(repoRootDir, "spikes/windows-mpv-dvr/test-media"),
-).firstOrNull { it.isDirectory }
+fun candidateMpvDirs(os: org.gradle.internal.os.OperatingSystem = org.gradle.internal.os.OperatingSystem.current()): List<File> {
+    val dirs = ArrayList<File>()
+    providers.gradleProperty("dialbird.mpv.dir").orNull?.trim()?.takeIf { it.isNotEmpty() }?.let { dirs.add(File(it)) }
+    System.getProperty("dialbird.mpv.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let { dirs.add(File(it)) }
+    System.getenv("DIALBIRD_MPV_DIR")?.trim()?.takeIf { it.isNotEmpty() }?.let { dirs.add(File(it)) }
+    when {
+        os.isWindows -> if (repoRootDir != null) {
+            dirs.add(File(repoRootDir, "windows/.tools/mpv-lgpl"))
+        }
+        os.isMacOsX -> {
+            if (repoRootDir != null) {
+                dirs.add(File(repoRootDir, "macos/.tools/mpv-lgpl"))
+            }
+            dirs.add(File("/opt/homebrew/opt/mpv/lib"))
+            dirs.add(File("/opt/homebrew/lib"))
+            dirs.add(File("/usr/local/opt/mpv/lib"))
+            dirs.add(File("/usr/local/lib"))
+        }
+        else -> {
+            if (repoRootDir != null) {
+                dirs.add(File(repoRootDir, "linux/.tools/mpv-lgpl"))
+            }
+            dirs.add(File("/usr/lib/x86_64-linux-gnu"))
+            dirs.add(File("/usr/lib/aarch64-linux-gnu"))
+            dirs.add(File("/usr/local/lib"))
+            dirs.add(File("/usr/lib"))
+            dirs.add(File("/usr/lib64"))
+        }
+    }
+    return dirs.distinctBy { it.absolutePath }
+}
+
+fun resolveCachedMpvFile(os: org.gradle.internal.os.OperatingSystem = org.gradle.internal.os.OperatingSystem.current()): File? {
+    val names = expectedMpvLibraryNames(os)
+    for (dir in candidateMpvDirs(os)) {
+        for (name in names) {
+            val f = File(dir, name)
+            if (f.isFile) return f
+        }
+    }
+    return null
+}
+
+fun resolveCachedMpvDir(os: org.gradle.internal.os.OperatingSystem = org.gradle.internal.os.OperatingSystem.current()): File? =
+    resolveCachedMpvFile(os)?.parentFile
+
+fun findGplMarkersInBinary(file: File): List<String> {
+    val markers = listOf(
+        "libx264",
+        "x264_encoder_open",
+        "libx265",
+        "x265_encoder_open",
+        "This build of mpv is licensed under the GPL",
+        "--enable-gpl",
+        "--enable-nonfree",
+        "-Dgpl=true",
+    ).map { it to it.toByteArray(Charsets.US_ASCII) }
+    val maxLen = markers.maxOf { it.second.size }
+    val found = LinkedHashSet<String>()
+    val chunkSize = 64 * 1024
+    val buf = ByteArray(chunkSize + maxLen)
+    var carry = 0
+    file.inputStream().buffered().use { inp ->
+        while (true) {
+            val read = inp.read(buf, carry, chunkSize)
+            if (read <= 0) break
+            val total = carry + read
+            for ((label, needle) in markers) {
+                if (label in found || total < needle.size) continue
+                val limit = total - needle.size
+                for (i in 0..limit) {
+                    var matched = true
+                    for (j in needle.indices) {
+                        if (buf[i + j] != needle[j]) {
+                            matched = false
+                            break
+                        }
+                    }
+                    if (matched) {
+                        found.add(label)
+                        break
+                    }
+                }
+            }
+            if (found.size == markers.size) break
+            val nextCarry = minOf(maxLen - 1, total)
+            System.arraycopy(buf, total - nextCarry, buf, 0, nextCarry)
+            carry = nextCarry
+        }
+    }
+    return found.toList()
+}
+
+fun resolveCachedTestMediaDir(): File? = repoRootDir?.let { root ->
+    listOf(
+        File(root, "windows/.tools/test-media"),
+        File(root, "windows/test-media"),
+    ).firstOrNull { it.isDirectory }
+}
 
 compose.desktop {
     application {
@@ -58,11 +157,21 @@ compose.desktop {
         jvmArgs("-Xmx1536m")
 
         nativeDistributions {
-            targetFormats(TargetFormat.AppImage)
+            val os = org.gradle.internal.os.OperatingSystem.current()
+            val hostFormats = when {
+                os.isMacOsX -> listOf(TargetFormat.Dmg, TargetFormat.Pkg)
+                os.isWindows -> emptyList()
+                os.isLinux -> listOf(TargetFormat.Deb, TargetFormat.Rpm)
+                else -> emptyList()
+            }
+            if (hostFormats.isNotEmpty()) {
+                targetFormats(*hostFormats.toTypedArray())
+            }
             packageName = "DialbirdDesktop"
-            packageVersion = "1.0.0"
+            packageVersion = "3.4.0"
             vendor = "Dialbird"
-            description = "Dialbird Live TV, Multi-View & DVR for Windows"
+            description = "Dialbird Live TV, Multi-View & DVR for Desktop"
+            appResourcesRootDir.set(layout.buildDirectory.dir("desktop-app-resources"))
             includeAllModules = false
             modules(
                 "java.base",
@@ -74,32 +183,404 @@ compose.desktop {
                 "java.security.jgss",
                 "java.sql",
                 "java.xml",
+                "jdk.charsets",
                 "jdk.crypto.ec",
+                "jdk.localedata",
                 "jdk.unsupported",
             )
             windows {
                 dirChooser = true
                 perUserInstall = true
-                val ico = File(repoRootDir, "windows/packaging/Assets/DialbirdDesktop.ico")
-                if (ico.isFile) {
+                val ico = repoRootDir?.let { File(it, "windows/packaging/Assets/DialbirdDesktop.ico") }
+                if (ico != null && ico.isFile) {
                     iconFile.set(ico)
                 }
+            }
+            macOS {
+                bundleID = "com.dialbird.desktop"
+                packageName = "DialbirdDesktop"
+            }
+            linux {
+                packageName = "dialbird-desktop"
+            }
+        }
+    }
+}
+
+val requiredDesktopLicenseFiles = listOf(
+    "THIRD-PARTY-NOTICES.txt",
+    "WINDOWS-NATIVE-INVENTORY.json",
+    "Apache-2.0.txt",
+    "LGPL-2.1.txt",
+    "LGPL-3.0.txt",
+    "LGPL-3.0-GPL-reference.txt",
+    "OFL-IBM-Plex-Sans.txt",
+)
+
+fun isSharedSystemLibraryDir(dir: File?, os: org.gradle.internal.os.OperatingSystem): Boolean {
+    if (dir == null) return false
+    val canon = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath).replace('\\', '/').trimEnd('/')
+    return when {
+        os.isWindows -> {
+            val sysRoot = (System.getenv("SystemRoot")?.takeIf { it.isNotBlank() } ?: "C:/Windows")
+                .replace('\\', '/').trimEnd('/').lowercase()
+            val low = canon.lowercase()
+            low == "$sysRoot/system32" || low == "$sysRoot/syswow64"
+        }
+        os.isMacOsX -> canon in setOf("/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib")
+        else -> canon in setOf("/usr/lib", "/usr/lib64", "/lib", "/lib64", "/usr/local/lib") ||
+            canon.startsWith("/usr/lib/") ||
+            canon.startsWith("/lib/")
+    }
+}
+
+fun runLinuxNativeClosure(vararg args: String): List<String> {
+    val script = rootProject.file("scripts/linux-native-closure.py")
+    return providers.exec {
+        commandLine("python3", script.absolutePath, *args)
+    }.standardOutput.asText.get().lineSequence().filter { it.isNotBlank() }.toList()
+}
+
+fun isCompanionMpvOrFfmpegLib(file: File): Boolean {
+    val low = file.name.lowercase()
+    return low.startsWith("libmpv") ||
+        low.startsWith("mpv-") ||
+        low.startsWith("libav") ||
+        low.startsWith("avcodec") ||
+        low.startsWith("avformat") ||
+        low.startsWith("avutil") ||
+        low.startsWith("libsw") ||
+        low.startsWith("swresample") ||
+        low.startsWith("swscale") ||
+        low.startsWith("libpostproc") ||
+        low.startsWith("postproc") ||
+        low.startsWith("libplacebo") ||
+        low.startsWith("libass")
+}
+
+fun runBoundedToolOutput(cmd: List<String>, timeoutSeconds: Long = 15L): List<String>? = runCatching {
+    val output = Files.createTempFile("dialbird-native-inspect-", ".log")
+    try {
+        val proc = ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(output.toFile()).start()
+        try {
+            proc.outputStream.close()
+            if (proc.waitFor(timeoutSeconds, TimeUnit.SECONDS) && proc.exitValue() == 0) {
+                Files.readAllLines(output)
+            } else {
+                null
+            }
+        } finally {
+            if (proc.isAlive) proc.destroyForcibly()
+        }
+    } finally {
+        Files.deleteIfExists(output)
+    }
+}.getOrNull()
+
+fun resolveNativeDependencyClosure(
+    resolved: File,
+    os: org.gradle.internal.os.OperatingSystem = org.gradle.internal.os.OperatingSystem.current(),
+): List<File> {
+    if (os.isLinux) {
+        return runLinuxNativeClosure("--collect", resolved.absolutePath).map(::File)
+    }
+    val result = LinkedHashMap<String, File>()
+    fun addFileIfValid(f: File) {
+        if (f.isFile) {
+            val canon = runCatching { f.canonicalFile }.getOrDefault(f)
+            result.putIfAbsent(canon.path, canon)
+        }
+    }
+    addFileIfValid(resolved)
+
+    val parentDir = resolved.parentFile
+    val sharedSystemDir = isSharedSystemLibraryDir(parentDir, os)
+    if (!sharedSystemDir && parentDir != null) {
+        parentDir.listFiles { f ->
+            f.isFile && (
+                f.name.endsWith(".dll", ignoreCase = true) ||
+                    f.name.contains(".so") ||
+                    f.name.endsWith(".dylib", ignoreCase = true)
+                )
+        }?.sortedBy { it.name }?.forEach(::addFileIfValid)
+    }
+
+    when {
+        os.isMacOsX -> {
+            val queue = ArrayDeque<File>()
+            val visited = HashSet<String>()
+            val rootCanon = runCatching { resolved.canonicalFile }.getOrDefault(resolved)
+            queue.add(rootCanon)
+            visited.add(rootCanon.path)
+            var otoolAvailable = true
+            val rpathSearchDirs = listOfNotNull(
+                parentDir,
+                File("/opt/homebrew/lib"),
+                File("/usr/local/lib"),
+                File("/opt/local/lib"),
+            )
+            while (queue.isNotEmpty()) {
+                val current = queue.removeFirst()
+                val otoolLines = runBoundedToolOutput(listOf("otool", "-L", current.absolutePath))
+                if (otoolLines == null) {
+                    if (current == rootCanon) otoolAvailable = false
+                    continue
+                }
+                for (rawLine in otoolLines.drop(1)) {
+                    val depPath = rawLine.trim().substringBefore(" (").trim()
+                    if (depPath.isEmpty()) continue
+                    if (depPath.startsWith("/System/Library/") || depPath.startsWith("/usr/lib/system/") || depPath.startsWith("/usr/lib/libSystem")) {
+                        continue
+                    }
+                    val resolvedDep: File? = when {
+                        depPath.startsWith("@loader_path/") -> current.parentFile?.let { File(it, depPath.removePrefix("@loader_path/")) }
+                        depPath.startsWith("@executable_path/") -> current.parentFile?.let { File(it, depPath.removePrefix("@executable_path/")) }
+                        depPath.startsWith("@rpath/") -> {
+                            val rel = depPath.removePrefix("@rpath/")
+                            rpathSearchDirs.map { File(it, rel) }.firstOrNull { it.isFile }
+                        }
+                        depPath.startsWith("/") -> File(depPath)
+                        else -> null
+                    }
+                    if (resolvedDep != null && resolvedDep.isFile) {
+                        val depCanon = runCatching { resolvedDep.canonicalFile }.getOrDefault(resolvedDep)
+                        addFileIfValid(depCanon)
+                        if (visited.add(depCanon.path)) {
+                            queue.add(depCanon)
+                        }
+                    }
+                }
+            }
+            if (!otoolAvailable && sharedSystemDir && parentDir != null) {
+                parentDir.listFiles { f ->
+                    f.isFile && f.name.endsWith(".dylib", ignoreCase = true) && isCompanionMpvOrFfmpegLib(f)
+                }?.sortedBy { it.name }?.forEach(::addFileIfValid)
+            }
+        }
+        else -> {
+            if (sharedSystemDir && parentDir != null) {
+                parentDir.listFiles { f ->
+                    f.isFile && f.name.endsWith(".dll", ignoreCase = true) && isCompanionMpvOrFfmpegLib(f)
+                }?.sortedBy { it.name }?.forEach(::addFileIfValid)
+            }
+        }
+    }
+    return result.values.toList()
+}
+
+val verifyDesktopLicenses by tasks.registering {
+    group = "verification"
+    description = "Verifies all 7 required desktop open-source license and inventory files exist and GPL-3.0.txt is absent."
+    doLast {
+        val licensesDir = file("src/main/resources/licenses")
+        if (!licensesDir.isDirectory) {
+            throw GradleException("Required desktop licenses directory missing: ${licensesDir.absolutePath}")
+        }
+        val forbiddenGpl = File(licensesDir, "GPL-3.0.txt")
+        if (forbiddenGpl.exists() || licensesDir.listFiles()?.any { it.name.equals("GPL-3.0.txt", ignoreCase = true) } == true) {
+            throw GradleException("REFUSING TO PACKAGE: Forbidden GPL-3.0.txt found at ${forbiddenGpl.absolutePath}")
+        }
+        for (req in requiredDesktopLicenseFiles) {
+            val f = File(licensesDir, req)
+            if (!f.isFile || f.length() <= 0L) {
+                throw GradleException("Missing or empty required desktop license file: ${f.absolutePath}")
+            }
+        }
+        val noticesFile = File(licensesDir, "THIRD-PARTY-NOTICES.txt")
+        val noticesText = noticesFile.readText(Charsets.UTF_8)
+        if (noticesText.contains("TODO(", ignoreCase = true) ||
+            noticesText.contains("TODO:", ignoreCase = true) ||
+            noticesText.contains("release blocker", ignoreCase = true)
+        ) {
+            throw GradleException("REFUSING TO PACKAGE: Unresolved TODO or release blocker found in ${noticesFile.absolutePath}")
+        }
+        if (!noticesText.contains("https://github.com/ndkjahgagh/dialbird/releases")) {
+            throw GradleException("REFUSING TO PACKAGE: Expected Windows release channel URL missing in ${noticesFile.absolutePath}")
+        }
+        if (!noticesText.contains("WINDOWS-NATIVE-INVENTORY.json")) {
+            throw GradleException("REFUSING TO PACKAGE: Expected WINDOWS-NATIVE-INVENTORY.json reference missing in ${noticesFile.absolutePath}")
+        }
+        logger.lifecycle("Desktop licenses verified (${requiredDesktopLicenseFiles.size} required files present, zero GPL-3.0.txt, notices clean).")
+    }
+}
+
+val verifyLgplMpvPreflight by tasks.registering {
+    group = "verification"
+    description = "Verifies LGPL libmpv discovery and absence of GPL markers for the host desktop OS."
+    dependsOn(verifyDesktopLicenses)
+    doLast {
+        val os = org.gradle.internal.os.OperatingSystem.current()
+        val allowMissing = providers.gradleProperty("dialbird.requireBundledMpv")
+            .orNull?.equals("false", ignoreCase = true) == true
+        val resolved = resolveCachedMpvFile(os)
+        if (resolved == null) {
+            val expected = expectedMpvLibraryNames(os).joinToString(" or ")
+            val searched = candidateMpvDirs(os).joinToString(", ") { it.absolutePath }
+            val msg = "LGPL libmpv preflight ($os): $expected not found. Searched: $searched. " +
+                "Set -Pdialbird.mpv.dir=<dir> / DIALBIRD_MPV_DIR or stage under ${os.familyName.lowercase()}/.tools/mpv-lgpl."
+            if (!allowMissing) {
+                throw GradleException(msg)
+            } else {
+                logger.lifecycle("WARNING: $msg")
+            }
+            return@doLast
+        }
+        val filesToScan = resolveNativeDependencyClosure(resolved, os)
+        for (libFile in filesToScan) {
+            val gplMarkers = findGplMarkersInBinary(libFile)
+            if (gplMarkers.isNotEmpty()) {
+                throw GradleException(
+                    "REFUSING TO PACKAGE: Found forbidden GPL/nonfree marker(s) ${gplMarkers.joinToString(", ")} in ${libFile.absolutePath}",
+                )
+            }
+        }
+        logger.lifecycle(
+            "LGPL libmpv preflight passed ($os): ${resolved.absolutePath} " +
+                "(scanned ${filesToScan.size} closure library file(s): ${filesToScan.joinToString(", ") { it.name }})",
+        )
+    }
+}
+
+fun packagedMpvLibraries(os: org.gradle.internal.os.OperatingSystem): List<File> {
+    val main = resolveCachedMpvFile(os) ?: return emptyList()
+    if (os.isWindows) {
+        val dir = main.parentFile
+        if (dir == null || isSharedSystemLibraryDir(dir, os)) return listOf(main)
+        val companions = dir.listFiles { f ->
+            f.isFile && f.name.endsWith(".dll", ignoreCase = true) && isCompanionMpvOrFfmpegLib(f)
+        }?.sortedBy { it.name }.orEmpty()
+        return (listOf(main) + companions).distinctBy { it.canonicalPath }
+    }
+    val libraries = if (os.isLinux) {
+        runLinuxNativeClosure("--collect", main.absolutePath, "--bundled-only").map(::File)
+    } else {
+        val mainCanon = runCatching { main.canonicalFile }.getOrDefault(main)
+        resolveNativeDependencyClosure(main, os).filter { it == mainCanon || !isSharedSystemLibraryDir(it.parentFile, os) }
+    }
+    // Keep SONAME links beside the real library for the dynamic loader.
+    val canonicalFiles = libraries.toSet()
+    val aliases = libraries.mapNotNull { it.parentFile }.distinct().flatMap { dir ->
+        dir.listFiles().orEmpty().filter { Files.isSymbolicLink(it.toPath()) && it.canonicalFile in canonicalFiles }
+    }
+    return (listOf(main) + libraries + aliases).distinctBy { it.absolutePath }
+}
+
+fun finalizeStagedLinuxMpvDir(dir: File) {
+    val soFiles = dir.listFiles { f -> f.isFile && f.name.contains(".so") }
+        ?.sortedBy { it.name }
+        .orEmpty()
+    if (soFiles.isEmpty()) return
+    val sonameRegex = Regex("""\(SONAME\).*?\[([^\]]+)]""")
+    val rpathRegex = Regex("""\((?:RUNPATH|RPATH)\).*?\[([^\]]+)]""")
+    val stagedSoFiles = soFiles.filterNot { Files.isSymbolicLink(it.toPath()) }
+    if (stagedSoFiles.size > 1) {
+        val patchelfAvailable = runBoundedToolOutput(listOf("patchelf", "--version")) != null
+        for (stagedFile in stagedSoFiles) {
+            if (patchelfAvailable) {
+                val res = runBoundedToolOutput(listOf("patchelf", "--set-rpath", "\$ORIGIN", stagedFile.absolutePath))
+                if (res == null) {
+                    throw GradleException("patchelf --set-rpath '\$ORIGIN' failed for ${stagedFile.absolutePath}")
+                }
+            } else {
+                val readelfLines = runBoundedToolOutput(listOf("readelf", "-d", stagedFile.absolutePath))
+                val hasOriginRpath = readelfLines?.any { line ->
+                    val rpath = rpathRegex.find(line)?.groupValues?.get(1) ?: return@any false
+                    rpath.split(':').any { it.trim() == "\$ORIGIN" }
+                } == true
+                if (!hasOriginRpath) {
+                    throw GradleException(
+                        "patchelf is required on Linux to set \$ORIGIN DT_RUNPATH on staged native dependency ${stagedFile.name}",
+                    )
+                }
+            }
+        }
+    }
+    for (stagedFile in stagedSoFiles) {
+        val readelfLines = runBoundedToolOutput(listOf("readelf", "-d", stagedFile.absolutePath))
+            ?: throw GradleException("Could not inspect staged Linux library: ${stagedFile.absolutePath}")
+        val soname = readelfLines.firstNotNullOfOrNull { sonameRegex.find(it)?.groupValues?.get(1) } ?: continue
+        if (soname != File(soname).name || soname in setOf(".", "..")) {
+            throw GradleException("Invalid SONAME in ${stagedFile.name}: $soname")
+        }
+        val aliasFile = File(dir, soname)
+        if (!aliasFile.exists()) stagedFile.copyTo(aliasFile, overwrite = false)
+    }
+    runLinuxNativeClosure("--verify", dir.absolutePath)
+}
+
+val stagePackagedMpvResources by tasks.registering(Sync::class) {
+    dependsOn(verifyLgplMpvPreflight)
+    val os = org.gradle.internal.os.OperatingSystem.current()
+    val osSubdir = when {
+        os.isWindows -> "windows"
+        os.isMacOsX -> "macos"
+        else -> "linux"
+    }
+    into(layout.buildDirectory.dir("desktop-app-resources/$osSubdir"))
+    from(provider { packagedMpvLibraries(os) })
+    doLast {
+        if (os.isLinux) {
+            finalizeStagedLinuxMpvDir(destinationDir)
+        }
+    }
+}
+
+val stagePackagedLicenseResources by tasks.registering(Sync::class) {
+    dependsOn(verifyDesktopLicenses)
+    into(layout.buildDirectory.dir("desktop-app-resources/common/licenses"))
+    from(file("src/main/resources/licenses"))
+    doLast {
+        for (req in requiredDesktopLicenseFiles) {
+            val staged = File(destinationDir, req)
+            if (!staged.isFile || staged.length() <= 0L) {
+                throw GradleException("Missing or empty staged license file in desktop-app-resources: ${staged.absolutePath}")
             }
         }
     }
 }
 
 val stageDesktopJpackageInput by tasks.registering(Sync::class) {
-    dependsOn(tasks.named("jar"), ":dvr-agent:jar")
+    dependsOn(tasks.named("jar"), ":dvr-agent:jar", verifyLgplMpvPreflight, verifyDesktopLicenses)
     into(layout.buildDirectory.dir("jpackage-input"))
     from(tasks.named("jar"))
     from(configurations.runtimeClasspath)
-    val licensesDir = file("src/main/resources/licenses")
-    if (licensesDir.isDirectory) {
-        from(licensesDir) {
-            into("licenses")
+    from(file("src/main/resources/licenses")) {
+        into("licenses")
+    }
+    val os = org.gradle.internal.os.OperatingSystem.current()
+    if (!os.isWindows) from(provider { packagedMpvLibraries(os) })
+    doLast {
+        if (os.isLinux) {
+            finalizeStagedLinuxMpvDir(destinationDir)
+        }
+        val stagedLicDir = File(destinationDir, "licenses")
+        for (req in requiredDesktopLicenseFiles) {
+            val staged = File(stagedLicDir, req)
+            if (!staged.isFile || staged.length() <= 0L) {
+                throw GradleException("Missing or empty staged license file in jpackage-input: ${staged.absolutePath}")
+            }
         }
     }
+}
+
+tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>().configureEach {
+    if (targetFormat == TargetFormat.Deb) {
+        freeArgs.addAll(provider {
+            listOf("--linux-package-deps", runLinuxNativeClosure("--deb-depends").single())
+        })
+    }
+}
+
+tasks.matching {
+    it.name.startsWith("package") ||
+        it.name.startsWith("createDistributable") ||
+        it.name == "prepareAppResources"
+}.configureEach {
+    dependsOn(verifyDesktopLicenses, verifyLgplMpvPreflight, stagePackagedMpvResources, stagePackagedLicenseResources)
+}
+
+tasks.named("check").configure {
+    dependsOn(verifyDesktopLicenses)
 }
 
 tasks.withType<Test>().configureEach {

@@ -8,6 +8,7 @@ data class SourceSecrets(
     val epgUrl: String = "",
     val xtreamBaseUrl: String = "",
     val xtreamBackupBaseUrl: String = "",
+    val xtreamFallbackBaseUrls: List<String> = emptyList(),
     val xtreamUsername: String = "",
     val xtreamPassword: String = "",
     val exportHeaderName: String = "",
@@ -32,7 +33,9 @@ data class SourceSecrets(
     val dispatcharrApiPassword: String = "",
     /** DISPATCHARR: cached JWT access token or static API token (encrypted in CredentialStore). */
     val dispatcharrApiToken: String = "",
-)
+) {
+    override fun toString(): String = "SourceSecrets([redacted])"
+}
 
 @Serializable
 data class SmbDvrConfig(
@@ -45,6 +48,8 @@ data class SmbDvrConfig(
     val domain: String = "",
     val allowUnencryptedSmb2Fallback: Boolean = false,
 ) {
+    override fun toString(): String = "SmbDvrConfig([redacted])"
+
     val isConfigured: Boolean
         get() = enabled && host.isNotBlank() && share.isNotBlank()
 }
@@ -61,6 +66,8 @@ data class JellyfinConfig(
     val deviceId: String = "",
     val maxStreamingBitrateBps: Int = 0, // 0 = Auto (Direct Play preferred)
 ) {
+    override fun toString(): String = "JellyfinConfig([redacted])"
+
     val isConfigured: Boolean
         get() = enabled && serverUrl.isNotBlank() && userId.isNotBlank() && accessToken.isNotBlank()
 }
@@ -84,9 +91,58 @@ interface SourceSecretProvider {
     fun allExtraEpgUrls(): Map<String, String> = emptyMap()
     fun getSmbDvrConfig(): SmbDvrConfig? = null
     fun getJellyfinConfig(): JellyfinConfig? = null
+    fun getPlexConfig(): PlexConfig? = null
+    fun getTmdbConfig(): TmdbConfig? = null
+    fun getUserSyncConfig(): UserSyncConfig? = null
     fun markPendingDeletion(id: String) {}
     fun pendingDeletions(): Set<String> = emptySet()
     fun clearPendingDeletion(id: String) {}
+}
+
+@Serializable
+data class TmdbConfig(
+    val enabled: Boolean = false,
+    val apiReadAccessToken: String = "",
+) {
+    override fun toString(): String = "TmdbConfig([redacted])"
+
+    val isConfigured: Boolean
+        get() = enabled && apiReadAccessToken.isNotBlank()
+}
+
+@Serializable
+enum class UserSyncBackend {
+    NONE,
+    SMB_NAS,
+    WEBDAV,
+    ;
+
+    companion object {
+        fun fromString(raw: String?): UserSyncBackend =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: NONE
+    }
+}
+
+@Serializable
+data class UserSyncConfig(
+    val enabled: Boolean = false,
+    val backend: UserSyncBackend = UserSyncBackend.NONE,
+    val webDavBaseUrl: String = "",
+    val webDavUsername: String = "",
+    val webDavPassword: String = "",
+    val webDavAllowPrivateLanHttp: Boolean = false,
+    val smbRelativePath: String = "DialbirdSync/dialbird-sync.json",
+    val syncPassphrase: String = "",
+    val lastSyncEpochMs: Long = 0L,
+) {
+    override fun toString(): String = "UserSyncConfig([redacted])"
+
+    val isConfigured: Boolean
+        get() = enabled && syncPassphrase.length >= 8 && when (backend) {
+            UserSyncBackend.NONE -> false
+            UserSyncBackend.SMB_NAS -> smbRelativePath.isNotBlank()
+            UserSyncBackend.WEBDAV -> webDavBaseUrl.isNotBlank()
+        }
 }
 
 /** The SMB DVR slice of the credential store. */
@@ -101,4 +157,96 @@ interface JellyfinSecretStore {
     fun getJellyfinConfig(): JellyfinConfig
     fun setJellyfinConfig(config: JellyfinConfig)
     fun clearJellyfinConfig()
+}
+
+/** The opt-in user-key TMDB slice of the credential store. */
+interface TmdbSecretStore {
+    fun getTmdbConfig(): TmdbConfig
+    fun setTmdbConfig(config: TmdbConfig)
+    fun clearTmdbConfig()
+}
+
+/** The user-owned encrypted sync slice of the credential store. */
+interface UserSyncSecretStore {
+    fun getUserSyncConfig(): UserSyncConfig
+    fun setUserSyncConfig(config: UserSyncConfig)
+    fun clearUserSyncConfig()
+}
+
+@Serializable
+data class PlexSmbPathMapping(
+    val serverPathPrefix: String = "",
+    val smbShare: String = "",
+    val smbSubdir: String = "",
+    val id: String = "",
+)
+
+@Serializable
+data class PlexConfig(
+    val enabled: Boolean = false,
+    val accountToken: String = "",
+    val clientIdentifier: String = "",
+    val username: String = "",
+    val email: String = "",
+    val serverName: String = "",
+    val serverMachineId: String = "",
+    val serverAccessToken: String = "",
+    val ownerUserUuid: String = "",
+    val activeHomeUserUuid: String = "",
+    val activeHomeUserTitle: String = "",
+    val homeUserTokens: Map<String, String> = emptyMap(),
+    val lanBaseUrls: List<String> = emptyList(),
+    val tailscaleBaseUrls: List<String> = emptyList(),
+    val wanBaseUrls: List<String> = emptyList(),
+    val preferredPlaybackMode: PlexPlaybackMode = PlexPlaybackMode.AUTO,
+    val remoteMaxBitrateKbps: Int = 20_000,
+    val transcodeMaxBitrateKbps: Int = 12_000,
+    val allowSmbDirectPath: Boolean = true,
+    val smbHostOverride: String = "",
+    val smbUsername: String = "",
+    val smbPassword: String = "",
+    val smbDomain: String = "",
+    val smbAllowUnencryptedSmb2Fallback: Boolean = false,
+    val smbPathMappings: List<PlexSmbPathMapping> = emptyList(),
+    val homeSessionLocked: Boolean = false,
+) {
+    override fun toString(): String = "PlexConfig([redacted])"
+
+    val isConfigured: Boolean
+        get() = enabled && accountToken.isNotBlank()
+
+    val hasTrackedHomeUsers: Boolean
+        get() = homeSessionLocked ||
+            ownerUserUuid.isNotBlank() ||
+            activeHomeUserUuid.isNotBlank() ||
+            homeUserTokens.isNotEmpty()
+
+    fun effectiveTokenForUser(userUuid: String? = null, strict: Boolean = false): String {
+        if (homeSessionLocked) return ""
+        val explicitUuid = userUuid?.trim()?.takeIf { it.isNotEmpty() }
+        val targetUuid = explicitUuid ?: activeHomeUserUuid.trim()
+        val effectiveStrict = strict || homeSessionLocked
+        if (effectiveStrict && targetUuid.isEmpty()) return ""
+        if (targetUuid.isNotEmpty()) {
+            val tokenMatch = homeUserTokens[targetUuid]
+                ?: homeUserTokens.entries.firstOrNull { it.key.trim().equals(targetUuid, ignoreCase = true) }?.value
+            tokenMatch?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            if (effectiveStrict) {
+                val cleanOwner = ownerUserUuid.trim()
+                return if (cleanOwner.isNotEmpty() && targetUuid.equals(cleanOwner, ignoreCase = true)) {
+                    serverAccessToken.trim().ifBlank { accountToken.trim() }
+                } else {
+                    ""
+                }
+            }
+        }
+        return serverAccessToken.trim().ifBlank { accountToken.trim() }
+    }
+}
+
+/** The Plex Media Server slice of the credential store. */
+interface PlexSecretStore {
+    fun getPlexConfig(): PlexConfig
+    fun setPlexConfig(config: PlexConfig)
+    fun clearPlexConfig()
 }

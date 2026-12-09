@@ -1,12 +1,20 @@
 package com.dialbird.app.jellyfin
 
 import com.dialbird.app.data.config.JellyfinConfig
-import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.ingest.IptvHttpClient
-import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.player.DeviceCapabilitySnapshot
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
-import okhttp3.HttpUrl
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
 fun JellyfinClient(
@@ -23,18 +31,6 @@ actual open class JellyfinClientBase actual constructor() {
     fun probeServerCanonical(rawServerUrl: String): Pair<JellyfinPublicSystemInfo, String> =
         runBlocking { selfClient.probeServerCanonicalAsync(rawServerUrl) }
 
-    fun isQuickConnectEnabled(rawServerUrl: String): Boolean =
-        runBlocking { selfClient.isQuickConnectEnabledAsync(rawServerUrl) }
-
-    fun initiateQuickConnect(rawServerUrl: String, deviceId: String, deviceName: String): JellyfinQuickConnectState =
-        runBlocking { selfClient.initiateQuickConnectAsync(rawServerUrl, deviceId, deviceName) }
-
-    fun pollQuickConnect(rawServerUrl: String, secret: String, deviceId: String, deviceName: String): JellyfinQuickConnectState =
-        runBlocking { selfClient.pollQuickConnectAsync(rawServerUrl, secret, deviceId, deviceName) }
-
-    fun authenticateWithQuickConnect(rawServerUrl: String, secret: String, deviceId: String, deviceName: String): JellyfinAuthResult =
-        runBlocking { selfClient.authenticateWithQuickConnectAsync(rawServerUrl, secret, deviceId, deviceName) }
-
     fun authenticateByName(
         rawServerUrl: String,
         username: String,
@@ -43,10 +39,6 @@ actual open class JellyfinClientBase actual constructor() {
         deviceName: String,
     ): JellyfinAuthResult = runBlocking {
         selfClient.authenticateByNameAsync(rawServerUrl, username, password, deviceId, deviceName)
-    }
-
-    fun logout(config: JellyfinConfig, deviceName: String = "Dialbird") = runBlocking {
-        selfClient.logoutAsync(config, deviceName)
     }
 
     fun fetchHomeFeed(
@@ -69,21 +61,6 @@ actual open class JellyfinClientBase actual constructor() {
         selfClient.fetchLibraryItemsAsync(config, parentId, startIndex, limit, searchTerm, deviceName)
     }
 
-    fun fetchSeasons(config: JellyfinConfig, seriesId: String, deviceName: String = "Dialbird"): List<JellyfinItem> =
-        runBlocking { selfClient.fetchSeasonsAsync(config, seriesId, deviceName) }
-
-    fun fetchEpisodes(
-        config: JellyfinConfig,
-        seriesId: String,
-        seasonId: String = "",
-        deviceName: String = "Dialbird",
-    ): List<JellyfinItem> = runBlocking {
-        selfClient.fetchEpisodesAsync(config, seriesId, seasonId, deviceName)
-    }
-
-    fun fetchItemDetail(config: JellyfinConfig, itemId: String, deviceName: String = "Dialbird"): JellyfinItem =
-        runBlocking { selfClient.fetchItemDetailAsync(config, itemId, deviceName) }
-
     fun fetchPlaybackPlan(
         config: JellyfinConfig,
         itemId: String,
@@ -92,6 +69,11 @@ actual open class JellyfinClientBase actual constructor() {
         deviceName: String = "Dialbird",
         deviceCapabilities: DeviceCapabilitySnapshot? = null,
         ffmpegAudioAvailable: Boolean = true,
+        audioStreamIndex: Int? = null,
+        subtitleStreamIndex: Int? = null,
+        localMaxBitrateMbps: Int? = null,
+        remoteMaxBitrateMbps: Int? = null,
+        isLocalNetwork: Boolean? = null,
     ): JellyfinPlaybackPlan = runBlocking {
         selfClient.fetchPlaybackPlanAsync(
             config = config,
@@ -101,6 +83,11 @@ actual open class JellyfinClientBase actual constructor() {
             deviceName = deviceName,
             deviceCapabilities = deviceCapabilities,
             ffmpegAudioAvailable = ffmpegAudioAvailable,
+            audioStreamIndex = audioStreamIndex,
+            subtitleStreamIndex = subtitleStreamIndex,
+            localMaxBitrateMbps = localMaxBitrateMbps,
+            remoteMaxBitrateMbps = remoteMaxBitrateMbps,
+            isLocalNetwork = isLocalNetwork,
         )
     }
 
@@ -110,7 +97,21 @@ actual open class JellyfinClientBase actual constructor() {
         positionMs: Long,
         isTranscoding: Boolean,
         deviceName: String = "Dialbird",
-    ) = runBlocking { selfClient.reportPlaybackStartAsync(config, plan, positionMs, isTranscoding, deviceName) }
+        playMethod: JellyfinPlayMethod? = null,
+        audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
+        subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
+    ) = runBlocking {
+        selfClient.reportPlaybackStartAsync(
+            config = config,
+            plan = plan,
+            positionMs = positionMs,
+            isTranscoding = isTranscoding,
+            deviceName = deviceName,
+            playMethod = playMethod,
+            audioStreamIndex = audioStreamIndex,
+            subtitleStreamIndex = subtitleStreamIndex,
+        )
+    }
 
     fun reportPlaybackProgress(
         config: JellyfinConfig,
@@ -119,7 +120,22 @@ actual open class JellyfinClientBase actual constructor() {
         isPaused: Boolean,
         isTranscoding: Boolean,
         deviceName: String = "Dialbird",
-    ) = runBlocking { selfClient.reportPlaybackProgressAsync(config, plan, positionMs, isPaused, isTranscoding, deviceName) }
+        playMethod: JellyfinPlayMethod? = null,
+        audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
+        subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
+    ) = runBlocking {
+        selfClient.reportPlaybackProgressAsync(
+            config = config,
+            plan = plan,
+            positionMs = positionMs,
+            isPaused = isPaused,
+            isTranscoding = isTranscoding,
+            deviceName = deviceName,
+            playMethod = playMethod,
+            audioStreamIndex = audioStreamIndex,
+            subtitleStreamIndex = subtitleStreamIndex,
+        )
+    }
 
     fun reportPlaybackStopped(
         config: JellyfinConfig,
@@ -127,23 +143,97 @@ actual open class JellyfinClientBase actual constructor() {
         positionMs: Long,
         isTranscoding: Boolean,
         deviceName: String = "Dialbird",
-    ) = runBlocking { selfClient.reportPlaybackStoppedAsync(config, plan, positionMs, isTranscoding, deviceName) }
-
-    fun stopActiveTranscode(
-        config: JellyfinConfig,
-        playSessionId: String,
-        deviceName: String = "Dialbird",
-    ) = runBlocking { selfClient.stopActiveTranscodeAsync(config, playSessionId, deviceName) }
+        playMethod: JellyfinPlayMethod? = null,
+        audioStreamIndex: Int? = plan.selectedAudioStreamIndex,
+        subtitleStreamIndex: Int? = plan.selectedSubtitleStreamIndex,
+    ) = runBlocking {
+        selfClient.reportPlaybackStoppedAsync(
+            config = config,
+            plan = plan,
+            positionMs = positionMs,
+            isTranscoding = isTranscoding,
+            deviceName = deviceName,
+            playMethod = playMethod,
+            audioStreamIndex = audioStreamIndex,
+            subtitleStreamIndex = subtitleStreamIndex,
+        )
+    }
 }
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-actual open class JellyfinClientCompanionBase actual constructor() {
-    fun extractCanonicalBaseUrl(
-        initialBase: String,
-        finalProbeUrl: HttpUrl,
-        requireHttps: Boolean = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
-    ): String {
-        val parsed = finalProbeUrl.toString().toParsedHttpUrlOrNull() ?: return initialBase
-        return JellyfinClient.extractCanonicalBaseUrl(initialBase, parsed, requireHttps)
+actual open class JellyfinClientCompanionBase actual constructor()
+
+internal actual suspend fun discoverJellyfinServersUdpAsync(
+    timeoutMs: Long,
+    port: Int,
+    targetAddresses: List<String>,
+): List<JellyfinDiscoveredServer> = withContext(Dispatchers.IO) {
+    val boundedTimeoutMs = timeoutMs.coerceIn(100L, 10_000L)
+    val probeBytes = JellyfinClient.DISCOVERY_MESSAGE.toByteArray(Charsets.UTF_8)
+    val discovered = LinkedHashMap<String, JellyfinDiscoveredServer>()
+    val socket = runCatching { DatagramSocket() }.getOrNull() ?: return@withContext emptyList()
+    val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+        runCatching { socket.close() }
+    }
+    try {
+        socket.broadcast = true
+        val targets = LinkedHashSet<InetAddress>()
+        if (targetAddresses.isNotEmpty()) {
+            for (addr in targetAddresses) {
+                val clean = addr.trim()
+                if (clean.isNotEmpty()) {
+                    runCatching { InetAddress.getByName(clean) }.getOrNull()?.let { targets.add(it) }
+                }
+            }
+        } else {
+            runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()?.let { targets.add(it) }
+            runCatching {
+                val ifaces = NetworkInterface.getNetworkInterfaces()
+                while (ifaces != null && ifaces.hasMoreElements()) {
+                    val iface = ifaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback) continue
+                    for (ifaceAddr in iface.interfaceAddresses) {
+                        ifaceAddr.broadcast?.let { targets.add(it) }
+                    }
+                }
+            }
+        }
+        if (targets.isEmpty()) return@withContext emptyList()
+        for (dst in targets) {
+            currentCoroutineContext().ensureActive()
+            runCatching {
+                socket.send(DatagramPacket(probeBytes, probeBytes.size, dst, port))
+            }
+        }
+
+        val deadlineNs = System.nanoTime() + boundedTimeoutMs * 1_000_000L
+        val recvBuf = ByteArray(4096)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0L) break
+            socket.soTimeout = remainingMs.coerceIn(25L, 200L).toInt()
+            val pkt = DatagramPacket(recvBuf, recvBuf.size)
+            try {
+                socket.receive(pkt)
+            } catch (_: SocketTimeoutException) {
+                continue
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                break
+            }
+            if (pkt.length <= 0) continue
+            val payload = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
+            val parsed = JellyfinClient.parseDiscoveryResponse(payload, sourceHost = pkt.address?.hostAddress)
+            if (parsed != null) {
+                val key = parsed.id.ifBlank { parsed.address }
+                discovered.putIfAbsent(key, parsed)
+            }
+        }
+        discovered.values.toList()
+    } finally {
+        cancelHandle?.dispose()
+        runCatching { socket.close() }
     }
 }

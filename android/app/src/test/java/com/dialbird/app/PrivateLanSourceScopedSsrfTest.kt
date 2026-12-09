@@ -48,7 +48,10 @@ class PrivateLanSourceScopedSsrfTest {
     fun sharedClientBlocksUntaggedPrivateLanRequests() {
         val untagged = Request.Builder().url("http://192.168.1.1/cgi-bin/logo.png").build()
         try {
-            IptvHttpClient.sharedBaseClient.newCall(untagged).execute().close()
+            val client = IptvHttpClient.sharedBaseClient.newBuilder()
+                .addInterceptor { throw AssertionError("Request reached transport without a LAN gate") }
+                .build()
+            client.newCall(untagged).execute().close()
             fail("Untagged request to a private LAN IP must be blocked by default")
         } catch (e: IOException) {
             assertTrue(e.message.orEmpty(), e.message.orEmpty().contains("private LAN", ignoreCase = true))

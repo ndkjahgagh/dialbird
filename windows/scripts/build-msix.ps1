@@ -1,14 +1,18 @@
 [CmdletBinding()]
 param(
     [string]$Publisher = "CN=DialbirdDev",
-    [string]$Version = "1.0.0.0",
+    [string]$Version = "3.4.0.0",
     [string]$OutputMsixPath = "",
     [string]$CertPfxPath = "",
     [string]$CertPassword = "",
     [switch]$CreateTempSelfSignedCert,
     [switch]$KeepTempCert,
     [switch]$SkipGradleStage,
-    [switch]$RunWack
+    [switch]$RunWack,
+    [string]$ReleaseSourceMaterialsZip = "",
+    [string]$ReleaseSourceMaterialsSha256 = "",
+    [string]$ReleaseSourceUrl = "",
+    [switch]$RequireReleaseSourceMaterials
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,6 +25,28 @@ $buildDir = Join-Path $windowsDir "build"
 $distDir = Join-Path $windowsDir "dist"
 New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+. (Join-Path $androidDir "scripts\Publish-VerifiedRelease.ps1")
+
+$hasAnyReleaseSourceParam = (-not [string]::IsNullOrWhiteSpace($ReleaseSourceMaterialsZip)) -or
+    (-not [string]::IsNullOrWhiteSpace($ReleaseSourceMaterialsSha256)) -or
+    (-not [string]::IsNullOrWhiteSpace($ReleaseSourceUrl))
+$hasAllReleaseSourceParams = (-not [string]::IsNullOrWhiteSpace($ReleaseSourceMaterialsZip)) -and
+    (-not [string]::IsNullOrWhiteSpace($ReleaseSourceMaterialsSha256)) -and
+    (-not [string]::IsNullOrWhiteSpace($ReleaseSourceUrl))
+if ($RequireReleaseSourceMaterials -and -not $hasAllReleaseSourceParams) {
+    throw "REFUSING TO PACKAGE: -RequireReleaseSourceMaterials requires non-empty -ReleaseSourceMaterialsZip, -ReleaseSourceMaterialsSha256, and -ReleaseSourceUrl."
+}
+if ($hasAnyReleaseSourceParam -and -not $hasAllReleaseSourceParams) {
+    throw "REFUSING TO PACKAGE: -ReleaseSourceMaterialsZip, -ReleaseSourceMaterialsSha256, and -ReleaseSourceUrl must all be provided together."
+}
+$materialsFullPath = ""
+if ($hasAllReleaseSourceParams) {
+    if (-not (Test-Path -LiteralPath $ReleaseSourceMaterialsZip -PathType Leaf)) {
+        throw "REFUSING TO PACKAGE: Companion Windows LGPL source materials archive not found: $ReleaseSourceMaterialsZip"
+    }
+    $materialsFullPath = [System.IO.Path]::GetFullPath($ReleaseSourceMaterialsZip)
+}
 
 if ([string]::IsNullOrWhiteSpace($OutputMsixPath)) {
     $OutputMsixPath = Join-Path $distDir "DialbirdDesktop.msix"
@@ -37,67 +63,94 @@ if (!(Test-Path $jpackageExe)) {
     throw "jpackage.exe not found at $jpackageExe"
 }
 
-function Find-CachedTool([string[]]$candidates) {
-    foreach ($c in $candidates) {
-        if (Test-Path $c) { return $c }
+function Find-WinSdkTool([string]$toolName, [string]$localPath) {
+    if (Test-Path $localPath) { return $localPath }
+    return Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter $toolName -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -like "*\x64\$toolName" } |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+
+function Find-ForbiddenMarkersInFile([string]$filePath, [string[]]$markers) {
+    if (-not $markers.Count) { return }
+    $encoding = [Text.Encoding]::GetEncoding(28591) # One character per byte, including bytes above 0x7f.
+    $overlap = ($markers | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum - 1
+    $found = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $buffer = New-Object byte[] (256 * 1024)
+    $tail = ""
+    $stream = [IO.File]::OpenRead($filePath)
+    try {
+        while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $window = $tail + $encoding.GetString($buffer, 0, $count)
+            foreach ($marker in $markers) {
+                if ($window.IndexOf($marker, [StringComparison]::Ordinal) -ge 0) {
+                    [void]$found.Add($marker)
+                }
+            }
+            if ($found.Count -eq $markers.Count) { break }
+            $tail = $window.Substring([Math]::Max(0, $window.Length - $overlap))
+        }
+    } finally {
+        $stream.Dispose()
     }
-    return $null
+    return @($found)
 }
 
-$libmpvDll = Find-CachedTool @(
-    (Join-Path $windowsDir ".tools\mpv-lgpl\libmpv-2.dll"),
-    (Join-Path $repoRoot "spikes\windows-mpv-dvr\.tools\mpv-lgpl\libmpv-2.dll")
-)
-if (-not $libmpvDll) {
-    throw "LGPL libmpv-2.dll not found in windows/.tools/mpv-lgpl or spikes/windows-mpv-dvr/.tools/mpv-lgpl"
+$mpvToolsDir = Join-Path $windowsDir ".tools\mpv-lgpl"
+$libmpvDll = Join-Path $mpvToolsDir "libmpv-2.dll"
+if (-not (Test-Path $libmpvDll)) {
+    throw "LGPL libmpv-2.dll not found at $libmpvDll"
 }
 
-$makeAppxExe = Find-CachedTool @(
-    (Join-Path $windowsDir ".tools\winsdk\bin\10.0.28000.0\x64\makeappx.exe"),
-    (Join-Path $repoRoot "spikes\windows-mpv-dvr\.tools\winsdk\bin\10.0.28000.0\x64\makeappx.exe")
-)
-if (-not $makeAppxExe) {
-    $sdkFound = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "makeappx.exe" -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -like "*\x64\makeappx.exe" } | Select-Object -First 1 -ExpandProperty FullName
-    $makeAppxExe = $sdkFound
-}
+$makeAppxExe = Find-WinSdkTool "makeappx.exe" (Join-Path $windowsDir ".tools\winsdk\bin\10.0.28000.0\x64\makeappx.exe")
 if (-not $makeAppxExe) {
     throw "makeappx.exe not found"
 }
 
-$signToolExe = Find-CachedTool @(
-    (Join-Path $windowsDir ".tools\winsdk\bin\10.0.28000.0\x64\signtool.exe"),
-    (Join-Path $repoRoot "spikes\windows-mpv-dvr\.tools\winsdk\bin\10.0.28000.0\x64\signtool.exe")
-)
+$signToolExe = Find-WinSdkTool "signtool.exe" (Join-Path $windowsDir ".tools\winsdk\bin\10.0.28000.0\x64\signtool.exe")
 
-# 1. Assert strict LGPL libmpv-2.dll (no GPL encoders or GPL build markers).
+# 1. Assert strict LGPL libmpv-2.dll & companion DLLs (no GPL or nonfree build markers).
 Write-Host "Verifying LGPL-only libmpv-2.dll: $libmpvDll"
-$bytes = [System.IO.File]::ReadAllBytes($libmpvDll)
-$ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
-$gplMarkers = @("libx264", "x264_encoder_open", "libx265", "x265_encoder_open", "This build of mpv is licensed under the GPL")
-foreach ($marker in $gplMarkers) {
-    if ($ascii.Contains($marker)) {
-        throw "REFUSING TO PACKAGE: Found forbidden GPL marker '$marker' in $libmpvDll"
+$gplMarkers = @(
+    "libx264",
+    "x264_encoder_open",
+    "libx265",
+    "x265_encoder_open",
+    "This build of mpv is licensed under the GPL",
+    "--enable-gpl",
+    "--enable-nonfree",
+    "-Dgpl=true"
+)
+$dllsToScan = Get-ChildItem -Path $mpvToolsDir -Filter "*.dll" -File | Sort-Object Name
+foreach ($dllFile in $dllsToScan) {
+    $hits = Find-ForbiddenMarkersInFile -filePath $dllFile.FullName -markers $gplMarkers
+    if ($hits.Count -gt 0) {
+        throw "REFUSING TO PACKAGE: Found forbidden GPL/nonfree marker(s) '$($hits -join ', ')' in $($dllFile.FullName)"
     }
 }
-Write-Host "LGPL assertion passed (no GPL/x264/x265 symbols detected)."
+Write-Host "LGPL assertion passed across $($dllsToScan.Count) DLL(s) (no prohibited encoder or build markers detected)."
 
-# 2. Stage Gradle JARs via temporary subst Y: (avoids KMP/KSP comma-in-path bug).
+# 2. Stage Gradle JARs via a free temporary subst drive (avoids KMP/KSP comma-in-path bug).
 $jpackageInputDir = Join-Path $androidDir "app-desktop\build\jpackage-input"
 if (-not $SkipGradleStage) {
-    Write-Host "Staging desktop runtime JARs via Gradle (subst Y:)..."
+    $substDrive = @("Z:", "Y:", "X:", "W:", "V:", "U:", "T:") | Where-Object { -not (Test-Path "$_\\") } | Select-Object -First 1
+    if (-not $substDrive) {
+        throw "No free drive letter (Z:-T:) available for temporary subst mount"
+    }
+    Write-Host "Staging desktop runtime JARs via Gradle (subst $substDrive)..."
     $env:JAVA_HOME = $jdkHome
-    subst Y: /D 2>$null
-    subst Y: $repoRoot
+    subst $substDrive $repoRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to mount subst $substDrive -> $repoRoot"
+    }
     try {
-        Push-Location "Y:\android"
+        Push-Location "$substDrive\android"
         & .\gradlew.bat :app-desktop:stageDesktopJpackageInput --no-daemon --max-workers=2
         if ($LASTEXITCODE -ne 0) {
             throw "Gradle :app-desktop:stageDesktopJpackageInput failed with exit code $LASTEXITCODE"
         }
     } finally {
         Pop-Location -ErrorAction SilentlyContinue
-        subst Y: /D 2>$null
+        subst $substDrive /D 2>$null
     }
 }
 if (!(Test-Path $jpackageInputDir)) {
@@ -116,6 +169,8 @@ if (Test-Path $appImageParent) {
 }
 New-Item -ItemType Directory -Path $appImageParent -Force | Out-Null
 
+# Zero-arg MSIX StartupTask launch defaults cleanly to `--daemon` in DvrAgentMainKt while preserving
+# explicit `--probe` / `--record` / `--recover` / `--daemon` invocations via AppExecutionAlias.
 $agentPropsFile = Join-Path $buildDir "dialbird-dvr-agent.properties"
 @(
     "main-class=com.dialbird.app.windows.agent.DvrAgentMainKt"
@@ -128,7 +183,7 @@ if (Test-Path $customRuntime) {
 }
 Write-Host "Building trimmed JVM runtime with jlink..."
 & $jlinkExe `
-    --add-modules "java.base,java.desktop,java.logging,java.management,java.naming,java.net.http,java.security.jgss,java.sql,java.xml,jdk.crypto.ec,jdk.unsupported" `
+    --add-modules "java.base,java.desktop,java.logging,java.management,java.naming,java.net.http,java.security.jgss,java.sql,java.xml,jdk.charsets,jdk.crypto.ec,jdk.localedata,jdk.unsupported" `
     --strip-debug `
     --no-header-files `
     --no-man-pages `
@@ -136,6 +191,24 @@ Write-Host "Building trimmed JVM runtime with jlink..."
     --output $customRuntime
 if ($LASTEXITCODE -ne 0) {
     throw "jlink failed ($LASTEXITCODE)"
+}
+
+# Verify OpenJDK Classpath Exception legal notices are present inside the trimmed jlink runtime.
+$legalBaseDir = Join-Path $customRuntime "legal\java.base"
+$assemblyExceptionFile = Join-Path $legalBaseDir "ASSEMBLY_EXCEPTION"
+$javaBaseLicenseFile = Join-Path $legalBaseDir "LICENSE"
+if (-not (Test-Path -LiteralPath $assemblyExceptionFile -PathType Leaf)) {
+    throw "REFUSING TO PACKAGE: OpenJDK Classpath Exception file missing after jlink: $assemblyExceptionFile"
+}
+if ((Get-Item -LiteralPath $assemblyExceptionFile).Length -le 0) {
+    throw "REFUSING TO PACKAGE: OpenJDK Classpath Exception file is empty: $assemblyExceptionFile"
+}
+$assemblyExceptionText = Get-Content -LiteralPath $assemblyExceptionFile -Raw -Encoding UTF8
+if ($assemblyExceptionText -notmatch 'Classpath') {
+    throw "REFUSING TO PACKAGE: Expected Classpath Exception notice missing from $assemblyExceptionFile"
+}
+if (-not (Test-Path -LiteralPath $javaBaseLicenseFile -PathType Leaf) -or (Get-Item -LiteralPath $javaBaseLicenseFile).Length -le 0) {
+    throw "REFUSING TO PACKAGE: OpenJDK legal LICENSE missing after jlink: $javaBaseLicenseFile"
 }
 
 $iconFile = Join-Path $windowsDir "packaging\Assets\DialbirdDesktop.ico"
@@ -178,18 +251,65 @@ if (Test-Path $msixLayout) {
 New-Item -ItemType Directory -Path $msixLayout -Force | Out-Null
 
 Copy-Item "$packagedAppRoot\*" -Destination $msixLayout -Recurse -Force
+$msixAssemblyException = Join-Path $msixLayout "runtime\legal\java.base\ASSEMBLY_EXCEPTION"
+if (-not (Test-Path -LiteralPath $msixAssemblyException -PathType Leaf) -or (Get-Item -LiteralPath $msixAssemblyException).Length -le 0) {
+    throw "REFUSING TO PACKAGE: runtime\legal\java.base\ASSEMBLY_EXCEPTION missing in staged MSIX layout: $msixAssemblyException"
+}
+# Stage LGPL libmpv-2.dll and any companion DLLs alongside DialbirdDesktop.exe & dialbird-dvr-agent.exe
+# (LibMpvNative searches the executable directory first, avoiding duplicates in app\).
 Copy-Item $libmpvDll -Destination (Join-Path $msixLayout "libmpv-2.dll") -Force
-Copy-Item $libmpvDll -Destination (Join-Path $msixLayout "app\libmpv-2.dll") -Force
-
-$srcLicenses = Join-Path $androidDir "app-desktop\src\main\resources\licenses"
-if (Test-Path $srcLicenses) {
-    $dstLicenses = Join-Path $msixLayout "licenses"
-    New-Item -ItemType Directory -Path $dstLicenses -Force | Out-Null
-    Copy-Item "$srcLicenses\*" -Destination $dstLicenses -Force
+foreach ($dllFile in $dllsToScan) {
+    if ($dllFile.Name -ne "libmpv-2.dll") {
+        Copy-Item $dllFile.FullName -Destination (Join-Path $msixLayout $dllFile.Name) -Force
+    }
 }
 
+$srcLicenses = Join-Path $androidDir "app-desktop\src\main\resources\licenses"
+if (-not (Test-Path -LiteralPath $srcLicenses -PathType Container)) {
+    throw "REFUSING TO PACKAGE: Required desktop licenses directory missing: $srcLicenses"
+}
+if (Test-Path -LiteralPath (Join-Path $srcLicenses "GPL-3.0.txt")) {
+    throw "REFUSING TO PACKAGE: Forbidden GPL-3.0.txt found in $srcLicenses"
+}
+$requiredLicenses = @(
+    "THIRD-PARTY-NOTICES.txt",
+    "WINDOWS-NATIVE-INVENTORY.json",
+    "Apache-2.0.txt",
+    "LGPL-2.1.txt",
+    "LGPL-3.0.txt",
+    "LGPL-3.0-GPL-reference.txt",
+    "OFL-IBM-Plex-Sans.txt"
+)
+$dstLicenses = Join-Path $msixLayout "licenses"
+New-Item -ItemType Directory -Path $dstLicenses -Force | Out-Null
+Copy-Item "$srcLicenses\*" -Destination $dstLicenses -Force
+$dstOfferPath = Join-Path $dstLicenses "WINDOWS-NATIVE-SOURCE-OFFER.txt"
+if (Test-Path -LiteralPath $dstOfferPath) {
+    Remove-Item -LiteralPath $dstOfferPath -Force
+}
+foreach ($licName in $requiredLicenses) {
+    $srcLic = Join-Path $srcLicenses $licName
+    if (-not (Test-Path -LiteralPath $srcLic -PathType Leaf) -or (Get-Item -LiteralPath $srcLic).Length -le 0) {
+        throw "REFUSING TO PACKAGE: Missing or empty required source license file: $srcLic"
+    }
+    $dstLic = Join-Path $dstLicenses $licName
+    if (-not (Test-Path -LiteralPath $dstLic -PathType Leaf) -or (Get-Item -LiteralPath $dstLic).Length -le 0) {
+        throw "REFUSING TO PACKAGE: Missing or empty required license file in MSIX layout: $dstLic"
+    }
+}
+
+if ($Version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "Invalid MSIX Version '$Version' (expected A.B.C.D)"
+}
+$escapedPublisher = [System.Security.SecurityElement]::Escape($Publisher)
+$escapedVersion = [System.Security.SecurityElement]::Escape($Version)
 $manifestTemplate = Get-Content (Join-Path $windowsDir "packaging\AppxManifest.xml") -Raw -Encoding UTF8
-$manifestRendered = $manifestTemplate.Replace('Publisher="CN=DialbirdDev"', "Publisher=`"$Publisher`"").Replace('Version="1.0.0.0"', "Version=`"$Version`"")
+$manifestWithPublisher = $manifestTemplate.Replace('Publisher="CN=DialbirdDev"', "Publisher=`"$escapedPublisher`"")
+$manifestRendered = ([regex]'(\s)Version="\d+\.\d+\.\d+\.\d+"').Replace(
+    $manifestWithPublisher,
+    "`$1Version=`"$escapedVersion`"",
+    1
+)
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $msixLayout "AppxManifest.xml"), $manifestRendered, $utf8NoBom)
 
@@ -198,16 +318,82 @@ $assetsDst = Join-Path $msixLayout "Assets"
 New-Item -ItemType Directory -Path $assetsDst -Force | Out-Null
 Copy-Item "$assetsSrc\*.png" -Destination $assetsDst -Force
 
-# 5. Pack DialbirdDesktop.msix with MakeAppx.exe
-Write-Host "Packing MSIX with MakeAppx.exe -> $OutputMsixPath"
-& $makeAppxExe pack /d $msixLayout /p $OutputMsixPath /o
-if ($LASTEXITCODE -ne 0) {
-    throw "MakeAppx pack failed ($LASTEXITCODE)"
+$verifyWindowsLgplPy = Join-Path $scriptDir "verify_windows_lgpl_release.py"
+$stagedInventoryPath = Join-Path $dstLicenses "WINDOWS-NATIVE-INVENTORY.json"
+$stagedNoticesPath = Join-Path $dstLicenses "THIRD-PARTY-NOTICES.txt"
+$appVersionShort = $Version -replace "\.0$", ""
+if ($RequireReleaseSourceMaterials -and -not $hasAllReleaseSourceParams) {
+    throw "REFUSING TO PACKAGE: -RequireReleaseSourceMaterials requires non-empty -ReleaseSourceMaterialsZip, -ReleaseSourceMaterialsSha256, and -ReleaseSourceUrl."
+}
+$pythonExe = if ($hasAllReleaseSourceParams -or $RequireReleaseSourceMaterials) {
+    Get-ReleasePython
+} else {
+    Get-ReleasePython -AllowMissing
+}
+if ($pythonExe) {
+    Write-Host "Running Windows LGPL preflight verifier on staged MSIX layout..."
+    $lgplLocalArgs = @(
+        "-B", $verifyWindowsLgplPy,
+        "--verify-local",
+        "--inventory", $stagedInventoryPath,
+        "--notices", $stagedNoticesPath,
+        "--dll", $libmpvDll
+    )
+    $lgplLocalResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplLocalArgs
+    if ($lgplLocalResult.ExitCode -ne 0) {
+        $detail = if ($lgplLocalResult.Output) { ": $($lgplLocalResult.Output)" } else { "" }
+        throw "verify_windows_lgpl_release.py --verify-local failed on staged layout (exit $($lgplLocalResult.ExitCode))$detail"
+    }
+    if ($lgplLocalResult.Output) {
+        Write-Host $lgplLocalResult.Output
+    }
+    if ($hasAllReleaseSourceParams) {
+        Write-Host "Verifying Windows LGPL companion source materials & staging WINDOWS-NATIVE-SOURCE-OFFER.txt..."
+        $lgplMaterialsArgs = @(
+            "-B", $verifyWindowsLgplPy,
+            "--verify-materials", $materialsFullPath,
+            "--inventory", $stagedInventoryPath,
+            "--notices", $stagedNoticesPath,
+            "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
+            "--source-url", $ReleaseSourceUrl.Trim(),
+            "--app-version", $appVersionShort,
+            "--write-offer", $dstOfferPath
+        )
+        $lgplMaterialsResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $lgplMaterialsArgs
+        if ($lgplMaterialsResult.ExitCode -ne 0) {
+            $detail = if ($lgplMaterialsResult.Output) { ": $($lgplMaterialsResult.Output)" } else { "" }
+            throw "verify_windows_lgpl_release.py --verify-materials failed before MakeAppx (exit $($lgplMaterialsResult.ExitCode))$detail"
+        }
+        if (-not (Test-Path -LiteralPath $dstOfferPath -PathType Leaf) -or (Get-Item -LiteralPath $dstOfferPath).Length -le 0) {
+            throw "REFUSING TO PACKAGE: Expected $dstOfferPath was not created before MakeAppx."
+        }
+        if ($lgplMaterialsResult.Output) {
+            Write-Host $lgplMaterialsResult.Output
+        }
+    }
 }
 
-# 6. Optional signing (explicit PFX or temporary self-signed dev cert cleanly deleted unless -KeepTempCert)
+# 5-7. Stage MSIX, sign, validate WACK when requested, and atomically promote $OutputMsixPath only after all gates pass.
+$outputFullPath = [System.IO.Path]::GetFullPath($OutputMsixPath)
+$outputParent = Split-Path -Parent $outputFullPath
+if (-not [string]::IsNullOrWhiteSpace($outputParent)) {
+    New-Item -ItemType Directory -Path $outputParent -Force | Out-Null
+}
+$txId = [System.Guid]::NewGuid().ToString("N")
+$stagedMsixPath = Join-Path $buildDir "DialbirdDesktop.staged.$txId.msix"
+$promoteTempPath = Join-Path $outputParent ".DialbirdDesktop.$txId.tmp.msix"
 $tempCertCreated = $null
+
 try {
+    Write-Host "Packing staged MSIX with MakeAppx.exe -> $stagedMsixPath"
+    & $makeAppxExe pack /d $msixLayout /p $stagedMsixPath /o
+    if ($LASTEXITCODE -ne 0) {
+        throw "MakeAppx pack failed ($LASTEXITCODE)"
+    }
+    if (-not (Test-Path -LiteralPath $stagedMsixPath -PathType Leaf) -or (Get-Item -LiteralPath $stagedMsixPath).Length -le 0) {
+        throw "MakeAppx produced missing or empty MSIX at $stagedMsixPath"
+    }
+
     $activePfx = $CertPfxPath
     $activePass = $CertPassword
     if ([string]::IsNullOrWhiteSpace($activePfx) -and $CreateTempSelfSignedCert) {
@@ -224,13 +410,149 @@ try {
 
     if (-not [string]::IsNullOrWhiteSpace($activePfx)) {
         if (-not $signToolExe) {
-            throw "SignTool.exe not found to sign $OutputMsixPath"
+            throw "SignTool.exe not found to sign $stagedMsixPath"
         }
-        Write-Host "Signing MSIX with SignTool.exe..."
-        & $signToolExe sign /fd SHA256 /f $activePfx /p $activePass $OutputMsixPath
+        Write-Host "Signing staged MSIX with SignTool.exe..."
+        $signArgs = @("sign", "/fd", "SHA256", "/f", $activePfx)
+        if (-not [string]::IsNullOrEmpty($activePass)) {
+            $signArgs += @("/p", $activePass)
+        }
+        $signArgs += $stagedMsixPath
+        & $signToolExe @signArgs
         if ($LASTEXITCODE -ne 0) {
             throw "SignTool failed ($LASTEXITCODE)"
         }
+    }
+
+    if ($RunWack) {
+        $appcert = "C:\Program Files (x86)\Windows Kits\10\App Certification Kit\appcert.exe"
+        if (-not (Test-Path -LiteralPath $appcert -PathType Leaf)) {
+            $appcert = Find-WinSdkTool "appcert.exe" $appcert
+        }
+        if (-not $appcert) {
+            $appcert = Get-Command "appcert.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+        }
+        if (-not $appcert -or -not (Test-Path -LiteralPath $appcert -PathType Leaf)) {
+            throw "Windows App Certification Kit (appcert.exe) is required when -RunWack is specified, but was not found."
+        }
+        $wackOut = Join-Path $buildDir "wack-report.xml"
+        if (Test-Path -LiteralPath $wackOut) {
+            Remove-Item -LiteralPath $wackOut -Force
+        }
+        Write-Host "Running Windows App Certification Kit..."
+        & $appcert test -appxpackagepath $stagedMsixPath -reportoutputpath $wackOut
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows App Certification Kit (WACK) failed with exit code $LASTEXITCODE; inspect $wackOut"
+        }
+        if (-not (Test-Path -LiteralPath $wackOut -PathType Leaf)) {
+            throw "Windows App Certification Kit (WACK) did not produce expected report at $wackOut"
+        }
+        try {
+            [xml]$wackXml = Get-Content -LiteralPath $wackOut -Raw -Encoding UTF8
+            $overallResult = $wackXml.DocumentElement.GetAttribute("OVERALL_RESULT")
+            if ([string]::IsNullOrWhiteSpace($overallResult) -or $overallResult.Trim().ToUpperInvariant() -ne "PASS") {
+                throw "Windows App Certification Kit (WACK) reported OVERALL_RESULT='$overallResult' in $wackOut"
+            }
+        } catch [System.Xml.XmlException] {
+            throw "Windows App Certification Kit (WACK) produced invalid XML report at $wackOut"
+        }
+    }
+
+    $stagedHash = (Get-FileHash -LiteralPath $stagedMsixPath -Algorithm SHA256).Hash
+    Copy-Item -LiteralPath $stagedMsixPath -Destination $promoteTempPath -Force
+    $copiedHash = (Get-FileHash -LiteralPath $promoteTempPath -Algorithm SHA256).Hash
+    if ($copiedHash -ne $stagedHash) {
+        throw "Staged MSIX integrity check failed before promotion ($copiedHash != $stagedHash)"
+    }
+
+    Write-Host "Running pre-promotion recursive media, nested-JAR, license & locale verification on staged MSIX..."
+    Test-ReleaseArchiveMedia -Packages @($promoteTempPath)
+
+    if ($pythonExe) {
+        $verifyPy = Join-Path $androidDir "scripts\verify-release-media.py"
+        $verifyResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList @($verifyPy, $promoteTempPath)
+        if ($verifyResult.ExitCode -ne 0) {
+            $detail = if ($verifyResult.Output) { ": $($verifyResult.Output)" } else { "" }
+            throw "verify-release-media.py failed on staged MSIX (exit $($verifyResult.ExitCode))$detail"
+        }
+        if ($verifyResult.Output) {
+            Write-Host $verifyResult.Output
+        }
+
+        $msixLgplArgs = @(
+            "-B", $verifyWindowsLgplPy,
+            "--verify-local",
+            "--inventory", $stagedInventoryPath,
+            "--notices", $stagedNoticesPath,
+            "--dll", $libmpvDll,
+            "--msix", $promoteTempPath
+        )
+        if ($hasAllReleaseSourceParams) {
+            $msixLgplArgs += @(
+                "--verify-materials", $materialsFullPath,
+                "--expected-sha256", $ReleaseSourceMaterialsSha256.Trim(),
+                "--source-url", $ReleaseSourceUrl.Trim(),
+                "--app-version", $appVersionShort,
+                "--require-msix-offer"
+            )
+        }
+        $msixLgplResult = Invoke-ReleaseNativeCommand -FilePath $pythonExe -ArgumentList $msixLgplArgs
+        if ($msixLgplResult.ExitCode -ne 0) {
+            $detail = if ($msixLgplResult.Output) { ": $($msixLgplResult.Output)" } else { "" }
+            throw "verify_windows_lgpl_release.py failed on signed MSIX (exit $($msixLgplResult.ExitCode))$detail"
+        }
+        if ($msixLgplResult.Output) {
+            Write-Host $msixLgplResult.Output
+        }
+    }
+
+    $publishLock = Enter-ReleasePublishLock -Directory (Split-Path -Parent $outputFullPath)
+    $backupPath = $null
+    try {
+        $prePromoteHash = (Get-FileHash -LiteralPath $promoteTempPath -Algorithm SHA256).Hash
+        if ($prePromoteHash -ne $stagedHash) {
+            throw "Staged MSIX changed before promotion ($prePromoteHash != $stagedHash)"
+        }
+        if ([IO.File]::Exists($outputFullPath)) {
+            $backupPath = "$outputFullPath.bak.$txId"
+            try {
+                [IO.File]::Replace($promoteTempPath, $outputFullPath, $backupPath)
+                $promotedHash = (Get-FileHash -LiteralPath $outputFullPath -Algorithm SHA256).Hash
+                if ($promotedHash -ne $stagedHash) {
+                    throw "Promoted MSIX hash mismatch ($promotedHash != $stagedHash)"
+                }
+            } catch {
+                $replaceError = $_
+                if ([IO.File]::Exists($backupPath)) {
+                    try {
+                        if ([IO.File]::Exists($outputFullPath)) {
+                            [IO.File]::Replace($backupPath, $outputFullPath, [NullString]::Value)
+                        } else {
+                            [IO.File]::Move($backupPath, $outputFullPath)
+                        }
+                    } catch {
+                        throw "MSIX promotion failed ($replaceError) and rollback from $backupPath failed: $_"
+                    }
+                }
+                throw $replaceError
+            }
+        } else {
+            [IO.File]::Move($promoteTempPath, $outputFullPath)
+            $promotedHash = (Get-FileHash -LiteralPath $outputFullPath -Algorithm SHA256).Hash
+            if ($promotedHash -ne $stagedHash) {
+                [IO.File]::Delete($outputFullPath)
+                throw "Promoted MSIX hash mismatch ($promotedHash != $stagedHash)"
+            }
+        }
+        if ($backupPath -and [IO.File]::Exists($backupPath)) {
+            try {
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+            } catch {
+                Write-Warning "MSIX promoted successfully, but backup cleanup failed for ${backupPath}: $_"
+            }
+        }
+    } finally {
+        $publishLock.Dispose()
     }
 } finally {
     if ($tempCertCreated -and -not $KeepTempCert) {
@@ -238,23 +560,14 @@ try {
         $tmpPfx = Join-Path $buildDir "temp-dev-cert.pfx"
         if (Test-Path $tmpPfx) { Remove-Item $tmpPfx -Force -ErrorAction SilentlyContinue }
     }
-}
-
-# 7. Optional WACK validation (only if appcert.exe is installed).
-if ($RunWack) {
-    $appcert = "C:\Program Files (x86)\Windows Kits\10\App Certification Kit\appcert.exe"
-    if (Test-Path $appcert) {
-        $wackOut = Join-Path $buildDir "wack-report.xml"
-        Write-Host "Running Windows App Certification Kit..."
-        & $appcert test -appxpackagepath $OutputMsixPath -reportoutputpath $wackOut
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "WACK exited with $LASTEXITCODE; inspect $wackOut"
-        }
-    } else {
-        Write-Warning "Windows App Certification Kit (appcert.exe) is not installed on this machine; skipping WACK."
+    if (Test-Path -LiteralPath $promoteTempPath) {
+        Remove-Item -LiteralPath $promoteTempPath -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $stagedMsixPath) {
+        Remove-Item -LiteralPath $stagedMsixPath -Force -ErrorAction SilentlyContinue
     }
 }
 
-$msixSize = (Get-Item $OutputMsixPath).Length
-Write-Host "SUCCESS: Built $OutputMsixPath ($msixSize bytes)"
+$msixSize = (Get-Item -LiteralPath $outputFullPath).Length
+Write-Host "SUCCESS: Built $outputFullPath ($msixSize bytes)"
 Write-Host "Dual-launcher app-image staged at $packagedAppRoot"

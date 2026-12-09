@@ -24,11 +24,86 @@ data class ParentRules(
     val channels: Set<String> = emptySet(),
     val groups: Set<String> = emptySet(),
     val lockReplays: Boolean = false,
+    val blockAdult: Boolean = false,
+    val maxRating: String? = null,
 ) {
     val restricted get() = enabled && !unlocked
-    fun blocks(id: String, group: String, identity: String) =
-        restricted && (id in channels || group in groups || (identity.isNotEmpty() && "feed:$identity" in channels))
-    fun allows(channel: ChannelEntity) = !blocks(channel.channelId, channel.bucket, channel.canonicalKey)
+    val hasRatingCeiling: Boolean get() = restricted && !maxRating.isNullOrBlank()
+    fun blocks(id: String, group: String, identity: String): Boolean {
+        if (!restricted) return false
+        if (id in channels ||
+            (identity.isNotEmpty() && "feed:$identity" in channels) ||
+            (group.isNotBlank() && groups.any { it.trim().equals(group.trim(), ignoreCase = true) })
+        ) {
+            return true
+        }
+        return blockAdult && ParentalGate.isAdultCategory(group)
+    }
+
+    fun allows(channel: ChannelEntity): Boolean {
+        if (blocks(channel.channelId, channel.bucket, channel.canonicalKey)) return false
+        if (restricted && blockAdult &&
+            (ParentalGate.isAdultCategory(channel.rawGroup) || ParentalGate.isAdultCategory(channel.title))
+        ) {
+            return false
+        }
+        return true
+    }
+}
+
+data class LockoutEvaluation(
+    val waitMs: Long,
+    val sameBoot: Boolean,
+    val shouldUpdateElapsedAnchor: Boolean,
+    val shouldClearExpired: Boolean,
+)
+
+/**
+ * Shared monotonic + wall-clock PIN lockout evaluator used by [ParentalControls] and
+ * `ProfileController` so boot-reset (`boot < 0`) edge cases never resurrect stale lockouts.
+ */
+object ParentalLockoutPolicy {
+    fun evaluateLockout(
+        nowMs: Long,
+        uptimeMs: Long,
+        boot: Int,
+        retryEndElapsedMs: Long,
+        storedRetryBoot: Int,
+        retryWallMs: Long,
+        activeLockoutMs: Long,
+    ): LockoutEvaluation {
+        val bootReliable = boot >= 0 && storedRetryBoot >= 0
+        val wallWait = if (retryWallMs > 0L) (retryWallMs - nowMs).coerceIn(0L, activeLockoutMs) else 0L
+        val sameBoot = when {
+            retryEndElapsedMs <= 0L -> false
+            bootReliable -> storedRetryBoot == boot
+            // When boot count/session token is unavailable (boot < 0), both monotonic range
+            // [0..activeLockoutMs] AND unexpired wall deadline (when recorded) are required so
+            // a reboot or fresh session whose monotonic elapsed grows past (retryEnd - lockout)
+            // never resurrects a stale lockout.
+            else -> storedRetryBoot == boot &&
+                uptimeMs >= 0L &&
+                (retryEndElapsedMs - uptimeMs) in 0L..activeLockoutMs &&
+                (retryWallMs <= 0L || nowMs < retryWallMs)
+        }
+        val waitMs = when {
+            retryEndElapsedMs <= 0L -> wallWait
+            sameBoot -> {
+                val monoWait = (retryEndElapsedMs - uptimeMs).coerceIn(0L, activeLockoutMs)
+                if (!bootReliable && retryWallMs > 0L) minOf(monoWait, wallWait) else monoWait
+            }
+            else -> {
+                val boundedUptime = uptimeMs.coerceAtLeast(0L)
+                minOf(wallWait, (activeLockoutMs - boundedUptime).coerceAtLeast(0L))
+            }
+        }
+        return LockoutEvaluation(
+            waitMs = waitMs,
+            sameBoot = sameBoot,
+            shouldUpdateElapsedAnchor = waitMs > 0L && (retryEndElapsedMs <= 0L || !sameBoot),
+            shouldClearExpired = waitMs <= 0L && (retryEndElapsedMs != 0L || retryWallMs != 0L),
+        )
+    }
 }
 
 interface ParentalControlsMessageResolver {
@@ -53,13 +128,17 @@ class ParentalControls(
 ) {
     private val lock = SynchronizedObject()
 
-    fun rules(unlocked: Boolean = false) = ParentRules(
-        prefs.contains("verifier"),
-        unlocked,
-        prefs.getStringSet("channels", emptySet()).toSet(),
-        prefs.getStringSet("groups", emptySet()).toSet(),
-        prefs.getBoolean("replays", false),
-    )
+    fun rules(unlocked: Boolean = false): ParentRules = synchronized(lock) {
+        ParentRules(
+            enabled = prefs.contains("verifier"),
+            unlocked = unlocked,
+            channels = prefs.getStringSet("channels", emptySet()).toSet(),
+            groups = prefs.getStringSet("groups", emptySet()).toSet(),
+            lockReplays = prefs.getBoolean("replays", false),
+            blockAdult = prefs.getBoolean("blockAdult", false),
+            maxRating = prefs.getString("maxRating", null)?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
 
     fun setPin(pin: String) = synchronized(lock) {
         if (prefs.contains("verifier")) {
@@ -89,17 +168,23 @@ class ParentalControls(
         val uptime = elapsed()
         val boot = bootCount()
         val retryEnd = prefs.getLong("retryElapsed", 0L)
-        val sameBoot = prefs.getInt("retryBoot", -2) == boot
+        val storedRetryBoot = prefs.getInt("retryBoot", -2)
         val activeLockoutMs = prefs.getLong("lockoutDurationMs", LOCKOUT_DURATIONS_MS[0])
             .coerceIn(LOCKOUT_DURATIONS_MS[0], MAX_LOCKOUT_MS)
-        val wait = when {
-            retryEnd == 0L -> (prefs.getLong("retry", 0L) - now).coerceIn(0L, activeLockoutMs)
-            sameBoot -> retryEnd - uptime
-            else -> activeLockoutMs - uptime
-        }
+        val retryWall = prefs.getLong("retry", 0L)
+        val eval = ParentalLockoutPolicy.evaluateLockout(
+            nowMs = now,
+            uptimeMs = uptime,
+            boot = boot,
+            retryEndElapsedMs = retryEnd,
+            storedRetryBoot = storedRetryBoot,
+            retryWallMs = retryWall,
+            activeLockoutMs = activeLockoutMs,
+        )
+        val wait = eval.waitMs
         if (wait > 0L) {
-            if (retryEnd == 0L || !sameBoot) {
-                val boundedEnd = if (retryEnd == 0L) uptime + wait else activeLockoutMs
+            if (eval.shouldUpdateElapsedAnchor) {
+                val boundedEnd = (uptime + wait).coerceAtLeast(1L)
                 check(
                     prefs.edit(commit = true) {
                         putLong("retryElapsed", boundedEnd)
@@ -109,7 +194,7 @@ class ParentalControls(
             }
             val secs = ((wait + 999L) / 1000L).toInt().coerceAtLeast(1)
             throw ParentalLockoutException(messageResolver.tryAgainSeconds(secs))
-        } else if (retryEnd != 0L && !sameBoot) {
+        } else if (eval.shouldClearExpired) {
             check(
                 prefs.edit(commit = true) {
                     putLong("retryElapsed", 0L)
@@ -120,9 +205,13 @@ class ParentalControls(
         }
         val salt = prefs.getString("salt", null) ?: return@synchronized false
         val hash = prefs.getString("verifier", null) ?: return@synchronized false
+        val saltBytes = runCatching { Base64.Default.decode(salt) }.getOrNull()
+            ?.takeIf { it.isNotEmpty() } ?: return@synchronized false
+        val hashBytes = runCatching { Base64.Default.decode(hash) }.getOrNull()
+            ?.takeIf { it.isNotEmpty() } ?: return@synchronized false
         val matches = PIN_RE.matches(pin) && PlatformCrypto.constantTimeEquals(
-            Base64.Default.decode(hash),
-            derive(pin, Base64.Default.decode(salt)),
+            hashBytes,
+            derive(pin, saltBytes),
         )
         if (matches) {
             check(
@@ -139,7 +228,7 @@ class ParentalControls(
         }
         val count = prefs.getInt("attempts", 0) + 1
         if (count >= 5) {
-            val nextLevel = (prefs.getInt("lockoutLevel", 0) + 1).coerceAtMost(LOCKOUT_DURATIONS_MS.size)
+            val nextLevel = (prefs.getInt("lockoutLevel", 0).coerceAtLeast(0) + 1).coerceAtMost(LOCKOUT_DURATIONS_MS.size)
             val durationMs = LOCKOUT_DURATIONS_MS[nextLevel - 1]
             check(
                 prefs.edit(commit = true) {
@@ -165,12 +254,16 @@ class ParentalControls(
     }
 
     fun save(rules: ParentRules) = synchronized(lock) {
-        prefs.edit(commit = false) {
-            putStringSet("channels", rules.channels)
-            putStringSet("groups", rules.groups)
-            putBoolean("replays", rules.lockReplays)
-        }
-        Unit
+        check(
+            prefs.edit(commit = true) {
+                putStringSet("channels", rules.channels)
+                putStringSet("groups", rules.groups)
+                putBoolean("replays", rules.lockReplays)
+                putBoolean("blockAdult", rules.blockAdult)
+                val cleanRating = rules.maxRating?.trim()?.takeIf { it.isNotEmpty() }
+                if (cleanRating != null) putString("maxRating", cleanRating) else remove("maxRating")
+            },
+        )
     }
 
     fun disable() = synchronized(lock) {

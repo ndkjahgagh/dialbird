@@ -11,6 +11,8 @@ import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastTargetRef
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.PlexPlaybackMode
+import com.dialbird.app.data.config.PlexRouteTier
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.EpgProgramEntity
@@ -19,6 +21,8 @@ import com.dialbird.app.data.sync.PlaybackActivityGate
 import com.dialbird.app.jellyfin.JellyfinItem
 import com.dialbird.app.jellyfin.JellyfinPlaybackPlan
 import com.dialbird.app.player.ViewerTransport
+import com.dialbird.app.plex.PlexMediaItem
+import com.dialbird.app.plex.PlexPlaybackPlan
 import com.dialbird.app.recording.ProviderQuota
 import com.dialbird.app.recording.StreamCapacity
 import com.dialbird.app.recording.forSource
@@ -52,12 +56,22 @@ interface CastHost {
     fun requestCastForTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
     fun executeCastTarget(target: ActivePlaybackTarget, startPositionMs: Long = 0L)
     fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean)
+    fun bindCastProgressOwner(profileId: String?) {}
     fun persistCastNonLiveProgress(
         markCompleted: Boolean = false,
         overridePosMs: Long? = null,
         overrideDurMs: Long? = null,
         includeJellyfin: Boolean = true,
     )
+    fun persistCastNonLiveProgressWithPlexState(
+        markCompleted: Boolean = false,
+        overridePosMs: Long? = null,
+        overrideDurMs: Long? = null,
+        includeJellyfin: Boolean = true,
+        plexStopped: Boolean = false,
+        plexPaused: Boolean = false,
+    ) = persistCastNonLiveProgress(markCompleted, overridePosMs, overrideDurMs, includeJellyfin)
+    fun isTargetAllowedByHost(target: ActivePlaybackTarget?, rules: ParentRules): Boolean? = null
     fun stopActiveJellyfinSessionIfNeeded(target: ActivePlaybackTarget?, posMs: Long? = null, isPaused: Boolean = true)
     fun resumeSinglePlayerIfPaused()
     /** `_sleepTimerEndsAtMs.value = null` then `sleepTimerJob?.cancel()`. */
@@ -116,6 +130,12 @@ class CastSessionController(
     private fun MainUiState.quotaFor(id: String) =
         ProviderQuota.forSource(id, sources, multiViewBudget.accountBySource)
 
+    fun updateActiveCastTarget(target: ActivePlaybackTarget?, ref: CastTargetRef?) {
+        activeCastTarget = target
+        host.bindCastProgressOwner(ref?.localOwnerProfileId)
+        persistActiveCastRef(ref)
+    }
+
     fun persistActiveCastRef(ref: CastTargetRef?) {
         if (ref == null) {
             prefs.clearLastCastRef()
@@ -136,11 +156,27 @@ class CastSessionController(
         return runCatching { prefJson.decodeFromString<CastTargetRef>(raw) }.getOrNull()
     }
 
-    fun hasAcknowledgedCastWarning(): Boolean =
-        prefs.isCastWarningAcknowledged()
+    private fun castWarningScopeKey(
+        state: MainUiState = ui.value,
+        device: com.dialbird.app.cast.CastSessionUiState = castController.state.value,
+    ): String {
+        val profileId = state.activeProfile.id.ifBlank { com.dialbird.app.data.db.UserProfileEntity.DEFAULT_ID }
+        val receiverKey = device.deviceName.trim().ifBlank { "default_receiver" }
+        return "$profileId|$receiverKey"
+    }
+
+    fun hasAcknowledgedCastWarning(): Boolean {
+        val st = ui.value
+        val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
+        if (!ParentalGate.allowsExternalHandoff(effRules)) return false
+        return prefs.isCastWarningAcknowledged(castWarningScopeKey(st, castController.state.value))
+    }
 
     fun acknowledgeCastWarning() {
-        prefs.acknowledgeCastWarning()
+        val st = ui.value
+        val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
+        if (!ParentalGate.allowsExternalHandoff(effRules)) return
+        prefs.acknowledgeCastWarning(castWarningScopeKey(st, castController.state.value))
     }
 
     fun stopCastPlaybackIfMatches(predicate: (ActivePlaybackTarget?) -> Boolean) {
@@ -159,6 +195,7 @@ class CastSessionController(
             is ActivePlaybackTarget.ReplayVod -> target.replay.sourceId
             is ActivePlaybackTarget.IptvVodItem -> target.item.sourceId
             is ActivePlaybackTarget.JellyfinItemTarget -> return "jellyfin"
+            is ActivePlaybackTarget.PlexItemTarget -> return "plex"
             null -> return null
         }
         return ui.value.quotaFor(sourceId).account
@@ -197,6 +234,11 @@ class CastSessionController(
             type = "jellyfin",
             sourceId = "jellyfin",
             vodItemId = target.item.id,
+        )
+        is ActivePlaybackTarget.PlexItemTarget -> CastTargetRef(
+            type = "plex",
+            sourceId = "plex",
+            vodItemId = target.item.ratingKey,
         )
     }
 
@@ -248,10 +290,16 @@ class CastSessionController(
             "vod" -> {
                 if (!st.iptvVodEnabled || ref.vodItemId.isBlank() || ref.sourceId.isBlank()) return null
                 if (st.sources.none { it.id == ref.sourceId && it.enabled }) return null
+                val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
                 val targetId = ref.vodEpisodeId.ifBlank { ref.vodItemId }
-                val matched = host.findResidentIptvVodMatch(st, targetId) ?: host.findResidentIptvVodMatch(st, ref.vodItemId)
+                val matched = host.findResidentIptvVodMatch(st, targetId)?.takeIf { (item, episode) ->
+                    item.sourceId == ref.sourceId && item.id == ref.vodItemId &&
+                        (episode?.id ?: "") == ref.vodEpisodeId
+                }
                 if (matched != null) {
                     ActivePlaybackTarget.IptvVodItem(item = matched.first, episode = matched.second)
+                } else if (effRules.restricted || !st.activeProfile.allowedGroupsJson.isNullOrBlank()) {
+                    null
                 } else {
                     val carrierItem = VodCatalogItem(
                         id = ref.vodItemId,
@@ -274,17 +322,22 @@ class CastSessionController(
             }
             "jellyfin" -> {
                 if (!st.jellyfin.isConfigured || ref.vodItemId.isBlank()) return null
+                val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
                 val jf = st.jellyfin
                 val matched = listOf(jf.resumeItems, jf.nextUpItems, jf.latestItems, jf.browseItems, jf.detailEpisodes)
                     .asSequence()
                     .flatten()
                     .firstOrNull { it.id == ref.vodItemId }
                     ?: jf.selectedDetailItem?.takeIf { it.id == ref.vodItemId }
-                    ?: JellyfinItem(
-                        id = ref.vodItemId,
-                        name = st.cast.activeTitle.ifBlank { ref.vodItemId },
-                        type = "Movie",
-                    )
+                    ?: if (effRules.restricted || !st.activeProfile.allowedGroupsJson.isNullOrBlank()) {
+                        return null
+                    } else {
+                        JellyfinItem(
+                            id = ref.vodItemId,
+                            name = st.cast.activeTitle.ifBlank { ref.vodItemId },
+                            type = "Movie",
+                        )
+                    }
                 ActivePlaybackTarget.JellyfinItemTarget(
                     item = matched,
                     plan = JellyfinPlaybackPlan(
@@ -292,6 +345,39 @@ class CastSessionController(
                         mediaSourceId = "",
                         playSessionId = "",
                         directPlayUrl = "",
+                    ),
+                )
+            }
+            "plex" -> {
+                if (!st.enabledModules.plex || !st.plex.isConfigured || ref.vodItemId.isBlank()) return null
+                val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
+                val px = st.plex
+                val matched = sequenceOf(
+                    px.hubs.asSequence().flatMap { it.items.asSequence() },
+                    px.sectionItems.asSequence(),
+                    px.searchResults.asSequence(),
+                    px.detailChildren.asSequence(),
+                    listOfNotNull(px.detailItem).asSequence(),
+                ).flatten().firstOrNull { it.ratingKey == ref.vodItemId }
+                    ?: if (effRules.restricted || !st.activeProfile.allowedGroupsJson.isNullOrBlank()) {
+                        return null
+                    } else {
+                        PlexMediaItem(
+                            ratingKey = ref.vodItemId,
+                            key = "/library/metadata/${ref.vodItemId}",
+                            type = "movie",
+                            title = st.cast.activeTitle.ifBlank { ref.vodItemId },
+                        )
+                    }
+                ActivePlaybackTarget.PlexItemTarget(
+                    item = matched,
+                    plan = PlexPlaybackPlan(
+                        ratingKey = matched.ratingKey,
+                        sessionIdentifier = "",
+                        playbackMode = PlexPlaybackMode.AUTO,
+                        routeTier = px.activeRouteTier ?: PlexRouteTier.LAN_HTTP,
+                        primaryUrl = "",
+                        apiBaseUrl = px.activeBaseUrl,
                     ),
                 )
             }
@@ -304,42 +390,53 @@ class CastSessionController(
         val st = ui.value
         if (castController.isRemoteMediaIdle()) {
             StreamCapacity.device.release(castCapacityOwner)
-            activeCastTarget = null
+            updateActiveCastTarget(null, null)
             pendingResumedCastRef = null
-            persistActiveCastRef(null)
+            return
+        }
+        val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
+        if (!ParentalGate.allowsExternalHandoff(effRules)) {
+            disconnectCast()
             return
         }
         val remoteHash = castController.currentRemoteContentHash().orEmpty()
         val directRef = (explicitRef ?: castController.currentRemoteTargetRef())?.takeIf { candidate ->
-            candidate.contentHash.isEmpty() || remoteHash.isEmpty() || candidate.contentHash == remoteHash
+            if (remoteHash.isNotEmpty()) {
+                candidate.contentHash.isNotEmpty() && candidate.contentHash == remoteHash
+            } else {
+                candidate.contentHash.isEmpty()
+            }
         }
-        val fallbackRef = if (directRef == null && remoteHash.isNotEmpty()) {
+        val localRef = if (remoteHash.isNotEmpty()) {
             loadPersistedCastRefForSession(castController.currentSessionId())?.takeIf { saved ->
                 saved.contentHash.isNotEmpty() && saved.contentHash == remoteHash
             }
         } else {
             null
         }
-        val ref = directRef ?: fallbackRef
+        val ref = (directRef ?: localRef)?.let { verified ->
+            verified.copy(localOwnerProfileId = localRef?.takeIf {
+                it.loadNonce.isNotEmpty() && it.loadNonce == verified.loadNonce
+            }?.localOwnerProfileId)
+        }
         if (ref == null) {
             // Receiver is playing unverified/external media: clear any stale Dialbird ref & capacity lease,
             // and fail closed under parental controls.
             StreamCapacity.device.release(castCapacityOwner)
-            activeCastTarget = null
+            updateActiveCastTarget(null, null)
             pendingResumedCastRef = null
-            persistActiveCastRef(null)
-            if (st.parent.restricted) {
+            if (effRules.restricted) {
                 disconnectCast()
             }
             return
         }
-        if (st.parent.restricted && ref.type in setOf("replay", "vod", "jellyfin") && st.parent.lockReplays) {
+        if (effRules.restricted && ref.type in setOf("replay", "vod", "jellyfin", "plex") && effRules.lockReplays) {
             disconnectCast()
             return
         }
         val resolved = resolveCastTargetFromRef(ref)
         if (resolved == null) {
-            if (st.parent.restricted && st.hasLoadedCatalog) {
+            if (effRules.restricted && st.hasLoadedCatalog) {
                 disconnectCast()
                 return
             }
@@ -348,7 +445,7 @@ class CastSessionController(
             return
         }
         pendingResumedCastRef = null
-        if (!isTargetAllowedByRules(resolved, st.parent)) {
+        if (!(host.isTargetAllowedByHost(resolved, st.parent) ?: isTargetAllowedByRules(resolved, st.parent))) {
             disconnectCast()
             return
         }
@@ -358,6 +455,7 @@ class CastSessionController(
             is ActivePlaybackTarget.ReplayVod -> resolved.replay.sourceId
             is ActivePlaybackTarget.IptvVodItem -> resolved.item.sourceId
             is ActivePlaybackTarget.JellyfinItemTarget -> "jellyfin"
+            is ActivePlaybackTarget.PlexItemTarget -> "plex"
         }
         val quota = st.quotaFor(sourceId)
         val acquired = StreamCapacity.device.watch(
@@ -371,8 +469,7 @@ class CastSessionController(
             stopCastingForPreemption()
             return
         }
-        activeCastTarget = resolved
-        persistActiveCastRef(ref)
+        updateActiveCastTarget(resolved, ref)
         if (st.singlePlayer.isSinglePlayerOpen) {
             host.commitCastSinglePlayerState(resolved, recordRecents = false)
         }
@@ -418,17 +515,15 @@ class CastSessionController(
                 // Wait for receiver media status callback (onRemoteMediaHydrated) to corroborate content identity.
                 pendingCastTarget = null
                 pendingCastStartPosMs = 0L
-            } else if (!hasAcknowledgedCastWarning() &&
-                !ParentalGate.allowsExternalHandoff(ui.value.parent)
-            ) {
+            } else if (!ParentalGate.allowsExternalHandoff(ui.value.effectiveParentRules)) {
                 if (isResume) {
-                    persistActiveCastRef(null)
+                    updateActiveCastTarget(null, null)
                 }
                 cancelCastCredentialWarning()
                 toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             } else {
                 if (isResume) {
-                    persistActiveCastRef(null)
+                    updateActiveCastTarget(null, null)
                 }
                 val currentLocal = playback.activeTarget
                 val pending = pendingCastTarget
@@ -452,45 +547,28 @@ class CastSessionController(
         }
         castController.onSessionDisconnected = { lastPosMs, lastDurMs ->
             val prevTarget = activeCastTarget
-            val prevAccount = castAccountForTarget(prevTarget)
-            host.persistCastNonLiveProgress(overridePosMs = lastPosMs, overrideDurMs = lastDurMs, includeJellyfin = false)
-            host.stopActiveJellyfinSessionIfNeeded(target = prevTarget, posMs = lastPosMs.takeIf { it > 0L }, isPaused = true)
-            castLoadJob?.cancel()
-            castLoadJob = null
-            castToLocalHandoffJob?.cancel()
-            castToLocalHandoffJob = null
-            StreamCapacity.device.release(castCapacityOwner)
-            if (prevTarget != null) {
-                ViewerTransport.remoteCastClosed(prevAccount)
-            }
-            activeCastTarget = null
-            pendingCastTarget = null
-            pendingCastStartPosMs = 0L
-            pendingResumedCastRef = null
-            persistActiveCastRef(null)
+            teardownRemotePlayback(
+                target = prevTarget,
+                overridePosMs = lastPosMs,
+                overrideDurMs = lastDurMs,
+                plexStopped = true,
+                cancelLoadJob = true,
+                cancelHandoffJob = true,
+                clearPendingTarget = true,
+                alwaysPersistAndRelease = true,
+            )
             host.clearSleepTimer()
             ui.update { it.copy(cast = castController.state.value, showCastCredentialWarning = false) }
-            if (ui.value.singlePlayer.isSinglePlayerOpen) {
-                if (prevTarget == null && host.hasSlot0()) {
-                    host.resumeSinglePlayerIfPaused()
-                } else if (!host.hasActivePlayback()) {
-                    playback.closeSinglePlayer()
-                }
-            }
+            restoreLocalPlaybackAfterCastDisconnect(prevTarget)
         }
         castController.onMediaError = { reason ->
             val prevTarget = activeCastTarget
-            val prevAccount = castAccountForTarget(prevTarget)
             val castPosMs = castController.progress.value.positionMs.takeIf { it > 0L }
-            if (prevTarget != null) {
-                host.persistCastNonLiveProgress(includeJellyfin = false)
-                host.stopActiveJellyfinSessionIfNeeded(target = prevTarget, posMs = castPosMs, isPaused = true)
-                StreamCapacity.device.release(castCapacityOwner)
-                ViewerTransport.remoteCastClosed(prevAccount)
-                activeCastTarget = null
-            }
-            pendingResumedCastRef = null
-            persistActiveCastRef(null)
+            teardownRemotePlayback(
+                target = prevTarget,
+                jellyfinPosMs = castPosMs,
+                plexStopped = true,
+            )
             val msg = when (reason) {
                 CastErrorReason.NETWORK_UNREACHABLE -> strings.str(VmStringKey.CAST_ERR_NETWORK)
                 CastErrorReason.UNSUPPORTED_FORMAT_OR_HEADERS -> strings.str(VmStringKey.CAST_ERR_FORMAT_OR_HEADERS)
@@ -500,42 +578,30 @@ class CastSessionController(
             toasts.showToast(msg)
         }
         castController.onMediaCanceled = { lastPosMs, lastDurMs ->
-            val prevTarget = activeCastTarget
-            val prevAccount = castAccountForTarget(prevTarget)
-            if (prevTarget != null) {
-                host.persistCastNonLiveProgress(overridePosMs = lastPosMs, overrideDurMs = lastDurMs, includeJellyfin = false)
-                host.stopActiveJellyfinSessionIfNeeded(target = prevTarget, posMs = lastPosMs.takeIf { it > 0L }, isPaused = true)
-                StreamCapacity.device.release(castCapacityOwner)
-                ViewerTransport.remoteCastClosed(prevAccount)
-                activeCastTarget = null
-            }
-            pendingResumedCastRef = null
-            persistActiveCastRef(null)
+            teardownRemotePlayback(
+                target = activeCastTarget,
+                overridePosMs = lastPosMs,
+                overrideDurMs = lastDurMs,
+                plexStopped = true,
+            )
         }
         castController.onMediaEnded = {
-            val prevTarget = activeCastTarget
-            val prevAccount = castAccountForTarget(prevTarget)
             val castProg = castController.progress.value
             val endPosMs = castProg.durationMs.takeIf { it > 0L }
                 ?: castProg.positionMs.takeIf { it > 0L }
-            host.persistCastNonLiveProgress(markCompleted = true, includeJellyfin = false)
-            host.stopActiveJellyfinSessionIfNeeded(target = prevTarget, posMs = endPosMs, isPaused = true)
-            StreamCapacity.device.release(castCapacityOwner)
-            if (prevTarget != null) {
-                ViewerTransport.remoteCastClosed(prevAccount)
-            }
-            activeCastTarget = null
-            pendingResumedCastRef = null
-            persistActiveCastRef(null)
+            teardownRemotePlayback(
+                target = activeCastTarget,
+                markCompleted = true,
+                jellyfinPosMs = endPosMs,
+                alwaysPersistAndRelease = true,
+            )
         }
     }
 
     fun showCastPicker(activity: FragmentActivity, isDarkPalette: Boolean) {
         val st = ui.value
         if (st.isTvDevice || !st.cast.isSupported) return
-        if (!st.cast.isConnected && !hasAcknowledgedCastWarning() &&
-            !ParentalGate.allowsExternalHandoff(st.parent)
-        ) {
+        if (!st.cast.isConnected && !ParentalGate.allowsExternalHandoff(st.effectiveParentRules)) {
             toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
@@ -549,14 +615,14 @@ class CastSessionController(
 
     fun confirmCastCredentialWarning() {
         if (!host.isHostForeground()) return
-        if (!ParentalGate.allowsExternalHandoff(ui.value.parent)) {
+        if (!ParentalGate.allowsExternalHandoff(ui.value.effectiveParentRules)) {
             cancelCastCredentialWarning()
             toasts.showToast(strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
         }
         val target = pendingCastTarget
         val startPos = pendingCastStartPosMs
-        if (target != null && !isTargetAllowedByRules(target, ui.value.parent)) {
+        if (target != null && !(host.isTargetAllowedByHost(target, ui.value.parent) ?: isTargetAllowedByRules(target, ui.value.parent))) {
             cancelCastCredentialWarning()
             host.selectSection(NavSection.SETTINGS)
             return
@@ -635,28 +701,7 @@ class CastSessionController(
         host.updateScoreAlertPolling()
     }
 
-    fun disconnectCast() {
-        val prevTarget = activeCastTarget
-        val prevAccount = castAccountForTarget(prevTarget)
-        val castPosMs = castController.progress.value.positionMs.takeIf { it > 0L }
-        host.persistCastNonLiveProgress(includeJellyfin = false)
-        host.stopActiveJellyfinSessionIfNeeded(target = prevTarget, posMs = castPosMs, isPaused = true)
-        castLoadJob?.cancel()
-        castLoadJob = null
-        castToLocalHandoffJob?.cancel()
-        castToLocalHandoffJob = null
-        activeCastTarget = null
-        pendingCastTarget = null
-        pendingCastStartPosMs = 0L
-        pendingResumedCastRef = null
-        persistActiveCastRef(null)
-        StreamCapacity.device.release(castCapacityOwner)
-        if (prevTarget != null) {
-            ViewerTransport.remoteCastClosed(prevAccount)
-        }
-        castController.disconnect(stopCasting = true, notifyDisconnected = false)
-        ui.update { it.copy(cast = castController.state.value, showCastCredentialWarning = false) }
-        host.clearSleepTimer()
+    private fun restoreLocalPlaybackAfterCastDisconnect(prevTarget: ActivePlaybackTarget?) {
         if (ui.value.singlePlayer.isSinglePlayerOpen) {
             if (prevTarget == null && host.hasSlot0()) {
                 host.resumeSinglePlayerIfPaused()
@@ -666,41 +711,132 @@ class CastSessionController(
         }
     }
 
-    fun stopCastingForPreemption() {
-        val prevTarget = activeCastTarget
-        val prevAccount = castAccountForTarget(prevTarget)
-        val castPosMs = castController.progress.value.positionMs.takeIf { it > 0L }
-        host.persistCastNonLiveProgress(includeJellyfin = false)
-        host.stopActiveJellyfinSessionIfNeeded(target = prevTarget, posMs = castPosMs, isPaused = true)
-        castLoadJob?.cancel()
-        castLoadJob = null
-        activeCastTarget = null
+    private fun teardownRemotePlayback(
+        target: ActivePlaybackTarget?,
+        markCompleted: Boolean = false,
+        overridePosMs: Long? = null,
+        overrideDurMs: Long? = null,
+        jellyfinPosMs: Long? = overridePosMs?.takeIf { it > 0L },
+        plexStopped: Boolean = false,
+        plexPaused: Boolean = false,
+        cancelLoadJob: Boolean = false,
+        cancelHandoffJob: Boolean = false,
+        clearPendingTarget: Boolean = false,
+        stopRemoteMediaFirst: Boolean = false,
+        disconnectDevice: Boolean = false,
+        alwaysPersistAndRelease: Boolean = false,
+    ) {
+        val prevAccount = castAccountForTarget(target)
+        if (target != null || alwaysPersistAndRelease) {
+            host.persistCastNonLiveProgressWithPlexState(
+                markCompleted = markCompleted,
+                overridePosMs = overridePosMs,
+                overrideDurMs = overrideDurMs,
+                includeJellyfin = false,
+                plexStopped = plexStopped,
+                plexPaused = plexPaused,
+            )
+            host.stopActiveJellyfinSessionIfNeeded(target = target, posMs = jellyfinPosMs, isPaused = true)
+        }
+        if (cancelLoadJob) {
+            castLoadJob?.cancel()
+            castLoadJob = null
+        }
+        if (cancelHandoffJob) {
+            castToLocalHandoffJob?.cancel()
+            castToLocalHandoffJob = null
+        }
+        updateActiveCastTarget(null, null)
+        if (clearPendingTarget) {
+            pendingCastTarget = null
+            pendingCastStartPosMs = 0L
+        }
         pendingResumedCastRef = null
-        persistActiveCastRef(null)
-        StreamCapacity.device.release(castCapacityOwner)
-        castController.stopRemoteMedia()
-        if (prevTarget != null) {
+        if (target != null || alwaysPersistAndRelease) {
+            StreamCapacity.device.release(castCapacityOwner)
+        }
+        if (stopRemoteMediaFirst) {
+            castController.stopRemoteMedia()
+        }
+        if (disconnectDevice) {
+            castController.disconnect(stopCasting = true, notifyDisconnected = false)
+        }
+        if (target != null) {
             ViewerTransport.remoteCastClosed(prevAccount)
         }
+    }
+
+    fun disconnectCast() {
+        val prevTarget = activeCastTarget
+        val castPosMs = castController.progress.value.positionMs.takeIf { it > 0L }
+        teardownRemotePlayback(
+            target = prevTarget,
+            jellyfinPosMs = castPosMs,
+            plexStopped = true,
+            cancelLoadJob = true,
+            cancelHandoffJob = true,
+            clearPendingTarget = true,
+            disconnectDevice = true,
+            alwaysPersistAndRelease = true,
+        )
+        ui.update { it.copy(cast = castController.state.value, showCastCredentialWarning = false) }
+        host.clearSleepTimer()
+        restoreLocalPlaybackAfterCastDisconnect(prevTarget)
+    }
+
+    fun stopCastingForPreemption() {
+        val prevTarget = activeCastTarget
+        val castPosMs = castController.progress.value.positionMs.takeIf { it > 0L }
+        teardownRemotePlayback(
+            target = prevTarget,
+            jellyfinPosMs = castPosMs,
+            plexPaused = true,
+            cancelLoadJob = true,
+            stopRemoteMediaFirst = true,
+            alwaysPersistAndRelease = true,
+        )
         toasts.showToast(strings.str(VmStringKey.CAST_PAUSED_FOR_RECORDING))
     }
 
     fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean {
-        val chPrefs = ui.value.channelPrefs
+        val st = ui.value
+        val profile = st.activeProfile
+        val effRules = ParentalGate.effectiveRules(rules, profile)
+        val chPrefs = st.channelPrefs
         return when (target) {
-            is ActivePlaybackTarget.LiveChannel -> host.allowsChannelWithPrefs(target.channel, rules, chPrefs)
-            is ActivePlaybackTarget.CatchupProgram -> host.allowsChannelWithPrefs(target.channel, rules, chPrefs) && !(rules.restricted && rules.lockReplays)
-            is ActivePlaybackTarget.ReplayVod -> !(rules.restricted && rules.lockReplays)
-            is ActivePlaybackTarget.IptvVodItem -> !(rules.restricted && rules.lockReplays) &&
-                ParentalGate.allowsVodCategory(target.item.categoryName, rules)
-            is ActivePlaybackTarget.JellyfinItemTarget -> !(rules.restricted && rules.lockReplays) &&
-                ParentalGate.allowsVodCategory(target.item.libraryViewName, rules)
-            null -> !rules.restricted
+            is ActivePlaybackTarget.LiveChannel ->
+                host.allowsChannelWithPrefs(target.channel, effRules, chPrefs) &&
+                    ProfileController.allowsChannel(target.channel, profile, chPrefs[target.channel.channelId]?.customGroup,
+                        st.sources.firstOrNull { it.id == target.channel.sourceId }?.sourceType)
+            is ActivePlaybackTarget.CatchupProgram ->
+                !(effRules.restricted && effRules.lockReplays) &&
+                    host.allowsChannelWithPrefs(target.channel, effRules, chPrefs) &&
+                    ProfileController.allowsChannel(target.channel, profile, chPrefs[target.channel.channelId]?.customGroup,
+                        st.sources.firstOrNull { it.id == target.channel.sourceId }?.sourceType)
+            is ActivePlaybackTarget.ReplayVod ->
+                !(effRules.restricted && effRules.lockReplays) &&
+                    ParentalGate.allowsVodCategory(target.replay.categoryName, effRules) &&
+                    ProfileController.allowsVodCategory(target.replay.categoryName, profile)
+            is ActivePlaybackTarget.IptvVodItem ->
+                !(effRules.restricted && effRules.lockReplays) &&
+                    ParentalGate.allowsVodCategory(target.item.categoryName, effRules, contentRating = target.item.rating) &&
+                    ProfileController.allowsVodCategory(target.item.categoryName, profile)
+            is ActivePlaybackTarget.JellyfinItemTarget ->
+                !(effRules.restricted && effRules.lockReplays) &&
+                    ParentalGate.allowsVodCategory(target.item.libraryViewName, effRules, contentRating = target.item.officialRating) &&
+                    ProfileController.allowsVodCategory(target.item.libraryViewName, profile)
+            is ActivePlaybackTarget.PlexItemTarget ->
+                !st.plex.homeSessionLocked &&
+                    !(effRules.restricted && effRules.lockReplays) &&
+                    ParentalGate.allowsVodCategory(target.item.librarySectionTitle, effRules, contentRating = target.item.contentRating) &&
+                    ProfileController.allowsVodCategory(target.item.librarySectionTitle, profile)
+            null -> !effRules.restricted
         }
     }
 
     /** The cast half of the VM's onCleared: release the capacity lease, then the Cast SDK. */
     override fun onCleared() {
+        super.onCleared()
         StreamCapacity.device.release(castCapacityOwner)
         castController.release()
     }

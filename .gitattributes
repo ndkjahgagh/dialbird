@@ -7,9 +7,28 @@
 *.yaml text eol=lf
 *.yml text eol=lf
 *.md text eol=lf
+*.json text eol=lf
+*.pro text eol=lf
+*.properties text eol=lf
+*.txt text eol=lf
+*.toml text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.swift text eol=lf
 *.ps1 text eol=crlf
 *.apk binary
+*.aab binary
+*.msix binary
 *.ttf binary
+*.so binary
+*.dll binary
+*.exe binary
+*.aar binary
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
 gradlew text eol=lf
 *.bat text eol=crlf
 *.jar binary

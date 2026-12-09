@@ -36,6 +36,15 @@ object AppLocaleContext {
     const val PREFS_NAME = "dialbird_prefs"
     const val PREF_APP_LANGUAGE_TAG = "app_language_tag"
 
+    private data class CachedWrappedContext(
+        val localeTag: String,
+        val baseConfig: Configuration,
+        val wrappedContext: Context,
+    )
+
+    @Volatile
+    private var cachedAppWrapped: CachedWrappedContext? = null
+
     fun readStoredTag(context: Context): String {
         val raw = runCatching {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -52,15 +61,32 @@ object AppLocaleContext {
                 .putString(PREF_APP_LANGUAGE_TAG, normalized)
                 .apply()
         }
+        cachedAppWrapped = null
         return normalized
     }
 
     fun wrap(context: Context): Context {
         val targetLocale = resolveOverrideLocale(context) ?: return context
-        val config = Configuration(context.resources.configuration)
+        val baseResConfig = context.resources.configuration
+        val localeTag = targetLocale.toLanguageTag()
+        if (context is Application) {
+            val cached = cachedAppWrapped
+            if (cached != null && cached.localeTag == localeTag && cached.baseConfig == baseResConfig) {
+                return cached.wrappedContext
+            }
+        }
+        val config = Configuration(baseResConfig)
         config.setLocales(LocaleList(targetLocale))
         config.setLayoutDirection(targetLocale)
-        return context.createConfigurationContext(config)
+        val wrapped = context.createConfigurationContext(config)
+        if (context is Application) {
+            cachedAppWrapped = CachedWrappedContext(
+                localeTag = localeTag,
+                baseConfig = Configuration(baseResConfig),
+                wrappedContext = wrapped,
+            )
+        }
+        return wrapped
     }
 
     private fun resolveOverrideLocale(context: Context): Locale? {
@@ -197,6 +223,8 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_CAPTIONS_TRACK_SET -> R.string.err_captions_track_set
     VmStringKey.ERR_CATCHUP_EXPIRED -> R.string.err_catchup_expired
     VmStringKey.ERR_CATCHUP_UNAVAILABLE_ON -> R.string.err_catchup_unavailable_on
+    VmStringKey.ERR_DATABASE_INTEGRITY_WARNING -> R.string.err_database_integrity_warning
+    VmStringKey.ERR_DVR_MODULE_DISABLED -> R.string.err_dvr_module_disabled
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_GLOBAL -> R.string.err_channel_audio_offset_global
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_MS -> R.string.err_channel_audio_offset_ms
     VmStringKey.ERR_CHANNEL_AUDIO_SET -> R.string.err_channel_audio_set
@@ -242,6 +270,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_LIMIT_AUTODVR_RULES -> R.string.err_limit_autodvr_rules
     VmStringKey.ERR_LIMIT_EXTRA_EPG_SOURCES -> R.string.err_limit_extra_epg_sources
     VmStringKey.ERR_LIMIT_MULTIVIEW_PRESETS -> R.string.err_limit_multiview_presets
+    VmStringKey.ERR_MODULE_DISABLED -> R.string.err_module_disabled
     VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT -> R.string.err_multiview_account_limit
     VmStringKey.ERR_MULTIVIEW_ADD_BEFORE_PRESET -> R.string.err_multiview_add_before_preset
     VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE -> R.string.err_multiview_already_on_tile
@@ -256,6 +285,9 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_MULTIVIEW_UNAVAILABLE -> R.string.err_multiview_unavailable
     VmStringKey.ERR_NO_BACKUP_FEED -> R.string.err_no_backup_feed
     VmStringKey.ERR_NO_LIVE_OR_REPLAY -> R.string.err_no_live_or_replay
+    VmStringKey.ERR_OFFLINE_DIR_UNAVAILABLE -> R.string.err_offline_dir_unavailable
+    VmStringKey.ERR_OFFLINE_DOWNLOAD_NOT_READY -> R.string.err_offline_download_not_ready
+    VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE -> R.string.err_offline_download_unavailable_profile
     VmStringKey.ERR_PREV_STREAM_CLOSING -> R.string.err_prev_stream_closing
     VmStringKey.ERR_PROGRAM_OUTSIDE_CATCHUP -> R.string.err_program_outside_catchup
     VmStringKey.ERR_PROVIDER_HTTPS_STREAM -> R.string.err_provider_https_stream
@@ -300,6 +332,8 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.ERR_TV_DECODER_LIMIT_FALLBACK -> R.string.err_tv_decoder_limit_fallback
     VmStringKey.ERR_UNABLE_OPEN_CHANNEL -> R.string.err_unable_open_channel
     VmStringKey.ERR_VIDEO_DECODER_SET -> R.string.err_video_decoder_set
+    VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL -> R.string.err_vod_downloads_parental
+    VmStringKey.ERR_VOD_PLAYBACK_PARENTAL -> R.string.err_vod_playback_parental
     VmStringKey.GUIDE_CTX_BACKUP_CLEARED -> R.string.guide_ctx_backup_cleared
     VmStringKey.GUIDE_CTX_BACKUP_SAVED -> R.string.guide_ctx_backup_saved
     VmStringKey.JELLYFIN_CONNECTED_TOAST -> R.string.jellyfin_connected_toast
@@ -315,6 +349,7 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.JELLYFIN_LABEL -> R.string.jellyfin_label
     VmStringKey.JELLYFIN_NOT_CONNECTED -> R.string.jellyfin_not_connected
     VmStringKey.JELLYFIN_TRANSCODE_FALLBACK -> R.string.jellyfin_transcode_fallback
+    VmStringKey.MODULES_AT_LEAST_ONE_REQUIRED -> R.string.modules_at_least_one_required
     VmStringKey.MULTIVIEW_DEFAULT_PRESET_NAME -> R.string.multiview_default_preset_name
     VmStringKey.PARENTAL_ACCESS_REQUIRED -> R.string.parental_access_required
     VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL -> R.string.parental_access_required_channel
@@ -335,6 +370,20 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.PLAYER_DECODER_SOFTWARE -> R.string.player_decoder_software
     VmStringKey.PLAYER_DETAILS_COPIED -> R.string.player_details_copied
     VmStringKey.PLAYER_REPLAY_SUBTITLE -> R.string.player_replay_subtitle
+    VmStringKey.PLEX_CONNECTED_TOAST -> R.string.plex_connected_toast
+    VmStringKey.PLEX_DISCONNECTED_TOAST -> R.string.plex_disconnected_toast
+    VmStringKey.PLEX_ENDPOINT_UNREACHABLE -> R.string.plex_endpoint_unreachable
+    VmStringKey.PLEX_ERR_AUTH_FAILED -> R.string.plex_err_auth_failed
+    VmStringKey.PLEX_ERR_DIRECT_STREAM_REJECTED -> R.string.plex_err_direct_stream_rejected
+    VmStringKey.PLEX_ERR_HOME_SWITCH_FAILED -> R.string.plex_err_home_switch_failed
+    VmStringKey.PLEX_ERR_NO_SERVER_FOUND -> R.string.plex_err_no_server_found
+    VmStringKey.PLEX_ERR_PIN_EXPIRED -> R.string.plex_err_pin_expired
+    VmStringKey.PLEX_ERR_PLAYBACK_FAILED -> R.string.plex_err_playback_failed
+    VmStringKey.PLEX_LABEL -> R.string.plex_label
+    VmStringKey.PLEX_NOT_CONNECTED -> R.string.plex_not_connected
+    VmStringKey.PROFILE_ERR_INCORRECT_PIN -> R.string.profile_err_incorrect_pin
+    VmStringKey.PROFILE_ERR_KIDS_EXIT_PIN -> R.string.profile_err_kids_exit_pin
+    VmStringKey.PROFILE_ERR_UNLOCK_MANAGE -> R.string.profile_err_unlock_manage
     VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT -> R.string.recordings_alarm_permission_prompt
     VmStringKey.RECORDINGS_DELETE_BLOCKED_ACTIVE -> R.string.recordings_delete_blocked_active
     VmStringKey.RECORDINGS_NAS_SYNC_EMPTY -> R.string.recordings_nas_sync_empty
@@ -379,6 +428,19 @@ fun VmStringKey.toAndroidRes(): Int = when (this) {
     VmStringKey.TV_CLONE_ERR_PIN -> R.string.tv_clone_err_pin
     VmStringKey.TV_CLONE_ERR_PORT -> R.string.tv_clone_err_port
     VmStringKey.TV_CLONE_ERR_TOO_LARGE -> R.string.tv_clone_err_too_large
+    VmStringKey.VOD_DOWNLOAD_COMPLETED -> R.string.vod_download_completed
+    VmStringKey.PLEX_DOWNLOAD_UNLOCK -> R.string.plex_download_unlock
+    VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING -> R.string.plex_download_token_missing
+    VmStringKey.USER_SYNC_PASSPHRASE_SHORT -> R.string.user_sync_passphrase_short
+    VmStringKey.USER_SYNC_SAVED -> R.string.user_sync_saved
+    VmStringKey.USER_SYNC_UPDATED -> R.string.user_sync_updated
+    VmStringKey.USER_SYNC_UNCONFIGURED -> R.string.user_sync_unconfigured
+    VmStringKey.USER_SYNC_REACHABLE -> R.string.user_sync_reachable
+    VmStringKey.USER_SYNC_UNREACHABLE -> R.string.user_sync_unreachable
+    VmStringKey.USER_SYNC_COUNTS -> R.string.user_sync_counts
+    VmStringKey.TMDB_KEY_SAVED -> R.string.tmdb_key_saved
+    VmStringKey.TMDB_KEY_CLEARED -> R.string.tmdb_key_cleared
+    VmStringKey.VOD_DOWNLOAD_FAILED -> R.string.vod_download_failed
     VmStringKey.VOD_ERR_LOAD_FAILED -> R.string.vod_err_load_failed
 }
 
@@ -390,6 +452,7 @@ fun VmPluralKey.toAndroidRes(): Int = when (this) {
     VmPluralKey.FAVORITES -> R.plurals.favorites
     VmPluralKey.MULTIVIEW_LAYOUT_SUPPORTS_TILES -> R.plurals.multiview_layout_supports_tiles
     VmPluralKey.MULTIVIEW_LIMITED_TILES_NOTICE -> R.plurals.multiview_limited_tiles_notice
+    VmPluralKey.PARENTAL_TRY_AGAIN_SECONDS -> R.plurals.parental_try_again_seconds
     VmPluralKey.RECORDINGS_NAS_SYNC_MERGED_PLURAL -> R.plurals.recordings_nas_sync_merged_plural
     VmPluralKey.SETTINGS_BACKUP_RESTORED_SANITIZED -> R.plurals.settings_backup_restored_sanitized
     VmPluralKey.SOURCE_GROUPS_FILTER_SAVED_PLURAL -> R.plurals.source_groups_filter_saved_plural

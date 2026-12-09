@@ -29,6 +29,7 @@ internal class PureXzSource(
     private var dictSize = 0
     private var dictPos = 0
     private var dictFull = false
+    private var totalPos = 0L
     private var hasAnyOutput = false
 
     private var lc = 3
@@ -57,9 +58,6 @@ internal class PureXzSource(
 
     private var crc32Acc = 0
     private var crc64Acc = 0UL
-    private var blockCheckBuf: ByteArray? = null
-
-    private var lzma2Done = false
 
     override fun read(sink: Buffer, byteCount: Long): Long {
         if (closed) throw IOException("XZ stream closed")
@@ -93,6 +91,8 @@ internal class PureXzSource(
         val hdr = ByteArray(12)
         try {
             upstream.readFully(hdr)
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
         } catch (e: Exception) {
             throw IOException("Truncated XZ stream header", e)
         }
@@ -114,6 +114,8 @@ internal class PureXzSource(
     private fun readNextBlockHeaderOrEndStream(): Boolean {
         val sizeByte = try {
             upstream.readByte().toInt() and 0xFF
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
         } catch (e: Exception) {
             throw IOException("Unexpected EOF waiting for XZ block header", e)
         }
@@ -164,15 +166,13 @@ internal class PureXzSource(
             dictBuf.fill(0)
         }
         dictSize = effectiveDict
-        dictPos = 0
-        dictFull = false
+        resetDictionary()
         hasAnyOutput = false
         resetLzmaState(resetProps = true)
         propsSet = false
         blockCompressedBytes = 0L
         crc32Acc = 0
         crc64Acc = 0UL
-        lzma2Done = false
         inBlock = true
         return true
     }
@@ -301,6 +301,7 @@ internal class PureXzSource(
     private fun resetDictionary() {
         dictPos = 0
         dictFull = false
+        totalPos = 0L
     }
 
     private fun resetLzmaState(resetProps: Boolean) {
@@ -333,6 +334,7 @@ internal class PureXzSource(
             dictPos = 0
             dictFull = true
         }
+        totalPos++
         hasAnyOutput = true
         pendingOut.writeByte(b.toInt() and 0xFF)
         updateBlockCheckByte(b.toInt() and 0xFF)
@@ -350,6 +352,7 @@ internal class PureXzSource(
             hasAnyOutput = true
             i++
         }
+        totalPos += len
         pendingOut.write(src, off, len)
         updateBlockCheckBytes(src, off, len)
     }
@@ -444,10 +447,10 @@ internal class PureXzSource(
         var outCount = 0L
 
         while (outCount < uncompSize.toLong()) {
-            val posState = (outCount.toInt()) and posMask
+            val posState = (totalPos.toInt()) and posMask
             if (decodeBit(isMatchProbs, (lzState shl 4) + posState) == 0) {
                 val prevByte = if (hasAnyOutput) getDictByte(0).toInt() and 0xFF else 0
-                val litSubIdx = (((outCount.toInt() and lpMask) shl lc) + (prevByte ushr (8 - lc))) * 0x300
+                val litSubIdx = (((totalPos.toInt() and lpMask) shl lc) + (prevByte ushr (8 - lc))) * 0x300
                 var symbol = 1
                 if (lzState >= 7) {
                     var matchByte = getDictByte(rep0).toInt() and 0xFF

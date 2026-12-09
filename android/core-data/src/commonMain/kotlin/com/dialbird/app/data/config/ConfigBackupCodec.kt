@@ -3,11 +3,13 @@ package com.dialbird.app.data.config
 import com.dialbird.app.data.db.AutoDvrRuleEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
+import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.GroupPrefEntity
 import com.dialbird.app.data.db.MultiViewPresetEntity
 import com.dialbird.app.data.db.MyTeamEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.data.mapping.CountryFilterMode
 import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -105,6 +107,32 @@ data class BackupChannelPrefEntry(
     val customTitle: String? = null,
     val customGroup: String? = null,
     val backupChannelId: String? = null,
+    val preferredEngine: String = "AUTO",
+    val audioGainPercent: Int = 100,
+) {
+    fun toEntity(): ChannelPrefEntity = ChannelPrefEntity(
+        channelId = channelId,
+        hidden = hidden,
+        customEpgTvgId = customEpgTvgId,
+        epgOffsetMinutes = epgOffsetMinutes.coerceIn(-720, 720),
+        preferredVideoDecoder = preferredVideoDecoder,
+        preferredAudioMode = preferredAudioMode,
+        audioOffsetMs = audioOffsetMs.coerceIn(-1000, 1000),
+        customSortOrder = customSortOrder,
+        customTitle = customTitle?.trim()?.take(80)?.takeIf { it.isNotEmpty() },
+        customGroup = customGroup?.trim()?.take(60)?.takeIf { it.isNotEmpty() },
+        backupChannelId = backupChannelId?.trim()?.takeIf { it.isNotEmpty() && it != channelId },
+        preferredEngine = preferredEngine.ifBlank { "AUTO" },
+        audioGainPercent = audioGainPercent.coerceIn(50, 200),
+    )
+}
+
+@Serializable
+data class BackupFavoriteEntry(
+    val channelId: String,
+    val addedEpochSec: Long = 0L,
+    val sortOrder: Int = 0,
+    val profileId: String = UserProfileEntity.DEFAULT_ID,
 )
 
 @Serializable
@@ -230,7 +258,45 @@ data class BackupPlaybackSettings(
     val autoPlayNextEpisode: Boolean = true,
     val preferredVodAudioLang: String = "",
     val preferredVodSubtitleLang: String = "",
+    val enabledModules: EnabledAppModules? = null,
+    val dohEnabled: Boolean = false,
+    val dohProvider: String = "cloudflare",
+    val showFormatBadges: Boolean = true,
+    val subUseMargins: Boolean = false,
+    val simpleTvMode: Boolean = false,
+    val rewindOnResumeSec: Int = 0,
+    val watchedThresholdPercent: Int = 90,
+    val jellyfinSkipMode: String = "PROMPT",
 )
+
+@Serializable
+data class BackupProfileEntry(
+    val id: String,
+    val name: String,
+    val avatarColor: String = "#38BDF8",
+    val isKidsProfile: Boolean = false,
+    val pinHash: String = "",
+    val allowedGroupsJson: String? = null,
+    val countryFilterJson: String? = null,
+    val createdAtEpochMs: Long = 0L,
+    val plexHomeUserUuid: String? = null,
+) {
+    fun toEntity(): UserProfileEntity {
+        val cleanId = id.trim().ifEmpty { UserProfileEntity.DEFAULT_ID }
+        val fallbackName = if (cleanId == UserProfileEntity.DEFAULT_ID) "Default" else "Profile"
+        return UserProfileEntity(
+            id = cleanId,
+            name = name.trim().ifBlank { fallbackName }.take(60),
+            avatarColor = avatarColor.trim().ifBlank { "#38BDF8" },
+            isKidsProfile = isKidsProfile,
+            pinHash = pinHash,
+            allowedGroupsJson = allowedGroupsJson,
+            countryFilterJson = countryFilterJson,
+            createdAtEpochMs = createdAtEpochMs,
+            plexHomeUserUuid = plexHomeUserUuid?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
@@ -241,6 +307,7 @@ data class DialbirdBackupPayload(
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val includesCredentials: Boolean = false,
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val sources: List<BackupSourceEntry> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val favoriteChannelIds: List<String> = emptyList(),
+    val profileFavorites: List<BackupFavoriteEntry> = emptyList(),
     val groupPrefs: List<BackupGroupPrefEntry> = emptyList(),
     val channelPrefs: List<BackupChannelPrefEntry> = emptyList(),
     val resetChannelPrefIds: List<String> = emptyList(),
@@ -249,7 +316,57 @@ data class DialbirdBackupPayload(
     val multiViewPresets: List<BackupMultiViewPreset> = emptyList(),
     val extraEpgSources: List<BackupExtraEpgSource> = emptyList(),
     val autoDvrRules: List<BackupAutoDvrRule> = emptyList(),
-)
+    val profiles: List<BackupProfileEntry> = emptyList(),
+    val plexConfig: PlexConfig? = null,
+    val tmdbConfig: TmdbConfig? = null,
+    val userSyncConfig: UserSyncConfig? = null,
+    val uxSettings: SyncedUxSettings? = null,
+    val vodWatchlist: List<VodWatchlistItem> = emptyList(),
+    val followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
+) {
+    /**
+     * Resolves profile-scoped favorites when present, preserving non-default profile IDs
+     * instead of flattening every row to `"default"`, and falling back to [favoriteChannelIds]
+     * for legacy single-profile backups.
+     */
+    fun resolvedFavoriteEntities(defaultAddedEpochSec: Long = 0L): List<FavoriteChannelEntity> {
+        if (profileFavorites.isEmpty()) {
+            return favoriteChannelIds.mapIndexed { idx, cid ->
+                FavoriteChannelEntity(
+                    channelId = cid,
+                    addedEpochSec = defaultAddedEpochSec,
+                    sortOrder = idx,
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                )
+            }
+        }
+        val out = LinkedHashMap<Pair<String, String>, FavoriteChannelEntity>(profileFavorites.size + favoriteChannelIds.size)
+        for (fav in profileFavorites) {
+            val pid = fav.profileId.ifBlank { UserProfileEntity.DEFAULT_ID }
+            val added = fav.addedEpochSec.takeIf { it > 0L } ?: defaultAddedEpochSec
+            out[pid to fav.channelId] = FavoriteChannelEntity(
+                channelId = fav.channelId,
+                addedEpochSec = added,
+                sortOrder = fav.sortOrder,
+                profileId = pid,
+            )
+        }
+        var nextDefaultOrder = (profileFavorites.filter { it.profileId.ifBlank { UserProfileEntity.DEFAULT_ID } == UserProfileEntity.DEFAULT_ID }
+            .maxOfOrNull { it.sortOrder } ?: -1) + 1
+        for (cid in favoriteChannelIds) {
+            val key = UserProfileEntity.DEFAULT_ID to cid
+            if (key !in out) {
+                out[key] = FavoriteChannelEntity(
+                    channelId = cid,
+                    addedEpochSec = defaultAddedEpochSec,
+                    sortOrder = nextDefaultOrder++,
+                    profileId = UserProfileEntity.DEFAULT_ID,
+                )
+            }
+        }
+        return out.values.toList()
+    }
+}
 
 typealias AppConfigBackup = DialbirdBackupPayload
 typealias BackupChannelPref = BackupChannelPrefEntry
@@ -278,7 +395,16 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     const val MAX_MULTI_VIEW_PRESETS = 100
     const val MAX_EXTRA_EPG_SOURCES = 50
     const val MAX_MY_TEAMS = 500
+    const val MAX_FAVORITE_CHANNEL_IDS = 10_000
+    const val MAX_PROFILE_FAVORITES = 50_000
+    const val MAX_GROUP_PREFS = 5_000
+    const val MAX_CHANNEL_PREFS = 20_000
+    const val MAX_RESET_CHANNEL_PREF_IDS = 20_000
+    const val MAX_PROFILES = 64
+    const val MAX_VOD_WATCHLIST = 5_000
+    const val MAX_FOLLOWED_PROGRAMMES = 500
     const val MAX_BACKUP_BYTES = 2 * 1024 * 1024
+    private const val MAX_SECRET_SCAN_CHARS = 16 * 1024 * 1024
     private const val SALT_BYTES = 16
     private const val GCM_IV_BYTES = 12
 
@@ -291,7 +417,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
     }
 
     private val SHORT_CREDENTIAL_QUERY_KEYS = setOf(
-        "u", "p", "k", "t", "tok", "key", "auth", "pass", "pwd", "user", "username", "password", "token", "apikey", "api_key", "sig", "signature", "mac", "session", "sid",
+        "u", "p", "k", "t", "tok", "key", "auth", "pass", "pwd", "user", "username", "password", "token", "x-plex-token", "apikey", "api_key", "sig", "signature", "mac", "session", "sid",
     )
     private val HEX_OR_OPAQUE_TOKEN_SEG_RE = Regex("""^[A-Fa-f0-9]{16,}$|^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_\-]{16,}$""")
 
@@ -348,6 +474,12 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         return fmt == ENCRYPTED_FORMAT && ver == ENCRYPTED_ENVELOPE_VERSION
     }
 
+    fun requireBackupEnvelopeSize(envelopeJson: String, maxBytes: Int = MAX_BACKUP_BYTES) {
+        if (envelopeJson.encodeToByteArray().size > maxBytes) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Encrypted backup exceeds the 2 MiB size limit")
+        }
+    }
+
     @OptIn(ExperimentalEncodingApi::class)
     fun encryptBackupJson(plaintextJson: String, passphrase: String): String {
         require(passphrase.length >= MIN_PASSPHRASE_LENGTH) {
@@ -361,18 +493,21 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         } finally {
             keyBytes.fill(0)
         }
-        return json.encodeToString(
+        val envelope = json.encodeToString(
             EncryptedBackupEnvelope(
                 saltB64 = Base64.Default.encode(salt),
                 ivB64 = Base64.Default.encode(iv),
                 ciphertextB64 = Base64.Default.encode(ciphertext),
             )
         )
+        requireBackupEnvelopeSize(envelope)
+        return envelope
     }
 
     @OptIn(ExperimentalEncodingApi::class)
     fun decryptBackupJson(envelopeJson: String, passphrase: String): String {
         if (passphrase.isBlank()) throw EncryptedBackupPassphraseRequiredException()
+        requireBackupEnvelopeSize(envelopeJson)
         val env = runCatching { json.decodeFromString<EncryptedBackupEnvelope>(envelopeJson) }.getOrNull()
             ?: throw InvalidBackupPassphraseException("Invalid encrypted backup envelope")
         require(env.format == ENCRYPTED_FORMAT && env.envelopeVersion == ENCRYPTED_ENVELOPE_VERSION) {
@@ -388,13 +523,17 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         val ct = runCatching { Base64.Default.decode(env.ciphertextB64) }.getOrNull()
             ?.takeIf { it.size >= 16 } ?: throw InvalidBackupPassphraseException()
         val keyBytes = deriveAesKey(passphrase, salt, env.iterations)
-        return try {
-            PlatformCrypto.openAesGcm(keyBytes, iv, ct).decodeToString()
+        val plainBytes = try {
+            PlatformCrypto.openAesGcm(keyBytes, iv, ct)
         } catch (_: Exception) {
             throw InvalidBackupPassphraseException()
         } finally {
             keyBytes.fill(0)
         }
+        if (plainBytes.size > MAX_BACKUP_BYTES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Decrypted backup exceeds the 2 MiB size limit")
+        }
+        return plainBytes.decodeToString()
     }
 
     private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int): ByteArray {
@@ -421,6 +560,14 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         smbDvrConfig: SmbDvrConfig? = null,
         jellyfinConfig: JellyfinConfig? = null,
         sourceCatchupOffsets: Map<String, Int> = emptyMap(),
+        profileFavorites: List<FavoriteChannelEntity> = emptyList(),
+        profiles: List<UserProfileEntity> = emptyList(),
+        plexConfig: PlexConfig? = null,
+        tmdbConfig: TmdbConfig? = null,
+        userSyncConfig: UserSyncConfig? = null,
+        uxSettings: SyncedUxSettings? = null,
+        vodWatchlist: List<VodWatchlistItem> = emptyList(),
+        followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
     ): String {
         val plain = exportJson(
             sources = sources,
@@ -437,6 +584,14 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             smbDvrConfig = smbDvrConfig,
             jellyfinConfig = jellyfinConfig,
             sourceCatchupOffsets = sourceCatchupOffsets,
+            profileFavorites = profileFavorites,
+            profiles = profiles,
+            plexConfig = plexConfig,
+            tmdbConfig = tmdbConfig,
+            userSyncConfig = userSyncConfig,
+            uxSettings = uxSettings,
+            vodWatchlist = vodWatchlist,
+            followedProgrammes = followedProgrammes,
         )
         val envelope = encryptBackupJson(plain, passphrase)
         if (envelope.encodeToByteArray().size > MAX_BACKUP_BYTES) {
@@ -460,6 +615,14 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         smbDvrConfig: SmbDvrConfig? = null,
         jellyfinConfig: JellyfinConfig? = null,
         sourceCatchupOffsets: Map<String, Int> = emptyMap(),
+        profileFavorites: List<FavoriteChannelEntity> = emptyList(),
+        profiles: List<UserProfileEntity> = emptyList(),
+        plexConfig: PlexConfig? = null,
+        tmdbConfig: TmdbConfig? = null,
+        userSyncConfig: UserSyncConfig? = null,
+        uxSettings: SyncedUxSettings? = null,
+        vodWatchlist: List<VodWatchlistItem> = emptyList(),
+        followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
     ): String {
         val withSmb = when {
             smbDvrConfig != null -> settings.copy(
@@ -475,7 +638,7 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
             !includeCredentials -> settings.copy(smbUsername = "", smbPassword = "")
             else -> settings
         }
-        val effectiveSettings = when {
+        val withJf = when {
             includeCredentials && jellyfinConfig != null -> withSmb.copy(
                 jellyfinEnabled = jellyfinConfig.enabled,
                 jellyfinServerUrl = jellyfinConfig.serverUrl,
@@ -497,6 +660,43 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                 jellyfinMaxStreamingBitrateBps = jellyfinConfig?.maxStreamingBitrateBps ?: withSmb.jellyfinMaxStreamingBitrateBps,
             )
             else -> withSmb
+        }
+        val effectiveSettings = uxSettings?.normalized()?.let { ux ->
+            withJf.copy(
+                dohEnabled = ux.dohEnabled,
+                dohProvider = ux.dohProvider,
+                showFormatBadges = ux.showFormatBadges,
+                subUseMargins = ux.subUseMargins,
+                simpleTvMode = ux.simpleTvMode,
+                rewindOnResumeSec = ux.rewindOnResumeSec,
+                watchedThresholdPercent = ux.watchedThresholdPercent,
+            )
+        } ?: withJf
+        val exportedPlex = when {
+            plexConfig == null -> null
+            includeCredentials -> plexConfig
+            else -> plexConfig.copy(
+                accountToken = "",
+                serverAccessToken = "",
+                homeUserTokens = emptyMap(),
+                smbUsername = "",
+                smbPassword = "",
+            )
+        }
+        val exportedTmdb = when {
+            tmdbConfig == null -> null
+            includeCredentials -> tmdbConfig
+            else -> tmdbConfig.copy(apiReadAccessToken = "")
+        }
+        val exportedUserSync = when {
+            userSyncConfig == null -> null
+            includeCredentials -> userSyncConfig
+            else -> userSyncConfig.copy(
+                webDavBaseUrl = sanitizeWebDavBaseUrl(userSyncConfig.webDavBaseUrl),
+                webDavUsername = "",
+                webDavPassword = "",
+                syncPassphrase = "",
+            )
         }
         val payload = DialbirdBackupPayload(
             app = "Dialbird",
@@ -523,7 +723,17 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     secrets = if (includeCredentials) secretProvider.getSecrets(s.id).copy(streamStorageKey = "", epgCacheScope = "") else null,
                 )
             },
-            favoriteChannelIds = favoriteIds,
+            favoriteChannelIds = favoriteIds.ifEmpty {
+                profileFavorites.filter { it.profileId == UserProfileEntity.DEFAULT_ID }.map { it.channelId }
+            },
+            profileFavorites = profileFavorites.map {
+                BackupFavoriteEntry(
+                    channelId = it.channelId,
+                    addedEpochSec = it.addedEpochSec,
+                    sortOrder = it.sortOrder,
+                    profileId = it.profileId.ifBlank { UserProfileEntity.DEFAULT_ID },
+                )
+            },
             groupPrefs = groupPrefs.map {
                 BackupGroupPrefEntry(groupKey = it.groupKey, hidden = it.hidden, sortOrder = it.sortOrder)
             },
@@ -540,6 +750,8 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     customTitle = it.customTitle,
                     customGroup = it.customGroup,
                     backupChannelId = it.backupChannelId,
+                    preferredEngine = it.preferredEngine,
+                    audioGainPercent = it.audioGainPercent,
                 )
             },
             resetChannelPrefIds = channelPrefs.filter { it.isDefault() }.map { it.channelId },
@@ -581,6 +793,12 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                         }
                         smbDvrConfig?.password?.trim()?.takeIf { it.length >= 3 }?.let(::add)
                         jellyfinConfig?.accessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                        plexConfig?.accountToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                        plexConfig?.serverAccessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                        plexConfig?.homeUserTokens?.values?.forEach { t -> t.trim().takeIf { it.length >= 3 }?.let(::add) }
+                        tmdbConfig?.apiReadAccessToken?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                        userSyncConfig?.webDavPassword?.trim()?.takeIf { it.length >= 3 }?.let(::add)
+                        userSyncConfig?.syncPassphrase?.trim()?.takeIf { it.length >= 3 }?.let(::add)
                     }
                 }
                 extraEpgSources.map { epg ->
@@ -611,6 +829,25 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
                     createdAtEpochMs = rule.createdAtEpochMs,
                 )
             },
+            profiles = profiles.map { p ->
+                BackupProfileEntry(
+                    id = p.id,
+                    name = p.name,
+                    avatarColor = p.avatarColor,
+                    isKidsProfile = p.isKidsProfile,
+                    pinHash = if (includeCredentials) p.pinHash else "",
+                    allowedGroupsJson = p.allowedGroupsJson,
+                    countryFilterJson = p.countryFilterJson,
+                    createdAtEpochMs = p.createdAtEpochMs,
+                    plexHomeUserUuid = p.plexHomeUserUuid,
+                )
+            },
+            plexConfig = exportedPlex,
+            tmdbConfig = exportedTmdb,
+            userSyncConfig = exportedUserSync,
+            uxSettings = uxSettings?.normalized(),
+            vodWatchlist = vodWatchlist.filterNot { it.deleted },
+            followedProgrammes = followedProgrammes.filterNot { it.deleted },
         )
         val encoded = json.encodeToString(payload)
         if (encoded.encodeToByteArray().size > MAX_BACKUP_BYTES) {
@@ -634,6 +871,9 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         } else {
             rawJson
         }
+        if (effectiveJson.encodeToByteArray().size > MAX_BACKUP_BYTES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds the 2 MiB size limit")
+        }
         val root = runCatching { json.parseToJsonElement(effectiveJson) as? JsonObject }.getOrNull()
             ?: throw BackupValidationException(BackupValidationError.INVALID_FORMAT, "Expected a Dialbird backup object")
         val version = (root["schemaVersion"] as? JsonPrimitive)?.intOrNull
@@ -646,22 +886,52 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         ) {
             throw BackupValidationException(BackupValidationError.INCOMPLETE, "Incomplete Dialbird backup")
         }
+        enforceCollectionCaps(
+            sourcesCount = (root["sources"] as? JsonArray)?.size ?: 0,
+            autoDvrCount = (root["autoDvrRules"] as? JsonArray)?.size ?: 0,
+            presetsCount = (root["multiViewPresets"] as? JsonArray)?.size ?: 0,
+            extraEpgCount = (root["extraEpgSources"] as? JsonArray)?.size ?: 0,
+            myTeamsCount = (root["myTeams"] as? JsonArray)?.size ?: 0,
+            favoritesCount = (root["favoriteChannelIds"] as? JsonArray)?.size ?: 0,
+            profileFavoritesCount = (root["profileFavorites"] as? JsonArray)?.size ?: 0,
+            groupPrefsCount = (root["groupPrefs"] as? JsonArray)?.size ?: 0,
+            channelPrefsCount = (root["channelPrefs"] as? JsonArray)?.size ?: 0,
+            resetChannelPrefsCount = (root["resetChannelPrefIds"] as? JsonArray)?.size ?: 0,
+            profilesCount = (root["profiles"] as? JsonArray)?.size ?: 0,
+            watchlistCount = (root["vodWatchlist"] as? JsonArray)?.size ?: 0,
+            followedCount = (root["followedProgrammes"] as? JsonArray)?.size ?: 0,
+        )
         val payload = runCatching { json.decodeFromString<DialbirdBackupPayload>(effectiveJson) }.getOrElse {
             throw BackupValidationException(BackupValidationError.INVALID_FORMAT, "Malformed Dialbird backup payload")
         }
+        enforceCollectionCaps(
+            sourcesCount = payload.sources.size,
+            autoDvrCount = payload.autoDvrRules.size,
+            presetsCount = payload.multiViewPresets.size,
+            extraEpgCount = payload.extraEpgSources.size,
+            myTeamsCount = payload.myTeams.size,
+            favoritesCount = payload.favoriteChannelIds.size,
+            profileFavoritesCount = payload.profileFavorites.size,
+            groupPrefsCount = payload.groupPrefs.size,
+            channelPrefsCount = payload.channelPrefs.size,
+            resetChannelPrefsCount = payload.resetChannelPrefIds.size,
+            profilesCount = payload.profiles.size,
+            watchlistCount = payload.vodWatchlist.size,
+            followedCount = payload.followedProgrammes.size,
+        )
         if (!allowPlaintextCredentials && !wasEncrypted) {
-            val hasPlaintextCreds = payload.includesCredentials ||
-                payload.sources.any { it.secrets != null } ||
-                payload.extraEpgSources.any { urlMayContainCredentials(it.epgUrl) } ||
-                payload.settings.smbUsername.isNotBlank() ||
-                payload.settings.smbPassword.isNotBlank() ||
-                payload.settings.jellyfinAccessToken.isNotBlank()
-            if (hasPlaintextCreds) {
+            if (hasAnyCredentialSecrets(payload)) {
                 throw BackupValidationException(
                     BackupValidationError.PLAINTEXT_CREDENTIALS_REJECTED,
                     "Credentialed backups must be encrypted with a passphrase",
                 )
             }
+        }
+        if (payload.profiles.isNotEmpty() &&
+            (!payload.profiles.all { it.id.isNotBlank() } ||
+                payload.profiles.distinctBy { it.id.trim() }.size != payload.profiles.size)
+        ) {
+            throw BackupValidationException(BackupValidationError.INVALID_FORMAT, "Invalid or repeated profile ID")
         }
         if (!payload.sources.all { !isReservedSourceId(it.id) } ||
             payload.sources.distinctBy { it.id }.size != payload.sources.size
@@ -693,27 +963,120 @@ object ConfigBackupCodec : ConfigBackupCodecBase() {
         return payload
     }
 
+    private fun hasAnyCredentialSecrets(payload: DialbirdBackupPayload): Boolean =
+        payload.includesCredentials ||
+            payload.sources.any { it.secrets != null } ||
+            payload.extraEpgSources.any { urlMayContainCredentials(it.epgUrl) } ||
+            payload.settings.smbUsername.isNotBlank() ||
+            payload.settings.smbPassword.isNotBlank() ||
+            payload.settings.jellyfinAccessToken.isNotBlank() ||
+            payload.plexConfig?.let { p ->
+                p.accountToken.isNotBlank() ||
+                    p.serverAccessToken.isNotBlank() ||
+                    p.homeUserTokens.values.any { it.isNotBlank() } ||
+                    p.smbUsername.isNotBlank() ||
+                    p.smbPassword.isNotBlank()
+            } == true ||
+            payload.tmdbConfig?.apiReadAccessToken?.isNotBlank() == true ||
+            payload.profiles.any { it.pinHash.isNotBlank() } ||
+            payload.userSyncConfig?.let { u ->
+                urlMayContainCredentials(u.webDavBaseUrl) ||
+                    u.webDavBaseUrl.contains('?') ||
+                    u.webDavBaseUrl.contains('#') ||
+                    u.webDavUsername.isNotBlank() ||
+                    u.webDavPassword.isNotBlank() ||
+                    u.syncPassphrase.isNotBlank()
+            } == true
+
+    private fun sanitizeWebDavBaseUrl(rawUrl: String): String {
+        val clean = rawUrl.trim()
+        if (clean.isEmpty()) return ""
+        val parsed = clean.toParsedHttpUrlOrNull()
+            ?: return ""
+        return parsed.newBuilder()
+            .username("")
+            .password("")
+            .query(null)
+            .fragment(null)
+            .build()
+            .toString()
+            .trimEnd('/')
+    }
+
+    private fun enforceCollectionCaps(
+        sourcesCount: Int,
+        autoDvrCount: Int,
+        presetsCount: Int,
+        extraEpgCount: Int,
+        myTeamsCount: Int,
+        favoritesCount: Int,
+        profileFavoritesCount: Int = 0,
+        groupPrefsCount: Int,
+        channelPrefsCount: Int,
+        resetChannelPrefsCount: Int,
+        profilesCount: Int = 0,
+        watchlistCount: Int = 0,
+        followedCount: Int = 0,
+    ) {
+        if (sourcesCount > MAX_PLAYLIST_SOURCES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_PLAYLIST_SOURCES playlist sources")
+        }
+        if (autoDvrCount > MAX_AUTO_DVR_RULES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_AUTO_DVR_RULES Auto-DVR rules")
+        }
+        if (presetsCount > MAX_MULTI_VIEW_PRESETS) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_MULTI_VIEW_PRESETS multi-view presets")
+        }
+        if (extraEpgCount > MAX_EXTRA_EPG_SOURCES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_EXTRA_EPG_SOURCES extra EPG sources")
+        }
+        if (myTeamsCount > MAX_MY_TEAMS) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_MY_TEAMS teams")
+        }
+        if (favoritesCount > MAX_FAVORITE_CHANNEL_IDS) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_FAVORITE_CHANNEL_IDS favorites")
+        }
+        if (profileFavoritesCount > MAX_PROFILE_FAVORITES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_PROFILE_FAVORITES profile favorites")
+        }
+        if (groupPrefsCount > MAX_GROUP_PREFS) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_GROUP_PREFS group preferences")
+        }
+        if (channelPrefsCount > MAX_CHANNEL_PREFS) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_CHANNEL_PREFS channel preferences")
+        }
+        if (resetChannelPrefsCount > MAX_RESET_CHANNEL_PREF_IDS) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_RESET_CHANNEL_PREF_IDS reset channel preferences")
+        }
+        if (profilesCount > MAX_PROFILES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_PROFILES profiles")
+        }
+        if (watchlistCount > MAX_VOD_WATCHLIST) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_VOD_WATCHLIST watchlist entries")
+        }
+        if (followedCount > MAX_FOLLOWED_PROGRAMMES) {
+            throw BackupValidationException(BackupValidationError.TOO_LARGE, "Backup exceeds maximum of $MAX_FOLLOWED_PROGRAMMES followed programme rules")
+        }
+    }
+
     fun isAcceptedSchemaVersion(v: Int): Boolean = v in 1..CURRENT_SCHEMA_VERSION
 
     private val sensitiveFieldRegex = Regex(
-        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken)"\s*:\s*("[^"]+"|\[[^\]]*"[^"]+")""",
+        """"(xtreamPassword|xtreamUsername|xtreamBaseUrl|xtreamBackupBaseUrl|xtreamFallbackBaseUrls|portalPassword|portalUser|portalMac|portalUrl|playlistUrl|epgUrl|discoveredEpgUrls|exportHeaderValue|smbPassword|smbUsername|jellyfinAccessToken|dispatcharrUrl|dispatcharrApiUsername|dispatcharrApiPassword|dispatcharrApiToken|accountToken|serverAccessToken|homeUserTokens|apiReadAccessToken|webDavUsername|webDavPassword|syncPassphrase|pinHash)"\s*:\s*("[^"]+"|\[[^\]"]*"[^"]+"|\{[^}]*"[^"]+"\s*:\s*"[^"]+")""",
     )
     private val includesCredsRegex = Regex(""""includesCredentials"\s*:\s*true""")
 
     fun containsSensitiveSecrets(rawJson: String): Boolean {
-        if (rawJson.length > MAX_BACKUP_BYTES) return false
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) return false
-        if (trimmed.encodeToByteArray().size > MAX_BACKUP_BYTES) return false
-        if (isEncryptedEnvelope(trimmed)) return false
-        val parsed = runCatching { decodeJson(trimmed) }.getOrNull()
-        if (parsed != null) {
-            return parsed.includesCredentials ||
-                parsed.sources.any { it.secrets != null } ||
-                parsed.extraEpgSources.any { urlMayContainCredentials(it.epgUrl) } ||
-                parsed.settings.smbPassword.isNotBlank() ||
-                parsed.settings.smbUsername.isNotBlank() ||
-                parsed.settings.jellyfinAccessToken.isNotBlank()
+        if (trimmed.length > MAX_SECRET_SCAN_CHARS) return true
+        val byteLen = trimmed.encodeToByteArray().size
+        if (byteLen <= MAX_BACKUP_BYTES) {
+            if (isEncryptedEnvelope(trimmed)) return false
+            val parsed = runCatching { decodeJson(trimmed) }.getOrNull()
+            if (parsed != null) {
+                return hasAnyCredentialSecrets(parsed)
+            }
         }
         return includesCredsRegex.containsMatchIn(trimmed) || sensitiveFieldRegex.containsMatchIn(trimmed)
     }

@@ -4,17 +4,22 @@ import android.content.Context
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
-import java.util.Locale
 
 /**
  * Bounded LRU persistence store (max 500 channels, < 25 KB JSON) recording actually decoded stream
  * resolution, frame rate, and HDR/Dolby Vision metadata per channel. Entries invalidate automatically
  * when a channel's title changes or exceed 30 days without playback.
  */
-class VerifiedStreamStatsStore(
-    private val storageFile: File? = null,
+class VerifiedStreamStatsStore private constructor(
+    private val storageFile: File?,
+    private val asyncPersist: Boolean,
 ) {
-    constructor(context: Context) : this(File(context.applicationContext.filesDir, FILE_NAME))
+    constructor(storageFile: File? = null) : this(storageFile, asyncPersist = false)
+
+    constructor(context: Context) : this(
+        storageFile = File(context.applicationContext.filesDir, FILE_NAME),
+        asyncPersist = true,
+    )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val lock = Any()
@@ -27,22 +32,8 @@ class VerifiedStreamStatsStore(
 
     fun load(nowMs: Long = System.currentTimeMillis()): Map<String, VerifiedStreamStats> {
         synchronized(lock) {
-            if (!loaded) {
-                loaded = true
-                val f = storageFile
-                if (f != null && f.isFile && f.length() in 1L..MAX_DISK_BYTES) {
-                    val decoded = runCatching {
-                        json.decodeFromString<Map<String, VerifiedStreamStats>>(f.readText(Charsets.UTF_8))
-                    }.getOrNull()
-                    if (decoded != null) {
-                        entries.clear()
-                        for ((k, v) in decoded) {
-                            if (v.width > 0 && v.height > 0 && nowMs - v.observedAtMs <= MAX_AGE_MS) {
-                                entries[k] = v
-                            }
-                        }
-                    }
-                }
+            if (!loaded && storageFile != null) {
+                loadLockedInternal(nowMs)
             }
             return snapshotLocked(nowMs)
         }
@@ -148,7 +139,6 @@ class VerifiedStreamStatsStore(
     private fun persistLocked() {
         val target = storageFile ?: return
         runCatching {
-            target.parentFile?.mkdirs()
             var encoded = json.encodeToString(entries.toMap())
             while (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES && entries.isNotEmpty()) {
                 val eldestKey = entries.keys.firstOrNull() ?: break
@@ -156,12 +146,7 @@ class VerifiedStreamStatsStore(
                 encoded = json.encodeToString(entries.toMap())
             }
             if (encoded.toByteArray(Charsets.UTF_8).size > MAX_DISK_BYTES) return
-            val tmp = File(target.parentFile, "${target.name}.tmp")
-            tmp.writeText(encoded, Charsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                target.writeText(encoded, Charsets.UTF_8)
-                tmp.delete()
-            }
+            AtomicJsonFileWriter.write(target, encoded, async = asyncPersist)
         }
     }
 

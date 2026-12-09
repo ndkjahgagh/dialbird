@@ -1,5 +1,6 @@
 package com.dialbird.app.data.ingest
 
+import com.dialbird.app.data.config.PlexConfig
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
@@ -17,15 +18,37 @@ object LanArtworkOriginPolicy : LanArtworkOriginPolicyBase() {
     const val DEFAULT_WEB_PORT_KEY = 0
 
     private val lanOriginsRef = atomic<Set<Pin>>(emptySet())
+    private val plexLanOriginsRef = atomic<Set<Pin>>(emptySet())
 
-    fun configuredLanOrigins(): Set<Pin> = lanOriginsRef.value
+    fun configuredLanOrigins(): Set<Pin> = lanOriginsRef.value + plexLanOriginsRef.value
 
     fun updateFromSecrets(allSecrets: Collection<SourceSecrets>) {
         lanOriginsRef.value = lanSourceOrigins(allSecrets)
     }
 
+    fun updateFromPlexConfig(plexConfig: PlexConfig?) {
+        plexLanOriginsRef.value = if (plexConfig == null || !plexConfig.enabled) {
+            emptySet()
+        } else {
+            plexLanOrigins(plexConfig)
+        }
+    }
+
     fun clear() {
         lanOriginsRef.value = emptySet()
+        plexLanOriginsRef.value = emptySet()
+    }
+
+    fun plexLanOrigins(plexConfig: PlexConfig): Set<Pin> {
+        val out = LinkedHashSet<Pin>()
+        val candidates = plexConfig.lanBaseUrls + plexConfig.tailscaleBaseUrls + plexConfig.wanBaseUrls
+        for (raw in candidates) {
+            val origin = configuredOriginOf(raw) ?: continue
+            if (StreamUrlResolver.isSafeHostString(origin.host) && StreamUrlResolver.isPrivateLanHostString(origin.host)) {
+                out.add(origin)
+            }
+        }
+        return out
     }
 
     fun portKey(port: Int): Int = if (port == 80 || port == 443) DEFAULT_WEB_PORT_KEY else port

@@ -41,6 +41,7 @@ object VodReplayCache {
 
     @Volatile
     private var cache: SimpleCache? = null
+    private var dbProvider: StandaloneDatabaseProvider? = null
 
     internal val SECRET_FREE_CACHE_KEY_FACTORY = CacheKeyFactory { dataSpec ->
         dataSpec.key?.takeIf { it.isNotBlank() } ?: sha256CacheKey(dataSpec.uri.toString())
@@ -103,14 +104,20 @@ object VodReplayCache {
         if (maxBytes <= 0L) return null
         return synchronized(lock) {
             cache?.let { return@synchronized it }
+            val provider = StandaloneDatabaseProvider(appCtx)
             runCatching {
                 val dir = File(appCtx.cacheDir, DIR_NAME)
                 if (!dir.exists()) dir.mkdirs()
                 SimpleCache(
                     dir,
                     LeastRecentlyUsedCacheEvictor(maxBytes),
-                    StandaloneDatabaseProvider(appCtx),
-                ).also { cache = it }
+                    provider,
+                ).also {
+                    cache = it
+                    dbProvider = provider
+                }
+            }.onFailure {
+                runCatching { provider.close() }
             }.getOrNull()
         }
     }
@@ -139,8 +146,15 @@ object VodReplayCache {
         synchronized(lock) {
             runCatching { cache?.release() }
             cache = null
+            runCatching { dbProvider?.close() }
+            dbProvider = null
             val dir = File(appCtx.cacheDir, DIR_NAME)
-            runCatching { SimpleCache.delete(dir, StandaloneDatabaseProvider(appCtx)) }
+            val deleteDb = StandaloneDatabaseProvider(appCtx)
+            try {
+                runCatching { SimpleCache.delete(dir, deleteDb) }
+            } finally {
+                runCatching { deleteDb.close() }
+            }
             runCatching { dir.deleteRecursively() }
         }
     }
@@ -154,6 +168,8 @@ object VodReplayCache {
         synchronized(lock) {
             runCatching { cache?.release() }
             cache = null
+            runCatching { dbProvider?.close() }
+            dbProvider = null
         }
     }
 }

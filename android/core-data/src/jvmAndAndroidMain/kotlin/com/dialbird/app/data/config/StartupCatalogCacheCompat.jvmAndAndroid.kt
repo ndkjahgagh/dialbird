@@ -29,6 +29,7 @@ fun StartupCatalogCache.readWithStats(
     file: File,
 ): Pair<StartupCatalogSnapshot?, StartupCacheStats> = readWithStatsPath(enabled, parentalEnabled, file.toOkioPath())
 
-fun StartupCatalogCache.clear(file: File) = clearPath(file.toOkioPath())
+fun StartupCatalogCache.clear(file: File, requireSuccess: Boolean = false) =
+    clearPath(file.toOkioPath(), requireSuccess = requireSuccess)
 
 fun StartupCatalogCache.stats(file: File): StartupCacheStats = statsPath(file.toOkioPath())

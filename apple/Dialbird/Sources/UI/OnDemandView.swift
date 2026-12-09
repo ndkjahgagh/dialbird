@@ -7,19 +7,94 @@ struct OnDemandView: View {
 
     var body: some View {
         let st = model.uiState
-        let useJellyfin = st.selectedOnDemandSourceKey == "jellyfin" || (!st.iptvVodEnabled && st.jellyfin.isConfigured)
+        let mods = st.enabledModules
+        let showPlex = mods.plex
+        let showJellyfin = mods.jellyfin && st.jellyfin.isConfigured
+        let showIptvVod = mods.iptvVod && st.iptvVodEnabled && !st.vodCapableSources.isEmpty
+
+        let activeSourceKey: String = {
+            if mods.isPlexOnly { return "plex" }
+            let key = st.selectedOnDemandSourceKey
+            if (key == "plex" && showPlex) ||
+                (key == "jellyfin" && showJellyfin) ||
+                (showIptvVod && st.vodCapableSources.contains(where: { $0.id == key })) {
+                return key
+            }
+            if showPlex { return "plex" }
+            if showJellyfin { return "jellyfin" }
+            return st.vodCapableSources.first?.id ?? ""
+        }()
+        let usePlex = showPlex && activeSourceKey == "plex"
+        let useJellyfin = showJellyfin && activeSourceKey == "jellyfin"
 
         VStack(spacing: 0) {
-            onDemandHeader(st, useJellyfin: useJellyfin)
-
-            if useJellyfin {
-                jellyfinContent(st.jellyfin)
+            if !mods.isPlexOnly {
+                onDemandHeader(
+                    st,
+                    showPlex: showPlex,
+                    showJellyfin: showJellyfin,
+                    showIptvVod: showIptvVod,
+                    activeSourceKey: activeSourceKey
+                )
             } else {
-                iptvVodContent(st.iptvVod)
+                plexOnlyTopBar(st)
+            }
+
+            let activeWatchlist = st.vodWatchlist.filter { !$0.deleted }
+            if !usePlex && !activeWatchlist.isEmpty && !(st.parent.restricted && st.parent.lockReplays) {
+                vodWatchlistShelf(activeWatchlist, state: st)
+            }
+
+            if !usePlex && !st.vodDownloads.isEmpty {
+                offlineDownloadsShelf(st)
+            }
+
+            if !usePlex && !st.personFilterQuery.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "person.fill")
+                        .foregroundStyle(theme.accentText)
+                    Text("\(model.loc("vod_person_filter_active")): \(st.personFilterQuery)")
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button(model.loc("common_clear")) {
+                        model.filterVodByPerson("")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(theme.cardFocused)
+            }
+
+            if usePlex {
+                PlexLibraryContentView()
+            } else if useJellyfin {
+                jellyfinContent(st.jellyfin, state: st)
+            } else if showIptvVod {
+                iptvVodContent(st.iptvVod, state: st)
+            } else {
+                Spacer()
+                Text(model.loc("vod_no_items_found"))
+                    .font(DialbirdTheme.font(14))
+                    .foregroundStyle(theme.textMuted)
+                Spacer()
             }
         }
         .onAppear {
             model.store.ensureOnDemandTabLoaded()
+            if showPlex && st.plex.isConfigured && st.plex.hubs.isEmpty && !st.plex.isLoadingHome {
+                model.loadPlexHomeHubs(forceRefresh: false)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { st.plex.detailItem != nil },
+            set: { if !$0 { model.dismissPlexDetail() } }
+        )) {
+            if let plexItem = st.plex.detailItem {
+                PlexDetailSheet(item: plexItem)
+            }
         }
         .sheet(isPresented: Binding(
             get: { st.iptvVod.selectedDetail != nil },
@@ -40,7 +115,34 @@ struct OnDemandView: View {
     }
 
     @ViewBuilder
-    private func onDemandHeader(_ st: MainUiState, useJellyfin: Bool) -> some View {
+    private func plexOnlyTopBar(_ st: MainUiState) -> some View {
+        HStack {
+            Text(model.loc("plex_label"))
+                .font(DialbirdTheme.font(22, weight: .bold))
+                .foregroundStyle(theme.textPrimary)
+            Spacer()
+            if st.plex.isConfigured {
+                Button {
+                    model.loadPlexHomeHubs(forceRefresh: true)
+                } label: {
+                    DialbirdPill(title: model.loc("common_refresh"), icon: "arrow.clockwise")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
+    }
+
+    @ViewBuilder
+    private func onDemandHeader(
+        _ st: MainUiState,
+        showPlex: Bool,
+        showJellyfin: Bool,
+        showIptvVod: Bool,
+        activeSourceKey: String
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(model.loc("nav_on_demand"))
@@ -48,7 +150,11 @@ struct OnDemandView: View {
                     .foregroundStyle(theme.textPrimary)
                 Spacer()
                 Button {
-                    model.store.refreshActiveOnDemand()
+                    if activeSourceKey == "plex" {
+                        model.loadPlexHomeHubs(forceRefresh: true)
+                    } else {
+                        model.store.refreshActiveOnDemand()
+                    }
                 } label: {
                     DialbirdPill(title: model.loc("common_refresh"), icon: "arrow.clockwise")
                 }
@@ -57,26 +163,38 @@ struct OnDemandView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    if st.jellyfin.isConfigured {
+                    if showPlex {
+                        Button {
+                            model.store.selectOnDemandSource(sourceKey: "plex")
+                        } label: {
+                            DialbirdPill(
+                                title: st.plex.serverName.isEmpty ? model.loc("plex_label") : st.plex.serverName,
+                                isSelected: activeSourceKey == "plex",
+                                icon: "play.rectangle.on.rectangle.fill"
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if showJellyfin {
                         Button {
                             model.store.selectOnDemandSource(sourceKey: "jellyfin")
                         } label: {
                             DialbirdPill(
                                 title: st.jellyfin.serverName.isEmpty ? model.loc("jellyfin_label") : st.jellyfin.serverName,
-                                isSelected: useJellyfin,
+                                isSelected: activeSourceKey == "jellyfin",
                                 icon: "server.rack"
                             )
                         }
                         .buttonStyle(.plain)
                     }
-                    if st.iptvVodEnabled {
+                    if showIptvVod {
                         ForEach(st.vodCapableSources, id: \.id) { src in
                             Button {
                                 model.store.selectOnDemandSource(sourceKey: src.id)
                             } label: {
                                 DialbirdPill(
                                     title: src.name,
-                                    isSelected: !useJellyfin && st.selectedOnDemandSourceKey == src.id,
+                                    isSelected: activeSourceKey == src.id,
                                     icon: "film.stack"
                                 )
                             }
@@ -92,7 +210,209 @@ struct OnDemandView: View {
     }
 
     @ViewBuilder
-    private func iptvVodContent(_ vod: IptvVodUiState) -> some View {
+    private func vodWatchlistShelf(_ items: [VodWatchlistItem], state st: MainUiState) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "bookmark.fill")
+                    .foregroundStyle(theme.accentText)
+                Text(model.loc("vod_watchlist_title"))
+                    .font(DialbirdTheme.font(15, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(items, id: \.itemKey) { wItem in
+                        DialbirdSurfaceCard(padding: 10) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text(wItem.itemKind.uppercased())
+                                        .font(DialbirdTheme.font(10, weight: .bold))
+                                        .foregroundStyle(theme.accentText)
+                                    Spacer()
+                                    Button {
+                                        _ = model.store.toggleVodWatchlist(item: wItem)
+                                    } label: {
+                                        Image(systemName: "bookmark.slash")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(theme.textSubtle)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Button {
+                                    openWatchlistItem(wItem, state: st)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(wItem.title)
+                                            .font(DialbirdTheme.font(13, weight: .semibold))
+                                            .foregroundStyle(theme.textPrimary)
+                                            .lineLimit(2)
+                                        if !wItem.year.isEmpty {
+                                            Text(wItem.year)
+                                                .font(DialbirdTheme.font(11))
+                                                .foregroundStyle(theme.textMuted)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .frame(width: 170, alignment: .leading)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
+    }
+
+    private func openWatchlistItem(_ item: VodWatchlistItem, state st: MainUiState) {
+        let kindLower = item.itemKind.lowercased()
+        if kindLower == "jellyfin" {
+            model.store.selectOnDemandSource(sourceKey: "jellyfin")
+            if let match = (st.jellyfin.resumeItems + st.jellyfin.nextUpItems + st.jellyfin.latestItems + st.jellyfin.browseItems).first(where: { $0.id == item.itemId }) {
+                model.store.openJellyfinDetail(item: match)
+            } else {
+                model.store.updateJellyfinSearchQuery(query: item.title)
+            }
+        } else if kindLower == "plex" {
+            model.store.selectOnDemandSource(sourceKey: "plex")
+            if let match = st.plex.hubs.flatMap(\.items).first(where: { $0.ratingKey == item.itemId }) {
+                model.openPlexItemDetail(match)
+            } else {
+                model.searchPlex(item.title)
+            }
+        } else {
+            if !item.sourceId.isEmpty {
+                model.store.selectOnDemandSource(sourceKey: item.sourceId)
+            }
+            if let match = st.iptvVod.items.first(where: { $0.id == item.itemId }) {
+                model.store.openIptvVodDetail(item: match)
+            } else {
+                model.store.selectIptvVodKind(kind: kindLower == "series" ? .series : .movie)
+                model.store.updateIptvVodSearchQuery(query: item.title)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func offlineDownloadsShelf(_ st: MainUiState) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(theme.accentText)
+                Text(model.loc("vod_offline_downloads_title"))
+                    .font(DialbirdTheme.font(15, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                Spacer()
+                if AppleVodDownloadManager.isTvCacheOnly {
+                    Text(model.loc("vod_downloads_tvos_cache_warning"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.warning)
+                        .lineLimit(2)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(st.vodDownloads, id: \.downloadId) { dl in
+                        offlineDownloadCard(dl, state: st)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
+    }
+
+    @ViewBuilder
+    private func offlineDownloadCard(_ dl: VodDownloadEntity, state st: MainUiState) -> some View {
+        let isCompleted = dl.status == VodDownloadEntity.companion.STATUS_COMPLETED
+        let isActive = dl.status == VodDownloadEntity.companion.STATUS_DOWNLOADING
+            || dl.status == VodDownloadEntity.companion.STATUS_QUEUED
+        let bytesStr = ByteCountFormatter.string(fromByteCount: dl.bytesDownloaded, countStyle: .file)
+        let totalStr = dl.totalBytes > 0
+            ? ByteCountFormatter.string(fromByteCount: dl.totalBytes, countStyle: .file)
+            : ""
+
+        DialbirdSurfaceCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(dl.title)
+                        .font(DialbirdTheme.font(13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(downloadStatusLabel(dl.status))
+                        .font(DialbirdTheme.font(10, weight: .bold))
+                        .foregroundStyle(isCompleted ? theme.liveGreen : theme.accentText)
+                }
+
+                if dl.totalBytes > 0 && !isCompleted {
+                    ProgressView(value: Double(min(dl.bytesDownloaded, dl.totalBytes)), total: Double(dl.totalBytes))
+                        .tint(theme.accent)
+                }
+
+                Text(totalStr.isEmpty ? bytesStr : "\(bytesStr) / \(totalStr)")
+                    .font(DialbirdTheme.font(11))
+                    .foregroundStyle(theme.textMuted)
+
+                HStack(spacing: 8) {
+                    if isCompleted {
+                        Button(model.loc("vod_play_offline_btn")) {
+                            model.playOfflineDownload(downloadId: dl.downloadId)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                    } else if isActive {
+                        Button(model.loc("vod_download_pause_btn")) {
+                            model.pauseVodDownload(downloadId: dl.downloadId)
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button(model.loc("common_resume")) {
+                            model.resumeVodDownload(downloadId: dl.downloadId)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accent)
+                    }
+
+                    if !st.isKidsModeRestricted {
+                        Button(model.loc("common_delete"), role: .destructive) {
+                            model.deleteVodDownload(downloadId: dl.downloadId)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .frame(width: 260, alignment: .leading)
+        }
+    }
+
+    private func downloadStatusLabel(_ status: String) -> String {
+        switch status {
+        case VodDownloadEntity.companion.STATUS_COMPLETED:
+            return model.loc("vod_download_status_completed")
+        case VodDownloadEntity.companion.STATUS_DOWNLOADING:
+            return model.loc("vod_download_status_downloading")
+        case VodDownloadEntity.companion.STATUS_PAUSED:
+            return model.loc("vod_download_status_paused")
+        case VodDownloadEntity.companion.STATUS_FAILED:
+            return model.loc("vod_download_status_failed")
+        case VodDownloadEntity.companion.STATUS_QUEUED:
+            return model.loc("vod_download_status_queued")
+        default:
+            return status
+        }
+    }
+
+    @ViewBuilder
+    private func iptvVodContent(_ vod: IptvVodUiState, state st: MainUiState) -> some View {
+        let displayItems = st.personFilterQuery.isEmpty ? vod.items : model.filteredIptvVodItems()
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 Picker("", selection: Binding(
@@ -112,7 +432,7 @@ struct OnDemandView: View {
                         set: { model.store.updateIptvVodSearchQuery(query: $0) }
                     )
                 )
-                .textFieldStyle(.roundedBorder)
+                .dialbirdTextFieldStyle()
             }
             .padding(.horizontal, 18)
             .padding(.top, 10)
@@ -131,11 +451,11 @@ struct OnDemandView: View {
                 .padding(.horizontal, 18)
             }
 
-            if vod.isLoadingItems && vod.items.isEmpty {
+            if vod.isLoadingItems && displayItems.isEmpty {
                 Spacer()
                 ProgressView()
                 Spacer()
-            } else if vod.items.isEmpty {
+            } else if displayItems.isEmpty {
                 Spacer()
                 Text(vod.errorMessage ?? model.loc("vod_no_items_found"))
                     .font(DialbirdTheme.font(14))
@@ -144,11 +464,17 @@ struct OnDemandView: View {
             } else {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
-                        ForEach(vod.items, id: \.id) { item in
+                        ForEach(displayItems, id: \.id) { item in
+                            let meta = lookupTmdbMetadata(kind: item.kind, title: item.title, year: item.year, state: st)
                             Button {
                                 model.store.openIptvVodDetail(item: item)
                             } label: {
-                                vodPosterCard(title: item.title, subtitle: item.year.isEmpty ? item.categoryName : item.year, imageUrl: item.posterUrl)
+                                vodPosterCard(
+                                    title: item.title,
+                                    subtitle: item.year.isEmpty ? item.categoryName : item.year,
+                                    imageUrl: item.posterUrl,
+                                    ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0
+                                )
                             }
                             .buttonStyle(.plain)
                         }
@@ -168,7 +494,7 @@ struct OnDemandView: View {
     }
 
     @ViewBuilder
-    private func jellyfinContent(_ jf: JellyfinUiState) -> some View {
+    private func jellyfinContent(_ jf: JellyfinUiState, state st: MainUiState) -> some View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -197,14 +523,27 @@ struct OnDemandView: View {
                         set: { model.store.updateJellyfinSearchQuery(query: $0) }
                     )
                 )
-                .textFieldStyle(.roundedBorder)
+                .dialbirdTextFieldStyle()
                 .frame(maxWidth: 240)
             }
             .padding(.horizontal, 18)
             .padding(.top, 10)
 
             ScrollView {
-                let items = jf.selectedViewId == nil ? (jf.resumeItems + jf.nextUpItems + jf.latestItems) : jf.browseItems
+                let rawItems: [JellyfinItem] = {
+                    if jf.selectedViewId == nil {
+                        let base = deduplicateJellyfinItems(jf.resumeItems + jf.nextUpItems + jf.latestItems)
+                        if st.personFilterQuery.isEmpty { return base }
+                        return base.filter { item in
+                            let kind: VodKind = (item.type.caseInsensitiveCompare("Series") == .orderedSame || item.type.caseInsensitiveCompare("Episode") == .orderedSame) ? .series : .movie
+                            let title = item.seriesName.isEmpty ? item.name : item.seriesName
+                            let year = item.productionYear.map { "\($0)" } ?? ""
+                            return model.store.vodMatchesPersonFilter(kind: kind, title: title, year: year, castCsv: "", directorCsv: "")
+                        }
+                    }
+                    return deduplicateJellyfinItems(st.personFilterQuery.isEmpty ? jf.browseItems : model.filteredJellyfinBrowseItems())
+                }()
+                let items = rawItems
                 if items.isEmpty && (jf.isLoadingHome || jf.isLoadingItems) {
                     ProgressView().padding(40)
                 } else if items.isEmpty {
@@ -215,13 +554,18 @@ struct OnDemandView: View {
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
                         ForEach(items, id: \.id) { item in
+                            let jfKind: VodKind = (item.type.caseInsensitiveCompare("Series") == .orderedSame || item.type.caseInsensitiveCompare("Episode") == .orderedSame) ? .series : .movie
+                            let jfTitle = item.seriesName.isEmpty ? item.name : item.seriesName
+                            let jfYear = item.productionYear.map { "\($0)" } ?? ""
+                            let meta = lookupTmdbMetadata(kind: jfKind, title: jfTitle, year: jfYear, state: st)
                             Button {
                                 model.store.openJellyfinDetail(item: item)
                             } label: {
                                 vodPosterCard(
                                     title: item.name,
                                     subtitle: item.seriesName.isEmpty ? (item.productionYear.map { "\($0)" } ?? item.type) : item.seriesName,
-                                    imageUrl: ""
+                                    imageUrl: jellyfinPosterUrl(for: item, serverUrl: jf.serverUrl),
+                                    ratingVoteAvg: meta?.ratingVoteAvg ?? 0.0
                                 )
                             }
                             .buttonStyle(.plain)
@@ -241,22 +585,72 @@ struct OnDemandView: View {
         }
     }
 
+    private func deduplicateJellyfinItems(_ items: [JellyfinItem]) -> [JellyfinItem] {
+        var seen = Set<String>()
+        var out: [JellyfinItem] = []
+        out.reserveCapacity(items.count)
+        for item in items where seen.insert(item.id).inserted {
+            out.append(item)
+        }
+        return out
+    }
+
+    private func jellyfinPosterUrl(for item: JellyfinItem, serverUrl: String) -> String {
+        let targetId = item.primaryImageItemId.isEmpty ? item.id : item.primaryImageItemId
+        if !item.primaryImageTag.isEmpty {
+            return JellyfinClient.Companion.shared.buildPrimaryImageUrl(
+                serverUrl: serverUrl,
+                itemId: targetId,
+                tag: item.primaryImageTag,
+                maxWidth: 360,
+                forceJpg: false,
+                rawOriginal: false
+            )
+        }
+        if !item.backdropImageTag.isEmpty {
+            return JellyfinClient.Companion.shared.buildBackdropImageUrl(
+                serverUrl: serverUrl,
+                itemId: item.id,
+                tag: item.backdropImageTag,
+                maxWidth: 640
+            )
+        }
+        return ""
+    }
+
+    private func lookupTmdbMetadata(kind: VodKind, title: String, year: String, state st: MainUiState) -> VodMetadataCacheEntity? {
+        let exactKey = VodMetadataEnricher.Companion.shared.buildCacheKey(kind: kind, title: title, year: year, language: "")
+        if let hit = st.tmdbMetadataByKey[exactKey] { return hit }
+        let noYearKey = VodMetadataEnricher.Companion.shared.buildCacheKey(kind: kind, title: title, year: "", language: "")
+        return st.tmdbMetadataByKey[noYearKey]
+    }
+
     @ViewBuilder
-    private func vodPosterCard(title: String, subtitle: String, imageUrl: String) -> some View {
+    private func vodPosterCard(title: String, subtitle: String, imageUrl: String, ratingVoteAvg: Double = 0.0) -> some View {
         DialbirdSurfaceCard(padding: 10) {
             VStack(alignment: .leading, spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(theme.pillIdle)
-                    if !imageUrl.isEmpty, let url = URL(string: imageUrl) {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .success(let img): img.resizable().scaledToFill()
-                            default: Image(systemName: "film").font(.system(size: 28)).foregroundStyle(theme.textSubtle)
+                ZStack(alignment: .topTrailing) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(theme.pillIdle)
+                        if !imageUrl.isEmpty, URL(string: imageUrl) != nil {
+                            DialbirdAsyncImage(urlString: imageUrl, contentMode: .fill) {
+                                Image(systemName: "film")
+                                    .font(.system(size: 28))
+                                    .foregroundStyle(theme.textSubtle)
                             }
+                        } else {
+                            Image(systemName: "film").font(.system(size: 28)).foregroundStyle(theme.textSubtle)
                         }
-                    } else {
-                        Image(systemName: "film").font(.system(size: 28)).foregroundStyle(theme.textSubtle)
+                    }
+                    if ratingVoteAvg > 0 {
+                        Text(String(format: "★ %.1f", ratingVoteAvg))
+                            .font(DialbirdTheme.font(10, weight: .bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.black.opacity(0.75)))
+                            .foregroundStyle(.yellow)
+                            .padding(6)
                     }
                 }
                 .frame(height: 150)
@@ -277,13 +671,58 @@ struct OnDemandView: View {
 
     @ViewBuilder
     private func iptvVodDetailSheet(_ detail: VodDetailInfo) -> some View {
+        let st = model.uiState
+        let meta = lookupTmdbMetadata(kind: detail.item.kind, title: detail.item.title, year: detail.item.year, state: st)
+        let directors = mergedPeople(
+            tmdbList: meta.map { VodMetadataEnricher.Companion.shared.directorNames(entry: $0) } ?? [],
+            csvFallback: detail.director
+        )
+        let cast = mergedPeople(
+            tmdbList: meta.map { VodMetadataEnricher.Companion.shared.castNames(entry: $0) } ?? [],
+            csvFallback: detail.cast
+        )
+
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(detail.item.title)
                         .font(DialbirdTheme.font(22, weight: .bold))
-                    if !detail.plot.isEmpty {
-                        Text(detail.plot).font(DialbirdTheme.font(13)).foregroundStyle(.secondary)
+
+                    if let meta {
+                        tmdbMetadataSummary(meta)
+                    }
+
+                    let plotText = detail.plot.isEmpty ? (meta?.overview ?? "") : detail.plot
+                    if !plotText.isEmpty {
+                        Text(plotText).font(DialbirdTheme.font(13)).foregroundStyle(.secondary)
+                    }
+
+                    personChipsSection(directors: directors, cast: cast) {
+                        model.store.dismissIptvVodDetail()
+                    }
+
+                    let inWatchlist = model.store.isInVodWatchlist(
+                        itemId: detail.item.id,
+                        kind: detail.item.kind.name,
+                        sourceId: detail.item.sourceId
+                    )
+                    HStack(spacing: 10) {
+                        Button {
+                            _ = model.store.toggleVodWatchlist(
+                                itemId: detail.item.id,
+                                itemKind: detail.item.kind.name,
+                                sourceId: detail.item.sourceId,
+                                title: detail.item.title,
+                                posterUrl: detail.item.posterUrl,
+                                year: detail.item.year
+                            )
+                        } label: {
+                            Label(
+                                model.loc(inWatchlist ? "vod_watchlist_remove" : "vod_watchlist_add"),
+                                systemImage: inWatchlist ? "bookmark.fill" : "bookmark"
+                            )
+                        }
+                        .buttonStyle(.bordered)
                     }
 
                     if detail.item.kind == .movie {
@@ -312,6 +751,10 @@ struct OnDemandView: View {
                                 )
                             }
                             .buttonStyle(.bordered)
+                            Button(model.loc("vod_download_btn")) {
+                                _ = model.enqueueIptvVodDownload(item: detail.item, episode: nil)
+                            }
+                            .buttonStyle(.bordered)
                         }
                     } else {
                         let seasonNums = detail.seasons.keys.map { $0.intValue }.sorted()
@@ -320,30 +763,43 @@ struct OnDemandView: View {
                                 .font(DialbirdTheme.font(15, weight: .bold))
                             let eps = detail.seasons[KotlinInt(value: Int32(seasonNum))] ?? []
                             ForEach(Array(eps.enumerated()), id: \.offset) { idx, ep in
-                                Button {
-                                    let nextEp = (idx + 1 < eps.count) ? eps[idx + 1] : nil
-                                    model.store.dismissIptvVodDetail()
-                                    model.store.openIptvVodPlayback(
-                                        item: detail.item,
-                                        episode: ep,
-                                        nextEpisode: nextEp,
-                                        episodeQueue: eps,
-                                        startOver: false,
-                                        overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
-                                    )
-                                } label: {
-                                    HStack {
-                                        Text("S\(ep.seasonNumber)E\(ep.episodeNumber) · \(ep.title)")
-                                        Spacer()
-                                        Image(systemName: "play.circle")
+                                HStack(spacing: 8) {
+                                    Button {
+                                        let nextEp = (idx + 1 < eps.count) ? eps[idx + 1] : nil
+                                        model.store.dismissIptvVodDetail()
+                                        model.store.openIptvVodPlayback(
+                                            item: detail.item,
+                                            episode: ep,
+                                            nextEpisode: nextEp,
+                                            episodeQueue: eps,
+                                            startOver: false,
+                                            overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                                        )
+                                    } label: {
+                                        HStack {
+                                            Text("S\(ep.seasonNumber)E\(ep.episodeNumber) · \(ep.title)")
+                                            Spacer()
+                                            Image(systemName: "play.circle")
+                                        }
+                                        .padding(.vertical, 6)
                                     }
-                                    .padding(.vertical, 6)
+                                    Button {
+                                        _ = model.enqueueIptvVodDownload(item: detail.item, episode: ep)
+                                    } label: {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    .buttonStyle(.bordered)
                                 }
                             }
                         }
                     }
                 }
                 .padding(20)
+            }
+            .onAppear {
+                if st.tmdbConfigured {
+                    model.enrichVodMetadata(kind: detail.item.kind, title: detail.item.title, year: detail.item.year)
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -355,13 +811,54 @@ struct OnDemandView: View {
 
     @ViewBuilder
     private func jellyfinDetailSheet(_ item: JellyfinItem, jellyfin jf: JellyfinUiState) -> some View {
+        let st = model.uiState
+        let kind: VodKind = (item.type.caseInsensitiveCompare("Series") == .orderedSame || item.type.caseInsensitiveCompare("Episode") == .orderedSame) ? .series : .movie
+        let metaTitle = item.seriesName.isEmpty ? item.name : item.seriesName
+        let metaYear = item.productionYear.map { "\($0)" } ?? ""
+        let meta = lookupTmdbMetadata(kind: kind, title: metaTitle, year: metaYear, state: st)
+        let directors = meta.map { VodMetadataEnricher.Companion.shared.directorNames(entry: $0) } ?? []
+        let cast = meta.map { VodMetadataEnricher.Companion.shared.castNames(entry: $0) } ?? []
+
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(item.name).font(DialbirdTheme.font(22, weight: .bold))
-                    if !item.overview.isEmpty {
-                        Text(item.overview).font(DialbirdTheme.font(13)).foregroundStyle(.secondary)
+
+                    if let meta {
+                        tmdbMetadataSummary(meta)
                     }
+
+                    let overviewText = item.overview.isEmpty ? (meta?.overview ?? "") : item.overview
+                    if !overviewText.isEmpty {
+                        Text(overviewText).font(DialbirdTheme.font(13)).foregroundStyle(.secondary)
+                    }
+
+                    personChipsSection(directors: directors, cast: cast) {
+                        model.store.dismissJellyfinDetail()
+                    }
+
+                    let inJfWatchlist = model.store.isInVodWatchlist(
+                        itemId: item.id,
+                        kind: "JELLYFIN",
+                        sourceId: "jellyfin"
+                    )
+                    Button {
+                        _ = model.store.toggleVodWatchlist(
+                            itemId: item.id,
+                            itemKind: "JELLYFIN",
+                            sourceId: "jellyfin",
+                            title: item.name,
+                            posterUrl: jellyfinPosterUrl(for: item, serverUrl: st.jellyfin.serverUrl),
+                            year: metaYear
+                        )
+                    } label: {
+                        Label(
+                            model.loc(inJfWatchlist ? "vod_watchlist_remove" : "vod_watchlist_add"),
+                            systemImage: inJfWatchlist ? "bookmark.fill" : "bookmark"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+
                     if item.type == "Series" {
                         if !jf.detailSeasons.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -378,42 +875,61 @@ struct OnDemandView: View {
                             }
                         }
                         ForEach(Array(jf.detailEpisodes.enumerated()), id: \.offset) { idx, ep in
-                            Button {
-                                let nextEp = (idx + 1 < jf.detailEpisodes.count) ? jf.detailEpisodes[idx + 1] : nil
+                            HStack(spacing: 8) {
+                                Button {
+                                    let nextEp = (idx + 1 < jf.detailEpisodes.count) ? jf.detailEpisodes[idx + 1] : nil
+                                    model.store.dismissJellyfinDetail()
+                                    model.store.openJellyfinPlayback(
+                                        item: ep,
+                                        nextEpisode: nextEp,
+                                        episodeQueue: jf.detailEpisodes,
+                                        startOver: false,
+                                        forceTranscode: false,
+                                        overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
+                                    )
+                                } label: {
+                                    HStack {
+                                        Text(ep.name)
+                                        Spacer()
+                                        Image(systemName: "play.circle")
+                                    }
+                                    .padding(.vertical, 6)
+                                }
+                                Button {
+                                    model.enqueueJellyfinDownload(item: ep)
+                                } label: {
+                                    Image(systemName: "arrow.down.circle")
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 10) {
+                            Button(model.loc("vod_play_now")) {
                                 model.store.dismissJellyfinDetail()
                                 model.store.openJellyfinPlayback(
-                                    item: ep,
-                                    nextEpisode: nextEp,
-                                    episodeQueue: jf.detailEpisodes,
+                                    item: item,
+                                    nextEpisode: nil,
+                                    episodeQueue: [],
                                     startOver: false,
                                     forceTranscode: false,
                                     overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
                                 )
-                            } label: {
-                                HStack {
-                                    Text(ep.name)
-                                    Spacer()
-                                    Image(systemName: "play.circle")
-                                }
-                                .padding(.vertical, 6)
                             }
+                            .buttonStyle(.borderedProminent)
+                            Button(model.loc("vod_download_btn")) {
+                                model.enqueueJellyfinDownload(item: item)
+                            }
+                            .buttonStyle(.bordered)
                         }
-                    } else {
-                        Button(model.loc("vod_play_now")) {
-                            model.store.dismissJellyfinDetail()
-                            model.store.openJellyfinPlayback(
-                                item: item,
-                                nextEpisode: nil,
-                                episodeQueue: [],
-                                startOver: false,
-                                forceTranscode: false,
-                                overrideStartPositionMs: PlaybackConstants.shared.TIME_UNSET
-                            )
-                        }
-                        .buttonStyle(.borderedProminent)
                     }
                 }
                 .padding(20)
+            }
+            .onAppear {
+                if st.tmdbConfigured {
+                    model.enrichVodMetadata(kind: kind, title: metaTitle, year: metaYear)
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -421,5 +937,80 @@ struct OnDemandView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func tmdbMetadataSummary(_ meta: VodMetadataCacheEntity) -> some View {
+        let genres = VodMetadataEnricher.Companion.shared.genreNames(entry: meta)
+        HStack(spacing: 10) {
+            if meta.ratingVoteAvg > 0 {
+                Text(String(format: "TMDB ★ %.1f", meta.ratingVoteAvg))
+                    .font(DialbirdTheme.font(12, weight: .bold))
+                    .foregroundStyle(.yellow)
+            }
+            if !meta.year.isEmpty {
+                Text(meta.year)
+                    .font(DialbirdTheme.font(12))
+                    .foregroundStyle(.secondary)
+            }
+            if !genres.isEmpty {
+                Text(genres.joined(separator: " · "))
+                    .font(DialbirdTheme.font(12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func personChipsSection(directors: [String], cast: [String], onSelect: @escaping () -> Void) -> some View {
+        if !directors.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("vod_directors_label"))
+                    .font(DialbirdTheme.font(12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(directors, id: \.self) { person in
+                            Button {
+                                model.filterVodByPerson(person)
+                                onSelect()
+                            } label: {
+                                DialbirdPill(title: person, icon: "megaphone.fill")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        if !cast.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.loc("vod_cast_label"))
+                    .font(DialbirdTheme.font(12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(cast, id: \.self) { person in
+                            Button {
+                                model.filterVodByPerson(person)
+                                onSelect()
+                            } label: {
+                                DialbirdPill(title: person, icon: "person.fill")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func mergedPeople(tmdbList: [String], csvFallback: String) -> [String] {
+        if !tmdbList.isEmpty { return tmdbList }
+        return csvFallback
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 }

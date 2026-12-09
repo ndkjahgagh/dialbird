@@ -7,6 +7,7 @@ struct MultiViewView: View {
 
     @State private var swapTileIndex: Int32?
     @State private var swapSearch = ""
+    @State private var pickerShowLiveMatches = false
     @State private var presetName = ""
     @State private var showSavePreset = false
     @State private var showPresetsSheet = false
@@ -33,7 +34,7 @@ struct MultiViewView: View {
             swapTileSheet(st)
         }
         .sheet(isPresented: $showSavePreset) {
-            savePresetSheet
+            savePresetSheet(mv: mv)
         }
         .sheet(isPresented: $showPresetsSheet) {
             presetsListSheet(st)
@@ -48,11 +49,33 @@ struct MultiViewView: View {
                     .font(DialbirdTheme.font(20, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
 
-                ForEach(st.multiViewBudget.allowedLayouts, id: \.self) { layout in
+                ForEach(availablePresets(for: st.multiViewBudget), id: \.wireId) { preset in
                     Button {
-                        model.store.setMultiViewLayout(layout: layout)
+                        model.store.setMultiViewLayoutPreset(preset: preset)
                     } label: {
-                        DialbirdPill(title: layoutLabel(layout), isSelected: mv.layout == layout)
+                        DialbirdPill(title: presetLabel(preset), isSelected: mv.layoutPreset == preset)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                let maxAllowed = effectiveMaxTiles(st.multiViewBudget, layout: mv.layout)
+                if mv.tileChannels.count < maxAllowed {
+                    Button {
+                        pickerShowLiveMatches = false
+                        swapTileIndex = Int32(mv.tileChannels.count)
+                    } label: {
+                        DialbirdPill(title: model.loc("common_add"), icon: "plus.rectangle.on.rectangle")
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted {
+                    Button {
+                        pickerShowLiveMatches = true
+                        let targetIdx = mv.tileChannels.isEmpty ? 0 : Int(mv.focusedTileIndex)
+                        swapTileIndex = Int32(targetIdx)
+                    } label: {
+                        DialbirdPill(title: model.loc("multiview_live_matches"), icon: "sportscourt.fill")
                     }
                     .buttonStyle(.plain)
                 }
@@ -68,7 +91,7 @@ struct MultiViewView: View {
                     model.store.setMultiViewSmartScaling(enabled: !st.multiViewSmartScaling)
                 } label: {
                     DialbirdPill(
-                        title: model.loc("settings_multiview_smart_scaling", fallback: "Smart Scale"),
+                        title: model.loc("settings_multiview_smart_scaling", fallback: "Smart Scaling"),
                         isSelected: st.multiViewSmartScaling,
                         icon: "arrow.up.left.and.arrow.down.right"
                     )
@@ -79,7 +102,14 @@ struct MultiViewView: View {
                     presetName = ""
                     showSavePreset = true
                 } label: {
-                    DialbirdPill(title: model.loc("multiview_save_current_layout"), icon: "square.and.arrow.down")
+                    DialbirdPill(
+                        title: model.pluralLoc(
+                            "multiview_save_current_layout",
+                            count: max(1, mv.tileChannels.count),
+                            layoutLabel(mv.layout)
+                        ),
+                        icon: "square.and.arrow.down"
+                    )
                 }
                 .buttonStyle(.plain)
 
@@ -125,39 +155,123 @@ struct MultiViewView: View {
 
     @ViewBuilder
     private func multiViewGrid(_ st: MainUiState, mv: MultiViewUiState) -> some View {
-        let count = mv.tileChannels.count
-        if mv.layout == "1+3" && count >= 2 {
-            HStack(spacing: 10) {
-                tileCard(index: 0, channel: mv.tileChannels[0], state: st, mv: mv)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                VStack(spacing: 10) {
-                    ForEach(1..<min(count, 4), id: \.self) { idx in
-                        tileCard(index: idx, channel: mv.tileChannels[idx], state: st, mv: mv)
+        GeometryReader { geo in
+            let channels = mv.tileChannels
+            let count = channels.count
+            let isPortrait = geo.size.height > geo.size.width
+            let preset = mv.layoutPreset
+            let primaryIdx = min(max(0, Int(mv.primaryTileIndex)), max(0, count - 1))
+            let zoomedIdx = mv.zoomedTileIndex?.intValue
+
+            ZStack {
+                Group {
+                    if preset == .pip && count >= 2 {
+                        let secondaryIdx = (primaryIdx == 0) ? 1 : 0
+                        ZStack(alignment: .bottomTrailing) {
+                            tileCard(index: primaryIdx, channel: channels[primaryIdx], state: st, mv: mv)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            tileCard(index: secondaryIdx, channel: channels[secondaryIdx], state: st, mv: mv)
+                                .frame(
+                                    width: max(180, geo.size.width * (isPortrait ? 0.42 : 0.28)),
+                                    height: max(110, geo.size.height * (isPortrait ? 0.22 : 0.28))
+                                )
+                                .shadow(color: .black.opacity(0.45), radius: 10, x: 0, y: 4)
+                                .padding(14)
+                        }
+                    } else if preset == .focus1Plus3 && count >= 2 {
+                        let secondaryIndices = (0..<min(count, 4)).filter { $0 != primaryIdx }
+                        if isPortrait {
+                            VStack(spacing: 10) {
+                                tileCard(index: primaryIdx, channel: channels[primaryIdx], state: st, mv: mv)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: max(160, geo.size.height * 0.56))
+                                HStack(spacing: 10) {
+                                    ForEach(secondaryIndices, id: \.self) { idx in
+                                        tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                }
+                            }
+                        } else {
+                            HStack(spacing: 10) {
+                                tileCard(index: primaryIdx, channel: channels[primaryIdx], state: st, mv: mv)
+                                    .frame(width: max(220, geo.size.width * 0.68))
+                                    .frame(maxHeight: .infinity)
+                                VStack(spacing: 10) {
+                                    ForEach(secondaryIndices, id: \.self) { idx in
+                                        tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                }
+                            }
+                        }
+                    } else if preset == .twoSideBySide || count <= 2 {
+                        if isPortrait {
+                            VStack(spacing: 10) {
+                                ForEach(0..<min(count, 2), id: \.self) { idx in
+                                    tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                            }
+                        } else {
+                            HStack(spacing: 10) {
+                                ForEach(0..<min(count, 2), id: \.self) { idx in
+                                    tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                            }
+                        }
+                    } else {
+                        // 2x2 viewport-filling layout
+                        VStack(spacing: 10) {
+                            HStack(spacing: 10) {
+                                ForEach(0..<min(count, 2), id: \.self) { idx in
+                                    tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                            }
+                            if count > 2 {
+                                HStack(spacing: 10) {
+                                    ForEach(2..<min(count, 4), id: \.self) { idx in
+                                        tileCard(index: idx, channel: channels[idx], state: st, mv: mv)
+                                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                .frame(width: 280)
-            }
-        } else {
-            let cols = mv.layout == "2-split" ? [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-                : [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
-            LazyVGrid(columns: cols, spacing: 10) {
-                ForEach(Array(mv.tileChannels.enumerated()), id: \.offset) { idx, ch in
-                    tileCard(index: idx, channel: ch, state: st, mv: mv)
-                        .frame(minHeight: 200)
+                .opacity(zoomedIdx == nil ? 1 : 0)
+                .allowsHitTesting(zoomedIdx == nil)
+
+                if let zoomed = zoomedIdx, zoomed >= 0, zoomed < count {
+                    tileCard(index: zoomed, channel: channels[zoomed], state: st, mv: mv, isZoomedOverlay: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func tileCard(index: Int, channel: ChannelEntity, state st: MainUiState, mv: MultiViewUiState) -> some View {
+    private func tileCard(
+        index: Int,
+        channel: ChannelEntity,
+        state st: MainUiState,
+        mv: MultiViewUiState,
+        isZoomedOverlay: Bool = false
+    ) -> some View {
         let isFocused = (Int32(index) == mv.focusedTileIndex)
         let hasAudio = (Int32(index) == mv.audioPlayingTileIndex)
+        let isZoomed = (mv.zoomedTileIndex?.intValue == index)
         let errMsg = mv.tileErrors[KotlinInt(value: Int32(index))]
 
         ZStack(alignment: .bottomLeading) {
             VideoSlotSurface(slotId: index, engine: model.playbackEngine, aspectMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
+                }
 
             if let errMsg {
                 VStack(spacing: 8) {
@@ -165,7 +279,12 @@ struct MultiViewView: View {
                         .font(DialbirdTheme.font(12, weight: .semibold))
                         .foregroundStyle(theme.overlayText)
                     Button(model.loc("common_retry")) {
-                        model.store.retryMultiViewTile(tileIndex: Int32(index), forceSoftwareDecoder: false)
+                        model.store.retryMultiViewTile(
+                            tileIndex: Int32(index),
+                            resetRecovery: true,
+                            forcedFormat: .auto,
+                            preferExtAudio: false
+                        )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(theme.accent)
@@ -176,7 +295,7 @@ struct MultiViewView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    model.store.focusMultiViewTile(tileIndex: Int32(index))
+                    model.store.swapFocusBetweenTilesZeroRebuffer(targetTileIndex: Int32(index))
                 } label: {
                     Image(systemName: hasAudio ? "speaker.wave.2.fill" : "speaker.slash.fill")
                         .foregroundStyle(hasAudio ? theme.liveGreen : theme.overlayTextMuted)
@@ -191,6 +310,20 @@ struct MultiViewView: View {
                 Spacer()
 
                 Button {
+                    if isZoomedOverlay {
+                        model.store.clearTileZoomZeroRebuffer()
+                    } else {
+                        model.store.focusAndZoomTileZeroRebuffer(tileIndex: Int32(index), toggleZoom: true)
+                    }
+                } label: {
+                    Image(systemName: isZoomed ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
+                        .foregroundStyle(isZoomed ? theme.accentText : theme.overlayText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.loc(isZoomed ? "multiview_unzoom_tile" : "multiview_zoom_tile"))
+
+                Button {
+                    pickerShowLiveMatches = false
                     swapTileIndex = Int32(index)
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
@@ -221,23 +354,77 @@ struct MultiViewView: View {
         let filtered = q.isEmpty ? st.visibleChannels : st.visibleChannels.filter {
             $0.title.lowercased().contains(q) || $0.bucket.lowercased().contains(q)
         }
+        let sportsAllowed = st.enabledModules.effectiveSports && !st.effectiveParentRules.restricted
+        let liveMatches = sportsAllowed ? model.store.liveMatchOptionsForTilePicker() : []
+        let filteredMatches = q.isEmpty ? liveMatches : liveMatches.filter {
+            $0.title.lowercased().contains(q) || $0.leagueLabel.lowercased().contains(q)
+        }
+
         NavigationStack {
             VStack(spacing: 10) {
-                TextField(model.loc("multiview_search_channels_hint"), text: $swapSearch)
-                    .textFieldStyle(.roundedBorder)
+                if sportsAllowed {
+                    Picker("", selection: $pickerShowLiveMatches) {
+                        Text(model.loc("multiview_all_channels")).tag(false)
+                        Text(model.loc("multiview_live_matches")).tag(true)
+                    }
+                    .pickerStyle(.segmented)
                     .padding(.horizontal)
-                List(filtered.prefix(120), id: \.channelId) { ch in
-                    Button {
-                        if let tileIdx = swapTileIndex {
-                            model.store.swapMultiViewTile(tileIndex: tileIdx, newChannel: ch)
+                }
+
+                TextField(model.loc("multiview_search_channels_hint"), text: $swapSearch)
+                    .dialbirdTextFieldStyle()
+                    .padding(.horizontal)
+
+                if pickerShowLiveMatches && sportsAllowed {
+                    if filteredMatches.isEmpty {
+                        Spacer()
+                        Text(model.loc("multiview_no_live_matches"))
+                            .font(DialbirdTheme.font(14))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    } else {
+                        List(filteredMatches, id: \.gameId) { game in
+                            Button {
+                                if let tileIdx = swapTileIndex {
+                                    _ = model.store.assignLiveMatchToTile(slotIndex: tileIdx, game: game, feedIndex: 0)
+                                }
+                                swapTileIndex = nil
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(game.leagueLabel)
+                                            .font(.caption.bold())
+                                            .foregroundStyle(theme.liveGreen)
+                                        Spacer()
+                                        Text(game.statusDetail)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(game.title)
+                                        .font(.headline)
+                                    if !game.broadcastNetworks.isEmpty {
+                                        Text(game.broadcastNetworks.joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
                         }
-                        swapTileIndex = nil
-                    } label: {
-                        HStack(spacing: 10) {
-                            ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
-                            VStack(alignment: .leading) {
-                                Text(ch.title)
-                                Text(ch.bucket).font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    List(filtered.prefix(120), id: \.channelId) { ch in
+                        Button {
+                            if let tileIdx = swapTileIndex {
+                                _ = model.store.assignChannelToTile(slotIndex: tileIdx, channel: ch)
+                            }
+                            swapTileIndex = nil
+                        } label: {
+                            HStack(spacing: 10) {
+                                ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
+                                VStack(alignment: .leading) {
+                                    Text(ch.title)
+                                    Text(ch.bucket).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
@@ -253,7 +440,7 @@ struct MultiViewView: View {
     }
 
     @ViewBuilder
-    private var savePresetSheet: some View {
+    private func savePresetSheet(mv: MultiViewUiState) -> some View {
         NavigationStack {
             Form {
                 TextField(model.loc("multiview_preset_name_hint"), text: $presetName)
@@ -262,7 +449,13 @@ struct MultiViewView: View {
                     showSavePreset = false
                 }
             }
-            .navigationTitle(model.loc("multiview_save_current_layout"))
+            .navigationTitle(
+                model.pluralLoc(
+                    "multiview_save_current_layout",
+                    count: max(1, mv.tileChannels.count),
+                    layoutLabel(mv.layout)
+                )
+            )
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(model.loc("common_cancel")) { showSavePreset = false }
@@ -299,9 +492,28 @@ struct MultiViewView: View {
         }
     }
 
+    private func availablePresets(for budget: MultiViewBudget) -> [MultiViewLayoutPreset] {
+        model.store.availableMultiViewLayoutPresets(budget: budget)
+    }
+
+    private func effectiveMaxTiles(_ budget: MultiViewBudget, layout: String) -> Int {
+        Int(budget.maxTilesForLayout(layout: layout))
+    }
+
+    private func presetLabel(_ preset: MultiViewLayoutPreset) -> String {
+        switch preset {
+        case .twoSideBySide: return model.loc("multiview_layout_side_by_side")
+        case .pip: return model.loc("multiview_layout_pip")
+        case .grid2x2: return model.loc("multiview_layout_2x2")
+        case .focus1Plus3: return model.loc("multiview_layout_1plus3")
+        default: return preset.wireId
+        }
+    }
+
     private func layoutLabel(_ layout: String) -> String {
         switch layout {
-        case "2-split": return model.loc("multiview_layout_2split")
+        case "2-split", "TWO_SIDE_BY_SIDE": return model.loc("multiview_layout_side_by_side")
+        case "PIP": return model.loc("multiview_layout_pip")
         case "2x2": return model.loc("multiview_layout_2x2")
         case "1+3": return model.loc("multiview_layout_1plus3")
         default: return layout

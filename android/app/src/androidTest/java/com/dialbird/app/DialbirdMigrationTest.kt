@@ -26,8 +26,8 @@ class DialbirdMigrationTest {
 
     @Test
     fun migrateAll_1To8_preservesSeededSourceRecordingProgressAndRebuildsEpgFts() {
-        helper.createDatabase(TEST_DB, 1).apply {
-            execSQL(
+        helper.createDatabase(TEST_DB, 1).use { db ->
+            db.execSQL(
                 """
                 INSERT INTO playlist_sources (
                     id, name, sourceType, classificationMode, priority, maxConnections,
@@ -44,7 +44,7 @@ class DialbirdMigrationTest {
                 )
                 """.trimIndent()
             )
-            execSQL(
+            db.execSQL(
                 """
                 INSERT INTO epg_programs (
                     sourceId, tvgIdLower, startEpochSec, endEpochSec, title,
@@ -55,12 +55,11 @@ class DialbirdMigrationTest {
                 )
                 """.trimIndent()
             )
-            close()
         }
 
         // 1 -> 2 adds recordings table
-        helper.runMigrationsAndValidate(TEST_DB, 2, true, DialbirdDatabase.RECORDING_MIGRATION).apply {
-            execSQL(
+        helper.runMigrationsAndValidate(TEST_DB, 2, true, DialbirdDatabase.RECORDING_MIGRATION).use { db ->
+            db.execSQL(
                 """
                 INSERT INTO recordings (
                     id, channelId, sourceId, channelTitle, groupKey, feedKey, title,
@@ -71,7 +70,6 @@ class DialbirdMigrationTest {
                 )
                 """.trimIndent()
             )
-            close()
         }
 
         // 2 -> 6 seeds playback_progress row before upgrading to v7/v8
@@ -83,8 +81,8 @@ class DialbirdMigrationTest {
             DialbirdDatabase.MIGRATION_3_4,
             DialbirdDatabase.MIGRATION_4_5,
             DialbirdDatabase.MIGRATION_5_6,
-        ).apply {
-            execSQL(
+        ).use { db ->
+            db.execSQL(
                 """
                 INSERT INTO playback_progress (
                     itemKey, itemType, itemId, title, channelId, positionMs, durationMs, updatedAtEpochMs
@@ -93,55 +91,313 @@ class DialbirdMigrationTest {
                 )
                 """.trimIndent()
             )
-            close()
         }
 
         // 6 -> 8 adds recordings.smbTargetId, playback_progress part columns, and epg_programs_fts
-        val dbV8 = helper.runMigrationsAndValidate(
+        helper.runMigrationsAndValidate(
             TEST_DB,
             8,
             true,
             DialbirdDatabase.MIGRATION_6_7,
             DialbirdDatabase.MIGRATION_7_8,
-        )
-        DialbirdDatabase.applyPerformancePragmasAndScopedFtsTriggers(dbV8, -8000)
+        ).use { dbV8 ->
+            DialbirdDatabase.applyPerformancePragmasAndScopedFtsTriggers(dbV8, -8000)
 
-        dbV8.query(
-            "SELECT name, lastSyncReadCount, providerConnectionLimit, includedGroupsJson, manualExpiryEpochSec FROM playlist_sources WHERE id = 'src_1'"
-        ).use { c ->
-            assertTrue(c.moveToFirst())
-            assertEquals("Primary M3U", c.getString(0))
-            assertEquals(-1, c.getInt(1))
-            assertTrue(c.isNull(2))
-            assertTrue(c.isNull(3))
-            assertTrue(c.isNull(4))
+            dbV8.query(
+                "SELECT name, lastSyncReadCount, providerConnectionLimit, includedGroupsJson, manualExpiryEpochSec FROM playlist_sources WHERE id = 'src_1'"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Primary M3U", c.getString(0))
+                assertEquals(-1, c.getInt(1))
+                assertTrue(c.isNull(2))
+                assertTrue(c.isNull(3))
+                assertTrue(c.isNull(4))
+            }
+            dbV8.query(
+                "SELECT title, prePaddingMinutes, postPaddingMinutes, failoverCount, originDevice, smbTargetId FROM recordings WHERE id = 'rec_1'"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Evening News", c.getString(0))
+                assertEquals(0, c.getInt(1))
+                assertEquals(0, c.getInt(2))
+                assertEquals(0, c.getInt(3))
+                assertNull(c.getString(4))
+                assertNull(c.getString(5))
+            }
+            dbV8.query(
+                "SELECT positionMs, durationMs, partIndex, partPositionMs FROM playback_progress WHERE itemKey = 'recording:rec_1'"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(60000L, c.getLong(0))
+                assertEquals(3600000L, c.getLong(1))
+                assertEquals(0, c.getInt(2))
+                assertEquals(0L, c.getLong(3))
+            }
+            dbV8.query(
+                "SELECT e.title FROM epg_programs e WHERE e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH 'champ*')"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Champions League Final", c.getString(0))
+            }
         }
-        dbV8.query(
-            "SELECT title, prePaddingMinutes, postPaddingMinutes, failoverCount, originDevice, smbTargetId FROM recordings WHERE id = 'rec_1'"
-        ).use { c ->
-            assertTrue(c.moveToFirst())
-            assertEquals("Evening News", c.getString(0))
-            assertEquals(0, c.getInt(1))
-            assertEquals(0, c.getInt(2))
-            assertEquals(0, c.getInt(3))
-            assertNull(c.getString(4))
-            assertNull(c.getString(5))
+    }
+
+    @Test
+    fun migrate8To9_preservesProfileScopedDataAndAddsV9TablesAndColumns() {
+        val dbName = "dialbird_migration_v8_v9_test.db"
+        helper.createDatabase(dbName, 8).use { db ->
+            db.execSQL(
+                """
+                INSERT INTO playlist_sources (
+                    id, name, sourceType, classificationMode, priority, maxConnections,
+                    includeUnmatchedGroups, includeSportsReplayVod, userAgent, epgOffsetMinutes,
+                    enabled, lastSyncEpochSec, lastSyncChannelCount, lastSyncEpgCount,
+                    lastSyncError, accountExpiryEpochSec, playlistEtag, playlistLastModified,
+                    epgEtag, epgLastModified, serverTimezone, lastSyncReadCount,
+                    providerConnectionLimit, includedGroupsJson, manualExpiryEpochSec
+                ) VALUES (
+                    'src_v8', 'V8 M3U', 'M3U_PLAYLIST', 'RAW_PROVIDER_SMART_FILTER', 1, 2,
+                    0, 0, 'Dialbird/3.2', 0,
+                    1, 1700000000, 10, 20,
+                    '', NULL, '', '',
+                    '', '', 'UTC', 10,
+                    NULL, NULL, NULL
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                INSERT INTO channels (
+                    channelId, sourceId, streamRef, tvgId, tvgIdLower, tvgName, title,
+                    rawGroup, bucket, visibility, channelNumber, logoUrl, callSign,
+                    network, canonicalKey, secondaryNetworkKey, fpsTier, heightPx,
+                    hasCatchup, catchupType, catchupDays, catchupSource,
+                    streamUserAgent, streamReferer, normBlob, paddedBlob, sortOrder
+                ) VALUES (
+                    'ch_v8', 'src_v8', 'https://stream.example.com/live/101.ts', 'news.us', 'news.us', 'News US', 'News US',
+                    'News', 'News', 'visible', 101, '', 'NEWS',
+                    'NEWS', 'news', '', 1, 1080,
+                    0, '', 0, '',
+                    '', '', 'news us', ' news us ', 1
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                INSERT INTO channel_prefs (
+                    channelId, hidden, customEpgTvgId, epgOffsetMinutes,
+                    preferredVideoDecoder, preferredAudioMode, audioOffsetMs, customSortOrder,
+                    customTitle, customGroup, backupChannelId
+                ) VALUES (
+                    'ch_v8', 0, 'custom.news', 30,
+                    'HARDWARE', 'AUTO', -120, 5,
+                    'My News', 'Favorites', NULL
+                )
+                """.trimIndent()
+            )
+            db.execSQL("INSERT INTO favorite_channels (channelId, addedEpochSec, sortOrder) VALUES ('ch_v8', 1700001000, 3)")
+            db.execSQL("INSERT INTO recent_channels (channelId, lastWatchedEpochSec) VALUES ('ch_v8', 1700002000)")
+            db.execSQL(
+                """
+                INSERT INTO playback_progress (
+                    itemKey, itemType, itemId, title, channelId, positionMs, durationMs,
+                    updatedAtEpochMs, partIndex, partPositionMs
+                ) VALUES (
+                    'vod:movie_1', 'vod', 'movie_1', 'Classic Film', NULL, 125000, 5400000,
+                    1700003000000, 1, 25000
+                )
+                """.trimIndent()
+            )
         }
-        dbV8.query(
-            "SELECT positionMs, durationMs, partIndex, partPositionMs FROM playback_progress WHERE itemKey = 'recording:rec_1'"
-        ).use { c ->
-            assertTrue(c.moveToFirst())
-            assertEquals(60000L, c.getLong(0))
-            assertEquals(3600000L, c.getLong(1))
-            assertEquals(0, c.getInt(2))
-            assertEquals(0L, c.getLong(3))
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            9,
+            true,
+            DialbirdDatabase.MIGRATION_8_9,
+        ).use { dbV9 ->
+            dbV9.query("SELECT id, name FROM playlist_sources WHERE id = 'src_v8'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("src_v8", c.getString(0))
+                assertEquals("V8 M3U", c.getString(1))
+            }
+
+            dbV9.query("SELECT title, drmScheme, drmLicenseRef FROM channels WHERE channelId = 'ch_v8'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("News US", c.getString(0))
+                assertEquals("", c.getString(1))
+                assertEquals("", c.getString(2))
+            }
+
+            dbV9.query(
+                "SELECT customTitle, preferredEngine, audioGainPercent FROM channel_prefs WHERE channelId = 'ch_v8'"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("My News", c.getString(0))
+                assertEquals("AUTO", c.getString(1))
+                assertEquals(100, c.getInt(2))
+            }
+
+            dbV9.query("SELECT profileId, channelId, sortOrder FROM favorite_channels WHERE channelId = 'ch_v8'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("default", c.getString(0))
+                assertEquals("ch_v8", c.getString(1))
+                assertEquals(3, c.getInt(2))
+            }
+
+            dbV9.query("SELECT profileId, channelId, lastWatchedEpochSec FROM recent_channels WHERE channelId = 'ch_v8'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("default", c.getString(0))
+                assertEquals("ch_v8", c.getString(1))
+                assertEquals(1700002000L, c.getLong(2))
+            }
+
+            dbV9.query(
+                "SELECT profileId, itemKey, positionMs, durationMs, partIndex, partPositionMs FROM playback_progress WHERE itemKey = 'vod:movie_1'"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("default", c.getString(0))
+                assertEquals("vod:movie_1", c.getString(1))
+                assertEquals(125000L, c.getLong(2))
+                assertEquals(5400000L, c.getLong(3))
+                assertEquals(1, c.getInt(4))
+                assertEquals(25000L, c.getLong(5))
+            }
+
+            dbV9.query(
+                "SELECT id, name, avatarColor, isKidsProfile, pinHash FROM user_profiles WHERE id = 'default'"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("default", c.getString(0))
+                assertEquals("Default", c.getString(1))
+                assertEquals("#38BDF8", c.getString(2))
+                assertEquals(0, c.getInt(3))
+                assertEquals("", c.getString(4))
+            }
+
+            dbV9.execSQL(
+                """
+                INSERT INTO vod_downloads (
+                    downloadId, profileId, sourceId, itemKind, itemId, seriesId, seasonNumber, episodeNumber,
+                    title, subtitle, posterUrl, streamRef, localPath, bytesDownloaded, totalBytes,
+                    status, errorDetail, updatedAtEpochMs
+                ) VALUES (
+                    'dl_v9', 'default', 'src_v8', 'iptv_movie', 'm1', NULL, 0, 0,
+                    'Sample Film', 'Movies', '', 'https://cdn.example.com/movie.mp4', '/tmp/movie.mp4',
+                    0, 1024, 'QUEUED', '', 1700004000000
+                )
+                """.trimIndent()
+            )
+            dbV9.query("SELECT title, status FROM vod_downloads WHERE downloadId = 'dl_v9'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Sample Film", c.getString(0))
+                assertEquals("QUEUED", c.getString(1))
+            }
+
+            dbV9.execSQL(
+                """
+                INSERT INTO vod_metadata_cache (
+                    cacheKey, tmdbId, imdbId, title, year, overview, posterUrl, backdropUrl,
+                    ratingVoteAvg, castJson, directorsJson, genresJson, fetchedAtEpochSec
+                ) VALUES (
+                    'movie:sample:2024', 12345, 'tt1234567', 'Sample', '2024', 'Overview', '', '',
+                    8.2, '[]', '[]', '[]', 1700005000
+                )
+                """.trimIndent()
+            )
+            dbV9.query("SELECT tmdbId, ratingVoteAvg FROM vod_metadata_cache WHERE cacheKey = 'movie:sample:2024'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(12345, c.getInt(0))
+                assertEquals(8.2, c.getDouble(1), 0.001)
+            }
         }
-        dbV8.query(
-            "SELECT e.title FROM epg_programs e WHERE e.id IN (SELECT docid FROM epg_programs_fts WHERE epg_programs_fts MATCH 'champ*')"
-        ).use { c ->
-            assertTrue(c.moveToFirst())
-            assertEquals("Champions League Final", c.getString(0))
+    }
+
+    @Test
+    fun migrate9To10_addsPlexColumnsAndOutboxAndRuleTables() {
+        val dbName = "dialbird_migration_v9_v10_test.db"
+        helper.createDatabase(dbName, 9).use { db ->
+            db.execSQL(
+                """
+                INSERT INTO user_profiles (
+                    id, name, avatarColor, isKidsProfile, pinHash, allowedGroupsJson, countryFilterJson, createdAtEpochMs
+                ) VALUES (
+                    'default', 'Default', '#38BDF8', 0, '', NULL, NULL, 1700000000000
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                INSERT INTO vod_downloads (
+                    downloadId, profileId, sourceId, itemKind, itemId, seriesId, seasonNumber, episodeNumber,
+                    title, subtitle, posterUrl, streamRef, localPath, bytesDownloaded, totalBytes,
+                    status, errorDetail, updatedAtEpochMs
+                ) VALUES (
+                    'dl_v9_keep', 'default', 'src_1', 'iptv_movie', 'm9', NULL, 0, 0,
+                    'Preserved Download', 'Movies', '', 'https://cdn.example.com/m9.mp4', '/tmp/m9.mp4',
+                    1024, 1024, 'COMPLETED', '', 1700004000000
+                )
+                """.trimIndent()
+            )
         }
-        dbV8.close()
+
+        helper.runMigrationsAndValidate(
+            dbName,
+            10,
+            true,
+            DialbirdDatabase.MIGRATION_9_10,
+        ).use { dbV10 ->
+            dbV10.query("SELECT id, name, plexHomeUserUuid FROM user_profiles WHERE id = 'default'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("default", c.getString(0))
+                assertEquals("Default", c.getString(1))
+                assertTrue(c.isNull(2))
+            }
+
+            dbV10.query(
+                "SELECT title, downloadMode, subtitleSidecarsJson, markersJson, plexServerMachineId, plexUserUuid FROM vod_downloads WHERE downloadId = 'dl_v9_keep'"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Preserved Download", c.getString(0))
+                assertEquals("ORIGINAL", c.getString(1))
+                assertEquals("[]", c.getString(2))
+                assertEquals("[]", c.getString(3))
+                assertEquals("", c.getString(4))
+                assertEquals("", c.getString(5))
+            }
+
+            dbV10.execSQL(
+                """
+                INSERT INTO plex_offline_progress_outbox (
+                    profileId, plexUserUuid, serverMachineId, ratingKey, positionMs, durationMs, markedWatched, updatedAtEpochMs
+                ) VALUES (
+                    'default', 'plex-u1', 'srv-1', '9001', 120000, 3600000, 0, 1700006000000
+                )
+                """.trimIndent()
+            )
+            dbV10.query("SELECT positionMs, retryCount FROM plex_offline_progress_outbox WHERE ratingKey = '9001'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(120000L, c.getLong(0))
+                assertEquals(0, c.getInt(1))
+            }
+
+            dbV10.execSQL(
+                """
+                INSERT INTO plex_download_rules (
+                    profileId, serverMachineId, seriesRatingKey, seriesTitle
+                ) VALUES (
+                    'default', 'srv-1', '5001', 'Severance'
+                )
+                """.trimIndent()
+            )
+            dbV10.query("SELECT keepNextUnwatchedCount, autoDeleteWatchedAndSynced, wifiOnly, downloadMode, enabled FROM plex_download_rules WHERE seriesRatingKey = '5001'").use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(3, c.getInt(0))
+                assertEquals(1, c.getInt(1))
+                assertEquals(1, c.getInt(2))
+                assertEquals("ORIGINAL", c.getString(3))
+                assertEquals(1, c.getInt(4))
+            }
+        }
     }
 }

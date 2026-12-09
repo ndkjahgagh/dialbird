@@ -4,6 +4,7 @@ import com.dialbird.app.ToastAction
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -24,11 +25,18 @@ import kotlin.test.assertTrue
 class ToastControllerTest {
     private val dispatcher = StandardTestDispatcher()
 
+    private val scopes = mutableListOf<CoroutineScope>()
+
     @BeforeTest fun setUp() { Dispatchers.setMain(dispatcher) }
-    @AfterTest fun tearDown() { Dispatchers.resetMain() }
+    @AfterTest fun tearDown() {
+        scopes.forEach { it.cancel() }
+        scopes.clear()
+        Dispatchers.resetMain()
+    }
 
     private fun TestScope.newController(): Pair<ToastController, CoroutineScope> {
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[Job]) + dispatcher)
+        scopes += parent
         return ToastController(parent, mainImmediate = dispatcher) to parent
     }
 

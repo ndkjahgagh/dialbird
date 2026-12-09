@@ -5,12 +5,16 @@ import com.dialbird.app.vm.core.VmPluralKey
 import com.dialbird.app.vm.core.VmStringKey
 import com.dialbird.shared.ui.generated.resources.*
 import kotlinx.coroutines.runBlocking
+import org.jetbrains.compose.resources.DensityQualifier
+import org.jetbrains.compose.resources.InternalResourceApi
+import org.jetbrains.compose.resources.LanguageQualifier
 import org.jetbrains.compose.resources.PluralStringResource
+import org.jetbrains.compose.resources.RegionQualifier
 import org.jetbrains.compose.resources.ResourceEnvironment
 import org.jetbrains.compose.resources.StringResource
+import org.jetbrains.compose.resources.ThemeQualifier
 import org.jetbrains.compose.resources.getPluralString
 import org.jetbrains.compose.resources.getString
-import org.jetbrains.compose.resources.getSystemResourceEnvironment
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -82,6 +86,8 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_CAPTIONS_TRACK_SET -> Res.string.err_captions_track_set
     VmStringKey.ERR_CATCHUP_EXPIRED -> Res.string.err_catchup_expired
     VmStringKey.ERR_CATCHUP_UNAVAILABLE_ON -> Res.string.err_catchup_unavailable_on
+    VmStringKey.ERR_DATABASE_INTEGRITY_WARNING -> Res.string.err_database_integrity_warning
+    VmStringKey.ERR_DVR_MODULE_DISABLED -> Res.string.err_dvr_module_disabled
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_GLOBAL -> Res.string.err_channel_audio_offset_global
     VmStringKey.ERR_CHANNEL_AUDIO_OFFSET_MS -> Res.string.err_channel_audio_offset_ms
     VmStringKey.ERR_CHANNEL_AUDIO_SET -> Res.string.err_channel_audio_set
@@ -127,6 +133,7 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_LIMIT_AUTODVR_RULES -> Res.string.err_limit_autodvr_rules
     VmStringKey.ERR_LIMIT_EXTRA_EPG_SOURCES -> Res.string.err_limit_extra_epg_sources
     VmStringKey.ERR_LIMIT_MULTIVIEW_PRESETS -> Res.string.err_limit_multiview_presets
+    VmStringKey.ERR_MODULE_DISABLED -> Res.string.err_module_disabled
     VmStringKey.ERR_MULTIVIEW_ACCOUNT_LIMIT -> Res.string.err_multiview_account_limit
     VmStringKey.ERR_MULTIVIEW_ADD_BEFORE_PRESET -> Res.string.err_multiview_add_before_preset
     VmStringKey.ERR_MULTIVIEW_ALREADY_ON_TILE -> Res.string.err_multiview_already_on_tile
@@ -141,6 +148,9 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_MULTIVIEW_UNAVAILABLE -> Res.string.err_multiview_unavailable
     VmStringKey.ERR_NO_BACKUP_FEED -> Res.string.err_no_backup_feed
     VmStringKey.ERR_NO_LIVE_OR_REPLAY -> Res.string.err_no_live_or_replay
+    VmStringKey.ERR_OFFLINE_DIR_UNAVAILABLE -> Res.string.err_offline_dir_unavailable
+    VmStringKey.ERR_OFFLINE_DOWNLOAD_NOT_READY -> Res.string.err_offline_download_not_ready
+    VmStringKey.ERR_OFFLINE_DOWNLOAD_UNAVAILABLE_PROFILE -> Res.string.err_offline_download_unavailable_profile
     VmStringKey.ERR_PREV_STREAM_CLOSING -> Res.string.err_prev_stream_closing
     VmStringKey.ERR_PROGRAM_OUTSIDE_CATCHUP -> Res.string.err_program_outside_catchup
     VmStringKey.ERR_PROVIDER_HTTPS_STREAM -> Res.string.err_provider_https_stream
@@ -185,6 +195,8 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.ERR_TV_DECODER_LIMIT_FALLBACK -> Res.string.err_tv_decoder_limit_fallback
     VmStringKey.ERR_UNABLE_OPEN_CHANNEL -> Res.string.err_unable_open_channel
     VmStringKey.ERR_VIDEO_DECODER_SET -> Res.string.err_video_decoder_set
+    VmStringKey.ERR_VOD_DOWNLOADS_PARENTAL -> Res.string.err_vod_downloads_parental
+    VmStringKey.ERR_VOD_PLAYBACK_PARENTAL -> Res.string.err_vod_playback_parental
     VmStringKey.GUIDE_CTX_BACKUP_CLEARED -> Res.string.guide_ctx_backup_cleared
     VmStringKey.GUIDE_CTX_BACKUP_SAVED -> Res.string.guide_ctx_backup_saved
     VmStringKey.JELLYFIN_CONNECTED_TOAST -> Res.string.jellyfin_connected_toast
@@ -200,6 +212,7 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.JELLYFIN_LABEL -> Res.string.jellyfin_label
     VmStringKey.JELLYFIN_NOT_CONNECTED -> Res.string.jellyfin_not_connected
     VmStringKey.JELLYFIN_TRANSCODE_FALLBACK -> Res.string.jellyfin_transcode_fallback
+    VmStringKey.MODULES_AT_LEAST_ONE_REQUIRED -> Res.string.modules_at_least_one_required
     VmStringKey.MULTIVIEW_DEFAULT_PRESET_NAME -> Res.string.multiview_default_preset_name
     VmStringKey.PARENTAL_ACCESS_REQUIRED -> Res.string.parental_access_required
     VmStringKey.PARENTAL_ACCESS_REQUIRED_CHANNEL -> Res.string.parental_access_required_channel
@@ -220,6 +233,20 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.PLAYER_DECODER_SOFTWARE -> Res.string.player_decoder_software
     VmStringKey.PLAYER_DETAILS_COPIED -> Res.string.player_details_copied
     VmStringKey.PLAYER_REPLAY_SUBTITLE -> Res.string.player_replay_subtitle
+    VmStringKey.PLEX_CONNECTED_TOAST -> Res.string.plex_connected_toast
+    VmStringKey.PLEX_DISCONNECTED_TOAST -> Res.string.plex_disconnected_toast
+    VmStringKey.PLEX_ENDPOINT_UNREACHABLE -> Res.string.plex_endpoint_unreachable
+    VmStringKey.PLEX_ERR_AUTH_FAILED -> Res.string.plex_err_auth_failed
+    VmStringKey.PLEX_ERR_DIRECT_STREAM_REJECTED -> Res.string.plex_err_direct_stream_rejected
+    VmStringKey.PLEX_ERR_HOME_SWITCH_FAILED -> Res.string.plex_err_home_switch_failed
+    VmStringKey.PLEX_ERR_NO_SERVER_FOUND -> Res.string.plex_err_no_server_found
+    VmStringKey.PLEX_ERR_PIN_EXPIRED -> Res.string.plex_err_pin_expired
+    VmStringKey.PLEX_ERR_PLAYBACK_FAILED -> Res.string.plex_err_playback_failed
+    VmStringKey.PLEX_LABEL -> Res.string.plex_label
+    VmStringKey.PLEX_NOT_CONNECTED -> Res.string.plex_not_connected
+    VmStringKey.PROFILE_ERR_INCORRECT_PIN -> Res.string.profile_err_incorrect_pin
+    VmStringKey.PROFILE_ERR_KIDS_EXIT_PIN -> Res.string.profile_err_kids_exit_pin
+    VmStringKey.PROFILE_ERR_UNLOCK_MANAGE -> Res.string.profile_err_unlock_manage
     VmStringKey.RECORDINGS_ALARM_PERMISSION_PROMPT -> Res.string.recordings_alarm_permission_prompt
     VmStringKey.RECORDINGS_DELETE_BLOCKED_ACTIVE -> Res.string.recordings_delete_blocked_active
     VmStringKey.RECORDINGS_NAS_SYNC_EMPTY -> Res.string.recordings_nas_sync_empty
@@ -264,6 +291,19 @@ fun VmStringKey.toComposeResource(): StringResource = when (this) {
     VmStringKey.TV_CLONE_ERR_PIN -> Res.string.tv_clone_err_pin
     VmStringKey.TV_CLONE_ERR_PORT -> Res.string.tv_clone_err_port
     VmStringKey.TV_CLONE_ERR_TOO_LARGE -> Res.string.tv_clone_err_too_large
+    VmStringKey.VOD_DOWNLOAD_COMPLETED -> Res.string.vod_download_completed
+    VmStringKey.PLEX_DOWNLOAD_UNLOCK -> Res.string.plex_download_unlock
+    VmStringKey.PLEX_DOWNLOAD_TOKEN_MISSING -> Res.string.plex_download_token_missing
+    VmStringKey.USER_SYNC_PASSPHRASE_SHORT -> Res.string.user_sync_passphrase_short
+    VmStringKey.USER_SYNC_SAVED -> Res.string.user_sync_saved
+    VmStringKey.USER_SYNC_UPDATED -> Res.string.user_sync_updated
+    VmStringKey.USER_SYNC_UNCONFIGURED -> Res.string.user_sync_unconfigured
+    VmStringKey.USER_SYNC_REACHABLE -> Res.string.user_sync_reachable
+    VmStringKey.USER_SYNC_UNREACHABLE -> Res.string.user_sync_unreachable
+    VmStringKey.USER_SYNC_COUNTS -> Res.string.user_sync_counts
+    VmStringKey.TMDB_KEY_SAVED -> Res.string.tmdb_key_saved
+    VmStringKey.TMDB_KEY_CLEARED -> Res.string.tmdb_key_cleared
+    VmStringKey.VOD_DOWNLOAD_FAILED -> Res.string.vod_download_failed
     VmStringKey.VOD_ERR_LOAD_FAILED -> Res.string.vod_err_load_failed
 }
 
@@ -274,6 +314,7 @@ fun VmPluralKey.toComposeResource(): PluralStringResource = when (this) {
     VmPluralKey.FAVORITES -> Res.plurals.favorites
     VmPluralKey.MULTIVIEW_LAYOUT_SUPPORTS_TILES -> Res.plurals.multiview_layout_supports_tiles
     VmPluralKey.MULTIVIEW_LIMITED_TILES_NOTICE -> Res.plurals.multiview_limited_tiles_notice
+    VmPluralKey.PARENTAL_TRY_AGAIN_SECONDS -> Res.plurals.parental_try_again_seconds
     VmPluralKey.RECORDINGS_NAS_SYNC_MERGED_PLURAL -> Res.plurals.recordings_nas_sync_merged_plural
     VmPluralKey.SETTINGS_BACKUP_RESTORED_SANITIZED -> Res.plurals.settings_backup_restored_sanitized
     VmPluralKey.SOURCE_GROUPS_FILTER_SAVED_PLURAL -> Res.plurals.source_groups_filter_saved_plural
@@ -292,17 +333,31 @@ class ComposeResourceStrings(
 
     fun environmentForCurrentLocale(): Pair<String, ResourceEnvironment> {
         val rawTag = languageTagProvider().ifBlank { Locale.getDefault().toLanguageTag() }
-        val normalized = DialbirdLocales.normalizeTag(rawTag).ifBlank { "en" }
+        val normalized = DialbirdLocales.resolveSupportedLocale(rawTag).tag
         return normalized to environmentForTag(normalized)
+    }
+
+    /** Pre-warms zero-argument [VmStringKey] values off-lock for [languageTag]. */
+    suspend fun prewarm(languageTag: String = "") {
+        val normalized = DialbirdLocales.resolveSupportedLocale(languageTag).tag
+        val env = environmentForTag(normalized)
+        for (key in VmStringKey.entries) {
+            val cacheKey = normalized to key
+            if (zeroArgCache.containsKey(cacheKey)) continue
+            val resolved = getString(env, key.toComposeResource())
+            zeroArgCache.putIfAbsent(cacheKey, resolved)
+        }
     }
 
     override fun str(key: VmStringKey, vararg args: Any): String {
         val (tag, env) = environmentForCurrentLocale()
         val res = key.toComposeResource()
         if (args.isEmpty()) {
-            return zeroArgCache.computeIfAbsent(tag to key) {
-                runBlocking { getString(env, res) }
-            }
+            val cacheKey = tag to key
+            zeroArgCache[cacheKey]?.let { return it }
+            // Resolve off-lock so ConcurrentHashMap bin locks never span runBlocking.
+            val resolved = runBlocking { getString(env, res) }
+            return zeroArgCache.putIfAbsent(cacheKey, resolved) ?: resolved
         }
         return runBlocking { getString(env, res, *args) }
     }
@@ -315,23 +370,29 @@ class ComposeResourceStrings(
     }
 
     companion object {
-        private val envInitLock = Any()
         private val envCache = ConcurrentHashMap<String, ResourceEnvironment>()
 
-        @OptIn(org.jetbrains.compose.resources.InternalResourceApi::class)
+        @OptIn(InternalResourceApi::class)
+        private val resourceEnvCtor by lazy {
+            ResourceEnvironment::class.java.getDeclaredConstructor(
+                LanguageQualifier::class.java,
+                RegionQualifier::class.java,
+                ThemeQualifier::class.java,
+                DensityQualifier::class.java,
+            ).apply { isAccessible = true }
+        }
+
+        @OptIn(InternalResourceApi::class)
         fun environmentForTag(normalizedTag: String): ResourceEnvironment {
-            val tag = DialbirdLocales.normalizeTag(normalizedTag).ifBlank { "en" }
+            val tag = DialbirdLocales.resolveSupportedLocale(normalizedTag).tag
             return envCache.computeIfAbsent(tag) { key ->
                 val targetLocale = DialbirdLocales.resolveLocaleForTag(key)
-                synchronized(envInitLock) {
-                    val prev = Locale.getDefault()
-                    try {
-                        Locale.setDefault(targetLocale)
-                        getSystemResourceEnvironment()
-                    } finally {
-                        Locale.setDefault(prev)
-                    }
-                }
+                resourceEnvCtor.newInstance(
+                    LanguageQualifier(targetLocale.language),
+                    RegionQualifier(targetLocale.country),
+                    ThemeQualifier.DARK,
+                    DensityQualifier.MDPI,
+                )
             }
         }
     }

@@ -20,12 +20,17 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class PlaybackRecoveryRegressionTest {
+    @After
+    fun tearDown() {
+        ViewerTransport.resetForTests()
+    }
     @Test fun rateLimitHonorsServerDelayAndStopsAtAttemptBudget() {
         val breaker = FailoverCircuitBreaker(maxConsecutiveFailuresPerUrl = 3)
         fun throttled() = breaker.classifyPlaybackEndingOrError(

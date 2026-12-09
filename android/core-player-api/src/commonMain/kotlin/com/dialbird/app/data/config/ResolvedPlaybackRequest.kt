@@ -1,5 +1,7 @@
 package com.dialbird.app.data.config
 
+import com.dialbird.app.player.DrmPlaybackConfig
+import com.dialbird.app.player.PlaybackEnginePreference
 import com.dialbird.app.recording.ProviderQuota
 
 data class ResolvedPlaybackRequest(
@@ -10,7 +12,11 @@ data class ResolvedPlaybackRequest(
     val quota: ProviderQuota? = null,
     val allowPrivateLan: Boolean = true,
     val resolvePortalLinkSuspend: (suspend () -> ResolvedPlaybackRequest)? = null,
+    val drmConfig: DrmPlaybackConfig? = null,
+    val preferredEngine: PlaybackEnginePreference = PlaybackEnginePreference.AUTO,
 ) {
+    override fun toString(): String = "ResolvedPlaybackRequest([redacted])"
+
     /** Call on an IO dispatcher for providers that issue a fresh URL for each tune. */
     fun materialize(): ResolvedPlaybackRequest = resolvePortalLink?.invoke() ?: this
 

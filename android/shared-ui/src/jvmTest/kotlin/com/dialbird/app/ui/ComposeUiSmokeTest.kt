@@ -55,9 +55,12 @@ import com.dialbird.shared.ui.generated.resources.settings_country_filter_title
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -189,17 +192,20 @@ class ComposeUiSmokeTest {
     @Test
     fun watchNowHomeAndDialbirdRootRenderOnJvmHeadlessUiTest() = runComposeUiTest {
         val originalLocale = Locale.getDefault()
-        Locale.setDefault(Locale.ENGLISH)
         val mainExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "dialbird-ui-smoke-main") }
         val mainDispatcher = mainExecutor.asCoroutineDispatcher()
-        Dispatchers.setMain(mainDispatcher)
-        val tempDir = Files.createTempDirectory("dialbird-shared-ui-smoke-").toFile()
-        val db = DialbirdDatabase.buildJvmDatabase(tempDir.resolve("dialbird.db"))
-        val parentScope = CoroutineScope(SupervisorJob() + mainDispatcher)
+        var tempDir: java.io.File? = null
+        var db: DialbirdDatabase? = null
+        var parentScope: CoroutineScope? = null
         var store: DialbirdStore? = null
         try {
+            Locale.setDefault(Locale.ENGLISH)
+            Dispatchers.setMain(mainDispatcher)
+            val createdDir = Files.createTempDirectory("dialbird-shared-ui-smoke-").toFile().also { tempDir = it }
+            val openedDb = DialbirdDatabase.buildJvmDatabase(createdDir.resolve("dialbird.db")).also { db = it }
+            val activeScope = CoroutineScope(SupervisorJob() + mainDispatcher).also { parentScope = it }
             runBlocking {
-                db.playlistSourceDao().upsert(
+                openedDb.playlistSourceDao().upsert(
                     PlaylistSourceEntity(
                         id = "src-smoke",
                         name = "Example Source",
@@ -209,7 +215,7 @@ class ComposeUiSmokeTest {
                         enabled = true,
                     ),
                 )
-                db.channelDao().insertBatch(
+                openedDb.channelDao().insertBatch(
                     listOf(
                         ChannelEntity(
                             channelId = "ch-news-1",
@@ -235,11 +241,11 @@ class ComposeUiSmokeTest {
                 )
             }
             val createdStore = DialbirdStore(
-                parentScope = parentScope,
+                parentScope = activeScope,
                 prefs = prefs,
                 parental = ParentalControls(prefs),
                 secretStore = InMemorySecretStore(),
-                dbProvider = { db },
+                dbProvider = { openedDb },
                 playbackEngine = StubPlaybackEngine(),
                 storePlatform = JvmStorePlatformHost(),
                 espnFetcher = noOpEspn,
@@ -305,11 +311,15 @@ class ComposeUiSmokeTest {
             onAllNodesWithText("TV Guide", substring = true)[0].assertExists()
         } finally {
             store?.onCleared()
-            parentScope.cancel()
-            db.close()
+            runBlocking {
+                withContext(NonCancellable) {
+                    parentScope?.coroutineContext?.get(Job)?.cancelAndJoin()
+                }
+            }
+            runCatching { db?.close() }
             Dispatchers.resetMain()
             mainExecutor.shutdownNow()
-            tempDir.deleteRecursively()
+            tempDir?.deleteRecursively()
             Locale.setDefault(originalLocale)
         }
     }

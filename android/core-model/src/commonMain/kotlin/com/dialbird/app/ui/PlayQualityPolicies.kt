@@ -3,7 +3,7 @@ package com.dialbird.app.ui
 import com.dialbird.app.data.config.CaptionStylePrefs
 
 /**
- * Pure-Kotlin UI & Play quality policies for Dialbird 2.5.1:
+ * Pure-Kotlin UI & Play quality policies for Dialbird:
  * - Official 5% Android TV overscan safe area (48 dp x 27 dp on 960 x 540 dp canvas)
  * - Handheld-only Picture-in-Picture (Play TV multitasking policy excludes media playback PiP on TV)
  * - Strictly linear root Back navigation (TV-DB + Android 16 Predictive Back-to-Home)

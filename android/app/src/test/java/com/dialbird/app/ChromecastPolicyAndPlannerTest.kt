@@ -1,8 +1,10 @@
 package com.dialbird.app
 
 import com.dialbird.app.cast.CastPlanResult
+import com.dialbird.app.cast.CastPlaybackProgress
 import com.dialbird.app.cast.CastRejectReason
 import com.dialbird.app.cast.CastStreamPlanner
+import com.dialbird.app.cast.CastTargetRef
 import com.dialbird.app.cast.DialbirdCastController
 import com.dialbird.app.data.config.SourceSecrets
 import com.dialbird.app.data.config.StreamUrlResolver
@@ -10,6 +12,7 @@ import com.dialbird.app.data.db.SourceType
 import com.dialbird.app.player.ViewerTransport
 import com.dialbird.app.ui.PlayQualityPolicies
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -17,12 +20,38 @@ import org.junit.Test
 
 class ChromecastPolicyAndPlannerTest {
 
+    @After
+    fun tearDown() {
+        ViewerTransport.resetForTests()
+    }
+
     @Test
     fun castAllowedOnlyOnHandheldWithGmsNeverOnTv() {
         assertFalse(PlayQualityPolicies.isCastAllowedForDevice(isTvDevice = true, hasGooglePlayServices = true))
         assertFalse(PlayQualityPolicies.isCastAllowedForDevice(isTvDevice = true, hasGooglePlayServices = false))
         assertFalse(PlayQualityPolicies.isCastAllowedForDevice(isTvDevice = false, hasGooglePlayServices = false))
         assertTrue(PlayQualityPolicies.isCastAllowedForDevice(isTvDevice = false, hasGooglePlayServices = true))
+    }
+
+    @Test
+    fun idleCastStatusRetainsVodProgressWhenTheReceiverDropsItsPosition() {
+        val active = CastPlaybackProgress(positionMs = 35_000, durationMs = 90_000)
+        val empty = CastPlaybackProgress()
+        val finalSample = active.copy(positionMs = 36_000)
+        assertEquals(active, DialbirdCastController.selectStatusProgress(active, empty, becameIdle = true))
+        assertEquals(finalSample, DialbirdCastController.selectStatusProgress(active, finalSample, becameIdle = true))
+        assertEquals(empty, DialbirdCastController.selectStatusProgress(active, empty, becameIdle = false))
+    }
+
+    @Test
+    fun replacementCastIgnoresOldReceiverProgressEvenWhenTheUrlIsReused() {
+        val hash = CastTargetRef.computeContentHash("https://example.test/movie.mp4")
+        val old = CastTargetRef(type = "vod", loadNonce = "profile-a-load", contentHash = hash)
+        val replacement = old.copy(loadNonce = "profile-b-load")
+        assertFalse(DialbirdCastController.matchesLoadIdentity(replacement, old, hash))
+        assertFalse(DialbirdCastController.matchesLoadIdentity(replacement, replacement, "different-content"))
+        assertFalse(DialbirdCastController.matchesLoadIdentity(replacement, null, hash))
+        assertTrue(DialbirdCastController.matchesLoadIdentity(replacement, replacement, hash))
     }
 
     @Test

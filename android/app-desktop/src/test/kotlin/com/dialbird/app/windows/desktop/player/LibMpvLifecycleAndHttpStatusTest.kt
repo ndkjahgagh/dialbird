@@ -37,18 +37,19 @@ class LibMpvLifecycleAndHttpStatusTest {
         assumeTrue("libmpv Windows test requires Windows + libmpv-2.dll", Platform.isWindows() && LibMpvNative.isAvailable())
 
         val tempDir = Files.createTempDirectory("dialbird-mpv-lifecycle-").toFile()
-        val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
-
         val uncaughtErrors = CopyOnWriteArrayList<Throwable>()
-        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            if (thread.name.startsWith("dialbird-mpv-")) {
-                uncaughtErrors.add(throwable)
-            }
-            prevHandler?.uncaughtException(thread, throwable)
-        }
-
+        var prevHandler: Thread.UncaughtExceptionHandler? = null
+        var handlerInstalled = false
         try {
+            val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
+            prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                if (thread.name.startsWith("dialbird-mpv-")) {
+                    uncaughtErrors.add(throwable)
+                }
+                prevHandler?.uncaughtException(thread, throwable)
+            }
+            handlerInstalled = true
             for (expectedStatus in listOf(456, 403)) {
                 val closed = AtomicBoolean(false)
                 val server = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
@@ -127,7 +128,9 @@ class LibMpvLifecycleAndHttpStatusTest {
                 uncaughtErrors.isEmpty(),
             )
         } finally {
-            Thread.setDefaultUncaughtExceptionHandler(prevHandler)
+            if (handlerInstalled) {
+                Thread.setDefaultUncaughtExceptionHandler(prevHandler)
+            }
             tempDir.deleteRecursively()
         }
     }

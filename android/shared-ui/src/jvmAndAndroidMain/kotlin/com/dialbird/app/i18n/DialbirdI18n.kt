@@ -27,15 +27,15 @@ object DialbirdLocales {
     val SUPPORTED: List<SupportedLocale> = listOf(
         SupportedLocale(tag = "en", endonym = "English", isRtl = false, needsSystemFont = false),
         SupportedLocale(tag = "es", endonym = "Español", isRtl = false, needsSystemFont = false),
+        SupportedLocale(tag = "fr", endonym = "Français", isRtl = false, needsSystemFont = false),
+        SupportedLocale(tag = "pt-BR", endonym = "Português (Brasil)", isRtl = false, needsSystemFont = false),
         SupportedLocale(tag = "zh-CN", endonym = "简体中文", isRtl = false, needsSystemFont = true),
         SupportedLocale(tag = "hi", endonym = "हिन्दी", isRtl = false, needsSystemFont = true),
         SupportedLocale(tag = "ar", endonym = "العربية", isRtl = true, needsSystemFont = true),
-        SupportedLocale(tag = "pt-BR", endonym = "Português (Brasil)", isRtl = false, needsSystemFont = false),
-        SupportedLocale(tag = "fr", endonym = "Français", isRtl = false, needsSystemFont = false),
     )
 
-    private val RTL_LANGS = setOf("ar", "he", "iw", "fa", "ur", "ps", "sd", "yi", "ug", "dv")
-    private val SYSTEM_FONT_LANGS = setOf("zh", "hi", "ar", "ja", "ko", "th", "he", "iw", "fa", "ur")
+    private val RTL_LANGS = setOf("ar")
+    private val SYSTEM_FONT_LANGS = setOf("zh", "hi", "ar")
 
     fun byTag(tag: String): SupportedLocale? {
         val normalized = normalizeTag(tag)
@@ -51,25 +51,30 @@ object DialbirdLocales {
             low == "system" || low == "default" -> SYSTEM_TAG
             low == "en" || low.startsWith("en-") -> "en"
             low == "es" || low.startsWith("es-") -> "es"
+            low == "fr" || low.startsWith("fr-") -> "fr"
+            low == "pt" || low == "pt-br" || low.startsWith("pt-") -> "pt-BR"
             low == "zh" || low == "zh-cn" || low == "zh-hans" || low == "zh-hans-cn" ||
                 low == "zh-sg" || low == "zh-hans-sg" || low.startsWith("zh-hans-") -> "zh-CN"
             low == "hi" || low.startsWith("hi-") -> "hi"
             low == "ar" || low.startsWith("ar-") -> "ar"
-            low == "pt" || low == "pt-br" -> "pt-BR"
-            low == "fr" || low.startsWith("fr-") -> "fr"
             else -> SYSTEM_TAG
         }
     }
 
-    fun resolveLocaleForTag(rawTag: String): Locale {
-        val normalized = normalizeTag(rawTag)
-        return if (normalized.isNotEmpty()) Locale.forLanguageTag(normalized) else Locale.getDefault()
+    fun resolveSupportedLocale(rawTag: String): SupportedLocale {
+        val cleaned = rawTag.trim().replace('_', '-').lowercase(Locale.ROOT)
+        if (cleaned.isEmpty() || cleaned == "system" || cleaned == "default") {
+            return byTag(Locale.getDefault().toLanguageTag()) ?: SUPPORTED.first()
+        }
+        return byTag(rawTag) ?: SUPPORTED.first()
     }
+
+    fun resolveLocaleForTag(rawTag: String): Locale =
+        Locale.forLanguageTag(resolveSupportedLocale(rawTag).tag)
 
     fun isRtlLocale(locale: Locale): Boolean {
         val lang = locale.language.lowercase(Locale.ROOT)
-        if (lang in RTL_LANGS) return true
-        return PlatformI18n.isRtlLocale(locale.toLanguageTag())
+        return lang in RTL_LANGS
     }
 
     fun needsSystemFont(locale: Locale): Boolean {

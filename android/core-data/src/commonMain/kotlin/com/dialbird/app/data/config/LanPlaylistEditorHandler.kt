@@ -133,7 +133,9 @@ data class EditorProbeTarget(
     val url: String,
     val headers: Map<String, String> = emptyMap(),
     val allowPrivateLan: Boolean = false,
-)
+) {
+    override fun toString(): String = "EditorProbeTarget([redacted])"
+}
 
 internal interface EditorProbeRunner {
     suspend fun probeTarget(target: EditorProbeTarget, timeoutMs: Long): EditorProbeResult
@@ -238,7 +240,7 @@ class LanPlaylistEditorHandler internal constructor(
         return when (req.action.trim().lowercase()) {
             "add" -> {
                 val url = req.url.trim()
-                if (url.isEmpty() || !StreamUrlResolver.isSafeHttpUrl(url)) {
+                if (url.isEmpty() || !StreamUrlResolver.isSafePlaybackOrProviderTransport(url)) {
                     400 to errJson("Invalid XMLTV URL")
                 } else {
                     runCatching {
@@ -294,7 +296,7 @@ class LanPlaylistEditorHandler internal constructor(
                     async(platformIoDispatcher) {
                         sem.withPermit {
                             val target = targets[chId]
-                            if (target == null || target.url.isBlank() || !StreamUrlResolver.isSafeHttpUrl(target.url)) {
+                            if (target == null || target.url.isBlank() || !StreamUrlResolver.isSafePlaybackOrProviderTransport(target.url, hasPrivateHeaders = StreamUrlResolver.hasPrivateHeaders(target.headers))) {
                                 EditorProbeResult(channelId = chId, ok = false, error = "UNAVAILABLE")
                             } else {
                                 withTimeoutOrNull(PROBE_TIMEOUT_MS + 500L) {

@@ -30,6 +30,7 @@ import com.dialbird.app.MainUiState
 import com.dialbird.app.MainViewModel
 import com.dialbird.app.NavSection
 import com.dialbird.app.ActivePlaybackState
+import com.dialbird.app.data.config.EnabledAppModules
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -51,7 +52,7 @@ import com.dialbird.app.vod.VodCategory
 import com.dialbird.app.vod.VodDetailInfo
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -64,21 +65,15 @@ import java.net.ServerSocket
 import java.util.concurrent.atomic.AtomicBoolean
 
 class OnDemandTvFocusTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule(order = 0) val restorePreferences = RestoreDialbirdPreferencesRule()
+    @get:Rule(order = 1) val compose = createComposeRule()
 
     private fun setUiState(vm: MainViewModel, transform: (MainUiState) -> MainUiState) {
-        val field = MainViewModel::class.java.getDeclaredField("_uiState")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val flow = field.get(vm) as MutableStateFlow<MainUiState>
-        flow.value = transform(flow.value)
+        vm.store.mutableUiState.update(transform)
     }
 
     private fun setHomeStale(vm: MainViewModel, stale: Boolean) {
-        val controllerField = MainViewModel::class.java.getDeclaredField("jellyfin")
-        controllerField.isAccessible = true
-        val controller = controllerField.get(vm) as com.dialbird.app.vm.JellyfinController
-        controller.jellyfinHomeStale = stale
+        vm.store.jellyfin.jellyfinHomeStale = stale
     }
 
     private fun focusedText(): String {
@@ -143,16 +138,34 @@ class OnDemandTvFocusTest {
                 }
             }
         }
+        compose.waitUntil(timeoutMillis = 5_000L) {
+            vmRef != null && vmRef!!.uiState.value.onboardingCompleted
+        }
         compose.waitForIdle()
-        Thread.sleep(1200)
         val vm = vmRef!!
         compose.runOnUiThread {
             setHomeStale(vm, false)
             setUiState(vm) { cur ->
+                val resolvedModules = if (!jellyfinConfigured && !withXtreamSource) {
+                    EnabledAppModules(
+                        iptvLive = false,
+                        sportsHub = false,
+                        dvrRecordings = false,
+                        iptvVod = false,
+                        plex = false,
+                        jellyfin = true,
+                    )
+                } else {
+                    cur.enabledModules.copy(
+                        iptvVod = withXtreamSource,
+                        jellyfin = jellyfinConfigured,
+                    )
+                }
                 cur.copy(
                     isTvDevice = true,
                     onboardingCompleted = true,
                     showOnboardingOverlay = false,
+                    enabledModules = resolvedModules,
                     activeSection = initialSection,
                     iptvVodEnabled = withXtreamSource,
                     selectedOnDemandSourceKey = if (jellyfinConfigured) "jellyfin" else "",
@@ -190,8 +203,6 @@ class OnDemandTvFocusTest {
             }
         }
         compose.waitForIdle()
-        Thread.sleep(250)
-        compose.waitForIdle()
         return vm
     }
 
@@ -215,8 +226,9 @@ class OnDemandTvFocusTest {
         assertEquals(NavSection.VOD_LIBRARY, vm.uiState.value.activeSection)
         assertEquals("Selecting Movies & Shows tab must keep focus on Movies & Shows tab", "Movies & Shows", afterSelect)
 
-        // Enter content right: Movies & Shows -> Home -> Search -> Resume Movie -> NextUp Movie -> Latest Movie
-        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        // Enter content right: Movies & Shows -> Home Jellyfin -> Home -> Search -> Resume Movie -> NextUp Movie -> Latest Movie
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertTrue("Expected Search bar focus, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
 
         val firstPoster = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
@@ -245,7 +257,7 @@ class OnDemandTvFocusTest {
         assertNull("Expected JellyfinDetailDialog to dismiss on BACK", vm.uiState.value.jellyfin.selectedDetailItem)
         assertEquals("Expected focus to restore to the selected Latest card", latestCard, restored)
 
-        // Navigate UP through Refresh and LEFT back to Movies & Shows tab cleanly, then verify single-source Home LEFT.
+        // Navigate UP through Home Jellyfin and LEFT back to Movies & Shows tab cleanly.
         val up1 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
         assertTrue("UP#1 must move directly into NextUp shelf, got: $up1", up1.contains("NextUp Movie"))
         val up2 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
@@ -255,11 +267,11 @@ class OnDemandTvFocusTest {
         val up4 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
         assertTrue("UP#4 must move into folder view row, got: $up4", up4 in setOf("Home", "Movies", "TV Shows", "Documentaries") || up4.startsWith("Quality:"))
         val up5 = pressKey(KeyEvent.KEYCODE_DPAD_UP, settleMs = 200L)
-        assertEquals("UP#5 must move to Refresh", "Refresh", up5)
-        val leftFromRefresh = pressKey(KeyEvent.KEYCODE_DPAD_LEFT, settleMs = 200L)
-        assertEquals("LEFT from Refresh must return to Movies & Shows rail", "Movies & Shows", leftFromRefresh)
-        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT, settleMs = 200L))
-        assertEquals("LEFT from single-source Home must return to Movies & Shows rail", "Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT, settleMs = 200L))
+        assertEquals("UP#5 must move to Home Jellyfin", "Home Jellyfin", up5)
+        val leftFromSource = pressKey(KeyEvent.KEYCODE_DPAD_LEFT, settleMs = 200L)
+        assertEquals("LEFT from Home Jellyfin must return to Movies & Shows rail", "Movies & Shows", leftFromSource)
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT, settleMs = 200L))
+        assertEquals("LEFT from Home Jellyfin must return to Movies & Shows rail", "Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT, settleMs = 200L))
     }
 
     @Test
@@ -268,7 +280,8 @@ class OnDemandTvFocusTest {
         onRailNode("Movies & Shows").requestFocus()
         compose.waitForIdle()
 
-        val viewRowFocus = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        val viewRowFocus = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
         assertTrue("Expected folder view row focus, got: $viewRowFocus", viewRowFocus in setOf("Home", "Movies", "TV Shows", "Documentaries") || viewRowFocus.startsWith("Quality:"))
         assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
 
@@ -368,7 +381,8 @@ class OnDemandTvFocusTest {
             )
             onRailNode("Movies & Shows").requestFocus()
             compose.waitForIdle()
-            assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+            assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+            assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
             assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
             val poster = pressKey(KeyEvent.KEYCODE_DPAD_DOWN, settleMs = 300L)
             assertTrue("Expected poster focus with live artwork, got: $poster", poster.contains("Resume Movie"))
@@ -451,14 +465,18 @@ class OnDemandTvFocusTest {
         }
         compose.waitForIdle()
 
-        // Single-source Refresh RIGHT stays on Refresh; LEFT returns to Movies & Shows rail; Home LEFT returns to rail too.
+        // Header Refresh RIGHT stays on Refresh; LEFT returns across Downloads -> Home Jellyfin -> Movies & Shows rail.
         compose.onNodeWithText("Refresh").requestFocus()
         compose.waitForIdle()
         assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Downloads", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
         assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         val quality = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
         assertTrue("Expected Quality pill, got: $quality", quality.startsWith("Quality:"))
@@ -482,7 +500,8 @@ class OnDemandTvFocusTest {
         compose.waitForIdle()
         onRailNode("Movies & Shows").requestFocus()
         compose.waitForIdle()
-        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT) // view row
+        pressKey(KeyEvent.KEYCODE_DPAD_RIGHT) // Home Jellyfin source row
+        pressKey(KeyEvent.KEYCODE_DPAD_DOWN) // view row
         assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
         val g1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
         assertTrue("Expected Grid Movie 1, got: $g1", g1.contains("Grid Movie 1"))
@@ -521,9 +540,7 @@ class OnDemandTvFocusTest {
                 cur.copy(jellyfin = cur.jellyfin.copy(selectedDetailItem = longMovie, isLoadingDetail = false))
             }
         }
-        compose.waitForIdle()
-        Thread.sleep(350)
-        compose.waitForIdle()
+        compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Resume") }
         val fMovieInit = focusedText()
         assertTrue("Long-overview movie must still focus Resume immediately (pinned footer), got: $fMovieInit", fMovieInit.contains("Resume"))
         val fPlayStart = pressKey(KeyEvent.KEYCODE_DPAD_RIGHT)
@@ -555,9 +572,7 @@ class OnDemandTvFocusTest {
                 )
             }
         }
-        compose.waitForIdle()
-        Thread.sleep(300)
-        compose.waitForIdle()
+        compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Close") }
         assertTrue("Expected Close while Series is loading, got: ${focusedText()}", focusedText().contains("Close"))
 
         compose.runOnUiThread {
@@ -572,9 +587,7 @@ class OnDemandTvFocusTest {
                 )
             }
         }
-        compose.waitForIdle()
-        Thread.sleep(350)
-        compose.waitForIdle()
+        compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Season 1") }
         assertTrue("Expected Season 1 focused after async load even with long overview, got: ${focusedText()}", focusedText().contains("Season 1"))
         assertTrue("Expected Season 2 hovered on RIGHT", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Season 2"))
 
@@ -583,9 +596,7 @@ class OnDemandTvFocusTest {
                 cur.copy(jellyfin = cur.jellyfin.copy(selectedSeasonId = "season_2", detailEpisodes = s2Eps))
             }
         }
-        compose.waitForIdle()
-        Thread.sleep(300)
-        compose.waitForIdle()
+        compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Season 2") }
         assertTrue("Expected Season 2 to retain focus after selection, got: ${focusedText()}", focusedText().contains("Season 2"))
         val ep1 = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
         assertTrue("Expected S2 Ep 1 on DOWN, got: $ep1", ep1.contains("S2 Ep 1"))
@@ -607,7 +618,8 @@ class OnDemandTvFocusTest {
         compose.waitForIdle()
         onRailNode("Movies & Shows").requestFocus()
         compose.waitForIdle()
-        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home Jellyfin", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Home", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
 
         var reachedLib8 = false
         for (i in 1..12) {
@@ -623,9 +635,7 @@ class OnDemandTvFocusTest {
                 cur.copy(jellyfin = cur.jellyfin.copy(selectedViewId = "v_8", isLoadingItems = false, browseItems = films))
             }
         }
-        compose.waitForIdle()
-        Thread.sleep(300)
-        compose.waitForIdle()
+        compose.waitUntil(timeoutMillis = 3_000L) { focusedText() == "Library 8" }
         assertEquals("Library 8 must retain focus after scrollToItem", "Library 8", focusedText())
         assertTrue(pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
         val firstFilm = pressKey(KeyEvent.KEYCODE_DPAD_DOWN)
@@ -672,17 +682,23 @@ class OnDemandTvFocusTest {
         onRailNode("Movies & Shows").requestFocus()
         compose.waitForIdle()
 
-        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
-        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Series", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Series", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
-        assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_UP))
+        assertEquals("Downloads", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
         assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Refresh", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Downloads", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
         assertEquals("Movies & Shows", pressKey(KeyEvent.KEYCODE_DPAD_LEFT))
 
         // Movies -> DOWN must land on Search titles… (never skip Search straight to Action!).
-        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Xtream VOD", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals("Movies", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertTrue("Movies->DOWN must focus Search titles…, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_DOWN).contains("Search titles"))
         assertEquals("Action", pressKey(KeyEvent.KEYCODE_DPAD_DOWN))
         assertEquals("Drama", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT))
@@ -701,9 +717,7 @@ class OnDemandTvFocusTest {
                 cur.copy(iptvVod = cur.iptvVod.copy(selectedDetail = detail, isLoadingDetail = false))
             }
         }
-        compose.waitForIdle()
-        Thread.sleep(350)
-        compose.waitForIdle()
+        compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Season 1") }
         assertTrue("Expected Season 1 focused, got: ${focusedText()}", focusedText().contains("Season 1"))
         assertTrue("Expected Season 2 hovered, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_RIGHT).contains("Season 2"))
         assertTrue("Expected Season 2 to keep focus on OK, got: ${focusedText()}", pressKey(KeyEvent.KEYCODE_DPAD_CENTER, settleMs = 300L).contains("Season 2"))
@@ -916,9 +930,7 @@ class OnDemandTvFocusTest {
                 )
             }
         }
-        compose.waitForIdle()
-        Thread.sleep(300L)
-        compose.waitForIdle()
+        compose.waitUntil(timeoutMillis = 3_000L) { focusedText().contains("Championship Encore") }
         compose.onNodeWithText("Championship Encore", substring = true).assertExists()
         compose.onNodeWithText("Live Only News", substring = true).assertDoesNotExist()
         assertTrue(
@@ -932,37 +944,40 @@ class OnDemandTvFocusTest {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val cb = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
         cb.setPrimaryClip(android.content.ClipData.newPlainText("clear", ""))
-
-        val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
-        compose.runOnUiThread {
-            setUiState(vm) { cur ->
-                cur.copy(
-                    singlePlayer = ActivePlaybackState(
-                        isSinglePlayerOpen = true,
-                        title = "Sample 4K",
-                        activeChannelId = "ch_dec",
-                        activeSourceId = "src_1",
-                        isLiveStream = true,
-                        isBuffering = false,
-                        errorMessage = "Hardware decoder failed on https://secretuser:secretpass@192.0.2.44:8080/live/1.ts",
-                        errorCode = PlaybackErrorCode.UNAVAILABLE,
-                        isDecoderFailure = true,
-                        videoDecoderOverride = null,
-                    ),
-                )
+        try {
+            val vm = mountTvRoot(initialSection = NavSection.TV_GUIDE)
+            compose.runOnUiThread {
+                setUiState(vm) { cur ->
+                    cur.copy(
+                        singlePlayer = ActivePlaybackState(
+                            isSinglePlayerOpen = true,
+                            title = "Sample 4K",
+                            activeChannelId = "ch_dec",
+                            activeSourceId = "src_1",
+                            isLiveStream = true,
+                            isBuffering = false,
+                            errorMessage = "Hardware decoder failed on https://secretuser:secretpass@192.0.2.44:8080/live/1.ts",
+                            errorCode = PlaybackErrorCode.UNAVAILABLE,
+                            isDecoderFailure = true,
+                            videoDecoderOverride = null,
+                        ),
+                    )
+                }
             }
-        }
-        compose.waitForIdle()
-        compose.onNodeWithText("Try software decoding").assertIsDisplayed()
-        compose.onNodeWithText("Copy playback details").assertIsDisplayed()
-        compose.onNodeWithText("Copy playback details").performClick()
-        compose.waitForIdle()
+            compose.waitForIdle()
+            compose.onNodeWithText("Try software decoding").assertIsDisplayed()
+            compose.onNodeWithText("Copy playback details").assertIsDisplayed()
+            compose.onNodeWithText("Copy playback details").performClick()
+            compose.waitForIdle()
 
-        val copied = cb.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-        assertTrue("Expected non-empty copied diagnostics", copied.contains("Playback Details"))
-        assertTrue("Expected category in copied diagnostics", copied.contains("DECODER"))
-        assertTrue("Expected no http:// URL in copied text: $copied", !copied.contains("http://") && !copied.contains("https://"))
-        assertTrue("Expected no IP address in copied text: $copied", !copied.contains("192.0.2.44"))
-        assertTrue("Expected no secret user/pass in copied text: $copied", !copied.contains("secretuser") && !copied.contains("secretpass"))
+            val copied = cb.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+            assertTrue("Expected non-empty copied diagnostics", copied.contains("Playback Details"))
+            assertTrue("Expected category in copied diagnostics", copied.contains("DECODER"))
+            assertTrue("Expected no http:// URL in copied text: $copied", !copied.contains("http://") && !copied.contains("https://"))
+            assertTrue("Expected no IP address in copied text: $copied", !copied.contains("192.0.2.44"))
+            assertTrue("Expected no secret user/pass in copied text: $copied", !copied.contains("secretuser") && !copied.contains("secretpass"))
+        } finally {
+            cb.setPrimaryClip(android.content.ClipData.newPlainText("clear", ""))
+        }
     }
 }

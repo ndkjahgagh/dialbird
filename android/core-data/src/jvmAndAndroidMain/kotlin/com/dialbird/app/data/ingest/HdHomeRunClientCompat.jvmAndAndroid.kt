@@ -29,9 +29,6 @@ actual open class HdHomeRunClientBase actual constructor() {
         rawBase: String,
         userAgent: String = StreamUrlResolver.DEFAULT_USER_AGENT,
     ): HdHomeRunLineupResult = runBlocking { selfClient.fetchLineupAsync(rawBase, userAgent) }
-
-    fun discoverLanTuners(timeoutMs: Long = 1_500L): List<DiscoveredHdHomeRunTuner> =
-        runBlocking { selfClient.discoverLanTunersAsync(timeoutMs) }
 }
 
 internal actual suspend fun platformDiscoverHdHomeRunIps(
@@ -95,28 +92,29 @@ fun HdHomeRunClient(baseClient: OkHttpClient): HdHomeRunClient {
     return HdHomeRunClient(
         httpClient = IptvHttpClient(),
         customJsonGet = { url, userAgent ->
-            runInterruptible(Dispatchers.IO) {
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", userAgent)
-                    .header("Accept", "application/json")
-                    .tag(
-                        IptvHttpClient.OriginZonePolicy::class.java,
-                        IptvHttpClient.OriginZonePolicy(allowPrivateLan = true, lanOnly = true),
-                    )
-                    .build()
-                val call = okHttpClient.newCall(req)
-                SyncRequests.register(call)
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IOException("HDHomeRun returned HTTP ${resp.code}")
-                    }
-                    val src = resp.body?.source() ?: throw IOException("Empty HDHomeRun response")
-                    if (src.request(HdHomeRunClient.MAX_JSON_BYTES + 1L)) {
-                        throw IOException("HDHomeRun response exceeded size limit")
-                    }
-                    src.readUtf8()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", userAgent)
+                .header("Accept", "application/json")
+                .tag(
+                    IptvHttpClient.OriginZonePolicy::class.java,
+                    IptvHttpClient.OriginZonePolicy(allowPrivateLan = true, lanOnly = true),
+                )
+                .build()
+            val call = okHttpClient.newCall(req)
+            IptvHttpClient.executeEnqueuedWithBodyCancellably(
+                call = call,
+                syncReqs = SyncRequests.currentSuspendOrNull(),
+                registerWithSyncRequests = true,
+            ) { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("HDHomeRun returned HTTP ${resp.code}")
                 }
+                val src = resp.body?.source() ?: throw IOException("Empty HDHomeRun response")
+                if (src.request(HdHomeRunClient.MAX_JSON_BYTES + 1L)) {
+                    throw IOException("HDHomeRun response exceeded size limit")
+                }
+                src.readUtf8()
             }
         },
     )

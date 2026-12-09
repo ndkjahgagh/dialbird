@@ -5,9 +5,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
@@ -16,14 +21,25 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import com.dialbird.app.player.VideoAspectMode
 import com.dialbird.app.ui.PlatformSavedRecordingPlayer
 import com.dialbird.app.ui.VideoBoundsPx
+import com.sun.jna.Platform
 import org.jetbrains.skia.Rect
 import org.jetbrains.skia.SamplingMode
+import java.awt.Canvas as AwtCanvas
+import java.awt.Color as AwtColor
+import java.awt.event.HierarchyEvent
+import java.awt.event.HierarchyListener
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
- * Renders live or saved `libmpv` pooled Skia frames onto Compose Desktop's Skiko Canvas so
- * Hybrid OSD, Side Mini-Guide, Multi-View borders, and dialogs composite natively above video
- * with zero HWND/SwingPanel airspace issues.
+ * Renders live or saved `libmpv` video onto Compose Desktop:
+ * - Default & Multi-View tiles: `vo=libmpv` offscreen FBO + PBO frames onto Compose Skiko Canvas
+ *   so Hybrid OSD, Side Mini-Guide, Multi-View borders, and dialogs composite above video with
+ *   zero HWND/SwingPanel airspace issues.
+ * - Full-bleed single playback on Windows with native `wid` enabled ([preferNativeWid] or
+ *   [LibMpvPlaybackEngine.setNativeWidPreferred]): embeds a heavyweight AWT [AwtCanvas] native
+ *   child-HWND (`Native.getComponentID`) running `vo=gpu-next`, `gpu-api=d3d11`, and `libplacebo`
+ *   HDR / Dolby Vision presentation.
  */
 @Composable
 fun WindowsLiveVideoSurface(
@@ -32,7 +48,29 @@ fun WindowsLiveVideoSurface(
     aspectMode: VideoAspectMode,
     onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
     modifier: Modifier = Modifier,
+    preferNativeWid: Boolean = false,
 ) {
+    val slotMap by engine.slots.collectAsState()
+    val isMultiView = slotMap[slotId]?.isMultiView == true
+    val enginePreferWid by engine.nativeWidPreferredFlow(slotId).collectAsState()
+    val useNativeWid = shouldUseNativeWidSurface(
+        isWindows = Platform.isWindows(),
+        isMultiView = isMultiView,
+        preferNativeWid = preferNativeWid,
+        enginePreferWid = enginePreferWid,
+    )
+
+    if (useNativeWid) {
+        WindowsNativeWidCanvas(
+            engine = engine,
+            slotId = slotId,
+            aspectMode = aspectMode,
+            onBoundsChanged = onBoundsChanged,
+            modifier = modifier,
+        )
+        return
+    }
+
     val frame by engine.frameFlow(slotId).collectAsState()
     WindowsFrameCanvas(
         frame = frame,
@@ -64,6 +102,114 @@ fun WindowsSavedVideoSurface(
 }
 
 @Composable
+fun WindowsNativeWidCanvas(
+    engine: LibMpvPlaybackEngine,
+    slotId: Int,
+    onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
+    modifier: Modifier = Modifier,
+    aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+) {
+    val attachedWidRef = remember(engine, slotId) { AtomicLong(0L) }
+
+    LaunchedEffect(engine, slotId, aspectMode) {
+        engine.setAspectMode(slotId, aspectMode)
+    }
+
+    DisposableEffect(engine, slotId) {
+        onDispose {
+            val wid = attachedWidRef.getAndSet(0L)
+            if (wid != 0L) {
+                engine.detachNativeWindow(slotId, wid)
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .background(Color.Black)
+            .onGloballyPositioned { coords ->
+                val w = coords.size.width
+                val h = coords.size.height
+                if (w > 0 && h > 0) {
+                    engine.setSurfaceViewportSize(slotId, w, h)
+                }
+                if (onBoundsChanged != null) {
+                    val b = coords.boundsInWindow()
+                    onBoundsChanged(
+                        VideoBoundsPx(
+                            left = b.left.roundToInt(),
+                            top = b.top.roundToInt(),
+                            right = b.right.roundToInt(),
+                            bottom = b.bottom.roundToInt(),
+                        ),
+                    )
+                }
+            },
+    ) {
+        key(engine, slotId) {
+            SwingPanel(
+                background = Color.Black,
+                modifier = Modifier.fillMaxSize(),
+                factory = {
+                    object : AwtCanvas() {
+                        init {
+                            background = AwtColor.BLACK
+                            isFocusable = false
+                            addHierarchyListener(
+                                HierarchyListener { ev ->
+                                    if ((ev.changeFlags and HierarchyEvent.DISPLAYABILITY_CHANGED.toLong()) != 0L) {
+                                        val resolved = Win32GlContext.resolveComponentHwnd(this)
+                                        if (resolved != 0L) {
+                                            val prev = attachedWidRef.getAndSet(resolved)
+                                            if (prev != resolved) {
+                                                engine.attachNativeWindow(slotId, resolved)
+                                            }
+                                        } else if (!isDisplayable) {
+                                            val prev = attachedWidRef.getAndSet(0L)
+                                            if (prev != 0L) {
+                                                engine.detachNativeWindow(slotId, prev)
+                                            }
+                                        }
+                                    }
+                                },
+                            )
+                        }
+
+                        override fun addNotify() {
+                            super.addNotify()
+                            val resolved = Win32GlContext.resolveComponentHwnd(this)
+                            if (resolved != 0L) {
+                                val prev = attachedWidRef.getAndSet(resolved)
+                                if (prev != resolved) {
+                                    engine.attachNativeWindow(slotId, resolved)
+                                }
+                            }
+                        }
+
+                        override fun removeNotify() {
+                            val wid = attachedWidRef.getAndSet(0L)
+                            if (wid != 0L) {
+                                engine.detachNativeWindow(slotId, wid)
+                            }
+                            super.removeNotify()
+                        }
+                    }
+                },
+                update = { canvas ->
+                    val resolved = Win32GlContext.resolveComponentHwnd(canvas)
+                    if (resolved != 0L) {
+                        val prev = attachedWidRef.getAndSet(resolved)
+                        if (prev != resolved) {
+                            engine.attachNativeWindow(slotId, resolved)
+                        }
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
 private fun WindowsFrameCanvas(
     frame: SlotRenderFrame?,
     aspectMode: VideoAspectMode,
@@ -71,6 +217,7 @@ private fun WindowsFrameCanvas(
     onBoundsChanged: ((VideoBoundsPx?) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
+    val drawCache = remember { FrameDrawGeometryCache() }
     Box(
         modifier = modifier
             .background(Color.Black)
@@ -95,35 +242,92 @@ private fun WindowsFrameCanvas(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val activeFrame = frame ?: return@Canvas
-            val img = activeFrame.image
             val imgW = activeFrame.width.toFloat()
             val imgH = activeFrame.height.toFloat()
             if (imgW <= 0f || imgH <= 0f || size.width <= 0f || size.height <= 0f) return@Canvas
-
-            val srcRect = Rect.makeWH(imgW, imgH)
-            val dstRect = computeAspectDestRect(
-                containerW = size.width,
-                containerH = size.height,
-                videoW = imgW,
-                videoH = imgH,
-                aspectMode = aspectMode,
-            )
-            drawIntoCanvas { canvas ->
-                canvas.nativeCanvas.save()
-                canvas.nativeCanvas.clipRect(Rect.makeWH(size.width, size.height))
-                canvas.nativeCanvas.drawImageRect(
-                    img,
-                    srcRect,
-                    dstRect,
-                    SamplingMode.LINEAR,
-                    null,
-                    false,
+            if (!activeFrame.tryRetain()) return@Canvas
+            try {
+                val img = activeFrame.image
+                if (img.isClosed) return@Canvas
+                drawCache.updateIfChanged(
+                    containerW = size.width,
+                    containerH = size.height,
+                    videoW = imgW,
+                    videoH = imgH,
+                    aspectMode = aspectMode,
                 )
-                canvas.nativeCanvas.restore()
+                drawIntoCanvas { canvas ->
+                    canvas.nativeCanvas.save()
+                    canvas.nativeCanvas.clipRect(drawCache.clipRect)
+                    canvas.nativeCanvas.drawImageRect(
+                        img,
+                        drawCache.srcRect,
+                        drawCache.dstRect,
+                        SamplingMode.LINEAR,
+                        null,
+                        false,
+                    )
+                    canvas.nativeCanvas.restore()
+                }
+            } finally {
+                activeFrame.release()
             }
         }
     }
 }
+
+private class FrameDrawGeometryCache {
+    private var lastContainerW = -1f
+    private var lastContainerH = -1f
+    private var lastVideoW = -1f
+    private var lastVideoH = -1f
+    private var lastAspectMode: VideoAspectMode? = null
+
+    var srcRect: Rect = Rect.makeWH(0f, 0f)
+        private set
+    var dstRect: Rect = Rect.makeWH(0f, 0f)
+        private set
+    var clipRect: Rect = Rect.makeWH(0f, 0f)
+        private set
+
+    fun updateIfChanged(
+        containerW: Float,
+        containerH: Float,
+        videoW: Float,
+        videoH: Float,
+        aspectMode: VideoAspectMode,
+    ) {
+        if (containerW == lastContainerW &&
+            containerH == lastContainerH &&
+            videoW == lastVideoW &&
+            videoH == lastVideoH &&
+            aspectMode == lastAspectMode
+        ) {
+            return
+        }
+        lastContainerW = containerW
+        lastContainerH = containerH
+        lastVideoW = videoW
+        lastVideoH = videoH
+        lastAspectMode = aspectMode
+        srcRect = Rect.makeWH(videoW, videoH)
+        clipRect = Rect.makeWH(containerW, containerH)
+        dstRect = computeAspectDestRect(
+            containerW = containerW,
+            containerH = containerH,
+            videoW = videoW,
+            videoH = videoH,
+            aspectMode = aspectMode,
+        )
+    }
+}
+
+internal fun shouldUseNativeWidSurface(
+    isWindows: Boolean,
+    isMultiView: Boolean,
+    preferNativeWid: Boolean,
+    enginePreferWid: Boolean,
+): Boolean = isWindows && !isMultiView && (preferNativeWid || enginePreferWid)
 
 private fun computeAspectDestRect(
     containerW: Float,
@@ -147,10 +351,14 @@ private fun computeAspectDestRect(
         VideoAspectMode.FILL -> videoW / videoH
     }
     val containerRatio = containerW / containerH
-    val (drawW, drawH) = if (containerRatio > targetRatio) {
-        (containerH * targetRatio) to containerH
+    val drawW: Float
+    val drawH: Float
+    if (containerRatio > targetRatio) {
+        drawH = containerH
+        drawW = containerH * targetRatio
     } else {
-        containerW to (containerW / targetRatio)
+        drawW = containerW
+        drawH = containerW / targetRatio
     }
     val x = (containerW - drawW) / 2f
     val y = (containerH - drawH) / 2f

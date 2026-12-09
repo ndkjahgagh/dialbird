@@ -121,7 +121,7 @@ class Dialbird251PlayQualityTest {
             assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://169.254.169.254/latest/meta-data"))
             assertFalse(com.dialbird.app.data.config.StreamUrlResolver.isSafePlaybackOrProviderTransport("http://panel.example.com/live/{XU}/{XP}/1.ts"))
         } finally {
-            com.dialbird.app.data.config.StreamUrlResolver.updateActiveConfiguredSecrets(emptyList())
+            com.dialbird.app.data.config.StreamUrlResolver.resetConfiguredSecretsForTest()
         }
     }
 }

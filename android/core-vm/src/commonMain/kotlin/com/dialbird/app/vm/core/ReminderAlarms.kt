@@ -2,7 +2,6 @@ package com.dialbird.app.vm.core
 
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.db.ChannelEntity
-import com.dialbird.app.data.db.DialbirdDatabase
 import com.dialbird.app.data.db.ReminderEntity
 
 /**
@@ -31,15 +30,4 @@ interface ReminderStore {
     suspend fun deleteById(reminderId: String)
     suspend fun channelById(channelId: String): ChannelEntity?
     suspend fun customGroupFor(channelId: String): String?
-}
-
-/** Production [ReminderStore] over [DialbirdDatabase]. */
-class RoomReminderStore(private val db: DialbirdDatabase) : ReminderStore {
-    override suspend fun pruneExpired(cutoffSec: Long) = db.reminderDao().pruneExpired(cutoffSec)
-    override suspend fun getById(reminderId: String): ReminderEntity? = db.reminderDao().getById(reminderId)
-    override suspend fun upsert(reminder: ReminderEntity) = db.reminderDao().upsert(reminder)
-    override suspend fun markFired(reminderId: String) = db.reminderDao().markFired(reminderId)
-    override suspend fun deleteById(reminderId: String) = db.reminderDao().deleteById(reminderId)
-    override suspend fun channelById(channelId: String): ChannelEntity? = db.channelDao().getById(channelId)
-    override suspend fun customGroupFor(channelId: String): String? = db.channelPrefDao().getById(channelId)?.customGroup
 }

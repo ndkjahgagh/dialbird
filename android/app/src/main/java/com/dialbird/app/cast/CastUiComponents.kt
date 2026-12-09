@@ -1,5 +1,6 @@
 package com.dialbird.app.cast
 
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -16,9 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -63,10 +62,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -115,12 +112,10 @@ import com.dialbird.app.ui.theme.DialbirdBorderSubtle
 import com.dialbird.app.ui.theme.DialbirdCardDivider
 import com.dialbird.app.ui.theme.DialbirdCardSurface
 import com.dialbird.app.ui.theme.DialbirdGold
-import com.dialbird.app.ui.theme.DialbirdInk
 import com.dialbird.app.ui.theme.DialbirdLiveGreen
 import com.dialbird.app.ui.theme.DialbirdMetadataTag
 import com.dialbird.app.ui.theme.DialbirdRose
 import com.dialbird.app.ui.theme.DialbirdTextMuted
-import com.dialbird.app.ui.theme.DialbirdTextSubtle
 import com.dialbird.app.ui.theme.DialbirdWhite
 import com.dialbird.app.ui.theme.TabularTextStyle
 import kotlinx.coroutines.delay
@@ -564,6 +559,7 @@ fun CastRemotePlayerOverlay(
     // Interactive touch scrubbing state (UI-P0-06)
     var isScrubbingVolume by remember { mutableStateOf(false) }
     var volumeDraft by remember { mutableFloatStateOf(if (castState.isMuted) 0f else safeVolume.toFloat()) }
+    val currentClose = rememberUpdatedState(onCloseToMiniController)
     val swipeDragAccum = remember { FloatArray(1) }
 
     val displayedVolumeFraction = if (isScrubbingVolume) volumeDraft else (if (castState.isMuted) 0f else safeVolume.toFloat())
@@ -579,7 +575,7 @@ fun CastRemotePlayerOverlay(
         LocalVideoOverlaySurface provides false,
     ) {
         val scrollState = rememberScrollState()
-        val collapseNestedScroll = remember(scrollState, haptic, onCloseToMiniController) {
+        val collapseNestedScroll = remember(scrollState, haptic) {
             object : NestedScrollConnection {
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                     if (available.y < 0f && swipeDragAccum[0] > 0f) {
@@ -605,7 +601,7 @@ fun CastRemotePlayerOverlay(
                     if (scrollState.value == 0 && (swipeDragAccum[0] > 140f || (swipeDragAccum[0] > 48f && available.y > 900f))) {
                         swipeDragAccum[0] = 0f
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onCloseToMiniController()
+                        currentClose.value()
                     } else {
                         swipeDragAccum[0] = 0f
                     }
@@ -626,7 +622,7 @@ fun CastRemotePlayerOverlay(
                         onDragEnd = {
                             if (swipeDragAccum[0] > 140f && scrollState.value == 0) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onCloseToMiniController()
+                                currentClose.value()
                             }
                             swipeDragAccum[0] = 0f
                         },

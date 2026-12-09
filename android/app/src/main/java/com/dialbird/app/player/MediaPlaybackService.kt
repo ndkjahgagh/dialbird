@@ -474,7 +474,6 @@ class MediaPlaybackService : MediaSessionService() {
 
         const val EXTRA_TITLE = "extra_title"
         const val EXTRA_SUBTITLE = "extra_subtitle"
-        const val EXTRA_IS_PLAYING = "extra_is_playing"
         const val EXTRA_ATTEMPT_ID = "extra_attempt_id"
 
         const val NOTIFICATION_CHANNEL_ID = "dialbird_background_live_audio"
@@ -544,7 +543,6 @@ class MediaPlaybackService : MediaSessionService() {
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_SUBTITLE, subtitle)
-                .putExtra(EXTRA_IS_PLAYING, isPlaying)
                 .putExtra(EXTRA_ATTEMPT_ID, attemptId)
             val started = runCatching {
                 ContextCompat.startForegroundService(context, intent)
@@ -568,7 +566,6 @@ class MediaPlaybackService : MediaSessionService() {
                 .setAction(ACTION_UPDATE)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_SUBTITLE, subtitle)
-                .putExtra(EXTRA_IS_PLAYING, isPlaying)
             runCatching { context.startService(intent) }
         }
 

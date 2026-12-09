@@ -40,8 +40,8 @@ actual open class LanTvCloneClientBase actual constructor() {
                 message = "Clone host must be a private LAN IP address or local hostname.",
             )
         }
+        val hostOnly = cleanHost.removePrefix("[").removeSuffix("]")
         val verifiedLanAddresses = runCatching {
-            val hostOnly = cleanHost.removePrefix("[").removeSuffix("]")
             InetAddress.getAllByName(hostOnly).toList()
         }.getOrNull()?.takeIf { list ->
             list.isNotEmpty() && list.all { SmbRecordingStorage.isAllowedLanInetAddress(it) }
@@ -73,11 +73,12 @@ actual open class LanTvCloneClientBase actual constructor() {
             init(null, arrayOf(probeTrustManager), SecureRandom())
         }
         try {
-            val rawSock = java.net.Socket()
-            rawSock.connect(java.net.InetSocketAddress(verifiedLanAddresses.first(), port), 6_000)
-            rawSock.soTimeout = 6_000
-            (sslCtx.socketFactory.createSocket(rawSock, cleanHost, port, true) as javax.net.ssl.SSLSocket).use { tlsSock ->
-                tlsSock.startHandshake()
+            java.net.Socket().use { rawSock ->
+                rawSock.connect(java.net.InetSocketAddress(verifiedLanAddresses.first(), port), 6_000)
+                rawSock.soTimeout = 6_000
+                (sslCtx.socketFactory.createSocket(rawSock, hostOnly, port, true) as javax.net.ssl.SSLSocket).use { tlsSock ->
+                    tlsSock.startHandshake()
+                }
             }
         } catch (ssl: javax.net.ssl.SSLHandshakeException) {
             throw CloneClientException(

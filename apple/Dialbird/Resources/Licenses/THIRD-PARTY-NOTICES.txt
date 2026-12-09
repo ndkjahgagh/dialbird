@@ -1,155 +1,88 @@
-Dialbird - third-party software notices
-=======================================
+Dialbird for Apple (iOS, iPadOS, tvOS) — Third-Party Software Notices
+=================================================================
 
-Dialbird includes the open-source components listed below. Each component remains
-under its own licence. Full licence texts ship with the app in assets/licenses/:
-Apache-2.0.txt, GPL-3.0.txt, LGPL-2.1.txt and OFL-IBM-Plex-Sans.txt. The shorter
-permissive licences (MIT, BSD-3-Clause, 0BSD, Bouncy Castle) are reproduced below.
+The files alongside this notice reproduce the applicable licence and
+copyright text. APPLE-NATIVE-INVENTORY.json records the native package pins,
+artifact checksums, and source and build references for the Apple distribution.
 
+Corresponding source and relinking
+----------------------------------
+The Apple release includes a companion source and relinking archive. Obtain
+the materials for the exact platform and build alongside the Apple download
+from the Dialbird release channel through which you obtained the app.
+NATIVE-SOURCE-OFFER.txt identifies the materials for this build. The
+archive provides the applicable licence texts, corresponding source and
+patches, configuration and build instructions, and the application materials
+required to relink against modified versions of the LGPL components.
 
-Apache License 2.0 (see Apache-2.0.txt)
----------------------------------------
-- AndroidX (Core, AppCompat, Activity, Lifecycle, Room, WorkManager, Biometric,
-  MediaRouter, TV Provider, Window, Security Crypto) - The Android Open Source Project
-- Jetpack Compose (UI, Foundation, Material 3) - The Android Open Source Project
-- AndroidX Media3 (ExoPlayer, HLS, DASH, Extractor, OkHttp data source, UI, Session)
-  - The Android Open Source Project
-- OkHttp and Okio - Square, Inc.
-- Kotlin standard library - JetBrains s.r.o. and Kotlin Programming Language contributors
-- kotlinx.coroutines and kotlinx.serialization - JetBrains s.r.o.
-- Coil - Coil Contributors
-- ZXing ("Zebra Crossing") core - ZXing authors
-- Gson - Google LLC
-- SMBJ and ASN-One - Jeroen van Erp (Hierynomus)
-- Tink - Google LLC (used by AndroidX Security Crypto)
+GNU Lesser General Public License v3.0
+--------------------------------------
+MPVKit 1.1.0-n9.0.2 and FFmpeg n9.0.2 in the LGPL build.
+GnuTLS 3.8.11 and its included libunistring routines, Nettle and Hogweed 3.10,
+and GMP 6.2.1.
+See LGPL-3.0.txt and LGPL-3.0-GPL-reference.txt.
 
+GNU Lesser General Public License v2.1 (or later where offered)
+---------------------------------------------------------------
+libmpv 0.41.0, libplacebo 7.360.1, libbluray 1.4.0 (including libudfread),
+FriBidi 1.0.16, uchardet 0.0.8, and the libtasn1 routines included by GnuTLS.
+AMSMB2 4.0.3 is shipped as a dynamically linked framework and includes
+libsmb2 at revision aff9fa6ba9f41cfd3c15d184554601ec3f6d8d03. The linked
+framework is distributed under LGPL v2.1. See LGPL-2.1.txt.
 
-GNU General Public License v3.0 (see GPL-3.0.txt)
---------------------------------------------------
-- Jellyfin AndroidX Media3 FFmpeg decoder (org.jellyfin.media3:media3-ffmpeg-decoder)
-  - Jellyfin contributors. https://github.com/jellyfin/jellyfin-androidx-media
-  The source code of this component is available from the URL above.
-
-
-GNU Lesser General Public License v2.1 or later (see LGPL-2.1.txt)
--------------------------------------------------------------------
-- FFmpeg libraries (libavcodec, libavutil, libswresample) as bundled inside the
-  Jellyfin FFmpeg decoder's native library - the FFmpeg developers.
-  https://ffmpeg.org - source code: https://ffmpeg.org/download.html
-
-
-SIL Open Font License 1.1 (see OFL-IBM-Plex-Sans.txt)
------------------------------------------------------
-- IBM Plex Sans - Copyright (c) 2017 IBM Corp. with Reserved Font Name "Plex"
-
-
-MIT License
------------
-- SLF4J (slf4j-nop) - Copyright (c) 2004-2024 QOS.ch Sarl (Switzerland)
-- MBassador - Copyright (c) 2012 Benjamin Diedrichsen (used by SMBJ)
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the "Software"), to deal in
-the Software without restriction, including without limitation the rights to
-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software is furnished to do so,
-subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
-FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
-COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
-IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-
-Bouncy Castle Licence (MIT-style)
+AMSMB2 Swift wrapper source — MIT
 ---------------------------------
-- Bouncy Castle Crypto APIs (bcprov-jdk18on, used by SMBJ)
-  Copyright (c) 2000-2024 The Legion of the Bouncy Castle Inc.
-  (https://www.bouncycastle.org)
+Copyright (c) 2018 Mousavian.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in
 the Software without restriction, including without limitation the rights to
-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software is furnished to do so,
-subject to the following conditions:
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
-FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
-COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
-IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
+Apache License 2.0
+------------------
+Kotlin standard library, kotlinx.coroutines, kotlinx.serialization,
+kotlinx.datetime, kotlinx.atomicfu, and Ktor — JetBrains and contributors.
+Touchlab SKIE — Touchlab.
+AndroidX SQLite Bundled and Room Multiplatform — The Android Open Source Project.
+MoltenVK 1.4.2 — The Brenwill Workshop Ltd. and contributors.
+Shaderc 2025.5, SPIRV-Tools, SPIRV-Cross, and SPIRV-Headers — Google and
+Khronos contributors. The glslang and SPIR-V headers terms and exceptions
+are included in glslang-LICENSE.txt and SPIRV-Headers-LICENSE.txt.
+OpenSSL 3.3.5 — The OpenSSL Project. See OpenSSL-LICENSE.txt.
 
-BSD 3-Clause License
---------------------
-- Protocol Buffers (lite runtime, used by Tink) - Copyright 2008 Google Inc.
+Other native licences
+---------------------
+FreeType 2.14.3 — Portions of this software are copyright (c) The FreeType
+Project (www.freetype.org). All rights reserved. See FreeType-FTL.txt, the
+licence overview and the BDF, PCF, and zlib notices. The bundled HarfBuzz
+licence also accompanies the relevant FreeType source portions.
+HarfBuzz 14.2.0 — Old MIT licence. See HarfBuzz-COPYING.txt.
+libass 0.17.5 — ISC licence. See libass-COPYING.txt.
+Little CMS 2.17 and libdovi 3.3.2 — MIT licence. See the individual notices
+and libdovi-Rust-NOTICES.txt for the applicable Rust code and dependencies.
+libunibreak 6.1 — zlib-style licence. See libunibreak-LICENSE.txt.
+dav1d 1.5.3 — BSD 2-Clause licence. See dav1d-COPYING.txt.
+uavs3d 1.0 — Open-Intelligence Open Source License V1.1. See uavs3d-COPYING.txt.
+Libplacebo build dependencies fast_float and glad carry their own applicable
+licence notices. See fast-float-LICENSE.txt and glad-LICENSE.txt.
+Vulkan-Headers uses the licences described in Vulkan-Headers-LICENSE.txt
+and Vulkan-Headers-MIT.txt.
 
-Redistribution and use in source and binary forms, with or without modification,
-are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
-2. Redistributions in binary form must reproduce the above copyright notice, this
-   list of conditions and the following disclaimer in the documentation and/or
-   other materials provided with the distribution.
-3. Neither the name of the copyright holder nor the names of its contributors may
-   be used to endorse or promote products derived from this software without
-   specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
-ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
-(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
-ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-
-Zero-Clause BSD (0BSD)
-----------------------
-- XZ for Java (org.tukaani:xz) - Lasse Collin and contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
-FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
-OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
-TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
-THIS SOFTWARE.
-
-
-Not open source
----------------
-- Google Play services Cast framework is distributed under the Android Software
-  Development Kit License Agreement and is not covered by this notice.
-
---------------------------------------------------------------------------------
-Dialbird Windows Desktop Additional Open-Source Notices
---------------------------------------------------------------------------------
-1. libmpv (zhongfly/mpv-winbuild, LGPL build -Dgpl=false)
-   License: GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
-   Full text: licenses/LGPL-2.1.txt
-
-2. Java Native Access (JNA)
-   License: Dual-licensed under Apache License 2.0 or LGPL-2.1-or-later
-   Full text: licenses/Apache-2.0.txt / licenses/LGPL-2.1.txt
-
-3. Skiko (JetBrains Skia for Kotlin Multiplatform)
-   License: Apache License 2.0
-   Full text: licenses/Apache-2.0.txt
+SIL Open Font License 1.1
+-------------------------
+IBM Plex Sans — Copyright (c) 2017 IBM Corp. with Reserved Font Name "Plex".
+See OFL-IBM-Plex-Sans.txt.

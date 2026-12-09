@@ -5,9 +5,14 @@ struct SportsHubView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
     @State private var replayQuery = ""
+    @State private var showStandingsSheet = false
+    @State private var standingsLeagueKey = ""
+    @State private var showBoxScoreSheet = false
+    @State private var boxScoreGame: GameEventItem?
 
     var body: some View {
         let st = model.uiState
+        let liveGames = st.games.filter { $0.isLive }
         VStack(spacing: 0) {
             headerBar(st)
 
@@ -20,6 +25,29 @@ struct SportsHubView: View {
                 gameHubContent(st)
             }
         }
+        .task(id: "\(st.enabledModules.effectiveSports)-\(st.effectiveParentRules.restricted)-\(liveGames.map { "\($0.gameId):\($0.statusDetail)" }.joined(separator: ","))") {
+            let entries = liveGames.prefix(8).map { g in
+                TopShelfSportsEntry(
+                    gameId: g.gameId,
+                    title: g.title,
+                    leagueLabel: g.leagueLabel,
+                    statusDetail: g.statusDetail,
+                    channelId: g.primaryChannelId ?? g.feeds.first?.channelId,
+                    artworkUrl: nil
+                )
+            }
+            TopShelfSportsStore.sync(
+                sportsEnabled: st.enabledModules.effectiveSports,
+                parentalRestricted: st.effectiveParentRules.restricted,
+                games: entries
+            )
+        }
+        .sheet(isPresented: $showStandingsSheet) {
+            standingsSheet(st)
+        }
+        .sheet(isPresented: $showBoxScoreSheet) {
+            boxScoreSheet(st)
+        }
     }
 
     @ViewBuilder
@@ -30,6 +58,18 @@ struct SportsHubView: View {
                     .font(DialbirdTheme.font(22, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
                 Spacer()
+                if st.activeSportsTab == .gameHub && !st.effectiveParentRules.restricted {
+                    Button {
+                        let nonAll = st.availableLeagues.first { $0.key != "all" }?.key ?? "nfl"
+                        let initial = (st.selectedLeague != "all") ? st.selectedLeague : nonAll
+                        standingsLeagueKey = initial
+                        showStandingsSheet = true
+                        _ = model.store.loadLeagueStandings(sportSlug: "", leagueSlug: initial, forceRefresh: false)
+                    } label: {
+                        DialbirdPill(title: model.loc("sports_standings"), icon: "list.number")
+                    }
+                    .buttonStyle(.plain)
+                }
                 Button {
                     model.store.refreshSportsData(force: true)
                 } label: {
@@ -99,6 +139,11 @@ struct SportsHubView: View {
 
     @ViewBuilder
     private func gameCard(_ game: GameEventItem, state st: MainUiState, tz: TimeZone) -> some View {
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let spoilerSafe = st.scoreAlertsSpoilerSafe
+        let isUpcoming = !game.isLive && !game.isCompleted && game.startTs > nowSec
+        let reminderChannelId = game.primaryChannelId ?? game.feeds.first?.channelId
+
         DialbirdSurfaceCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -106,9 +151,14 @@ struct SportsHubView: View {
                         .font(DialbirdTheme.font(11, weight: .bold))
                         .foregroundStyle(game.isLive ? theme.liveGreen : theme.accentText)
                     Spacer()
-                    let statusText = game.statusDetail.isEmpty
-                        ? DialbirdTimeFormatter.formatClockTime(epochSec: game.startTs, use24Hour: st.use24HourTime, timeZone: tz)
-                        : game.statusDetail
+                    let statusText: String = {
+                        if spoilerSafe && (game.isLive || game.isCompleted) {
+                            return game.isLive ? model.loc("common_live") : model.loc("sports_status_final", fallback: "Final")
+                        }
+                        return game.statusDetail.isEmpty
+                            ? DialbirdTimeFormatter.formatClockTime(epochSec: game.startTs, use24Hour: st.use24HourTime, timeZone: tz)
+                            : game.statusDetail
+                    }()
                     Text(statusText)
                         .font(DialbirdTheme.font(11, weight: .medium))
                         .foregroundStyle(theme.textMuted)
@@ -120,10 +170,12 @@ struct SportsHubView: View {
                     .lineLimit(2)
 
                 if !game.awayTeam.name.isEmpty && !game.homeTeam.name.isEmpty {
+                    let awayLabel = game.awayTeam.shortName.isEmpty ? game.awayTeam.name : game.awayTeam.shortName
+                    let homeLabel = game.homeTeam.shortName.isEmpty ? game.homeTeam.name : game.homeTeam.shortName
                     HStack {
-                        Text("\(game.awayTeam.shortName.isEmpty ? game.awayTeam.name : game.awayTeam.shortName) \(game.awayTeam.score)")
+                        Text(spoilerSafe ? awayLabel : "\(awayLabel) \(game.awayTeam.score)".trimmingCharacters(in: .whitespaces))
                         Spacer()
-                        Text("\(game.homeTeam.shortName.isEmpty ? game.homeTeam.name : game.homeTeam.shortName) \(game.homeTeam.score)")
+                        Text(spoilerSafe ? homeLabel : "\(homeLabel) \(game.homeTeam.score)".trimmingCharacters(in: .whitespaces))
                     }
                     .font(DialbirdTheme.font(13, weight: .semibold))
                     .foregroundStyle(theme.textMuted)
@@ -136,35 +188,53 @@ struct SportsHubView: View {
                         .lineLimit(1)
                 }
 
-                HStack(spacing: 8) {
-                    if !game.feeds.isEmpty {
-                        Button(game.isLive ? model.loc("sports_action_watch_live") : model.loc("sports_action_open_channel")) {
-                            model.store.openGameInSinglePlayer(game: game, feedIndex: 0, originTeamKey: nil)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if !game.feeds.isEmpty {
+                            Button(game.isLive ? model.loc("sports_action_watch_live") : model.loc("sports_action_open_channel")) {
+                                model.store.openGameInSinglePlayer(game: game, feedIndex: 0, originTeamKey: nil)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.accent)
 
-                        Button(model.loc("sports_add_multiview")) {
-                            model.store.addGameToMultiView(game: game, feedIndex: 0)
+                            Button(model.loc("sports_add_multiview")) {
+                                model.store.addGameToMultiView(game: game, feedIndex: 0)
+                            }
+                            .buttonStyle(.bordered)
+                        } else if game.matchedReplay != nil || game.catchupProgram != nil {
+                            Button(model.loc("sports_action_watch_replay")) {
+                                model.store.openGameReplayIfAvailable(game: game, originTeamKey: nil)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(theme.accent)
                         }
-                        .buttonStyle(.bordered)
-                    } else if game.matchedReplay != nil || game.catchupProgram != nil {
-                        Button(model.loc("sports_action_watch_replay")) {
-                            model.store.openGameReplayIfAvailable(game: game, originTeamKey: nil)
+
+                        if isUpcoming, let chId = reminderChannelId, !chId.isEmpty {
+                            Button(model.loc("sports_remind_me")) {
+                                model.store.scheduleReminder(
+                                    title: game.title,
+                                    subtitle: game.leagueLabel,
+                                    channelId: chId,
+                                    gameId: game.gameId,
+                                    triggerEpochSec: game.startTs
+                                )
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(theme.accent)
-                    } else if let chId = game.primaryChannelId ?? game.feeds.first?.channelId {
-                        Button(model.loc("sports_remind_me")) {
-                            model.store.scheduleReminder(
-                                title: game.title,
-                                subtitle: game.leagueLabel,
-                                channelId: chId,
-                                gameId: game.gameId,
-                                triggerEpochSec: game.startTs
-                            )
+
+                        if !game.espnEventId.isEmpty && (game.isLive || game.isCompleted) && !st.effectiveParentRules.restricted {
+                            Button(model.loc("sports_box_score")) {
+                                boxScoreGame = game
+                                showBoxScoreSheet = true
+                                _ = model.store.loadGameBoxScore(
+                                    sportSlug: "",
+                                    leagueSlug: game.league,
+                                    eventId: game.espnEventId,
+                                    forceRefresh: false
+                                )
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.bordered)
                     }
                 }
             }
@@ -231,7 +301,7 @@ struct SportsHubView: View {
         }
         VStack(spacing: 12) {
             TextField(model.loc("sports_search_replays"), text: $replayQuery)
-                .textFieldStyle(.roundedBorder)
+                .dialbirdTextFieldStyle()
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
 
@@ -272,11 +342,224 @@ struct SportsHubView: View {
         }
     }
 
-    private func filteredGames(_ st: MainUiState) -> [GameEventItem] {
-        let combined = st.games + st.providerEvents
-        if st.selectedLeague == "all" {
-            return combined
+    @ViewBuilder
+    private func standingsSheet(_ st: MainUiState) -> some View {
+        let leagues = st.availableLeagues.filter { $0.key != "all" }
+        let selectedKey = standingsLeagueKey.isEmpty ? (leagues.first?.key ?? "nfl") : standingsLeagueKey
+        let standings = st.sports.standingsByLeague[selectedKey.lowercased()] ?? st.sports.activeStandings
+
+        NavigationStack {
+            VStack(spacing: 12) {
+                if !leagues.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(leagues, id: \.key) { league in
+                                Button {
+                                    standingsLeagueKey = league.key
+                                    _ = model.store.loadLeagueStandings(sportSlug: "", leagueSlug: league.key, forceRefresh: false)
+                                } label: {
+                                    DialbirdPill(title: league.label, isSelected: selectedKey == league.key)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+                }
+
+                if st.sports.isLoadingStandings && standings == nil {
+                    Spacer()
+                    ProgressView()
+                    Spacer()
+                } else if let standings, !standings.groups.isEmpty {
+                    List {
+                        if !standings.seasonLabel.isEmpty {
+                            Section {
+                                Text("\(standings.leagueLabel) · \(standings.seasonLabel)")
+                                    .font(DialbirdTheme.font(13, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        ForEach(standings.groups, id: \.name) { group in
+                            Section(group.name) {
+                                ForEach(Array(group.entries.enumerated()), id: \.offset) { _, row in
+                                    HStack(spacing: 8) {
+                                        if let seed = row.seed {
+                                            Text("\(seed.int32Value)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 20, alignment: .leading)
+                                        }
+                                        Text(row.teamName)
+                                            .font(DialbirdTheme.font(13, weight: .semibold))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        let record = row.ties.isEmpty || row.ties == "0"
+                                            ? "\(row.wins)-\(row.losses)"
+                                            : "\(row.wins)-\(row.losses)-\(row.ties)"
+                                        Text(record)
+                                            .font(.caption.monospacedDigit().bold())
+                                        if !row.winPercent.isEmpty {
+                                            Text(row.winPercent)
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if !row.gamesBack.isEmpty && row.gamesBack != "-" {
+                                            Text("GB \(row.gamesBack)")
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if !row.streak.isEmpty {
+                                            Text(row.streak)
+                                                .font(.caption2)
+                                                .foregroundStyle(theme.accentText)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Spacer()
+                    Text(st.sports.standingsError ?? model.loc("sports_no_standings"))
+                        .font(DialbirdTheme.font(14))
+                        .foregroundStyle(.secondary)
+                        .padding()
+                    Spacer()
+                }
+            }
+            .navigationTitle(model.loc("sports_standings"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { showStandingsSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(model.loc("common_refresh")) {
+                        _ = model.store.loadLeagueStandings(sportSlug: "", leagueSlug: selectedKey, forceRefresh: true)
+                    }
+                }
+            }
         }
-        return combined.filter { $0.league.caseInsensitiveCompare(st.selectedLeague) == .orderedSame }
+    }
+
+    @ViewBuilder
+    private func boxScoreSheet(_ st: MainUiState) -> some View {
+        let game = boxScoreGame
+        let box = game.flatMap { st.sports.boxScoresByEventId[$0.espnEventId] } ?? st.sports.activeBoxScore
+
+        NavigationStack {
+            Group {
+                if st.sports.isLoadingBoxScore && box == nil {
+                    ProgressView()
+                } else if let box {
+                    List {
+                        Section(game?.title ?? box.leagueKey.uppercased()) {
+                            if !box.statusDetail.isEmpty {
+                                Text(box.statusDetail)
+                                    .font(DialbirdTheme.font(13, weight: .bold))
+                                    .foregroundStyle(theme.liveGreen)
+                            }
+                            if let away = box.awayTeam {
+                                HStack {
+                                    Text(away.teamName).font(DialbirdTheme.font(15, weight: .bold))
+                                    Spacer()
+                                    if !away.linescores.isEmpty {
+                                        Text(away.linescores.joined(separator: " · "))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(away.score).font(DialbirdTheme.font(16, weight: .bold))
+                                }
+                            }
+                            if let home = box.homeTeam {
+                                HStack {
+                                    Text(home.teamName).font(DialbirdTheme.font(15, weight: .bold))
+                                    Spacer()
+                                    if !home.linescores.isEmpty {
+                                        Text(home.linescores.joined(separator: " · "))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(home.score).font(DialbirdTheme.font(16, weight: .bold))
+                                }
+                            }
+                        }
+
+                        if !box.leadersSummary.isEmpty {
+                            Section(model.loc("sports_leaders")) {
+                                ForEach(box.leadersSummary, id: \.self) { line in
+                                    Text(line).font(DialbirdTheme.font(13))
+                                }
+                            }
+                        }
+
+                        ForEach([box.awayTeam, box.homeTeam].compactMap { $0 }, id: \.teamName) { team in
+                            if !team.teamStats.isEmpty {
+                                Section("\(team.teamName) · \(model.loc("sports_team_stats"))") {
+                                    ForEach(team.teamStats, id: \.name) { stat in
+                                        HStack {
+                                            Text(stat.label.isEmpty ? stat.name : stat.label)
+                                            Spacer()
+                                            Text(stat.displayValue).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                            ForEach(team.playerCategories, id: \.name) { cat in
+                                Section("\(team.abbreviation.isEmpty ? team.teamName : team.abbreviation) · \(cat.name)") {
+                                    ForEach(cat.athletes.prefix(12), id: \.displayName) { athlete in
+                                        HStack {
+                                            Text(athlete.jersey.isEmpty ? athlete.displayName : "#\(athlete.jersey) \(athlete.displayName)")
+                                                .font(DialbirdTheme.font(12, weight: .semibold))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            let summary = athlete.stats.prefix(4).map { "\(($0.first as? String) ?? ""):\(($0.second as? String) ?? "")" }.joined(separator: " ")
+                                            Text(summary)
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(st.sports.boxScoreError ?? model.loc("sports_no_box_score"))
+                        .font(DialbirdTheme.font(14))
+                        .foregroundStyle(.secondary)
+                        .padding()
+                }
+            }
+            .navigationTitle(model.loc("sports_box_score"))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(model.loc("common_close")) { showBoxScoreSheet = false }
+                }
+                if let game {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(model.loc("common_refresh")) {
+                            _ = model.store.loadGameBoxScore(
+                                sportSlug: "",
+                                leagueSlug: game.league,
+                                eventId: game.espnEventId,
+                                forceRefresh: true
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func filteredGames(_ st: MainUiState) -> [GameEventItem] {
+        var seen = Set<String>()
+        var deduped: [GameEventItem] = []
+        for g in (st.games + st.providerEvents) where seen.insert(g.gameId).inserted {
+            if st.selectedLeague == "all" || g.league.caseInsensitiveCompare(st.selectedLeague) == .orderedSame {
+                deduped.append(g)
+            }
+        }
+        return deduped
     }
 }

@@ -22,12 +22,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -56,7 +56,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
+import java.io.File
 
 actual object PlatformSystemInfo {
     actual val osLabel: String get() = "Android API ${Build.VERSION.SDK_INT}"
@@ -95,6 +95,7 @@ actual fun PlatformDialogWindowEffect(
     immersiveBars: Boolean,
 ) {
     val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+    val currentKeepScreenOn by rememberUpdatedState(keepScreenOn)
     DisposableEffect(window, secure, immersiveBars) {
         if (window != null) {
             if (secure) {
@@ -112,7 +113,7 @@ actual fun PlatformDialogWindowEffect(
                 if (secure) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
-                if (keepScreenOn) {
+                if (currentKeepScreenOn) {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
@@ -253,33 +254,92 @@ actual fun <T> StateFlow<T>.collectAsStateMultiplatform(): State<T> = collectAsS
 actual fun <T> Flow<T>.collectAsStateMultiplatform(initial: T): State<T> =
     collectAsStateWithLifecycle(initialValue = initial)
 
+fun sweepStaleBackupExports(cacheDir: File, retained: String? = null) {
+    val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+    cacheDir.listFiles()?.forEach { file ->
+        if (file.name != retained && file.name.startsWith("dialbird_export_") &&
+            file.name.endsWith(".tmp") && file.isFile && file.lastModified() < cutoff
+        ) file.delete()
+    }
+}
+
 @Composable
 actual fun rememberPlatformSaveTextDocumentLauncher(
     onResult: (Boolean) -> Unit,
 ): (suggestedFileName: String, content: String) -> Unit {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val pendingText = remember { mutableStateOf("") }
+    val pendingTempName = rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(ctx.cacheDir) {
+        val retained = pendingTempName.value
+        withContext(Dispatchers.IO) { sweepStaleBackupExports(ctx.cacheDir, retained) }
+    }
     val latestOnResult by rememberUpdatedState(onResult)
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        val text = pendingText.value
-        if (uri != null && text.isNotBlank()) {
-            scope.launch {
-                val ok = withContext(Dispatchers.IO) {
-                    runCatching {
-                        ctx.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(text.toByteArray(Charsets.UTF_8))
-                        } != null
-                    }.getOrDefault(false)
+        val tempName = pendingTempName.value
+        pendingTempName.value = null
+        val stagedFile = tempName?.takeIf { it.isNotBlank() }?.let { File(ctx.cacheDir, it) }
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    if (uri == null || stagedFile == null || !stagedFile.isFile) {
+                        false
+                    } else {
+                        runCatching {
+                            ctx.contentResolver.openOutputStream(uri)?.use { out ->
+                                stagedFile.inputStream().use { input -> input.copyTo(out) }
+                            } != null
+                        }.getOrDefault(false)
+                    }
+                } finally {
+                    runCatching { stagedFile?.delete() }
                 }
-                latestOnResult(ok)
             }
+            latestOnResult(ok)
         }
     }
     return remember(launcher) {
         { suggestedFileName: String, content: String ->
-            pendingText.value = content
-            launcher.launch(suggestedFileName)
+            val priorName = pendingTempName.value
+            pendingTempName.value = null
+            scope.launch {
+                val nextName = withContext(Dispatchers.IO) {
+                    if (!priorName.isNullOrBlank()) {
+                        runCatching { File(ctx.cacheDir, priorName).delete() }
+                    }
+                    runCatching {
+                        val tmp = try {
+                            java.nio.file.Files.createTempFile(
+                                ctx.cacheDir.toPath(),
+                                "dialbird_export_",
+                                ".tmp",
+                                java.nio.file.attribute.PosixFilePermissions.asFileAttribute(
+                                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"),
+                                ),
+                            ).toFile()
+                        } catch (_: UnsupportedOperationException) {
+                            java.nio.file.Files.createTempFile(
+                                ctx.cacheDir.toPath(),
+                                "dialbird_export_",
+                                ".tmp",
+                            ).toFile().apply {
+                                setReadable(false, false)
+                                setWritable(false, false)
+                                setReadable(true, true)
+                                setWritable(true, true)
+                            }
+                        }
+                        tmp.writeText(content, Charsets.UTF_8)
+                        tmp.name
+                    }.getOrNull()
+                }
+                if (nextName == null) {
+                    latestOnResult(false)
+                } else {
+                    pendingTempName.value = nextName
+                    launcher.launch(suggestedFileName)
+                }
+            }
         }
     }
 }
@@ -293,40 +353,30 @@ actual fun rememberPlatformOpenTextDocumentLauncher(
     val scope = rememberCoroutineScope()
     val latestOnResult by rememberUpdatedState(onResult)
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val content = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val reportedSize = ctx.contentResolver.query(
-                            uri,
-                            arrayOf(OpenableColumns.SIZE),
-                            null,
-                            null,
-                            null,
-                        )?.use { cursor ->
-                            val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                            if (idx >= 0 && cursor.moveToFirst() && !cursor.isNull(idx)) cursor.getLong(idx) else null
-                        }
-                        if (reportedSize != null && reportedSize > maxBytes.toLong()) {
-                            return@runCatching null
-                        }
-                        ctx.contentResolver.openInputStream(uri)?.use { inp ->
-                            val out = ByteArrayOutputStream()
-                            val buf = ByteArray(8192)
-                            var total = 0
-                            while (true) {
-                                val n = inp.read(buf)
-                                if (n < 0) break
-                                total += n
-                                if (total > maxBytes) return@use null
-                                out.write(buf, 0, n)
-                            }
-                            String(out.toByteArray(), Charsets.UTF_8)
-                        }
-                    }.getOrNull()
-                }
-                latestOnResult(content)
+        if (uri == null) {
+            latestOnResult(null)
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            val content = withContext(Dispatchers.IO) {
+                runCatching {
+                    val reportedSize = ctx.contentResolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null,
+                    )?.use { cursor ->
+                        val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (idx >= 0 && cursor.moveToFirst() && !cursor.isNull(idx)) cursor.getLong(idx) else null
+                    }
+                    if (reportedSize != null && reportedSize > maxBytes.toLong()) {
+                        return@runCatching null
+                    }
+                    ctx.contentResolver.openInputStream(uri)?.use { it.readBoundedDocumentText(maxBytes) }
+                }.getOrNull()
             }
+            latestOnResult(content)
         }
     }
     return remember(launcher) {

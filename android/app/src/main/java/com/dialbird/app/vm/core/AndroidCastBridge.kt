@@ -1,5 +1,6 @@
 package com.dialbird.app.vm.core
 
+import com.dialbird.app.data.config.runSuspendCatching
 import android.view.KeyEvent
 import androidx.fragment.app.FragmentActivity
 import com.dialbird.app.ActivePlaybackState
@@ -13,7 +14,9 @@ import com.dialbird.app.cast.CastStreamPlanner
 import com.dialbird.app.cast.CastTargetRef
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.StreamUrlResolver
+import com.dialbird.app.plex.PlexClient
 import com.dialbird.app.sports.EpgSelectionPolicy
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ChannelPrefEntity
@@ -34,6 +37,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
 
 /**
@@ -49,6 +53,49 @@ class AndroidCastBridge(
     private fun MainUiState.quotaFor(id: String) =
         ProviderQuota.forSource(id, sources, multiViewBudget.accountBySource)
 
+    private fun buildPlexCastRequest(target: ActivePlaybackTarget.PlexItemTarget): ResolvedPlaybackRequest? {
+        val plan = target.plan
+        val headerToken = plan.headers.entries
+            .firstOrNull { it.key.equals("X-Plex-Token", ignoreCase = true) }
+            ?.value
+            ?.trim()
+            .orEmpty()
+        val token = plan.token.trim().ifEmpty { headerToken }
+        var candidateUrl = plan.fallbackUrl?.trim()?.takeIf { it.isNotEmpty() } ?: plan.primaryUrl.trim()
+        if (candidateUrl.isEmpty() ||
+            candidateUrl.startsWith("plexsmb://", ignoreCase = true) ||
+            candidateUrl.startsWith("smb://", ignoreCase = true)
+        ) {
+            val baseUrl = plan.apiBaseUrl.trim()
+                .ifEmpty { ops.currentPlexEndpointBaseUrl().trim() }
+                .ifEmpty { ops.ui.value.plex.activeBaseUrl.trim() }
+            val partKey = target.item.primaryPart?.key?.trim().orEmpty()
+            if (baseUrl.isNotEmpty() && partKey.isNotEmpty()) {
+                candidateUrl = PlexClient.buildDirectFileUrl(baseUrl, partKey, token)
+            }
+        }
+        val parsed = candidateUrl.toHttpUrlOrNull() ?: return null
+        val hasQueryToken = parsed.queryParameterNames.any {
+            it.equals("X-Plex-Token", ignoreCase = true) && !parsed.queryParameter(it).isNullOrBlank()
+        }
+        val allowPrivateLan = plan.allowPrivateLan || StreamUrlResolver.isPrivateLanHostString(parsed.host)
+        val allowQueryToken = parsed.isHttps || allowPrivateLan || !StreamUrlResolver.isStrictHttpsCredentialsEnabled()
+        val finalUrl = if (!hasQueryToken && token.isNotEmpty() && allowQueryToken) {
+            parsed.newBuilder()
+                .addQueryParameter("X-Plex-Token", token)
+                .build()
+                .toString()
+        } else {
+            parsed.toString()
+        }
+        return ResolvedPlaybackRequest(
+            url = finalUrl,
+            userAgent = StreamUrlResolver.DEFAULT_USER_AGENT,
+            headers = emptyMap(),
+            allowPrivateLan = allowPrivateLan,
+        )
+    }
+
     private val castHost = object : CastHost {
         override fun isHostForeground(): Boolean = ops.isHostForeground
         override fun stopGuidePreview() = ops.stopGuidePreview()
@@ -59,12 +106,30 @@ class AndroidCastBridge(
             this@AndroidCastBridge.executeCastTarget(target, startPositionMs)
         override fun commitCastSinglePlayerState(target: ActivePlaybackTarget, recordRecents: Boolean) =
             this@AndroidCastBridge.commitCastSinglePlayerState(target, recordRecents)
+        override fun bindCastProgressOwner(profileId: String?) = ops.bindCastProgressOwner(profileId)
         override fun persistCastNonLiveProgress(
             markCompleted: Boolean,
             overridePosMs: Long?,
             overrideDurMs: Long?,
             includeJellyfin: Boolean,
         ) = this@AndroidCastBridge.persistNonLiveProgress(markCompleted, overridePosMs, overrideDurMs, includeJellyfin)
+        override fun persistCastNonLiveProgressWithPlexState(
+            markCompleted: Boolean,
+            overridePosMs: Long?,
+            overrideDurMs: Long?,
+            includeJellyfin: Boolean,
+            plexStopped: Boolean,
+            plexPaused: Boolean,
+        ) = this@AndroidCastBridge.persistNonLiveProgress(
+            markCompleted = markCompleted,
+            overridePosMs = overridePosMs,
+            overrideDurMs = overrideDurMs,
+            includeJellyfin = includeJellyfin,
+            plexStopped = plexStopped,
+            plexPaused = plexPaused,
+        )
+        override fun isTargetAllowedByHost(target: ActivePlaybackTarget?, rules: ParentRules): Boolean? =
+            if (target != null) ops.isTargetAllowedByRules(target, rules) else null
         override fun stopActiveJellyfinSessionIfNeeded(target: ActivePlaybackTarget?, posMs: Long?, isPaused: Boolean) =
             ops.stopActiveJellyfinSessionIfNeeded(target, posMs, isPaused)
         override fun resumeSinglePlayerIfPaused() = ops.resumeSinglePlayerIfPaused()
@@ -124,6 +189,15 @@ class AndroidCastBridge(
     override fun acknowledgeCastWarning() = controller.acknowledgeCastWarning()
     override fun confirmCastCredentialWarning() = controller.confirmCastCredentialWarning()
     override fun cancelCastCredentialWarning() = controller.cancelCastCredentialWarning()
+    override fun cancelPendingCastLoad() {
+        controller.castLoadJob?.cancel()
+        controller.castLoadJob = null
+        controller.pendingCastTarget = null
+        controller.pendingCastStartPosMs = 0L
+        if (ops.ui.value.showCastCredentialWarning) {
+            ops.ui.update { it.copy(showCastCredentialWarning = false) }
+        }
+    }
     override fun toggleCastPlayPause() = controller.toggleCastPlayPause()
     override fun seekCastRelative(deltaMs: Long) = controller.seekCastRelative(deltaMs)
     override fun seekCastTo(positionMs: Long) = controller.seekCastTo(positionMs)
@@ -137,7 +211,7 @@ class AndroidCastBridge(
         controller.stopCastPlaybackIfMatches(predicate)
 
     override fun clearActiveCastState() {
-        controller.activeCastTarget = null
+        controller.updateActiveCastTarget(null, null)
         controller.pendingCastTarget = null
         controller.pendingCastStartPosMs = 0L
         controller.pendingResumedCastRef = null
@@ -155,8 +229,12 @@ class AndroidCastBridge(
         }
     }
 
-    override fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean =
-        controller.isTargetAllowedByRules(target, rules)
+    private fun isTargetAllowedByRules(target: ActivePlaybackTarget?, rules: ParentRules): Boolean =
+        if (target == null) {
+            controller.isTargetAllowedByRules(null, rules)
+        } else {
+            ops.isTargetAllowedByRules(target, rules)
+        }
 
     override fun onCastChannelClick(rawChannel: ChannelEntity, allowed: Boolean) {
         if (!allowed) {
@@ -178,14 +256,14 @@ class AndroidCastBridge(
         val st = ops.ui.value
         if (st.isTvDevice || !st.cast.isSupported) return
         val rawChannel = ops.resolveAuthoritativeChannel(channel)
-        if (!ops.allowsChannelWithPrefs(rawChannel, st.parent, st.channelPrefs) ||
-            !ops.allowsChannelWithPrefs(channel, st.parent, st.channelPrefs)
+        if (!ops.allowsChannelWithPrefs(rawChannel, st.effectiveParentRules, st.channelPrefs) ||
+            !ops.allowsChannelWithPrefs(channel, st.effectiveParentRules, st.channelPrefs)
         ) {
             ops.selectSection(NavSection.SETTINGS)
             return
         }
         if (!st.cast.isConnected && !hasAcknowledgedCastWarning() &&
-            !ParentalGate.allowsExternalHandoff(st.parent)
+            !ParentalGate.allowsExternalHandoff(st.effectiveParentRules)
         ) {
             ops.toasts.showToast(ops.strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
             return
@@ -220,7 +298,7 @@ class AndroidCastBridge(
                 val displayTitle = ops.resolveDisplayChannelTitle(ch, st)
                 val canStartOver = ch.hasCatchup && nowProg != null &&
                     StreamUrlResolver.isCatchupAvailable(ch, nowProg, nowSec) &&
-                    !(st.parent.restricted && st.parent.lockReplays)
+                    !(st.effectiveParentRules.restricted && st.effectiveParentRules.lockReplays)
                 ops.clearSavedPlayerChannelId()
                 ops.ui.update { cur ->
                     cur.copy(
@@ -368,6 +446,40 @@ class AndroidCastBridge(
                     )
                 }
             }
+            is ActivePlaybackTarget.PlexItemTarget -> {
+                ops.clearSavedPlayerChannelId()
+                val epPrefix = if (target.item.parentIndex != null && target.item.index != null) {
+                    "S${target.item.parentIndex}E${target.item.index} · "
+                } else ""
+                val title = if (target.item.grandparentTitle.isNotBlank()) {
+                    "${target.item.grandparentTitle}: $epPrefix${target.item.title}"
+                } else {
+                    target.item.title
+                }
+                ops.ui.update { cur ->
+                    cur.copy(
+                        guidePreviewChannelId = null,
+                        canReturnToMultiView = false,
+                        singlePlayer = ActivePlaybackState(
+                            isSinglePlayerOpen = true,
+                            title = title,
+                            subtitle = cur.plex.serverName.ifBlank { ops.strings.str(VmStringKey.PLEX_LABEL) },
+                            activeChannelId = target.item.ratingKey,
+                            activeSourceId = "plex",
+                            isLiveStream = false,
+                            isCatchupPlayback = false,
+                            isReplayPlayback = false,
+                            isPlexPlayback = true,
+                            hasNextEpisode = target.nextEpisode != null,
+                            nextEpisodeTitle = target.nextEpisode?.title.orEmpty(),
+                            isBuffering = false,
+                            errorCode = PlaybackErrorCode.NONE,
+                            playbackSpeed = 1.0f,
+                            aspectMode = cur.singlePlayer.aspectMode,
+                        ),
+                    )
+                }
+            }
         }
         ops.updateScoreAlertPolling()
     }
@@ -379,7 +491,12 @@ class AndroidCastBridge(
         val durMs = castDevice.progress.value.durationMs
         val prevAccount = castAccountForTarget(prevCastTarget)
         val hadActiveCast = prevCastTarget != null
-        persistNonLiveProgress(overridePosMs = resumePosMs, overrideDurMs = durMs, includeJellyfin = false)
+        persistNonLiveProgress(
+            overridePosMs = resumePosMs,
+            overrideDurMs = durMs,
+            includeJellyfin = false,
+            plexPaused = true,
+        )
         if (prevCastTarget is ActivePlaybackTarget.JellyfinItemTarget) {
             ops.stopActiveJellyfinSessionIfNeeded(
                 target = prevCastTarget,
@@ -391,9 +508,8 @@ class AndroidCastBridge(
         controller.castLoadJob = null
         controller.castToLocalHandoffJob?.cancel()
         controller.castToLocalHandoffJob = null
-        controller.activeCastTarget = null
+        controller.updateActiveCastTarget(null, null)
         controller.pendingResumedCastRef = null
-        controller.persistActiveCastRef(null)
         StreamCapacity.device.release(controller.castCapacityOwner)
         castDevice.stopRemoteMedia()
         castDevice.disconnect(stopCasting = true, notifyDisconnected = false)
@@ -427,9 +543,10 @@ class AndroidCastBridge(
                 is ActivePlaybackTarget.ReplayVod -> target.replay.sourceId
                 is ActivePlaybackTarget.IptvVodItem -> target.item.sourceId
                 is ActivePlaybackTarget.JellyfinItemTarget -> "jellyfin"
+                is ActivePlaybackTarget.PlexItemTarget -> "plex"
             }
-            val quota = if (sourceId == "jellyfin") {
-                ProviderQuota("jellyfin", ProviderQuota.DEVICE_LIMIT)
+            val quota = if (sourceId == "jellyfin" || sourceId == "plex") {
+                ProviderQuota(sourceId, ProviderQuota.DEVICE_LIMIT)
             } else {
                 ops.ui.value.quotaFor(sourceId)
             }
@@ -498,6 +615,15 @@ class AndroidCastBridge(
                     forceTranscode = false,
                     overrideStartPositionMs = safeOverrideStartMs,
                 )
+                is ActivePlaybackTarget.PlexItemTarget -> {
+                    ops.openPlexPlayback(
+                        item = target.item,
+                        nextEpisode = target.nextEpisode,
+                        episodeQueue = target.episodeQueue,
+                        startOver = false,
+                        overrideStartPositionMs = safeOverrideStartMs,
+                    )
+                }
             }
         }
     }
@@ -510,7 +636,8 @@ class AndroidCastBridge(
             return
         }
         if (!hasAcknowledgedCastWarning()) {
-            if (!ParentalGate.allowsExternalHandoff(st.parent)) {
+            val effRules = ParentalGate.effectiveRules(st.parent, st.activeProfile)
+            if (!ParentalGate.allowsExternalHandoff(effRules)) {
                 cancelCastCredentialWarning()
                 ops.toasts.showToast(ops.strings.str(VmStringKey.PARENTAL_ACCESS_REQUIRED))
                 return
@@ -536,6 +663,13 @@ class AndroidCastBridge(
         val st = ops.ui.value
         if (st.isTvDevice || !castDevice.state.value.isConnected) return
         if (!isTargetAllowedByRules(target, st.parent)) return
+        val requestProfileId = st.activeProfile.id
+        fun canFinishLoad(resolvedTarget: ActivePlaybackTarget): Boolean {
+            val currentState = ops.ui.value
+            return castDevice.state.value.isConnected &&
+                currentState.activeProfile.id == requestProfileId &&
+                isTargetAllowedByRules(resolvedTarget, currentState.parent)
+        }
 
         if (controller.activeCastTarget == null) {
             ops.pauseSlot0ForCastWarning()
@@ -581,8 +715,9 @@ class AndroidCastBridge(
                 is ActivePlaybackTarget.ReplayVod -> target
                 is ActivePlaybackTarget.IptvVodItem -> target
                 is ActivePlaybackTarget.JellyfinItemTarget -> target
+                is ActivePlaybackTarget.PlexItemTarget -> target
             }
-            if (!castDevice.state.value.isConnected || !isTargetAllowedByRules(resolvedTarget, ops.ui.value.parent)) {
+            if (!canFinishLoad(resolvedTarget)) {
                 return@launch
             }
 
@@ -592,29 +727,31 @@ class AndroidCastBridge(
                 is ActivePlaybackTarget.ReplayVod -> resolvedTarget.replay.sourceId
                 is ActivePlaybackTarget.IptvVodItem -> resolvedTarget.item.sourceId
                 is ActivePlaybackTarget.JellyfinItemTarget -> "jellyfin"
+                is ActivePlaybackTarget.PlexItemTarget -> "plex"
             }
             val sourceEntity = ops.ui.value.sources.firstOrNull { it.id == sourceId }
             val sourceType = sourceEntity?.let { SourceType.fromString(it.sourceType) }
-            val quota = if (sourceId == "jellyfin") {
-                ProviderQuota("jellyfin", ProviderQuota.DEVICE_LIMIT)
+            val quota = if (sourceId == "jellyfin" || sourceId == "plex") {
+                ProviderQuota(sourceId, ProviderQuota.DEVICE_LIMIT)
             } else {
                 ops.ui.value.quotaFor(sourceId)
             }
 
             val (resolvedReq, sourceSecrets) = withContext(Dispatchers.IO) {
-                val secrets = if (sourceId == "jellyfin") null else runCatching { ops.secretStore.getSecrets(sourceId) }.getOrNull()
-                val req = runCatching {
+                val secrets = if (sourceId == "jellyfin" || sourceId == "plex") null else runCatching { ops.secretStore.getSecrets(sourceId) }.getOrNull()
+                val req = runSuspendCatching {
                     when (resolvedTarget) {
                         is ActivePlaybackTarget.LiveChannel -> ops.liveRequest(resolvedTarget.channel)?.materialize()
                         is ActivePlaybackTarget.CatchupProgram -> ops.archiveRequest(resolvedTarget.channel, resolvedTarget.program)?.materialize()
                         is ActivePlaybackTarget.ReplayVod -> ops.replayRequest(resolvedTarget.replay)?.materialize()
                         is ActivePlaybackTarget.IptvVodItem -> ops.iptvVodRequest(resolvedTarget.item, resolvedTarget.episode)?.materialize()
                         is ActivePlaybackTarget.JellyfinItemTarget -> ops.buildJellyfinCastRequest(resolvedTarget)
+                        is ActivePlaybackTarget.PlexItemTarget -> buildPlexCastRequest(resolvedTarget)
                     }
                 }.getOrNull()
                 req to secrets
             }
-            if (!castDevice.state.value.isConnected || !isTargetAllowedByRules(resolvedTarget, ops.ui.value.parent)) {
+            if (!canFinishLoad(resolvedTarget)) {
                 return@launch
             }
             if (resolvedReq == null) {
@@ -677,12 +814,23 @@ class AndroidCastBridge(
                     streamRefHint = ""
                     chCustomUa = ""
                 }
+                is ActivePlaybackTarget.PlexItemTarget -> {
+                    title = if (resolvedTarget.item.grandparentTitle.isNotBlank()) {
+                        "${resolvedTarget.item.grandparentTitle}: ${resolvedTarget.item.title}"
+                    } else {
+                        resolvedTarget.item.title
+                    }
+                    subtitle = ops.ui.value.plex.serverName.ifBlank { ops.strings.str(VmStringKey.PLEX_LABEL) }
+                    logoUrl = ""
+                    streamRefHint = ""
+                    chCustomUa = ""
+                }
             }
 
-            val allowPrivateLan = if (resolvedTarget is ActivePlaybackTarget.JellyfinItemTarget) {
-                resolvedTarget.plan.allowPrivateLan
-            } else {
-                sourceSecrets?.let {
+            val allowPrivateLan = when (resolvedTarget) {
+                is ActivePlaybackTarget.JellyfinItemTarget -> resolvedTarget.plan.allowPrivateLan
+                is ActivePlaybackTarget.PlexItemTarget -> resolvedReq.allowPrivateLan
+                else -> sourceSecrets?.let {
                     if (sourceType != null) StreamUrlResolver.isSourceConfiguredOnPrivateLan(sourceType, it)
                     else StreamUrlResolver.isSourceConfiguredOnPrivateLan(it)
                 } == true
@@ -728,7 +876,7 @@ class AndroidCastBridge(
                             allowPrivateLan = allowPrivateLan,
                         )
                     }
-                    if (!castDevice.state.value.isConnected || !isTargetAllowedByRules(resolvedTarget, ops.ui.value.parent)) {
+                    if (!canFinishLoad(resolvedTarget)) {
                         return@launch
                     }
                     val verifiedPayload = when (dnsCheck) {
@@ -764,8 +912,7 @@ class AndroidCastBridge(
                         val prevAccount = castAccountForTarget(prevCast)
                         StreamCapacity.device.release(controller.castCapacityOwner)
                         castDevice.stopRemoteMedia()
-                        controller.activeCastTarget = null
-                        controller.persistActiveCastRef(null)
+                        controller.updateActiveCastTarget(null, null)
                         ViewerTransport.remoteCastClosed(prevAccount)
                     }
 
@@ -777,7 +924,7 @@ class AndroidCastBridge(
                         }
                         return@launch
                     }
-                    if (!castDevice.state.value.isConnected || !isTargetAllowedByRules(resolvedTarget, ops.ui.value.parent)) {
+                    if (!canFinishLoad(resolvedTarget)) {
                         return@launch
                     }
 
@@ -798,10 +945,10 @@ class AndroidCastBridge(
                     val stampedRef = targetRef.copy(
                         loadNonce = UUID.randomUUID().toString(),
                         contentHash = CastTargetRef.computeContentHash(verifiedPayload.url),
+                        localOwnerProfileId = requestProfileId,
                     )
-                    val stampedPayload = verifiedPayload.copy(targetRef = stampedRef)
-                    controller.activeCastTarget = resolvedTarget
-                    controller.persistActiveCastRef(stampedRef)
+                    val stampedPayload = verifiedPayload.copy(targetRef = stampedRef.copy(localOwnerProfileId = null))
+                    controller.updateActiveCastTarget(resolvedTarget, stampedRef)
                     commitCastSinglePlayerState(resolvedTarget, recordRecents = true)
                     val loaded = castDevice.load(stampedPayload)
                     if (!loaded) {
@@ -810,12 +957,34 @@ class AndroidCastBridge(
                             startPositionMs.takeIf { it > 0L },
                             true,
                         )
+                        if (resolvedTarget is ActivePlaybackTarget.PlexItemTarget) {
+                            val durFallback = resolvedTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
+                                ?: resolvedTarget.item.durationMs
+                            ops.reportPlexTimelineTransition(
+                                item = resolvedTarget.item,
+                                sessionIdentifier = resolvedTarget.plan.sessionIdentifier,
+                                state = "stopped",
+                                positionMs = startPositionMs.coerceAtLeast(0L),
+                                durationMs = durFallback,
+                                forceOffline = resolvedTarget.plan.isOffline,
+                            )
+                        }
                         StreamCapacity.device.release(controller.castCapacityOwner)
-                        controller.activeCastTarget = null
-                        controller.persistActiveCastRef(null)
+                        controller.updateActiveCastTarget(null, null)
                         if (ops.ui.value.singlePlayer.isSinglePlayerOpen) {
                             ops.playback.closeSinglePlayer()
                         }
+                    } else if (resolvedTarget is ActivePlaybackTarget.PlexItemTarget) {
+                        val durFallback = resolvedTarget.item.primaryPart?.durationMs?.takeIf { it > 0L }
+                            ?: resolvedTarget.item.durationMs
+                        ops.reportPlexTimelineTransition(
+                            item = resolvedTarget.item,
+                            sessionIdentifier = resolvedTarget.plan.sessionIdentifier,
+                            state = "playing",
+                            positionMs = startPositionMs.coerceAtLeast(0L),
+                            durationMs = durFallback,
+                            forceOffline = resolvedTarget.plan.isOffline,
+                        )
                     }
                 }
             }
@@ -827,6 +996,8 @@ class AndroidCastBridge(
         overridePosMs: Long?,
         overrideDurMs: Long?,
         includeJellyfin: Boolean,
+        plexStopped: Boolean,
+        plexPaused: Boolean,
     ) {
         val target = controller.activeCastTarget ?: return
         val prog = castDevice.progress.value
@@ -900,6 +1071,25 @@ class AndroidCastBridge(
                         stopped = false,
                     )
                 }
+            }
+            is ActivePlaybackTarget.PlexItemTarget -> {
+                val effectiveDurMs = durMs.takeIf { it > 0L }
+                    ?: target.item.primaryPart?.durationMs?.takeIf { it > 0L }
+                    ?: target.item.durationMs
+                val stateStr = when {
+                    markCompleted || plexStopped -> "stopped"
+                    plexPaused || ops.ui.value.cast.isPaused -> "paused"
+                    else -> "playing"
+                }
+                val effectivePosMs = if (markCompleted && effectiveDurMs > 0L) effectiveDurMs else posMs
+                ops.reportPlexTimelineTransition(
+                    item = target.item,
+                    sessionIdentifier = target.plan.sessionIdentifier,
+                    state = stateStr,
+                    positionMs = effectivePosMs,
+                    durationMs = effectiveDurMs,
+                    forceOffline = target.plan.isOffline,
+                )
             }
             is ActivePlaybackTarget.LiveChannel -> Unit
         }

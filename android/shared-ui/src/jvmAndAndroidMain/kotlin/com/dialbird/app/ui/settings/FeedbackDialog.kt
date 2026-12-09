@@ -1,5 +1,6 @@
 package com.dialbird.app.ui.settings
 
+import com.dialbird.app.player.PlaybackDiagnosticsClipboardFormatter
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,7 +16,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.sp
 import com.dialbird.app.ui.AdaptiveDialogScaffold
 import com.dialbird.app.ui.DialbirdCheckGlyph
 import com.dialbird.app.ui.LocalDialbirdPlatformUi
+import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.PlatformSystemInfo
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -107,31 +108,6 @@ object FeedbackEvents {
 
 private val feedbackClient = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS)
     .followRedirects(false).retryOnConnectionFailure(false).build()
-private val sensitiveHeaderLines = Regex(
-    """(?:"(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))"\s*:\s*"(?:\\.|[^"\\\r\n])*")|""" +
-        """(?:'(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))'\s*:\s*'(?:\\.|[^'\\\r\n])*')|""" +
-        """(?:(?:^|\b)(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-(?:api-key|auth-token|access-token|session-token))\s*(?::|=)\s*[^\r\n]+)""",
-    setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE),
-)
-// Avoid `[:` / `:]` inside character classes — Android ICU parses them as POSIX/UnicodeSet property syntax.
-private val privateDetails = Regex(
-    """[a-z][a-z0-9+.-]*://\S+|""" +
-        """\\\\[^\s\\]+\\[^\s]+|""" +
-        """\b(?:bearer|basic)\s+\S+|""" +
-        """["']?(?:user(?:name)?|pass(?:word|phrase)?|pwd|token|auth(?:orization)?|api[_-]?key|secret|cookie|mac|exportheadervalue)["']?\s*(?::|=)\s*(?:"[^"\r\n]+"|'[^'\r\n]+'|\S+)|""" +
-        """\b(?:[0-9a-f]{2}(?::|-)){5}[0-9a-f]{2}\b|""" +
-        """\[[0-9:a-f]+\](?::\d{1,5})?(?:/\S*)?|""" +
-        """\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b|""" +
-        """\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/\S*)?\b|""" +
-        """\blocalhost(?::\d{1,5})?(?:/\S*)?\b|""" +
-        """\bwww\.[^\s]+|""" +
-        """(?:[^\s/@]+@)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)+(?::\d{1,5})?(?:/\S*)?|""" +
-        """\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5}|/\S+)|""" +
-        """\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}[a-z]{2,12}\b|""" +
-        """\b[a-z0-9][a-z0-9-]{1,61}\.(?:com|net|org|tv|io|me|cc|xyz|co|us|uk|ca|de|fr|es|br|in|cn|ru|info|biz|pro|app|site|live|stream|club|vip|top|online|host|gg|to|eu|nl|it|ch|au|local|lan|internal|home\.arpa|home|localdomain|corp|intranet)\b""",
-    RegexOption.IGNORE_CASE,
-)
-
 private val FeedbackBoxShape = RoundedCornerShape(8.dp)
 private val FeedbackCardShape = RoundedCornerShape(10.dp)
 
@@ -167,8 +143,7 @@ fun compileActiveSecretMatchers(): List<CompiledSecretMatcher> {
 }
 
 fun redactFeedbackText(raw: String, matchers: List<CompiledSecretMatcher>): String {
-    var out = sensitiveHeaderLines.replace(raw.trim(), "[redacted]")
-    out = privateDetails.replace(out, "[redacted]")
+    var out = PlaybackDiagnosticsClipboardFormatter.scrubEndpointsAndCredentials(raw.trim())
     for (matcher in matchers) {
         out = matcher.boundaryRegex?.replace(out, "[redacted]")
             ?: out.replace(matcher.literal, "[redacted]")
@@ -194,18 +169,19 @@ fun hasMeaningfulFeedback(raw: String): Boolean =
 @Composable
 fun FeedbackDialog(onDismiss: () -> Unit) {
     val platformUi = LocalDialbirdPlatformUi.current
+    FeedbackEvents.appVersionName = platformUi.versionName
     LaunchedEffect(platformUi) {
         FeedbackEvents.appVersionName = platformUi.versionName
     }
     val feedbackEndpointUrl = stringResource(Res.string.feedback_endpoint_url)
-    var message by rememberSaveable { mutableStateOf("") }
-    var include by rememberSaveable { mutableStateOf(false) }
+    var message by remember { mutableStateOf("") }
+    var include by remember { mutableStateOf(false) }
     val secretMatchers = remember { compileActiveSecretMatchers() }
     val diagnostics = remember(secretMatchers) { redactFeedbackText(FeedbackEvents.preview(), secretMatchers) }
     val clean = remember(message, secretMatchers) { redactFeedbackText(message, secretMatchers) }
     val meaningful = remember(clean) { hasMeaningfulRedactedFeedback(clean) }
     var sending by remember { mutableStateOf(false) }
-    var caseId by rememberSaveable { mutableStateOf("") }
+    var caseId by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val deliveryFailedMsg = stringResource(Res.string.feedback_delivery_failed)
@@ -264,6 +240,7 @@ fun FeedbackDialog(onDismiss: () -> Unit) {
             }
         } else null,
     ) {
+        PlatformDialogWindowEffect(secure = true)
         Column(
             modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),

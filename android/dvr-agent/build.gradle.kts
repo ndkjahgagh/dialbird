@@ -12,6 +12,7 @@ dependencies {
     implementation(project(":core-model"))
     implementation(project(":core-player-api"))
     implementation(project(":core-data"))
+    implementation(project(":core-vm"))
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.sqlite.bundled)

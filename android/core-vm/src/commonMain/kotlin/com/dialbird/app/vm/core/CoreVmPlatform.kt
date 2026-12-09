@@ -11,6 +11,8 @@ internal expect val vmIoDispatcher: CoroutineDispatcher
 
 internal expect fun platformActiveLocaleTag(): String
 
+internal expect val runtimePlatformName: String
+
 private val vmProcessStartMark = TimeSource.Monotonic.markNow()
 
 internal fun vmCurrentTimeMs(): Long = Clock.System.now().toEpochMilliseconds()
@@ -56,6 +58,17 @@ internal class SynchronizedVmMap<K, V> {
     }
 
     fun remove(key: K): V? = synchronized(lock) { delegate.remove(key) }
+
+    fun remove(key: K, expectedValue: V): Boolean = synchronized(lock) {
+        if (delegate[key] === expectedValue) {
+            delegate.remove(key)
+            true
+        } else {
+            false
+        }
+    }
+
+    fun replace(key: K, newValue: V): V? = synchronized(lock) { delegate.put(key, newValue) }
 
     fun clear() {
         synchronized(lock) { delegate.clear() }

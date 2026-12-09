@@ -92,7 +92,7 @@ data class ChannelEntity(
     val title: String,
     val rawGroup: String = "",
     val bucket: String = "",
-    val visibility: String = "visible", // "visible" | "hidden_pool" | "standby"
+    val visibility: String = "visible", // "visible" | "hidden_pool" | "standby" | "import_fallback"
     val channelNumber: Int? = null,
     val logoUrl: String = "",
     val callSign: String = "",
@@ -110,6 +110,8 @@ data class ChannelEntity(
     val normBlob: String = "",
     val paddedBlob: String = " ",
     val sortOrder: Int = 0,
+    @ColumnInfo(defaultValue = "''") val drmScheme: String = "",
+    @ColumnInfo(defaultValue = "''") val drmLicenseRef: String = "",
 )
 
 @Fts4(contentEntity = ChannelEntity::class)
@@ -234,17 +236,42 @@ data class GroupPrefEntity(
     val sortOrder: Int = 0,
 )
 
-@Entity(tableName = "favorite_channels")
+@Entity(tableName = "user_profiles")
+data class UserProfileEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    @ColumnInfo(defaultValue = "'#38BDF8'") val avatarColor: String = "#38BDF8",
+    @ColumnInfo(defaultValue = "0") val isKidsProfile: Boolean = false,
+    @ColumnInfo(defaultValue = "''") val pinHash: String = "",
+    val allowedGroupsJson: String? = null,
+    val countryFilterJson: String? = null,
+    @ColumnInfo(defaultValue = "0") val createdAtEpochMs: Long = 0L,
+    val plexHomeUserUuid: String? = null,
+) {
+    companion object {
+        const val DEFAULT_ID = "default"
+    }
+}
+
+@Entity(
+    tableName = "favorite_channels",
+    primaryKeys = ["profileId", "channelId"],
+)
 data class FavoriteChannelEntity(
-    @PrimaryKey val channelId: String,
+    val channelId: String,
     val addedEpochSec: Long = 0L,
     val sortOrder: Int = 0,
+    @ColumnInfo(defaultValue = "'default'") val profileId: String = UserProfileEntity.DEFAULT_ID,
 )
 
-@Entity(tableName = "recent_channels")
+@Entity(
+    tableName = "recent_channels",
+    primaryKeys = ["profileId", "channelId"],
+)
 data class RecentChannelEntity(
-    @PrimaryKey val channelId: String,
+    val channelId: String,
     val lastWatchedEpochSec: Long,
+    @ColumnInfo(defaultValue = "'default'") val profileId: String = UserProfileEntity.DEFAULT_ID,
 )
 
 @Entity(tableName = "channel_prefs")
@@ -260,6 +287,8 @@ data class ChannelPrefEntity(
     val customTitle: String? = null,
     val customGroup: String? = null,
     val backupChannelId: String? = null,
+    @ColumnInfo(defaultValue = "'AUTO'") val preferredEngine: String = "AUTO",
+    @ColumnInfo(defaultValue = "100") val audioGainPercent: Int = 100,
 ) {
     fun isDefault(): Boolean =
         !hidden &&
@@ -271,7 +300,9 @@ data class ChannelPrefEntity(
             customSortOrder == 0 &&
             customTitle == null &&
             customGroup == null &&
-            backupChannelId == null
+            backupChannelId == null &&
+            preferredEngine == "AUTO" &&
+            audioGainPercent == 100
 }
 
 @Entity(
@@ -307,10 +338,11 @@ data class MyTeamEntity(
 
 @Entity(
     tableName = "playback_progress",
-    indices = [Index(value = ["updatedAtEpochMs"])],
+    primaryKeys = ["profileId", "itemKey"],
+    indices = [Index(value = ["profileId", "updatedAtEpochMs"])],
 )
 data class PlaybackProgressEntity(
-    @PrimaryKey val itemKey: String, // "$itemType:$itemId"
+    val itemKey: String, // "$itemType:$itemId"
     val itemType: String,
     val itemId: String,
     val title: String,
@@ -320,11 +352,68 @@ data class PlaybackProgressEntity(
     val updatedAtEpochMs: Long,
     @ColumnInfo(defaultValue = "0") val partIndex: Int = 0,
     @ColumnInfo(defaultValue = "0") val partPositionMs: Long = 0L,
+    @ColumnInfo(defaultValue = "'default'") val profileId: String = UserProfileEntity.DEFAULT_ID,
 ) {
     companion object {
         fun buildKey(itemType: String, itemId: String): String = "$itemType:$itemId"
     }
 }
+
+@Entity(
+    tableName = "vod_downloads",
+    indices = [Index(value = ["profileId", "updatedAtEpochMs"])],
+)
+data class VodDownloadEntity(
+    @PrimaryKey val downloadId: String,
+    @ColumnInfo(defaultValue = "'default'") val profileId: String = UserProfileEntity.DEFAULT_ID,
+    val sourceId: String,
+    val itemKind: String,
+    val itemId: String,
+    val seriesId: String? = null,
+    val seasonNumber: Int = 0,
+    val episodeNumber: Int = 0,
+    val title: String,
+    val subtitle: String = "",
+    val posterUrl: String = "",
+    val streamRef: String,
+    val localPath: String,
+    @ColumnInfo(defaultValue = "0") val bytesDownloaded: Long = 0L,
+    @ColumnInfo(defaultValue = "-1") val totalBytes: Long = -1L,
+    val status: String,
+    val errorDetail: String = "",
+    @ColumnInfo(defaultValue = "0") val updatedAtEpochMs: Long = 0L,
+    @ColumnInfo(defaultValue = "'ORIGINAL'") val downloadMode: String = "ORIGINAL",
+    @ColumnInfo(defaultValue = "'[]'") val subtitleSidecarsJson: String = "[]",
+    @ColumnInfo(defaultValue = "'[]'") val markersJson: String = "[]",
+    @ColumnInfo(defaultValue = "''") val plexServerMachineId: String = "",
+    @ColumnInfo(defaultValue = "''") val plexUserUuid: String = "",
+) {
+    companion object {
+        const val STATUS_QUEUED = "QUEUED"
+        const val STATUS_DOWNLOADING = "DOWNLOADING"
+        const val STATUS_PAUSED = "PAUSED"
+        const val STATUS_COMPLETED = "COMPLETED"
+        const val STATUS_FAILED = "FAILED"
+        const val STATUS_CANCELLED = "CANCELLED"
+    }
+}
+
+@Entity(tableName = "vod_metadata_cache")
+data class VodMetadataCacheEntity(
+    @PrimaryKey val cacheKey: String,
+    val tmdbId: Int? = null,
+    val imdbId: String? = null,
+    val title: String,
+    val year: String = "",
+    val overview: String = "",
+    val posterUrl: String = "",
+    val backdropUrl: String = "",
+    val ratingVoteAvg: Double = 0.0,
+    val castJson: String = "[]",
+    val directorsJson: String = "[]",
+    val genresJson: String = "[]",
+    val fetchedAtEpochSec: Long = 0L,
+)
 
 @Entity(tableName = "multiview_presets")
 data class MultiViewPresetEntity(
@@ -360,9 +449,40 @@ data class AutoDvrRuleEntity(
     val createdAtEpochMs: Long = currentEpochMillis(),
 )
 
-data class BucketSummary(
-    @ColumnInfo(name = "bucket") val bucket: String,
-    @ColumnInfo(name = "cnt") val count: Int,
+@Entity(
+    tableName = "plex_offline_progress_outbox",
+    primaryKeys = ["profileId", "plexUserUuid", "serverMachineId", "ratingKey"],
+    indices = [Index(value = ["syncedAtEpochMs", "updatedAtEpochMs"])],
+)
+data class PlexOfflineProgressOutboxEntity(
+    val profileId: String = UserProfileEntity.DEFAULT_ID,
+    val plexUserUuid: String,
+    val serverMachineId: String,
+    val ratingKey: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    @ColumnInfo(defaultValue = "0") val markedWatched: Boolean = false,
+    val updatedAtEpochMs: Long,
+    val syncedAtEpochMs: Long? = null,
+    @ColumnInfo(defaultValue = "0") val retryCount: Int = 0,
+    @ColumnInfo(defaultValue = "''") val lastError: String = "",
+)
+
+@Entity(
+    tableName = "plex_download_rules",
+    primaryKeys = ["profileId", "serverMachineId", "seriesRatingKey"],
+)
+data class PlexDownloadRuleEntity(
+    val profileId: String = UserProfileEntity.DEFAULT_ID,
+    val serverMachineId: String,
+    val seriesRatingKey: String,
+    @ColumnInfo(defaultValue = "''") val seriesTitle: String = "",
+    @ColumnInfo(defaultValue = "3") val keepNextUnwatchedCount: Int = 3,
+    @ColumnInfo(defaultValue = "1") val autoDeleteWatchedAndSynced: Boolean = true,
+    @ColumnInfo(defaultValue = "1") val wifiOnly: Boolean = true,
+    @ColumnInfo(defaultValue = "'ORIGINAL'") val downloadMode: String = "ORIGINAL",
+    @ColumnInfo(defaultValue = "1") val enabled: Boolean = true,
+    @ColumnInfo(defaultValue = "0") val updatedAtEpochMs: Long = 0L,
 )
 
 data class EpgChannelOption(

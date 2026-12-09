@@ -34,16 +34,6 @@ actual open class IptvVodRepositoryBase actual constructor() {
             .tuneAsync(cmd, replay = true, seriesEpisode = seriesEp)
     }
 
-    fun getCategories(
-        source: PlaylistSourceEntity,
-        secrets: SourceSecrets,
-        kind: VodKind,
-        globalDefaultUserAgent: String,
-        forceRefresh: Boolean = false,
-    ): List<VodCategory> = runBlocking {
-        selfRepo.getCategoriesAsync(source, secrets, kind, globalDefaultUserAgent, forceRefresh)
-    }
-
     fun getItems(
         source: PlaylistSourceEntity,
         secrets: SourceSecrets,
@@ -56,15 +46,5 @@ actual open class IptvVodRepositoryBase actual constructor() {
         forceRefresh: Boolean = false,
     ): VodCategoryPageResult = runBlocking {
         selfRepo.getItemsAsync(source, secrets, kind, categoryId, categoryName, page, searchQuery, globalDefaultUserAgent, forceRefresh)
-    }
-
-    fun getDetail(
-        source: PlaylistSourceEntity,
-        secrets: SourceSecrets,
-        item: VodCatalogItem,
-        globalDefaultUserAgent: String,
-        forceRefresh: Boolean = false,
-    ): VodDetailInfo = runBlocking {
-        selfRepo.getDetailAsync(source, secrets, item, globalDefaultUserAgent, forceRefresh)
     }
 }

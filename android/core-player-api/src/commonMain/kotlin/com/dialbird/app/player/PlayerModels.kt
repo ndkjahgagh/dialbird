@@ -1,5 +1,10 @@
 package com.dialbird.app.player
 
+import com.dialbird.app.data.config.DoviProfile7Mode
+import com.dialbird.app.data.config.PlexAudioPassthroughCodec
+import com.dialbird.app.data.config.PlexSubtitlePolicy
+import kotlinx.serialization.Serializable
+
 enum class StreamFormat {
     AUTO,
     HLS,
@@ -20,6 +25,41 @@ object PlaybackConstants {
     const val MAX_LIVE_BACK_BUFFER_MS: Int = 120_000
     const val MIN_PLAYBACK_SPEED: Float = 0.5f
     const val MAX_PLAYBACK_SPEED: Float = 2.0f
+    const val MIN_AUDIO_GAIN_PERCENT: Int = 100
+    const val MAX_AUDIO_GAIN_PERCENT: Int = 200
+
+    fun clampAudioGainPercent(percent: Int): Int =
+        percent.coerceIn(MIN_AUDIO_GAIN_PERCENT, MAX_AUDIO_GAIN_PERCENT)
+}
+
+@Serializable
+enum class PlaybackEnginePreference {
+    AUTO,
+    PRIMARY,
+    COMPATIBILITY,
+    ;
+
+    companion object {
+        fun fromString(raw: String?): PlaybackEnginePreference =
+            entries.firstOrNull { it.name.equals(raw?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
+@Serializable
+enum class DrmScheme {
+    NONE,
+    WIDEVINE,
+    CLEARKEY,
+}
+
+@Serializable
+data class DrmPlaybackConfig(
+    val scheme: DrmScheme = DrmScheme.NONE,
+    val licenseUrl: String? = null,
+    val clearKeyPairs: Map<String, String> = emptyMap(),
+    val headers: Map<String, String> = emptyMap(),
+) {
+    override fun toString(): String = "DrmPlaybackConfig([redacted])"
 }
 
 enum class VideoAspectMode {
@@ -170,6 +210,13 @@ data class StreamDiagnosticsSnapshot(
     val isLive: Boolean,
     val playbackSpeed: Float,
     val hdrFormat: String = "SDR",
+    val audioUnderrunCount: Int = 0,
+    val rebufferCount: Int = 0,
+    val hdr10PlusPresent: Boolean = false,
+    val dolbyVisionProfile: Int = 0,
+    val audioObjectFormat: String = "",
+    val isImaxEnhanced: Boolean = false,
+    val thermalStatus: Int = 0,
 ) {
     companion object {
         val EMPTY = StreamDiagnosticsSnapshot(
@@ -206,7 +253,38 @@ data class PlayerEngineConfig(
     val liveBackBufferMs: Int = 0,
     val liveTimeshiftSec: Int = 0,
     val broadcastLoudnessMode: BroadcastLoudnessMode = BroadcastLoudnessMode.OFF,
-)
+    val audioGainPercent: Int = PlaybackConstants.MIN_AUDIO_GAIN_PERCENT,
+    val playbackEnginePreference: PlaybackEnginePreference = PlaybackEnginePreference.AUTO,
+    val doviProfile7Mode: DoviProfile7Mode = DoviProfile7Mode.CONVERT_TO_8_1,
+    val pgsHdrBrightnessPercent: Int = 70,
+    val useLibassForAss: Boolean = true,
+    val forceTrueHdPassthrough: Boolean = false,
+    val plexAudioPassthroughCodecs: Set<PlexAudioPassthroughCodec> = DEFAULT_PLEX_PASSTHROUGH_CODECS,
+    val plexSubtitlePolicy: PlexSubtitlePolicy = PlexSubtitlePolicy.CLIENT_SIDE_NEVER_BURN,
+) {
+    val clampedAudioGainPercent: Int
+        get() = PlaybackConstants.clampAudioGainPercent(audioGainPercent)
+
+    val clampedPgsHdrBrightnessPercent: Int
+        get() = pgsHdrBrightnessPercent.coerceIn(MIN_PGS_HDR_BRIGHTNESS_PERCENT, MAX_PGS_HDR_BRIGHTNESS_PERCENT)
+
+    fun normalized(): PlayerEngineConfig = copy(
+        audioGainPercent = clampedAudioGainPercent,
+        pgsHdrBrightnessPercent = clampedPgsHdrBrightnessPercent,
+    )
+
+    companion object {
+        const val MIN_PGS_HDR_BRIGHTNESS_PERCENT: Int = 30
+        const val MAX_PGS_HDR_BRIGHTNESS_PERCENT: Int = 100
+        val DEFAULT_PLEX_PASSTHROUGH_CODECS: Set<PlexAudioPassthroughCodec> = setOf(
+            PlexAudioPassthroughCodec.AC3,
+            PlexAudioPassthroughCodec.EAC3,
+            PlexAudioPassthroughCodec.EAC3_JOC,
+            PlexAudioPassthroughCodec.DTS,
+            PlexAudioPassthroughCodec.DTS_HD,
+        )
+    }
+}
 
 data class TextCue(
     val text: String,
@@ -219,19 +297,39 @@ data class DeviceCapabilitySnapshot(
     val videoCodecs: Set<String>,
     val supportsDolbyVisionDisplay: Boolean,
     val passthroughAudioCodecs: Set<String>,
+    val supportsSpatializer: Boolean = false,
+    val supportsHdr10PlusDisplay: Boolean = false,
+    val supportsVvcHardware: Boolean = false,
+    val supportsVc1Hardware: Boolean = false,
+    val supportsDvProfile10: Boolean = false,
+    val bluetoothAudioActive: Boolean = false,
 ) {
     fun directPlayVideoCodecs(): List<String> {
-        val ordered = listOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video")
-        val filtered = ordered.filter { it in videoCodecs }
+        val ordered = listOf("h264", "hevc", "vp9", "vp8", "av1", "mpeg2video", "vvc", "vc1")
+        val filtered = ordered.filter { codec ->
+            codec in videoCodecs ||
+                (codec == "vvc" && supportsVvcHardware) ||
+                (codec == "vc1" && supportsVc1Hardware)
+        }
         return if (filtered.isNotEmpty()) filtered else listOf("h264", "hevc", "vp9")
     }
 
     fun directPlayAudioCodecs(ffmpegAudioAvailable: Boolean): List<String> {
         val out = LinkedHashSet<String>()
-        out.addAll(listOf("aac", "mp3", "flac", "opus", "vorbis", "pcm"))
-        out.addAll(passthroughAudioCodecs)
+        out.addAll(listOf("aac", "mp3", "flac", "opus", "vorbis", "pcm", "xhe-aac"))
+        if (!bluetoothAudioActive) {
+            out.addAll(passthroughAudioCodecs)
+        }
+        if (supportsSpatializer || "iamf" in passthroughAudioCodecs) {
+            out.add("iamf")
+        }
         if (ffmpegAudioAvailable) {
-            out.addAll(listOf("ac3", "eac3", "dts", "truehd"))
+            out.addAll(
+                listOf(
+                    "ac3", "eac3", "dts", "truehd",
+                    "ac4", "mlp", "wavpack", "wmapro", "wmalossless", "wmav2", "ape",
+                ),
+            )
         }
         return out.toList()
     }

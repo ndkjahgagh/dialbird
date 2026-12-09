@@ -7,9 +7,8 @@ import com.dialbird.app.data.config.DiscoveredCloneTv
 import com.dialbird.app.data.config.LanOnboardingEndpoint
 import com.dialbird.app.data.config.LanPlaylistEditorHandler
 import com.dialbird.app.data.config.LanTvCloneClient
-import com.dialbird.app.data.config.SourceSecrets
-import com.dialbird.app.data.config.WebSmbSubmission
-import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.config.ParentalGate
+import com.dialbird.app.data.config.runSuspendCatching
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.vm.core.DomainController
 import com.dialbird.app.vm.core.LanHost
@@ -58,7 +57,10 @@ class LanOnboardingController(
         platform.createOnboardingEndpoint(
             LanOnboardingCallbacks(
                 onAddSource = { source, secrets ->
-                    check(!ui.value.parent.restricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                    val st = ui.value
+                    check(!st.isMutationRestricted && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+                        str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+                    }
                     val gen = lanOnboardingServer?.currentGeneration ?: 0L
                     host.persistSource(source, secrets)
                     scope.launch {
@@ -115,7 +117,10 @@ class LanOnboardingController(
                 },
                 timeZoneProvider = { host.timeZone() },
                 onConfigureJellyfin = { serverUrl, username, password ->
-                    check(!ui.value.parent.restricted) { str(VmStringKey.PARENTAL_ACCESS_REQUIRED) }
+                    val st = ui.value
+                    check(!st.isMutationRestricted && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+                        str(VmStringKey.PARENTAL_ACCESS_REQUIRED)
+                    }
                     val gen = lanOnboardingServer?.currentGeneration ?: 0L
                     val msg = host.configureJellyfin(serverUrl, username, password)
                     scope.launch {
@@ -167,7 +172,10 @@ class LanOnboardingController(
         cloneShareMode: Boolean = false,
         cloneIncludeCredentials: Boolean = false,
     ) {
-        if (ui.value.parent.restricted) return host.openSettings()
+        val st = ui.value
+        if (st.isMutationRestricted || ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+            return host.openSettings()
+        }
         val mySeq = lanSessionSeq.incrementAndGet()
         lanStartJob?.cancel()
         lanStartJob = scope.launch(ioDispatcher) {
@@ -184,7 +192,7 @@ class LanOnboardingController(
                     showToast(str(VmStringKey.ERR_LAN_SERVER_OPEN_FAILED, ip))
                     return@withLock
                 }
-                val port = runCatching {
+                val port = runSuspendCatching {
                     endpoint.start(
                         scope,
                         bindHostIp = ip,
@@ -229,7 +237,7 @@ class LanOnboardingController(
     }
 
     suspend fun discoverLanCloneTvs(): List<DiscoveredCloneTv> = withContext(ioDispatcher) {
-        runCatching { platform.discoverSharingTvs() }.getOrDefault(emptyList())
+        runSuspendCatching { platform.discoverSharingTvs() }.getOrDefault(emptyList())
     }
 
     suspend fun probeLanCloneFingerprint(host: String, port: Int): String {
@@ -254,7 +262,10 @@ class LanOnboardingController(
         pin: String,
         expectedFingerprintPrefix: String,
     ): String {
-        check(!ui.value.parent.restricted) { str(VmStringKey.PARENTAL_UNLOCK_BEFORE_EXPORT) }
+        val st = ui.value
+        check(!st.isMutationRestricted && !ParentalGate.effectiveRules(st.parent, st.activeProfile).restricted) {
+            str(VmStringKey.PARENTAL_UNLOCK_BEFORE_EXPORT)
+        }
         val rawJson = try {
             withContext(ioDispatcher) {
                 platform.pullBackupJson(
@@ -316,6 +327,7 @@ class LanOnboardingController(
 
     /** Unconditional: constructs the lazy server if needed and stops it, exactly as the VM did. */
     override fun onCleared() {
+        super.onCleared()
         lanOnboardingServer?.stop(notifyTimeout = false)
     }
 }

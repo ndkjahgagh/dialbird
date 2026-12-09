@@ -1,7 +1,7 @@
 package com.dialbird.app.data.ingest
 
 import okio.BufferedSource
-import okio.IOException
+import okio.EOFException
 
 internal expect fun platformResolveSingleByteCharsetTable(charsetName: String): CharArray?
 
@@ -205,7 +205,9 @@ internal class StreamingXmlCharReader(
                     } else {
                         val cp = try {
                             source.readUtf8CodePoint()
-                        } catch (_: IOException) {
+                        } catch (_: EOFException) {
+                            val skipN = minOf(source.buffer.size, 4L)
+                            if (skipN > 0L) source.skip(skipN)
                             0xFFFD
                         }
                         appendCodePointToBuf(cp)
@@ -228,6 +230,7 @@ internal class StreamingXmlCharReader(
                     val lo = source.readByte().toInt() and 0xFF
                     charBuf[bufLen++] = ((hi shl 8) or lo).toChar()
                 }
+                consumeTrailingIncompleteUnit(2L)
             }
             XmlDecodedEncoding.Utf16Le -> {
                 while (bufLen < charBuf.size - 1 && source.request(2)) {
@@ -235,6 +238,7 @@ internal class StreamingXmlCharReader(
                     val hi = source.readByte().toInt() and 0xFF
                     charBuf[bufLen++] = ((hi shl 8) or lo).toChar()
                 }
+                consumeTrailingIncompleteUnit(2L)
             }
             XmlDecodedEncoding.Utf32Be -> {
                 while (bufLen < charBuf.size - 1 && source.request(4)) {
@@ -244,6 +248,7 @@ internal class StreamingXmlCharReader(
                     val b3 = source.readByte().toInt() and 0xFF
                     appendCodePointToBuf((b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3)
                 }
+                consumeTrailingIncompleteUnit(4L)
             }
             XmlDecodedEncoding.Utf32Le -> {
                 while (bufLen < charBuf.size - 1 && source.request(4)) {
@@ -253,9 +258,17 @@ internal class StreamingXmlCharReader(
                     val b3 = source.readByte().toInt() and 0xFF
                     appendCodePointToBuf((b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0)
                 }
+                consumeTrailingIncompleteUnit(4L)
             }
         }
         return bufLen > 0
+    }
+
+    private fun consumeTrailingIncompleteUnit(unitBytes: Long) {
+        if (bufLen < charBuf.size - 1 && !source.request(unitBytes) && source.buffer.size in 1L until unitBytes) {
+            source.skip(source.buffer.size)
+            appendCodePointToBuf(0xFFFD)
+        }
     }
 
     private fun appendCodePointToBuf(cp: Int) {
@@ -285,6 +298,8 @@ internal interface XmltvPullCallbacks {
         attrStart: String?,
         attrStop: String?,
         attrSrc: String?,
+        attrCatchupId: String? = null,
+        attrSystem: String? = null,
     )
 
     fun onCharacters(text: String)
@@ -300,6 +315,12 @@ internal class PureXmltvPullParser(
     private val attrValSb = StringBuilder(128)
     private val textSb = StringBuilder(256)
     private val entityLookahead = IntArray(32)
+    private val elementStack = ArrayList<String>(16)
+    private var sawRootTv = false
+
+    companion object {
+        private const val MAX_ELEMENT_DEPTH = 256
+    }
 
     fun parse(callbacks: XmltvPullCallbacks) {
         while (parseStep(callbacks)) {
@@ -309,7 +330,15 @@ internal class PureXmltvPullParser(
 
     fun parseStep(callbacks: XmltvPullCallbacks): Boolean {
         val c = reader.nextChar()
-        if (c < 0) return false
+        if (c < 0) {
+            if (!sawRootTv) {
+                throw okio.IOException("Invalid or truncated XMLTV: missing <tv> root element")
+            }
+            if (elementStack.isNotEmpty()) {
+                throw okio.IOException("Truncated XMLTV: unclosed <${elementStack.last()}> at EOF")
+            }
+            return false
+        }
         if (c == '<'.code) {
             parseLtConstruct(callbacks)
         } else {
@@ -345,7 +374,7 @@ internal class PureXmltvPullParser(
 
     private fun parseLtConstruct(callbacks: XmltvPullCallbacks) {
         val first = reader.nextChar()
-        if (first < 0) return
+        if (first < 0) throw okio.IOException("Truncated XMLTV: unexpected EOF after '<'")
         when (first) {
             '?'.code -> skipProcessingInstruction()
             '!'.code -> parseBangConstruct(callbacks)
@@ -359,17 +388,31 @@ internal class PureXmltvPullParser(
 
     private fun parseEndTag(callbacks: XmltvPullCallbacks) {
         nameSb.setLength(0)
+        var closed = false
         while (true) {
             val c = reader.nextChar()
-            if (c < 0 || c == '>'.code) break
+            if (c < 0) break
+            if (c == '>'.code) {
+                closed = true
+                break
+            }
             if (!isXmlWhitespace(c)) {
                 nameSb.append(asciiLowerChar(c.toChar()))
             }
         }
-        val tag = nameSb.toString()
-        if (tag.isNotEmpty()) {
-            callbacks.onEndElement(tag)
+        if (!closed) {
+            throw okio.IOException("Truncated XMLTV: unterminated end tag </$nameSb>")
         }
+        val tag = nameSb.toString()
+        if (tag.isEmpty()) {
+            throw okio.IOException("Malformed XMLTV: empty end tag </>")
+        }
+        if (elementStack.isEmpty() || elementStack.last() != tag) {
+            val expected = elementStack.lastOrNull() ?: "<none>"
+            throw okio.IOException("Malformed XMLTV: unexpected </$tag> (expected </$expected>)")
+        }
+        elementStack.removeAt(elementStack.size - 1)
+        callbacks.onEndElement(tag)
     }
 
     private fun parseStartTag(callbacks: XmltvPullCallbacks) {
@@ -383,17 +426,18 @@ internal class PureXmltvPullParser(
             c = reader.nextChar()
         }
         val tagLower = nameSb.toString()
-        if (tagLower.isEmpty()) {
-            if (c >= 0 && c != '>'.code) skipUntilGt()
-            return
+        if (tagLower.isEmpty() || c < 0) {
+            throw okio.IOException("Malformed or truncated XMLTV start tag <$tagLower>")
         }
 
-        val trackAttrs = tagLower == "channel" || tagLower == "programme" || tagLower == "icon"
+        val trackAttrs = tagLower == "channel" || tagLower == "programme" || tagLower == "icon" || tagLower == "episode-num"
         var attrId: String? = null
         var attrChannel: String? = null
         var attrStart: String? = null
         var attrStop: String? = null
         var attrSrc: String? = null
+        var attrCatchupId: String? = null
+        var attrSystem: String? = null
         var selfClosing = false
 
         while (c >= 0) {
@@ -404,7 +448,10 @@ internal class PureXmltvPullParser(
             if (c == '>'.code) break
             if (c == '/'.code) {
                 val next = reader.nextChar()
-                if (next == '>'.code || next < 0) {
+                if (next < 0) {
+                    throw okio.IOException("Truncated XMLTV self-closing tag <$tagLower/>")
+                }
+                if (next == '>'.code) {
                     selfClosing = true
                     break
                 }
@@ -429,8 +476,9 @@ internal class PureXmltvPullParser(
                 val attrName = if (trackAttrs) attrNameSb.toString() else ""
                 val wantThisAttr = trackAttrs && when (tagLower) {
                     "channel" -> attrName == "id"
-                    "programme" -> attrName == "channel" || attrName == "start" || attrName == "stop"
+                    "programme" -> attrName == "channel" || attrName == "start" || attrName == "stop" || attrName == "catchup-id"
                     "icon" -> attrName == "src"
+                    "episode-num" -> attrName == "system"
                     else -> false
                 }
                 attrValSb.setLength(0)
@@ -447,9 +495,10 @@ internal class PureXmltvPullParser(
                         }
                         c = reader.nextChar()
                     }
-                    if (c == quote) {
-                        c = reader.nextChar()
+                    if (c != quote) {
+                        throw okio.IOException("Truncated XMLTV: unterminated attribute value in <$tagLower>")
                     }
+                    c = reader.nextChar()
                 } else {
                     while (c >= 0 && !isXmlWhitespace(c) && c != '>'.code && c != '/'.code) {
                         if (wantThisAttr) attrValSb.append(c.toChar())
@@ -464,10 +513,29 @@ internal class PureXmltvPullParser(
                         "start" -> if (attrStart == null) attrStart = v
                         "stop" -> if (attrStop == null) attrStop = v
                         "src" -> if (attrSrc == null) attrSrc = v
+                        "catchup-id" -> if (attrCatchupId == null) attrCatchupId = v
+                        "system" -> if (attrSystem == null) attrSystem = v
                     }
                 }
             }
         }
+        if (!selfClosing && c != '>'.code) {
+            throw okio.IOException("Truncated XMLTV start tag <$tagLower>")
+        }
+
+        if (elementStack.isEmpty()) {
+            if (sawRootTv) {
+                throw okio.IOException("Malformed XMLTV: unexpected root element <$tagLower> after </tv>")
+            }
+            if (tagLower != "tv") {
+                throw okio.IOException("Invalid XMLTV root element <$tagLower>: expected <tv>")
+            }
+            sawRootTv = true
+        }
+        if (elementStack.size >= MAX_ELEMENT_DEPTH) {
+            throw okio.IOException("Malformed XMLTV: element nesting exceeds $MAX_ELEMENT_DEPTH")
+        }
+        elementStack.add(tagLower)
 
         callbacks.onStartElement(
             tagLower = tagLower,
@@ -476,17 +544,21 @@ internal class PureXmltvPullParser(
             attrStart = attrStart,
             attrStop = attrStop,
             attrSrc = attrSrc,
+            attrCatchupId = attrCatchupId,
+            attrSystem = attrSystem,
         )
         if (selfClosing) {
+            elementStack.removeAt(elementStack.size - 1)
             callbacks.onEndElement(tagLower)
         }
     }
 
     private fun parseBangConstruct(callbacks: XmltvPullCallbacks) {
         val c1 = reader.nextChar()
-        if (c1 < 0) return
+        if (c1 < 0) throw okio.IOException("Truncated XMLTV: unexpected EOF after '<!'")
         if (c1 == '-'.code) {
             val c2 = reader.nextChar()
+            if (c2 < 0) throw okio.IOException("Truncated XMLTV: unterminated comment")
             if (c2 == '-'.code) {
                 skipComment()
                 return
@@ -499,8 +571,9 @@ internal class PureXmltvPullParser(
             var matched = 0
             while (matched < prefix.length) {
                 val ch = reader.nextChar()
-                if (ch < 0 || ch != prefix[matched].code) {
-                    if (ch >= 0 && ch != '>'.code) skipUntilGt()
+                if (ch < 0) throw okio.IOException("Truncated XMLTV: unterminated <![ construct")
+                if (ch != prefix[matched].code) {
+                    if (ch != '>'.code) skipUntilGt()
                     return
                 }
                 matched++
@@ -525,22 +598,25 @@ internal class PureXmltvPullParser(
             }
             cur = reader.nextChar()
         }
+        throw okio.IOException("Truncated XMLTV: unterminated <!...> declaration")
     }
 
     private fun readCdata(callbacks: XmltvPullCallbacks) {
         textSb.setLength(0)
         while (true) {
             val c = reader.nextChar()
-            if (c < 0) break
+            if (c < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
             if (c == ']'.code) {
                 val n1 = reader.nextChar()
+                if (n1 < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
                 if (n1 == ']'.code) {
                     var n2 = reader.nextChar()
                     while (n2 == ']'.code) {
                         textSb.append(']')
                         n2 = reader.nextChar()
                     }
-                    if (n2 == '>'.code || n2 < 0) break
+                    if (n2 < 0) throw okio.IOException("Truncated XMLTV: unterminated <![CDATA[")
+                    if (n2 == '>'.code) break
                     textSb.append("]]")
                     textSb.append(n2.toChar())
                     continue
@@ -562,7 +638,7 @@ internal class PureXmltvPullParser(
         var dashes = 0
         while (true) {
             val c = reader.nextChar()
-            if (c < 0) return
+            if (c < 0) throw okio.IOException("Truncated XMLTV: unterminated <!-- comment")
             when {
                 c == '-'.code -> if (dashes < 2) dashes++
                 c == '>'.code && dashes == 2 -> return
@@ -575,7 +651,7 @@ internal class PureXmltvPullParser(
         var prevQ = false
         while (true) {
             val c = reader.nextChar()
-            if (c < 0) return
+            if (c < 0) throw okio.IOException("Truncated XMLTV: unterminated <?...?> processing instruction")
             if (prevQ && c == '>'.code) return
             prevQ = (c == '?'.code)
         }
@@ -584,7 +660,8 @@ internal class PureXmltvPullParser(
     private fun skipUntilGt() {
         while (true) {
             val c = reader.nextChar()
-            if (c < 0 || c == '>'.code) return
+            if (c < 0) throw okio.IOException("Truncated XMLTV: unexpected EOF before '>'")
+            if (c == '>'.code) return
         }
     }
 

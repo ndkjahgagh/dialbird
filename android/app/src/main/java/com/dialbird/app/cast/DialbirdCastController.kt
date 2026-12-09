@@ -1,6 +1,5 @@
 package com.dialbird.app.cast
 
-import android.app.Dialog
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
@@ -68,8 +67,11 @@ class DialbirdCastController(
     private var lastReportedPlayerState: Int = MediaStatus.PLAYER_STATE_UNKNOWN
     private var expectingLoadStart: Boolean = false
     private var errorReportedForCurrentLoad: Boolean = false
+    private var cancelReportedForCurrentLoad: Boolean = false
     private var awaitingResumeHydration: Boolean = false
     private var loadGeneration: Long = 0L
+    private var expectedLoadRef: CastTargetRef? = null
+    @Volatile private var stoppedUntilNextLoad: Boolean = false
 
     private val castDeviceListener = object : Cast.Listener() {
         override fun onVolumeChanged() {
@@ -78,10 +80,12 @@ class DialbirdCastController(
     }
 
     private val progressListener = RemoteMediaClient.ProgressListener { progressMs, durationMs ->
-        _progress.value = CastPlaybackProgress(
-            positionMs = progressMs.coerceAtLeast(0L),
-            durationMs = durationMs.coerceAtLeast(0L),
-        )
+        if (matchesCurrentLoad(observedClient?.mediaInfo)) {
+            _progress.value = CastPlaybackProgress(
+                positionMs = progressMs.coerceAtLeast(0L),
+                durationMs = durationMs.coerceAtLeast(0L),
+            )
+        }
     }
 
     private val remoteMediaCallback = object : RemoteMediaClient.Callback() {
@@ -90,7 +94,9 @@ class DialbirdCastController(
         }
 
         override fun onMetadataUpdated() {
-            val meta = observedClient?.mediaInfo?.metadata ?: return
+            val info = observedClient?.mediaInfo ?: return
+            if (!matchesCurrentLoad(info)) return
+            val meta = info.metadata ?: return
             _state.update { cur ->
                 cur.copy(
                     activeTitle = meta.getString(MediaMetadata.KEY_TITLE).orEmpty().ifBlank { cur.activeTitle },
@@ -100,7 +106,7 @@ class DialbirdCastController(
         }
 
         override fun onMediaError(error: MediaError) {
-            if (errorReportedForCurrentLoad) return
+            if (stoppedUntilNextLoad || errorReportedForCurrentLoad || (expectingLoadStart && !matchesCurrentLoad(observedClient?.mediaInfo))) return
             errorReportedForCurrentLoad = true
             expectingLoadStart = false
             val reason = classifyMediaError(error.detailedErrorCode)
@@ -141,26 +147,48 @@ class DialbirdCastController(
     fun currentSessionId(): String? =
         runCatching { activeSession?.sessionId }.getOrNull()?.takeIf { it.isNotBlank() }
 
+    private fun matchesCurrentLoad(info: MediaInfo?): Boolean {
+        if (stoppedUntilNextLoad) return false
+        val expected = expectedLoadRef ?: return true
+        if (info == null) return false
+        val url = info.contentUrl?.takeIf { it.isNotBlank() } ?: info.contentId
+        return matchesLoadIdentity(expected, CastTargetRef.fromJsonObject(info.customData), CastTargetRef.computeContentHash(url))
+    }
+
     private fun syncRemoteMediaStatus(client: RemoteMediaClient) {
         val status = client.mediaStatus
         val playerState = status?.playerState ?: MediaStatus.PLAYER_STATE_IDLE
         val idleReason = status?.idleReason ?: MediaStatus.IDLE_REASON_NONE
         val info = status?.mediaInfo
+        if ((stoppedUntilNextLoad || info != null || expectingLoadStart) && !matchesCurrentLoad(info)) return
         val meta = info?.metadata
         val streamIsLive = info?.streamType == MediaInfo.STREAM_TYPE_LIVE
         val durationMs = info?.streamDuration?.takeIf { it > 0L } ?: 0L
         val canSeekNow = !streamIsLive && durationMs > 0L
 
-        if (!streamIsLive && durationMs > 0L) {
+        val reportedProgress = if (!streamIsLive && durationMs > 0L) {
             val posMs = runCatching { client.approximateStreamPosition }.getOrDefault(0L)
                 .coerceIn(0L, durationMs)
-            _progress.value = CastPlaybackProgress(positionMs = posMs, durationMs = durationMs)
+            CastPlaybackProgress(positionMs = posMs, durationMs = durationMs)
+        } else {
+            CastPlaybackProgress()
         }
 
         val wasActive = lastReportedPlayerState == MediaStatus.PLAYER_STATE_PLAYING ||
             lastReportedPlayerState == MediaStatus.PLAYER_STATE_BUFFERING ||
             lastReportedPlayerState == MediaStatus.PLAYER_STATE_PAUSED ||
             lastReportedPlayerState == MediaStatus.PLAYER_STATE_LOADING
+        val preservePendingStart = (
+            expectingLoadStart ||
+                playerState == MediaStatus.PLAYER_STATE_LOADING ||
+                playerState == MediaStatus.PLAYER_STATE_BUFFERING
+            ) &&
+            reportedProgress.durationMs <= 0L &&
+            reportedProgress.positionMs == 0L &&
+            _progress.value.positionMs > 0L
+        if (!preservePendingStart) {
+            _progress.value = selectStatusProgress(_progress.value, reportedProgress, wasActive && playerState == MediaStatus.PLAYER_STATE_IDLE)
+        }
         lastReportedPlayerState = playerState
 
         val isTransientStopBeforeLoad = expectingLoadStart &&
@@ -221,8 +249,10 @@ class DialbirdCastController(
                 MediaStatus.IDLE_REASON_CANCELED,
                 MediaStatus.IDLE_REASON_INTERRUPTED -> {
                     val isExternalStop = idleReason == MediaStatus.IDLE_REASON_CANCELED || !expectingLoadStart
-                    if (isExternalStop && (wasActive || expectingLoadStart)) {
+                    if (isExternalStop && (wasActive || expectingLoadStart) && !cancelReportedForCurrentLoad) {
                         val lastProgress = _progress.value
+                        cancelReportedForCurrentLoad = true
+                        lastReportedPlayerState = MediaStatus.PLAYER_STATE_IDLE
                         expectingLoadStart = false
                         awaitingResumeHydration = false
                         _state.update { cur ->
@@ -241,8 +271,10 @@ class DialbirdCastController(
                     }
                 }
                 MediaStatus.IDLE_REASON_NONE -> {
-                    if (wasActive && !expectingLoadStart && info == null) {
+                    if (wasActive && !expectingLoadStart && info == null && !cancelReportedForCurrentLoad) {
                         val lastProgress = _progress.value
+                        cancelReportedForCurrentLoad = true
+                        lastReportedPlayerState = MediaStatus.PLAYER_STATE_IDLE
                         awaitingResumeHydration = false
                         _state.update { cur ->
                             cur.copy(
@@ -399,11 +431,13 @@ class DialbirdCastController(
         val client = session.remoteMediaClient
         observedClient = client
         loadGeneration++
+        stoppedUntilNextLoad = false
         lastReportedPlayerState = MediaStatus.PLAYER_STATE_UNKNOWN
         expectingLoadStart = false
         errorReportedForCurrentLoad = false
+        cancelReportedForCurrentLoad = false
         val hasStatus = client?.mediaStatus != null
-        awaitingResumeHydration = isResume && !(client?.hasMediaSession() == true) && !hasStatus
+        awaitingResumeHydration = isResume && client != null && !client.hasMediaSession() && !hasStatus
         client?.registerCallback(remoteMediaCallback)
         client?.addProgressListener(progressListener, 1_000L)
         if (awaitingResumeHydration) {
@@ -440,10 +474,13 @@ class DialbirdCastController(
         activeSession?.let { s -> runCatching { s.removeCastListener(castDeviceListener) } }
         activeSession = null
         loadGeneration++
+        expectedLoadRef = null
+        stoppedUntilNextLoad = false
         lastLoadedHadCustomHeaders = false
         lastReportedPlayerState = MediaStatus.PLAYER_STATE_UNKNOWN
         expectingLoadStart = false
         errorReportedForCurrentLoad = false
+        cancelReportedForCurrentLoad = false
         awaitingResumeHydration = false
         _progress.value = CastPlaybackProgress()
         _state.update { cur ->
@@ -482,10 +519,13 @@ class DialbirdCastController(
             client.addProgressListener(progressListener, 1_000L)
         }
         val gen = ++loadGeneration
+        stoppedUntilNextLoad = false
+        expectedLoadRef = payload.targetRef?.takeIf { it.loadNonce.isNotEmpty() && it.contentHash.isNotEmpty() }
         lastLoadedHadCustomHeaders = payload.hasCustomHeaders
         lastReportedPlayerState = MediaStatus.PLAYER_STATE_LOADING
         expectingLoadStart = true
         errorReportedForCurrentLoad = false
+        cancelReportedForCurrentLoad = false
         awaitingResumeHydration = false
 
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
@@ -545,21 +585,25 @@ class DialbirdCastController(
                 if (!result.status.isSuccess) {
                     val code = result.status.statusCode
                     if (code == CastStatusCodes.CANCELED || code == CastStatusCodes.REPLACED) {
-                        val lastProgress = _progress.value
-                        expectingLoadStart = false
-                        _state.update { cur ->
-                            cur.copy(
-                                activeTitle = "",
-                                activeSubtitle = "",
-                                activeArtworkUrl = "",
-                                isPaused = false,
-                                isBuffering = false,
-                                canSeek = false,
-                                errorReason = CastErrorReason.NONE,
-                            )
+                        if (!cancelReportedForCurrentLoad) {
+                            val lastProgress = _progress.value
+                            cancelReportedForCurrentLoad = true
+                            lastReportedPlayerState = MediaStatus.PLAYER_STATE_IDLE
+                            expectingLoadStart = false
+                            _state.update { cur ->
+                                cur.copy(
+                                    activeTitle = "",
+                                    activeSubtitle = "",
+                                    activeArtworkUrl = "",
+                                    isPaused = false,
+                                    isBuffering = false,
+                                    canSeek = false,
+                                    errorReason = CastErrorReason.NONE,
+                                )
+                            }
+                            _progress.value = CastPlaybackProgress()
+                            onMediaCanceled?.invoke(lastProgress.positionMs, lastProgress.durationMs)
                         }
-                        _progress.value = CastPlaybackProgress()
-                        onMediaCanceled?.invoke(lastProgress.positionMs, lastProgress.durationMs)
                     } else if (!errorReportedForCurrentLoad) {
                         errorReportedForCurrentLoad = true
                         expectingLoadStart = false
@@ -637,11 +681,14 @@ class DialbirdCastController(
 
     fun stopRemoteMedia() {
         loadGeneration++
+        stoppedUntilNextLoad = true
         runCatching { observedClient?.stop() }
+        expectedLoadRef = null
         lastLoadedHadCustomHeaders = false
         lastReportedPlayerState = MediaStatus.PLAYER_STATE_IDLE
         expectingLoadStart = false
         errorReportedForCurrentLoad = false
+        cancelReportedForCurrentLoad = false
         awaitingResumeHydration = false
         _state.update {
             it.copy(
@@ -730,6 +777,17 @@ class DialbirdCastController(
         private const val TAG_CHOOSER_DIALOG = "dialbird_cast_chooser"
         private const val TAG_CONTROLLER_DIALOG = "dialbird_cast_controller"
 
+        internal fun selectStatusProgress(
+            previous: CastPlaybackProgress,
+            reported: CastPlaybackProgress,
+            becameIdle: Boolean,
+        ): CastPlaybackProgress =
+            if (becameIdle && reported.positionMs == 0L && previous.positionMs > 0L) previous else reported
+
+        internal fun matchesLoadIdentity(expected: CastTargetRef, actual: CastTargetRef?, remoteContentHash: String): Boolean =
+            actual != null && expected.loadNonce == actual.loadNonce &&
+                expected.contentHash == actual.contentHash && expected.contentHash == remoteContentHash
+
         internal fun sanitizeVolume(raw: Double, fallback: Double = 1.0): Double {
             if (raw.isFinite()) return raw.coerceIn(0.0, 1.0)
             return if (fallback.isFinite()) fallback.coerceIn(0.0, 1.0) else 1.0
@@ -767,8 +825,6 @@ class DialbirdRouteControllerDialogFragment : MediaRouteControllerDialogFragment
         }
         return MediaRouteControllerDialog(ContextThemeWrapper(context, themeRes))
     }
-
-    override fun onCreateDialog(savedInstanceState: Bundle?): Dialog = super.onCreateDialog(savedInstanceState)
 
     companion object {
         private const val ARG_DARK_PALETTE = "dark_palette"

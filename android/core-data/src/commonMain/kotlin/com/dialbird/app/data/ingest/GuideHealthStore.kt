@@ -1,4 +1,4 @@
-﻿package com.dialbird.app.data.ingest
+package com.dialbird.app.data.ingest
 
 import com.dialbird.app.data.db.ExtraEpgSourceEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
@@ -11,7 +11,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.datetime.Clock
 import okio.FileSystem
 import okio.Path
-import okio.use
+import okio.Path.Companion.toPath
 import kotlin.concurrent.Volatile
 
 enum class GuideHealthStatus {
@@ -27,6 +27,7 @@ data class SourceGuideHealthEntry(
     val sourceId: String,
     val sourceName: String = "",
     val lastPlaylistSyncEpochSec: Long = 0L,
+    val lastPlaylistError: String = "",
     val lastGuideAttemptEpochSec: Long = 0L,
     val lastGuideSuccessEpochSec: Long = 0L,
     val lastGuideError: String = "",
@@ -45,6 +46,8 @@ data class GuideHealthSummary(
     val totalGuideProgramsKept: Int = 0,
     val affectedSourceNames: List<String> = emptyList(),
     val errorSummary: String = "",
+    val sourceErrorLines: List<String> = emptyList(),
+    val hasPlaylistSyncError: Boolean = false,
     val shouldShowBanner: Boolean = false,
 )
 
@@ -66,7 +69,37 @@ object GuideHealthPolicy {
         isSyncing: Boolean,
         nowEpochSec: Long = Clock.System.now().toEpochMilliseconds() / 1000L,
     ): GuideHealthSummary {
-        if (enabledSources.isEmpty() || totalVisibleChannels <= 0) {
+        if (enabledSources.isEmpty()) {
+            return GuideHealthSummary(
+                status = GuideHealthStatus.HEALTHY,
+                totalGuideProgramsKept = totalGuidePrograms,
+                shouldShowBanner = false,
+            )
+        }
+        if (totalVisibleChannels <= 0) {
+            val playlistErrorSources = enabledSources.filter { src ->
+                val pErr = entriesBySourceId[src.id]?.lastPlaylistError?.trim().orEmpty()
+                pErr.isNotEmpty() || src.lastSyncError.isNotBlank()
+            }
+            val extraErrorSources = extraEpgSources.filter { it.enabled && !it.lastError.isNullOrBlank() }
+            if (!isSyncing && (playlistErrorSources.isNotEmpty() || extraErrorSources.isNotEmpty())) {
+                fun effectiveSrcErr(src: PlaylistSourceEntity): String =
+                    entriesBySourceId[src.id]?.lastPlaylistError?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: src.lastSyncError
+                val errorLines = playlistErrorSources.map { "${it.name}: ${effectiveSrcErr(it)}" } +
+                    extraErrorSources.map { "${it.name}: ${it.lastError.orEmpty()}" }
+                val rawFirstErr = playlistErrorSources.firstOrNull()?.let(::effectiveSrcErr)
+                    ?: extraErrorSources.firstOrNull()?.lastError.orEmpty()
+                return GuideHealthSummary(
+                    status = GuideHealthStatus.GUIDE_STALE,
+                    totalGuideProgramsKept = totalGuidePrograms,
+                    affectedSourceNames = (playlistErrorSources.map { it.name } + extraErrorSources.map { it.name }).distinct(),
+                    errorSummary = if (enabledSources.size == 1 && extraErrorSources.isEmpty()) rawFirstErr else errorLines.joinToString(" · ").ifEmpty { rawFirstErr },
+                    sourceErrorLines = errorLines,
+                    hasPlaylistSyncError = playlistErrorSources.isNotEmpty(),
+                    shouldShowBanner = true,
+                )
+            }
             return GuideHealthSummary(
                 status = GuideHealthStatus.HEALTHY,
                 totalGuideProgramsKept = totalGuidePrograms,
@@ -109,25 +142,56 @@ object GuideHealthPolicy {
             val e = entriesBySourceId[src.id]
             e != null && e.programsParsedRaw > 0 && e.programsKept == 0
         }
+        fun combinedSourceError(src: PlaylistSourceEntity): String? {
+            val e = entriesBySourceId[src.id]
+            val pErr = e?.lastPlaylistError?.trim().orEmpty()
+            val gErr = e?.lastGuideError?.trim().orEmpty()
+            if (pErr.isNotEmpty() || gErr.isNotEmpty()) {
+                return listOf(pErr, gErr)
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .joinToString(" · ")
+            }
+            return src.lastSyncError.trim().takeIf { it.isNotEmpty() }
+        }
         val failingOrStale = enabledSources.filter { src ->
             val e = entriesBySourceId[src.id]
-            val err = e?.lastGuideError?.takeIf { it.isNotBlank() } ?: src.lastSyncError.takeIf { it.isNotBlank() }
+            val err = combinedSourceError(src)
             val lastOk = e?.lastGuideSuccessEpochSec?.takeIf { it > 0L } ?: src.lastSyncEpochSec.takeIf { src.lastSyncEpgCount > 0 && it > 0L } ?: 0L
             err != null || (lastOk > 0L && nowEpochSec > lastOk && (nowEpochSec - lastOk) >= STALE_AGE_SEC)
         }
 
         if (failingOrStale.isNotEmpty() || (extraHasError.isNotEmpty() && totalMatchedKept == 0)) {
             val names = (failingOrStale.map { it.name } + extraHasError.map { it.name }).distinct()
-            val errMsg = failingOrStale.firstNotNullOfOrNull { src ->
-                entriesBySourceId[src.id]?.lastGuideError?.takeIf { it.isNotBlank() } ?: src.lastSyncError.takeIf { it.isNotBlank() }
-            } ?: extraHasError.firstOrNull()?.lastError.orEmpty()
+            val errorLines = buildList {
+                for (src in failingOrStale) {
+                    val err = combinedSourceError(src)
+                    if (err != null) add("${src.name}: $err")
+                }
+                for (extra in extraHasError) {
+                    add("${extra.name}: ${extra.lastError.orEmpty()}")
+                }
+            }
+            val rawErrMsg = failingOrStale.firstNotNullOfOrNull(::combinedSourceError)
+                ?: extraHasError.firstOrNull()?.lastError.orEmpty()
+            val formattedSummary = if (enabledSources.size == 1 && extraHasError.isEmpty()) {
+                rawErrMsg
+            } else {
+                errorLines.joinToString(" · ").ifEmpty { rawErrMsg }
+            }
+            val hasPlaylistErr = failingOrStale.any { src ->
+                val pErr = entriesBySourceId[src.id]?.lastPlaylistError?.trim().orEmpty()
+                pErr.isNotEmpty() || (src.lastSyncChannelCount == 0 && src.lastSyncError.isNotBlank())
+            }
             return GuideHealthSummary(
                 status = GuideHealthStatus.GUIDE_STALE,
                 latestPlaylistSyncEpochSec = latestPlaylistSec,
                 latestGuideSyncEpochSec = latestGuideSuccessSec.takeIf { it > 0L } ?: latestGuideAttemptSec,
                 totalGuideProgramsKept = totalMatchedKept,
                 affectedSourceNames = names,
-                errorSummary = errMsg,
+                errorSummary = formattedSummary,
+                sourceErrorLines = errorLines,
+                hasPlaylistSyncError = hasPlaylistErr,
                 shouldShowBanner = true,
             )
         }
@@ -190,6 +254,9 @@ class GuideHealthStore(
     @Volatile
     private var loaded = false
 
+    private var lastLoadedSize: Long? = null
+    private var lastLoadedModMs: Long? = null
+
     fun snapshot(): Map<String, SourceGuideHealthEntry> = synchronized(lock) {
         ensureLoadedLocked()
         entries.toMap()
@@ -200,6 +267,7 @@ class GuideHealthStore(
         sourceName: String,
         syncEpochSec: Long,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+        errorMessage: String = "",
     ) {
         if (sourceId.isBlank()) return
         synchronized(lock) {
@@ -208,6 +276,27 @@ class GuideHealthStore(
             entries[sourceId] = prev.copy(
                 sourceName = sourceName.ifBlank { prev.sourceName },
                 lastPlaylistSyncEpochSec = syncEpochSec,
+                lastPlaylistError = errorMessage.trim(),
+                updatedAtMs = nowMs,
+            )
+            trimLocked()
+            persistLocked()
+        }
+    }
+
+    fun recordPlaylistFailure(
+        sourceId: String,
+        sourceName: String,
+        errorMessage: String,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ) {
+        if (sourceId.isBlank()) return
+        synchronized(lock) {
+            ensureLoadedLocked()
+            val prev = entries[sourceId] ?: SourceGuideHealthEntry(sourceId = sourceId)
+            entries[sourceId] = prev.copy(
+                sourceName = sourceName.ifBlank { prev.sourceName },
+                lastPlaylistError = errorMessage.trim(),
                 updatedAtMs = nowMs,
             )
             trimLocked()
@@ -265,11 +354,19 @@ class GuideHealthStore(
     }
 
         private fun ensureLoadedLocked() {
-        if (loaded) return
+        val p = storagePath
+        if (p == null) {
+            loaded = true
+            return
+        }
+        val meta = fileSystem.metadataOrNull(p)
+        val curSize = meta?.size
+        val curModMs = meta?.lastModifiedAtMillis
+        if (loaded && curSize == lastLoadedSize && curModMs == lastLoadedModMs) return
         loaded = true
-        val p = storagePath ?: return
-        val meta = fileSystem.metadataOrNull(p) ?: return
-        if (!meta.isRegularFile || (meta.size ?: 0L) !in 1L..MAX_DISK_BYTES) return
+        lastLoadedSize = curSize
+        lastLoadedModMs = curModMs
+        if (meta == null || !meta.isRegularFile || (curSize ?: 0L) !in 1L..MAX_DISK_BYTES) return
         val decoded = runCatching {
             val raw = fileSystem.read(p) { readUtf8() }
             json.decodeFromString<List<SourceGuideHealthEntry>>(raw)
@@ -284,7 +381,7 @@ class GuideHealthStore(
         val p = storagePath ?: return
         runCatching {
             p.parent?.let { fileSystem.createDirectories(it) }
-            val tmp = (p.parent ?: p).resolve("$FILE_NAME.tmp")
+            val tmp = p.parent?.resolve("${p.name}.tmp") ?: "${p.name}.tmp".toPath()
             fileSystem.write(tmp) { writeUtf8(json.encodeToString(entries.values.toList())) }
             runCatching {
                 fileSystem.atomicMove(tmp, p)
@@ -292,6 +389,9 @@ class GuideHealthStore(
                 fileSystem.write(p) { writeUtf8(fileSystem.read(tmp) { readUtf8() }) }
                 runCatching { fileSystem.delete(tmp) }
             }
+            val meta = fileSystem.metadataOrNull(p)
+            lastLoadedSize = meta?.size
+            lastLoadedModMs = meta?.lastModifiedAtMillis
         }
     }
 

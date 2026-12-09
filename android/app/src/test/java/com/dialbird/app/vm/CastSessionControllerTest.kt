@@ -53,11 +53,18 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class CastSessionControllerTest {
     private val dispatcher = StandardTestDispatcher()
+    private val trackedEnvs = mutableListOf<Env>()
 
     @Before fun setUp() { Dispatchers.setMain(dispatcher) }
     @After fun tearDown() {
+        for (e in trackedEnvs) {
+            runCatching { e.cast.onCleared() }
+            runCatching { e.parent.coroutineContext[kotlinx.coroutines.Job]?.cancel() }
+        }
+        trackedEnvs.clear()
         Dispatchers.resetMain()
         PlaybackActivityGate.resetForTests()
+        com.dialbird.app.player.ViewerTransport.resetForTests()
     }
 
     private class FakeUi(initial: MainUiState = MainUiState()) : UiStateAccess {
@@ -137,6 +144,7 @@ class CastSessionControllerTest {
         var activePlayback = false
         var channels: Map<String, ChannelEntity> = emptyMap()
         var replays: List<SportsReplayEntity> = emptyList()
+        var residentVod: Pair<VodCatalogItem, VodEpisodeItem?>? = null
         var blockedChannelIds: Set<String> = emptySet()
 
         override fun isHostForeground() = foreground
@@ -162,7 +170,7 @@ class CastSessionControllerTest {
         override fun rawEnabledChannelsById() = channels
         override fun enabledChannelsById() = channels
         override fun rawReplays() = replays
-        override fun findResidentIptvVodMatch(st: MainUiState, itemId: String): Pair<VodCatalogItem, VodEpisodeItem?>? = null
+        override fun findResidentIptvVodMatch(st: MainUiState, itemId: String): Pair<VodCatalogItem, VodEpisodeItem?>? = residentVod
     }
 
     private class FakePlayback(private val ui: FakeUi) : PlaybackHost {
@@ -196,7 +204,7 @@ class CastSessionControllerTest {
     )
 
     private fun TestScope.env(initial: MainUiState = MainUiState(), tv: Boolean = false): Env {
-        val parent = CoroutineScope(SupervisorJob() + dispatcher)
+        val parent = CoroutineScope(SupervisorJob(backgroundScope.coroutineContext[kotlinx.coroutines.Job]) + dispatcher)
         val ui = FakeUi(initial.copy(isTvDevice = tv))
         val host = FakeHost()
         val playback = FakePlayback(ui)
@@ -213,7 +221,7 @@ class CastSessionControllerTest {
             toasts = toasts,
             strings = FakeStrings,
         )
-        return Env(ui, host, playback, device, prefs, toasts, cast, parent)
+        return Env(ui, host, playback, device, prefs, toasts, cast, parent).also { trackedEnvs.add(it) }
     }
 
     private fun channel(id: String = "c1", source: String = "s1") =
@@ -503,6 +511,22 @@ class CastSessionControllerTest {
     }
 
     @Test
+    fun castResumeIgnoresSameItemIdFromAnotherProvider() = runTest(dispatcher) {
+        val source = com.dialbird.app.data.db.PlaylistSourceEntity("right", "Right", "m3u", "manual")
+        val e = env(MainUiState(iptvVodEnabled = true, sources = listOf(source)))
+        val wrong = VodCatalogItem("15", "other", com.dialbird.app.vod.VodKind.MOVIE, "Other title", "", "")
+        e.host.residentVod = wrong to null
+        e.cast.wireCastControllerIfNeeded()
+        e.device.activeRemoteMedia = true
+        e.device.connect()
+        e.device.onRemoteMediaHydrated!!.invoke(CastTargetRef(type = "vod", sourceId = source.id, vodItemId = "15"))
+        val restored = e.cast.activeCastTarget as ActivePlaybackTarget.IptvVodItem
+        assertEquals(source.id, restored.item.sourceId)
+        assertFalse(restored.item.title == wrong.title)
+        e.parent.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+    }
+
+    @Test
     fun persistedRefOnlyLoadsForTheSameSession() = runTest(dispatcher) {
         val e = env()
         val ref = CastTargetRef(type = "replay", sourceId = "s1", replayId = "r1", contentHash = "h")
@@ -547,6 +571,15 @@ class CastSessionControllerTest {
         runCurrent()
         assertEquals("${VmStringKey.PARENTAL_ACCESS_REQUIRED}", e.toasts.state.value?.message)
         assertFalse(e.cast.hasAcknowledgedCastWarning())
+
+        val unlockedParent = MainUiState()
+        val kids = env(unlockedParent.copy(activeProfile = unlockedParent.activeProfile.copy(isKidsProfile = true)))
+        kids.device.connect()
+        kids.cast.pendingCastTarget = live()
+        kids.cast.confirmCastCredentialWarning()
+        assertNull(kids.cast.pendingCastTarget)
+        assertFalse(kids.prefs.ack)
+        assertTrue(kids.host.executed.isEmpty())
 
         // Handoff allowed, but the pending target is blocked by the channel rules -> Settings.
         val e2 = env()
@@ -688,6 +721,22 @@ class CastSessionControllerTest {
         assertFalse(e.cast.isTargetAllowedByRules(live(), restricted))
         assertFalse(e.cast.isTargetAllowedByRules(live(), open))
         assertTrue(e.cast.isTargetAllowedByRules(live(channel("c2")), open))
+
+        val kidsProfile = com.dialbird.app.data.db.UserProfileEntity(id = "kids", name = "Kids", isKidsProfile = true)
+        e.ui.update { it.copy(activeProfile = kidsProfile) }
+        assertFalse(e.cast.isTargetAllowedByRules(null, open))
+        assertTrue(e.cast.isTargetAllowedByRules(replay(), open))
+        val adultReplay = ActivePlaybackTarget.ReplayVod(
+            SportsReplayEntity(replayId = "r_adult", sourceId = "s1", categoryName = "Adult 18+", title = "Adult", streamRef = "x"),
+            gameId = null,
+            originTeamKey = null,
+        )
+        assertFalse(e.cast.isTargetAllowedByRules(adultReplay, open))
+        val ratedMovie = ActivePlaybackTarget.JellyfinItemTarget(
+            item = JellyfinItem(id = "j_r", name = "Rated Movie", type = "Movie", officialRating = "R"),
+            plan = JellyfinPlaybackPlan(itemId = "j_r", mediaSourceId = "", playSessionId = "", directPlayUrl = ""),
+        )
+        assertFalse(e.cast.isTargetAllowedByRules(ratedMovie, open))
     }
 
     @Test

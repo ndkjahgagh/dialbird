@@ -63,7 +63,7 @@ kotlin {
             implementation(libs.androidx.lifecycle.runtime.ktx)
             implementation(libs.androidx.lifecycle.runtime.compose)
             implementation(libs.androidx.biometric)
-            implementation("androidx.window:window:1.3.0")
+            implementation(libs.androidx.window)
             implementation(libs.kotlinx.coroutines.android)
         }
         jvmMain.dependencies {

@@ -40,9 +40,11 @@ import com.dialbird.app.ui.PlatformDialogWindowEffect
 import com.dialbird.app.ui.collectAsStateMultiplatform
 import com.dialbird.app.ui.dialbirdDigitCharOrNull
 import com.dialbird.app.ui.isDeleteKey
+import com.dialbird.app.ui.normalizedPinOrNull
 import com.dialbird.app.ui.theme.*
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -121,8 +123,15 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
         }
         busy = true
         scope.launch {
-            error = store.submitParentPin(pin, create)
-            busy = false
+            error = try {
+                store.submitParentPin(pin, create)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                t.message?.takeIf { it.isNotBlank() } ?: pinsMustMatchError
+            } finally {
+                busy = false
+            }
             if (error == null) onDismiss() else {
                 pin = ""
                 confirm = ""
@@ -309,7 +318,12 @@ fun ParentPinDialog(store: DialbirdStore, create: Boolean, onDismiss: () -> Unit
                 fun pinField(label: String, value: String, isFirst: Boolean, set: (String) -> Unit) {
                     ClubhouseTextField(
                         value = value,
-                        onValueChange = { if (it.length <= 8 && it.all { c -> c in '0'..'9' }) { set(it); error = null } },
+                        onValueChange = { input ->
+                            input.normalizedPinOrNull(8)?.let {
+                                set(it)
+                                error = null
+                            }
+                        },
                         label = { Text(label) },
                         supportingText = {
                             if (value.length < 4) {
@@ -386,10 +400,14 @@ fun ParentRestrictions(state: MainUiState, store: DialbirdStore, onClose: () -> 
             .sorted()
     }
     // UI-P1-15: Match search against localized bucket display labels (e.g., Arabic/Spanish) as well as raw keys.
-    val localizedGroups = if (groupMode) {
-        allRawGroups.map { raw -> raw to DialbirdStringMappers.localizedBucketLabel(raw) }
-    } else {
-        emptyList()
+    val groupResources = remember(allRawGroups, groupMode) {
+        if (groupMode) allRawGroups.associateWith(DialbirdStringMappers::bucketLabelRes) else emptyMap()
+    }
+    val resources = remember(groupResources) { groupResources.values.filterNotNull().distinct() }
+    val translations = resources.map { resource -> stringResource(resource) }
+    val localizedGroups = remember(groupResources, translations) {
+        val byResource = resources.zip(translations).toMap()
+        groupResources.map { (raw, resource) -> raw to (resource?.let(byResource::get) ?: raw) }
     }
     val groups = remember(localizedGroups, search, groupMode) {
         if (!groupMode) emptyList()

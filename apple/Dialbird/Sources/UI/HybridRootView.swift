@@ -1,6 +1,91 @@
 import SwiftUI
 import DialbirdCore
 
+struct AppleNavItem: Equatable {
+    let section: NavSection
+    let titleKey: String
+    let icon: String
+}
+
+enum AppleNavPolicy {
+    static func visibleSections(for st: MainUiState) -> [AppleNavItem] {
+        visibleSections(
+            modules: st.enabledModules,
+            showOnDemandTab: st.showOnDemandTab,
+            isMultiViewSupported: st.multiViewBudget.isMultiViewSupported
+        )
+    }
+
+    static func visibleSections(
+        modules mods: EnabledAppModules,
+        showOnDemandTab: Bool,
+        isMultiViewSupported: Bool = true
+    ) -> [AppleNavItem] {
+        var list: [AppleNavItem] = []
+        if mods.iptvLive || mods.hasAnyVod {
+            list.append(AppleNavItem(section: .home, titleKey: "nav_home", icon: "house.fill"))
+        }
+        if mods.iptvLive {
+            list.append(AppleNavItem(section: .tvGuide, titleKey: "nav_tv_guide", icon: "tv.fill"))
+            list.append(AppleNavItem(section: .favorites, titleKey: "nav_favorites", icon: "star.fill"))
+            list.append(AppleNavItem(section: .allChannels, titleKey: "nav_all_channels", icon: "list.bullet"))
+            if isMultiViewSupported {
+                list.append(AppleNavItem(section: .multiView, titleKey: "nav_multi_view", icon: "square.grid.2x2.fill"))
+            }
+        }
+        if mods.effectiveSports {
+            list.append(AppleNavItem(section: .sports, titleKey: "nav_sports", icon: "sportscourt.fill"))
+        }
+        if mods.effectiveDvr {
+            list.append(AppleNavItem(section: .recordings, titleKey: "nav_recordings", icon: "record.circle"))
+        }
+        if showOnDemandTab && mods.hasAnyVod {
+            let promotePlex = mods.isPlexOnly || (mods.pinPlexRail && mods.plex)
+            list.append(
+                AppleNavItem(
+                    section: .vodLibrary,
+                    titleKey: promotePlex ? "plex_label" : "nav_on_demand",
+                    icon: promotePlex ? "play.rectangle.on.rectangle.fill" : "film.stack.fill"
+                )
+            )
+        }
+        list.append(AppleNavItem(section: .settings, titleKey: "nav_settings", icon: "gearshape.fill"))
+        return list
+    }
+
+    static func compactTabItems(for st: MainUiState) -> [AppleNavItem] {
+        let mods = st.enabledModules
+        var list: [AppleNavItem] = []
+        if mods.iptvLive || mods.hasAnyVod {
+            list.append(AppleNavItem(section: .home, titleKey: "nav_home", icon: "house.fill"))
+        }
+        if mods.iptvLive {
+            list.append(AppleNavItem(section: .tvGuide, titleKey: "nav_tv_guide", icon: "tv.fill"))
+            if st.multiViewBudget.isMultiViewSupported {
+                list.append(AppleNavItem(section: .multiView, titleKey: "nav_multi_view", icon: "square.grid.2x2.fill"))
+            }
+        }
+        if mods.effectiveSports {
+            list.append(AppleNavItem(section: .sports, titleKey: "nav_sports", icon: "sportscourt.fill"))
+        }
+        if mods.effectiveDvr {
+            list.append(AppleNavItem(section: .recordings, titleKey: "nav_recordings", icon: "record.circle"))
+        }
+        if st.showOnDemandTab && mods.hasAnyVod {
+            let promotePlex = mods.isPlexOnly || (mods.pinPlexRail && mods.plex)
+            list.append(
+                AppleNavItem(
+                    section: .vodLibrary,
+                    titleKey: promotePlex ? "plex_label" : "nav_on_demand",
+                    icon: promotePlex ? "play.rectangle.on.rectangle.fill" : "film.stack.fill"
+                )
+            )
+        }
+        list.append(AppleNavItem(section: .settings, titleKey: "nav_settings", icon: "gearshape.fill"))
+        return list
+    }
+}
+
 struct HybridRootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var systemScheme
@@ -45,10 +130,10 @@ struct HybridRootView: View {
             }
 
             VStack(spacing: 10) {
-                if let banner = st.activeReminderBanner {
+                if st.enabledModules.iptvLive, let banner = st.activeReminderBanner {
                     reminderBannerView(banner)
                 }
-                if let alert = st.activeScoreAlert {
+                if st.enabledModules.effectiveSports, let alert = st.activeScoreAlert {
                     scoreAlertBannerView(alert)
                 }
                 if let toast = model.toastState {
@@ -59,7 +144,18 @@ struct HybridRootView: View {
             .padding(.bottom, useCompactBottomTabs && !st.singlePlayer.isSinglePlayerOpen ? 68 : 24)
         }
         .environment(\.dialbirdTheme, theme)
-        .preferredColorScheme(theme.isDark ? .dark : .light)
+        .environment(\.locale, model.activeLocale)
+        .environment(\.layoutDirection, model.activeLayoutDirection)
+        .preferredColorScheme(st.themeMode == .system ? nil : (theme.isDark ? .dark : .light))
+        .sheet(isPresented: Binding(
+            get: { st.showProfilePicker },
+            set: { if !$0 { model.dismissProfilePicker() } }
+        )) {
+            ProfilePickerSheet()
+                .environment(model)
+                .environment(\.locale, model.activeLocale)
+                .environment(\.layoutDirection, model.activeLayoutDirection)
+        }
     }
 
     @ViewBuilder
@@ -133,16 +229,55 @@ struct HybridRootView: View {
 
             Spacer(minLength: 8)
 
+            Button {
+                model.openProfilePicker()
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(DialbirdTheme.color(hex: st.activeProfile.avatarColor))
+                        .frame(width: 24, height: 24)
+                        .overlay(
+                            Text(String(st.activeProfile.name.prefix(1)).uppercased())
+                                .font(DialbirdTheme.font(11, weight: .bold))
+                                .foregroundStyle(.white)
+                        )
+                    if !railCollapsed {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(st.activeProfile.name)
+                                .font(DialbirdTheme.font(12, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                                .lineLimit(1)
+                            if st.activeProfile.isKidsProfile {
+                                Text(model.loc("profile_kids_badge"))
+                                    .font(DialbirdTheme.font(9, weight: .bold))
+                                    .foregroundStyle(theme.accentText)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+            .buttonStyle(.plain)
+
             if !railCollapsed {
                 VStack(alignment: .leading, spacing: 4) {
-                    if st.isSyncing {
-                        ProgressView()
-                            .scaleEffect(0.8)
+                    if st.enabledModules.iptvLive {
+                        if st.isSyncing {
+                            ProgressView()
+                                .scaleEffect(0.8)
+                        }
+                        Text(model.syncStatusText)
+                            .font(DialbirdTheme.font(11, weight: .regular))
+                            .foregroundStyle(theme.textSubtle)
+                            .lineLimit(2)
+                    } else if st.enabledModules.plex {
+                        Text(st.plex.isConfigured ? st.plex.serverName : model.loc("plex_not_connected"))
+                            .font(DialbirdTheme.font(11, weight: .regular))
+                            .foregroundStyle(theme.textSubtle)
+                            .lineLimit(2)
                     }
-                    Text(model.syncStatusText)
-                        .font(DialbirdTheme.font(11, weight: .regular))
-                        .foregroundStyle(theme.textSubtle)
-                        .lineLimit(2)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 14)
@@ -188,19 +323,43 @@ struct HybridRootView: View {
         case .home:
             WatchNowHomeView()
         case .tvGuide, .favorites, .allChannels:
-            LiveGuideView()
+            if st.enabledModules.iptvLive {
+                LiveGuideView()
+            } else {
+                OnDemandView()
+            }
         case .sports:
-            SportsHubView()
+            if st.enabledModules.effectiveSports {
+                SportsHubView()
+            } else {
+                WatchNowHomeView()
+            }
         case .multiView:
-            MultiViewView()
+            if st.enabledModules.iptvLive {
+                MultiViewView()
+            } else {
+                WatchNowHomeView()
+            }
         case .recordings:
-            RecordingsView()
+            if st.enabledModules.effectiveDvr {
+                RecordingsView()
+            } else {
+                WatchNowHomeView()
+            }
         case .vodLibrary:
-            OnDemandView()
+            if st.showOnDemandTab && st.enabledModules.hasAnyVod {
+                OnDemandView()
+            } else {
+                WatchNowHomeView()
+            }
         case .settings:
             SettingsView()
         default:
-            LiveGuideView()
+            if st.enabledModules.isPlexOnly {
+                OnDemandView()
+            } else {
+                WatchNowHomeView()
+            }
         }
     }
 
@@ -287,35 +446,10 @@ struct HybridRootView: View {
     }
 
     private func visibleNavItems(_ st: MainUiState) -> [(section: NavSection, titleKey: String, icon: String)] {
-        var list: [(NavSection, String, String)] = [
-            (.home, "nav_home", "house.fill"),
-            (.tvGuide, "nav_tv_guide", "tv.fill"),
-            (.sports, "nav_sports", "sportscourt.fill"),
-            (.favorites, "nav_favorites", "star.fill"),
-            (.allChannels, "nav_all_channels", "list.bullet"),
-            (.multiView, "nav_multi_view", "square.grid.2x2.fill"),
-            (.recordings, "nav_recordings", "record.circle"),
-        ]
-        if st.showOnDemandTab {
-            list.append((.vodLibrary, "nav_on_demand", "film.stack.fill"))
-        }
-        list.append((.settings, "nav_settings", "gearshape.fill"))
-        return list
+        AppleNavPolicy.visibleSections(for: st).map { ($0.section, $0.titleKey, $0.icon) }
     }
 
     private func compactTabItems(_ st: MainUiState) -> [(section: NavSection, titleKey: String, icon: String)] {
-        var list: [(NavSection, String, String)] = [
-            (.home, "nav_home", "house.fill"),
-            (.tvGuide, "nav_tv_guide", "tv.fill"),
-            (.sports, "nav_sports", "sportscourt.fill"),
-            (.recordings, "nav_recordings", "record.circle"),
-        ]
-        if st.showOnDemandTab {
-            list.append((.vodLibrary, "nav_on_demand", "film.stack.fill"))
-        } else {
-            list.append((.multiView, "nav_multi_view", "square.grid.2x2.fill"))
-        }
-        list.append((.settings, "nav_settings", "gearshape.fill"))
-        return list
+        AppleNavPolicy.compactTabItems(for: st).map { ($0.section, $0.titleKey, $0.icon) }
     }
 }

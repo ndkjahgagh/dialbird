@@ -4,8 +4,13 @@ import com.dialbird.app.data.config.QrMatrix
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
 import com.dialbird.app.data.config.SmbDvrConfig
 import com.dialbird.app.data.config.SourceSecrets
+import com.dialbird.app.data.config.TmdbConfig
+import com.dialbird.app.data.config.UserSyncBackend
+import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.db.PlaylistSourceEntity
+import com.dialbird.app.data.db.UserProfileEntity
 import com.dialbird.app.player.MediaTrackOption
+import com.dialbird.app.player.PlaybackConstants
 import com.dialbird.app.player.PlaybackErrorCode
 import com.dialbird.app.player.PlayerSlotState
 import com.dialbird.app.player.StreamDiagnosticsSnapshot
@@ -66,6 +71,7 @@ fun createAppleStrings(delegate: AppleStringsDelegate): Strings =
 abstract class ApplePlayerSlotHandleBase(
     val slotId: Int,
 ) : PlayerSlotHandle {
+    @Throws(Exception::class)
     final override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
         val resolved = withContext(Dispatchers.IO) { request.materializeAsync() }
         openResolvedStream(resolved = resolved, config = config)
@@ -75,6 +81,18 @@ abstract class ApplePlayerSlotHandleBase(
         resolved: ResolvedPlaybackRequest,
         config: SlotPlaybackConfig,
     )
+}
+
+/**
+ * Swift helper entry point for [PlayerSlotHandle.open]. Both [PlayerSlotHandle.open] and this
+ * wrapper declare `@Throws(Exception::class)` so a Kotlin exception raised while materializing
+ * or opening the request surfaces as a Swift `throws` error instead of terminating the app (audit C08).
+ */
+object AppleSlotOpener {
+    @Throws(Exception::class)
+    suspend fun openSlot(handle: PlayerSlotHandle, request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+        handle.open(request, config)
+    }
 }
 
 /**
@@ -99,6 +117,10 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         synchronized(listenerLock) {
             listeners.remove(listener)
         }
+    }
+
+    open override fun releaseAll() {
+        super.releaseAll()
     }
 
     private fun snapshotListeners(): List<PlaybackEngineListener> = synchronized(listenerLock) {
@@ -141,8 +163,24 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
                 hasMediaSession = config.enableMediaSession,
                 backupDnsAttempted = config.backupDnsAttempted,
                 isConnecting = true,
+                audioGainPercent = config.engineConfig.clampedAudioGainPercent,
             )
             cur + (slotId to next)
+        }
+    }
+
+    fun updateSlotEngineBackend(slotId: Int, backendName: String) {
+        _slots.update { cur ->
+            val prev = cur[slotId] ?: return@update cur
+            cur + (slotId to prev.copy(activeEngineBackend = backendName))
+        }
+    }
+
+    fun updateSlotAudioGainPercent(slotId: Int, percent: Int) {
+        val clamped = PlaybackConstants.clampAudioGainPercent(percent)
+        _slots.update { cur ->
+            val prev = cur[slotId] ?: return@update cur
+            cur + (slotId to prev.copy(audioGainPercent = clamped))
         }
     }
 
@@ -336,6 +374,34 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
         isDecoderFailure: Boolean = false,
         isCodecResourceExhausted: Boolean = false,
     ) {
+        emitSlotError(
+            slotId = slotId,
+            errorCode = errorCode,
+            localizedMessage = localizedMessage,
+            httpStatusCode = httpStatusCode,
+            transportErrorMessage = transportErrorMessage,
+            isBehindLiveWindow = isBehindLiveWindow,
+            isUnrecognizedFormat = isUnrecognizedFormat,
+            isAudioDecoderError = isAudioDecoderError,
+            isDecoderFailure = isDecoderFailure,
+            isCodecResourceExhausted = isCodecResourceExhausted,
+            retryAfterHeader = null,
+        )
+    }
+
+    fun emitSlotError(
+        slotId: Int,
+        errorCode: PlaybackErrorCode,
+        localizedMessage: String?,
+        httpStatusCode: Int?,
+        transportErrorMessage: String?,
+        isBehindLiveWindow: Boolean,
+        isUnrecognizedFormat: Boolean,
+        isAudioDecoderError: Boolean,
+        isDecoderFailure: Boolean,
+        isCodecResourceExhausted: Boolean,
+        retryAfterHeader: String?,
+    ) {
         _slots.update { cur ->
             val prev = cur[slotId] ?: return@update cur
             cur + (
@@ -354,7 +420,7 @@ abstract class ApplePlaybackEngineBase : PlaybackEngine {
             rawErrorCode = httpStatusCode ?: 0,
             localizedMessage = localizedMessage,
             httpStatusCode = httpStatusCode,
-            retryAfterHeader = null,
+            retryAfterHeader = retryAfterHeader,
             transportErrorMessage = transportErrorMessage,
             isBehindLiveWindow = isBehindLiveWindow,
             isUnrecognizedFormat = isUnrecognizedFormat,
@@ -383,6 +449,36 @@ object AppleModelBuilders {
         epgOffsetMinutes: Int,
         enabled: Boolean,
         includedGroupsJson: String?,
+    ): PlaylistSourceEntity = makePlaylistSource(
+        id = id,
+        name = name,
+        sourceType = sourceType,
+        classificationMode = classificationMode,
+        priority = priority,
+        maxConnections = maxConnections,
+        includeUnmatchedGroups = includeUnmatchedGroups,
+        includeSportsReplayVod = includeSportsReplayVod,
+        userAgent = userAgent,
+        epgOffsetMinutes = epgOffsetMinutes,
+        enabled = enabled,
+        includedGroupsJson = includedGroupsJson,
+        manualExpiryEpochSec = null,
+    )
+
+    fun makePlaylistSource(
+        id: String,
+        name: String,
+        sourceType: String,
+        classificationMode: String,
+        priority: Int,
+        maxConnections: Int,
+        includeUnmatchedGroups: Boolean,
+        includeSportsReplayVod: Boolean,
+        userAgent: String,
+        epgOffsetMinutes: Int,
+        enabled: Boolean,
+        includedGroupsJson: String?,
+        manualExpiryEpochSec: Long?,
     ): PlaylistSourceEntity = PlaylistSourceEntity(
         id = id,
         name = name,
@@ -396,6 +492,7 @@ object AppleModelBuilders {
         epgOffsetMinutes = epgOffsetMinutes,
         enabled = enabled,
         includedGroupsJson = includedGroupsJson,
+        manualExpiryEpochSec = manualExpiryEpochSec,
     )
 
     fun makeSourceSecrets(
@@ -415,13 +512,108 @@ object AppleModelBuilders {
         dispatcharrApiUsername: String,
         dispatcharrApiPassword: String,
         dispatcharrApiToken: String,
-    ): SourceSecrets = SourceSecrets(
+    ): SourceSecrets = makeSourceSecrets(
         playlistUrl = playlistUrl,
         epgUrl = epgUrl,
         xtreamBaseUrl = xtreamBaseUrl,
         xtreamBackupBaseUrl = xtreamBackupBaseUrl,
         xtreamUsername = xtreamUsername,
         xtreamPassword = xtreamPassword,
+        portalUrl = portalUrl,
+        portalMac = portalMac,
+        portalUser = portalUser,
+        portalPassword = portalPassword,
+        hdhomerunHost = hdhomerunHost,
+        dispatcharrUrl = dispatcharrUrl,
+        dispatcharrProfile = dispatcharrProfile,
+        dispatcharrApiUsername = dispatcharrApiUsername,
+        dispatcharrApiPassword = dispatcharrApiPassword,
+        dispatcharrApiToken = dispatcharrApiToken,
+        exportHeaderName = "",
+        exportHeaderValue = "",
+        configuredMaxConnections = null,
+        sharedConnectionAccount = "",
+    )
+
+    fun makeSourceSecrets(
+        playlistUrl: String,
+        epgUrl: String,
+        xtreamBaseUrl: String,
+        xtreamBackupBaseUrl: String,
+        xtreamUsername: String,
+        xtreamPassword: String,
+        portalUrl: String,
+        portalMac: String,
+        portalUser: String,
+        portalPassword: String,
+        hdhomerunHost: String,
+        dispatcharrUrl: String,
+        dispatcharrProfile: String,
+        dispatcharrApiUsername: String,
+        dispatcharrApiPassword: String,
+        dispatcharrApiToken: String,
+        exportHeaderName: String,
+        exportHeaderValue: String,
+        configuredMaxConnections: Int?,
+        sharedConnectionAccount: String,
+    ): SourceSecrets = makeSourceSecrets(
+        playlistUrl = playlistUrl,
+        epgUrl = epgUrl,
+        xtreamBaseUrl = xtreamBaseUrl,
+        xtreamBackupBaseUrl = xtreamBackupBaseUrl,
+        xtreamUsername = xtreamUsername,
+        xtreamPassword = xtreamPassword,
+        portalUrl = portalUrl,
+        portalMac = portalMac,
+        portalUser = portalUser,
+        portalPassword = portalPassword,
+        hdhomerunHost = hdhomerunHost,
+        dispatcharrUrl = dispatcharrUrl,
+        dispatcharrProfile = dispatcharrProfile,
+        dispatcharrApiUsername = dispatcharrApiUsername,
+        dispatcharrApiPassword = dispatcharrApiPassword,
+        dispatcharrApiToken = dispatcharrApiToken,
+        exportHeaderName = exportHeaderName,
+        exportHeaderValue = exportHeaderValue,
+        configuredMaxConnections = configuredMaxConnections,
+        sharedConnectionAccount = sharedConnectionAccount,
+        xtreamFallbackBaseUrls = emptyList(),
+    )
+
+    fun makeSourceSecrets(
+        playlistUrl: String,
+        epgUrl: String,
+        xtreamBaseUrl: String,
+        xtreamBackupBaseUrl: String,
+        xtreamUsername: String,
+        xtreamPassword: String,
+        portalUrl: String,
+        portalMac: String,
+        portalUser: String,
+        portalPassword: String,
+        hdhomerunHost: String,
+        dispatcharrUrl: String,
+        dispatcharrProfile: String,
+        dispatcharrApiUsername: String,
+        dispatcharrApiPassword: String,
+        dispatcharrApiToken: String,
+        exportHeaderName: String,
+        exportHeaderValue: String,
+        configuredMaxConnections: Int?,
+        sharedConnectionAccount: String,
+        xtreamFallbackBaseUrls: List<String>,
+    ): SourceSecrets = SourceSecrets(
+        playlistUrl = playlistUrl,
+        epgUrl = epgUrl,
+        xtreamBaseUrl = xtreamBaseUrl,
+        xtreamBackupBaseUrl = xtreamBackupBaseUrl,
+        xtreamFallbackBaseUrls = xtreamFallbackBaseUrls,
+        xtreamUsername = xtreamUsername,
+        xtreamPassword = xtreamPassword,
+        exportHeaderName = exportHeaderName,
+        exportHeaderValue = exportHeaderValue,
+        configuredMaxConnections = configuredMaxConnections,
+        sharedConnectionAccount = sharedConnectionAccount,
         portalUrl = portalUrl,
         portalMac = portalMac,
         portalUser = portalUser,
@@ -568,6 +760,52 @@ object AppleModelBuilders {
         backupDnsAttempted = false,
         externalSubtitles = emptyList(),
     )
+
+    fun makeUserProfile(
+        id: String = "",
+        name: String,
+        avatarColor: String = "#38BDF8",
+        isKidsProfile: Boolean = false,
+        pinHash: String = "",
+        allowedGroupsJson: String? = null,
+        countryFilterJson: String? = null,
+    ): UserProfileEntity = UserProfileEntity(
+        id = id,
+        name = name,
+        avatarColor = avatarColor,
+        isKidsProfile = isKidsProfile,
+        pinHash = pinHash,
+        allowedGroupsJson = allowedGroupsJson,
+        countryFilterJson = countryFilterJson,
+    )
+
+    fun makeUserSyncConfig(
+        enabled: Boolean,
+        backend: UserSyncBackend,
+        webDavBaseUrl: String = "",
+        webDavUsername: String = "",
+        webDavPassword: String = "",
+        webDavAllowPrivateLanHttp: Boolean = false,
+        smbRelativePath: String = "DialbirdSync/dialbird-sync.json",
+        syncPassphrase: String = "",
+    ): UserSyncConfig = UserSyncConfig(
+        enabled = enabled,
+        backend = backend,
+        webDavBaseUrl = webDavBaseUrl,
+        webDavUsername = webDavUsername,
+        webDavPassword = webDavPassword,
+        webDavAllowPrivateLanHttp = webDavAllowPrivateLanHttp,
+        smbRelativePath = smbRelativePath,
+        syncPassphrase = syncPassphrase,
+    )
+
+    fun makeTmdbConfig(
+        enabled: Boolean,
+        apiReadAccessToken: String = "",
+    ): TmdbConfig = TmdbConfig(
+        enabled = enabled,
+        apiReadAccessToken = apiReadAccessToken,
+    )
 }
 
 /** Deterministic Swift factories for sealed-class outcomes without relying on ObjC `data object` names. */
@@ -592,4 +830,13 @@ object AppleResultFactories {
     fun recordingNasMismatch(): RecordingRemoveResult = RecordingRemoveResult.NasTargetMismatch
     fun recordingStorageDeleteFailed(storage: String, reason: String): RecordingRemoveResult =
         RecordingRemoveResult.StorageDeleteFailed(storage = storage, reason = reason)
+
+    fun dvrScheduled(recording: Recording): AppleDvrScheduleResult =
+        AppleDvrScheduleResult.Scheduled(recording)
+
+    fun dvrScheduled(recording: Recording, appliedTrims: List<Recording>): AppleDvrScheduleResult =
+        AppleDvrScheduleResult.Scheduled(recording = recording, appliedTrims = appliedTrims)
+
+    fun dvrScheduleFailed(reason: String): AppleDvrScheduleResult =
+        AppleDvrScheduleResult.Failed(reason)
 }

@@ -72,10 +72,10 @@ actual fun KeyEvent.isDeleteKey(): Boolean = nativeKeyEvent.keyCode == AndroidKe
 
 actual fun KeyEvent.dialbirdDigitCharOrNull(): Char? {
     val kc = nativeKeyEvent.keyCode
-    return if (kc in AndroidKeyEvent.KEYCODE_0..AndroidKeyEvent.KEYCODE_9) {
-        ('0'.code + (kc - AndroidKeyEvent.KEYCODE_0)).toChar()
-    } else {
-        null
+    return when (kc) {
+        in AndroidKeyEvent.KEYCODE_0..AndroidKeyEvent.KEYCODE_9 -> ('0'.code + (kc - AndroidKeyEvent.KEYCODE_0)).toChar()
+        in AndroidKeyEvent.KEYCODE_NUMPAD_0..AndroidKeyEvent.KEYCODE_NUMPAD_9 -> ('0'.code + (kc - AndroidKeyEvent.KEYCODE_NUMPAD_0)).toChar()
+        else -> null
     }
 }
 

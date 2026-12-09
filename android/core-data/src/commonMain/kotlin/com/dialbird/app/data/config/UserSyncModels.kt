@@ -1,0 +1,198 @@
+package com.dialbird.app.data.config
+
+import com.dialbird.app.data.db.UserProfileEntity
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.Required
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class SyncedProfile(
+    val id: String,
+    val name: String,
+    val avatarColor: String = "#38BDF8",
+    val isKidsProfile: Boolean = false,
+    val pinHash: String = "",
+    val allowedGroupsJson: String? = null,
+    val countryFilterJson: String? = null,
+    val createdAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L,
+    val deleted: Boolean = false,
+    val plexHomeUserUuid: String? = null,
+)
+
+@Serializable
+data class SyncedFavorite(
+    val profileId: String = UserProfileEntity.DEFAULT_ID,
+    val channelId: String,
+    val addedEpochSec: Long = 0L,
+    val sortOrder: Int = 0,
+    val updatedAtEpochMs: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class SyncedWatchProgress(
+    val profileId: String = UserProfileEntity.DEFAULT_ID,
+    val itemKey: String,
+    val itemType: String,
+    val itemId: String,
+    val title: String,
+    val channelId: String? = null,
+    val positionMs: Long,
+    val durationMs: Long,
+    val updatedAtEpochMs: Long,
+    val partIndex: Int = 0,
+    val partPositionMs: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class SyncedChannelPref(
+    val channelId: String,
+    val hidden: Boolean = false,
+    val customEpgTvgId: String = "",
+    val epgOffsetMinutes: Int = 0,
+    val preferredVideoDecoder: String = "AUTO",
+    val preferredAudioMode: String = "AUTO",
+    val audioOffsetMs: Int = 0,
+    val customSortOrder: Int = 0,
+    val customTitle: String? = null,
+    val customGroup: String? = null,
+    val backupChannelId: String? = null,
+    val preferredEngine: String = "AUTO",
+    val audioGainPercent: Int = 100,
+    val updatedAtEpochMs: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class SyncedGroupPref(
+    val groupKey: String,
+    val hidden: Boolean = false,
+    val sortOrder: Int = 0,
+    val updatedAtEpochMs: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class SyncedUxSettings(
+    val showFormatBadges: Boolean = true,
+    val subUseMargins: Boolean = false,
+    val simpleTvMode: Boolean = false,
+    val rewindOnResumeSec: Int = 0,
+    val watchedThresholdPercent: Int = 90,
+    val dohEnabled: Boolean = false,
+    val dohProvider: String = "cloudflare",
+    val updatedAtEpochMs: Long = 0L,
+) {
+    fun normalized(): SyncedUxSettings = copy(
+        rewindOnResumeSec = rewindOnResumeSec.coerceIn(0, 30),
+        watchedThresholdPercent = watchedThresholdPercent.coerceIn(75, 98),
+        dohProvider = normalizeDohProviderId(dohProvider),
+    )
+
+    companion object {
+        val VALID_DOH_PROVIDERS: Set<String> = setOf("cloudflare", "quad9", "google")
+
+        fun normalizeDohProviderId(raw: String?): String {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return if (clean in VALID_DOH_PROVIDERS) clean else "cloudflare"
+        }
+    }
+}
+
+@Serializable
+data class VodWatchlistItem(
+    val profileId: String = UserProfileEntity.DEFAULT_ID,
+    val itemKey: String,
+    val itemKind: String,
+    val itemId: String,
+    val sourceId: String = "",
+    val title: String,
+    val posterUrl: String = "",
+    val year: String = "",
+    val serverIdentity: String = "",
+    val userIdentity: String = "",
+    val contentRating: String = "",
+    val categoryName: String = "",
+    val addedAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class FollowedProgrammeRule(
+    val id: String,
+    val profileId: String = UserProfileEntity.DEFAULT_ID,
+    val titleQuery: String,
+    val channelId: String? = null,
+    val channelName: String? = null,
+    val notifyBeforeMinutes: Int = 10,
+    val notifyEnabled: Boolean = true,
+    val autoRecord: Boolean = false,
+    val createdAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L,
+    val deleted: Boolean = false,
+)
+
+@Serializable
+data class SpeedTestHistoryEntry(
+    val id: String,
+    val testedAtEpochMs: Long,
+    val targetLabel: String = "",
+    val downloadMbps: Double = 0.0,
+    val latencyMs: Long = 0L,
+    val jitterMs: Long = 0L,
+    val packetLossPercent: Double = 0.0,
+    val protocol: String = "HTTPS",
+    val detail: String = "",
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class UserSyncPayload(
+    @Required val app: String = "Dialbird",
+    @Required val schemaVersion: Int = CURRENT_SYNC_SCHEMA_VERSION,
+    @Required val exportedAtEpochMs: Long = 0L,
+    @Required val deviceId: String = "",
+    val profiles: List<SyncedProfile> = emptyList(),
+    val favorites: List<SyncedFavorite> = emptyList(),
+    val watchProgress: List<SyncedWatchProgress> = emptyList(),
+    val channelPrefs: List<SyncedChannelPref> = emptyList(),
+    val groupPrefs: List<SyncedGroupPref> = emptyList(),
+    val uxSettings: SyncedUxSettings? = null,
+    val vodWatchlist: List<VodWatchlistItem> = emptyList(),
+    val followedProgrammes: List<FollowedProgrammeRule> = emptyList(),
+    val speedTestHistory: List<SpeedTestHistoryEntry> = emptyList(),
+    val enabledAppModules: EnabledAppModules? = null,
+    val enabledAppModulesUpdatedAtEpochMs: Long = 0L,
+) {
+    companion object {
+        const val CURRENT_SYNC_SCHEMA_VERSION = 2
+    }
+}
+
+@Serializable
+data class UserSyncTombstoneState(
+    val favoriteTombstones: Map<String, Long> = emptyMap(), // "$profileId|$channelId" -> deletedAtEpochMs
+    val progressTombstones: Map<String, Long> = emptyMap(), // "$profileId|$itemKey" -> deletedAtEpochMs
+    val profileTombstones: Map<String, Long> = emptyMap(),  // profileId -> deletedAtEpochMs
+    val favoriteUpdatedAt: Map<String, Long> = emptyMap(),
+    val channelPrefUpdatedAt: Map<String, Long> = emptyMap(),
+    val groupPrefUpdatedAt: Map<String, Long> = emptyMap(),
+    val profileUpdatedAt: Map<String, Long> = emptyMap(),
+    val lastKnownEnabledModules: EnabledAppModules? = null,
+    val enabledModulesUpdatedAtMs: Long = 0L,
+)
+
+sealed class UserSyncResult {
+    data class Success(
+        val mergedPayload: UserSyncPayload,
+        val hadRemoteSnapshot: Boolean,
+        val syncedAtEpochMs: Long,
+    ) : UserSyncResult()
+
+    data object NotConfigured : UserSyncResult()
+
+    data class Failed(val reason: String) : UserSyncResult()
+}

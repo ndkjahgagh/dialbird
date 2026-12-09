@@ -1,6 +1,5 @@
 package com.dialbird.app
 
-import com.dialbird.app.data.config.BackupChannelPrefEntry
 import com.dialbird.app.data.config.BackupPlaybackSettings
 import com.dialbird.app.data.config.ConfigBackupCodec
 import com.dialbird.app.data.config.InMemorySecretStore

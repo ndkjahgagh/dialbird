@@ -31,7 +31,15 @@ func toKotlinBooleanArray(_ bits: [Bool]) -> KotlinBooleanArray {
     return arr
 }
 
-/// Formats localized printf-style templates (`%@`, `%s`, `%lld`, `%d`, `%1$@`, `%1$lld`, `%%`)
+/// Normalizes Kotlin/Native SKIE suspend boolean return values (`Bool` or boxed `KotlinBoolean`) to `Bool`.
+func dialbirdUnwrapBool(_ value: Any?) -> Bool {
+    if let b = value as? Bool { return b }
+    if let kb = value as? KotlinBoolean { return kb.boolValue }
+    if let num = value as? NSNumber { return num.boolValue }
+    return false
+}
+
+/// Formats localized printf-style templates (`%@`, `%s`, `%lld`, `%02d`, `%.2f`, `%1$@`, `%1$lld`, `%%`)
 /// without C-variadic UB when Kotlin forwards boxed primitives inside `[Any]`.
 func dialbirdFormatString(_ template: String, args: [Any]) -> String {
     guard !args.isEmpty, template.contains("%") else {
@@ -75,11 +83,13 @@ func dialbirdFormatString(_ template: String, args: [Any]) -> String {
             scan = afterPercent
         }
 
-        // Skip optional width/flags like `02` or `.1`
+        // Capture optional width/flags/precision like `02`, `.2`, `-10`, `+`
+        let modStart = scan
         while scan < template.endIndex,
               template[scan].isNumber || template[scan] == "." || template[scan] == "-" || template[scan] == "+" {
             scan = template.index(after: scan)
         }
+        let modifier = String(template[modStart..<scan])
 
         var consumed = false
         var spec = ""
@@ -111,19 +121,28 @@ func dialbirdFormatString(_ template: String, args: [Any]) -> String {
             switch spec {
             case "lld", "ld", "d", "i":
                 if let n = value as? NSNumber {
-                    result.append(String(n.int64Value))
+                    result.append(formatInteger(n.int64Value, modifier: modifier))
+                } else if let i = value as? Int {
+                    result.append(formatInteger(Int64(i), modifier: modifier))
+                } else if let i = value as? Int64 {
+                    result.append(formatInteger(i, modifier: modifier))
+                } else if let i = value as? Int32 {
+                    result.append(formatInteger(Int64(i), modifier: modifier))
                 } else {
                     result.append(String(describing: value))
                 }
             case "llu", "lu", "u":
                 if let n = value as? NSNumber {
-                    result.append(String(n.uint64Value))
+                    result.append(formatUnsignedInteger(n.uint64Value, modifier: modifier))
+                } else if let u = value as? UInt64 {
+                    result.append(formatUnsignedInteger(u, modifier: modifier))
                 } else {
                     result.append(String(describing: value))
                 }
             case "f":
-                if let n = value as? NSNumber {
-                    result.append(String(format: "%.1f", n.doubleValue))
+                let dbl: Double? = (value as? NSNumber)?.doubleValue ?? (value as? Double) ?? (value as? Float).map(Double.init)
+                if let d = dbl {
+                    result.append(formatFloat(d, modifier: modifier))
                 } else {
                     result.append(String(describing: value))
                 }
@@ -136,7 +155,66 @@ func dialbirdFormatString(_ template: String, args: [Any]) -> String {
     return result
 }
 
+private func formatInteger(_ value: Int64, modifier: String) -> String {
+    let showPlus = modifier.contains("+")
+    let zeroPad = modifier.drop(while: { $0 == "+" || $0 == "-" }).hasPrefix("0")
+    let leftAlign = modifier.contains("-")
+    let widthStr = modifier.split(separator: ".").first.map {
+        $0.filter { $0.isNumber }
+    } ?? ""
+    let width = Int(widthStr) ?? 0
+
+    let negative = value < 0
+    let absStr = value == Int64.min ? "9223372036854775808" : String(abs(value))
+    let sign = negative ? "-" : (showPlus ? "+" : "")
+
+    if width <= sign.count + absStr.count {
+        return sign + absStr
+    }
+    let padCount = width - (sign.count + absStr.count)
+    if leftAlign {
+        return sign + absStr + String(repeating: " ", count: padCount)
+    } else if zeroPad {
+        return sign + String(repeating: "0", count: padCount) + absStr
+    } else {
+        return String(repeating: " ", count: padCount) + sign + absStr
+    }
+}
+
+private func formatUnsignedInteger(_ value: UInt64, modifier: String) -> String {
+    let zeroPad = modifier.drop(while: { $0 == "+" || $0 == "-" }).hasPrefix("0")
+    let leftAlign = modifier.contains("-")
+    let widthStr = modifier.split(separator: ".").first.map {
+        $0.filter { $0.isNumber }
+    } ?? ""
+    let width = Int(widthStr) ?? 0
+    let str = String(value)
+    if width <= str.count { return str }
+    let padCount = width - str.count
+    if leftAlign {
+        return str + String(repeating: " ", count: padCount)
+    } else if zeroPad {
+        return String(repeating: "0", count: padCount) + str
+    } else {
+        return String(repeating: " ", count: padCount) + str
+    }
+}
+
+private func formatFloat(_ value: Double, modifier: String) -> String {
+    let precision: Int
+    if let dotIdx = modifier.firstIndex(of: ".") {
+        let afterDot = modifier[modifier.index(after: dotIdx)...].prefix(while: { $0.isNumber })
+        precision = min(12, max(0, Int(afterDot) ?? 1))
+    } else {
+        precision = 1
+    }
+    return String(format: "%.\(precision)f", value)
+}
+
 enum DialbirdTimeFormatter {
+    private static let cacheLock = NSLock()
+    private static var formatterCache: [String: DateFormatter] = [:]
+
     static func resolvedTimeZone(useDeviceLocal: Bool, manualId: String) -> TimeZone {
         if !useDeviceLocal, !manualId.isEmpty, let tz = TimeZone(identifier: manualId) {
             return tz
@@ -149,10 +227,16 @@ enum DialbirdTimeFormatter {
         use24Hour: Bool,
         timeZone: TimeZone = .current
     ) -> String {
-        let formatter = DateFormatter()
-        formatter.timeZone = timeZone
-        formatter.locale = Locale(identifier: use24Hour ? "en_GB" : "en_US_POSIX")
-        formatter.dateFormat = use24Hour ? "HH:mm" : "h:mm a"
+        let key = "clock|\(use24Hour)|\(timeZone.identifier)"
+        let formatter = cachedFormatter(forKey: key) {
+            let f = DateFormatter()
+            f.timeZone = timeZone
+            f.locale = Locale(identifier: use24Hour ? "en_GB" : "en_US_POSIX")
+            f.dateFormat = use24Hour ? "HH:mm" : "h:mm a"
+            return f
+        }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epochSec)))
     }
 
@@ -161,14 +245,18 @@ enum DialbirdTimeFormatter {
         use24Hour: Bool,
         timeZone: TimeZone = .current
     ) -> String {
-        let formatter = DateFormatter()
-        formatter.timeZone = timeZone
-        formatter.locale = Locale.current
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        if use24Hour {
-            formatter.locale = Locale(identifier: "en_GB")
+        let localeId = use24Hour ? "en_GB" : Locale.current.identifier
+        let key = "datetime|\(use24Hour)|\(timeZone.identifier)|\(localeId)"
+        let formatter = cachedFormatter(forKey: key) {
+            let f = DateFormatter()
+            f.timeZone = timeZone
+            f.locale = Locale(identifier: localeId)
+            f.dateStyle = .medium
+            f.timeStyle = .short
+            return f
         }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0))
     }
 
@@ -181,5 +269,19 @@ enum DialbirdTimeFormatter {
             return String(format: "%d:%02d:%02d", hours, mins, secs)
         }
         return String(format: "%d:%02d", mins, secs)
+    }
+
+    private static func cachedFormatter(forKey key: String, build: () -> DateFormatter) -> DateFormatter {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let existing = formatterCache[key] {
+            return existing
+        }
+        let created = build()
+        if formatterCache.count > 32 {
+            formatterCache.removeAll(keepingCapacity: true)
+        }
+        formatterCache[key] = created
+        return created
     }
 }

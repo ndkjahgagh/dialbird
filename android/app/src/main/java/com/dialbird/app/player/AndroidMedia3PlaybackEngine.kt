@@ -26,7 +26,83 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Weakly-scoped bridge exposing Media3 Slot 0's native [Cue] list (preserving [Cue.bitmap]) and
+ * HDR dimming metadata to platform Compose overlays without leaking [IptvPlayerPool] instances.
+ */
+@OptIn(UnstableApi::class)
+internal object NativeSubtitleCueBridge {
+    data class Slot0CueSnapshot(
+        val cues: List<Cue> = emptyList(),
+        val isMedia3Slot0Active: Boolean = false,
+        val hdrFormat: String = "SDR",
+        val pgsHdrBrightnessPercent: Int = PgsMergeSubtitleParserFactory.MAX_BRIGHTNESS_PERCENT,
+    )
+
+    private val lock = Any()
+    private var ownerRef: WeakReference<IptvPlayerPool>? = null
+    private val _slot0State = MutableStateFlow(Slot0CueSnapshot())
+    val slot0State: StateFlow<Slot0CueSnapshot> = _slot0State.asStateFlow()
+
+    fun markSlot0Active(
+        pool: IptvPlayerPool,
+        hdrFormat: String,
+        brightnessPercent: Int,
+    ) {
+        synchronized(lock) {
+            ownerRef = WeakReference(pool)
+            _slot0State.value = _slot0State.value.copy(
+                isMedia3Slot0Active = true,
+                hdrFormat = hdrFormat,
+                pgsHdrBrightnessPercent = PgsMergeSubtitleParserFactory.clampBrightnessPercent(brightnessPercent),
+            )
+        }
+    }
+
+    fun updateSlot0Cues(
+        pool: IptvPlayerPool,
+        cues: List<Cue>,
+        hdrFormat: String,
+        brightnessPercent: Int,
+    ) {
+        synchronized(lock) {
+            ownerRef = WeakReference(pool)
+            _slot0State.value = Slot0CueSnapshot(
+                cues = cues,
+                isMedia3Slot0Active = true,
+                hdrFormat = hdrFormat,
+                pgsHdrBrightnessPercent = PgsMergeSubtitleParserFactory.clampBrightnessPercent(brightnessPercent),
+            )
+        }
+    }
+
+    fun updateSlot0HdrState(
+        pool: IptvPlayerPool,
+        hdrFormat: String,
+        brightnessPercent: Int,
+    ) {
+        synchronized(lock) {
+            if (ownerRef?.get() !== pool) return
+            _slot0State.value = _slot0State.value.copy(
+                hdrFormat = hdrFormat,
+                pgsHdrBrightnessPercent = PgsMergeSubtitleParserFactory.clampBrightnessPercent(brightnessPercent),
+            )
+        }
+    }
+
+    fun clearIfOwner(pool: IptvPlayerPool) {
+        synchronized(lock) {
+            val owner = ownerRef?.get()
+            if (owner == null || owner === pool) {
+                ownerRef = null
+                _slot0State.value = Slot0CueSnapshot()
+            }
+        }
+    }
+}
 
 /**
  * Android Media3 / ExoPlayer implementation of [PlaybackEngine] delegating to [IptvPlayerPool].
@@ -38,6 +114,7 @@ class AndroidMedia3PlaybackEngine(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stateLock = Any()
+    private val lifecycleCoordinator = SlotLifecycleCoordinator()
     private val handles = LinkedHashMap<Int, AndroidMedia3SlotHandle>()
     private val slotConfigs = LinkedHashMap<Int, SlotPlaybackConfig>()
     private val lastRequests = LinkedHashMap<Int, ResolvedPlaybackRequest>()
@@ -47,6 +124,13 @@ class AndroidMedia3PlaybackEngine(
 
     private val _slots = MutableStateFlow<Map<Int, PlayerSlotState>>(emptyMap())
     override val slots: StateFlow<Map<Int, PlayerSlotState>> = _slots.asStateFlow()
+
+    /** Per-slot local PCM gain/loudness feedback in dB applied by [BroadcastLoudnessAudioProcessor]. */
+    private val _audioGainFeedbackDb = MutableStateFlow<Map<Int, Float>>(emptyMap())
+    val audioGainFeedbackDb: StateFlow<Map<Int, Float>> = _audioGainFeedbackDb.asStateFlow()
+
+    /** Native Media3 cues for active Slot 0 preserving [Cue.bitmap] for PGS/VobSub/DVB rendering. */
+    val nativeSlot0Cues: StateFlow<List<Cue>> = pool.slot0NativeCues
 
     private val observer = object : IptvPlayerPool.SlotEventObserver {
         override fun onSlotUpdated(slotIndex: Int) {
@@ -80,6 +164,7 @@ class AndroidMedia3PlaybackEngine(
             synchronized(stateLock) {
                 cachedDiagnostics.remove(slotIndex)
             }
+            _audioGainFeedbackDb.update { it - slotIndex }
             _slots.update { it - slotIndex }
         }
     }
@@ -144,7 +229,10 @@ class AndroidMedia3PlaybackEngine(
             }?.value?.firstOrNull()
             val isAudioErr = IptvPlayerPool.isAudioDecoderError(error)
             val event = SlotErrorEvent(
-                errorCode = IptvPlayerPool.classifyErrorCode(error),
+                errorCode = IptvPlayerPool.classifyErrorCode(
+                    error,
+                    isMultiView = pool.getSlot(slotIdx)?.isMultiViewMode == true,
+                ),
                 rawErrorCode = error.errorCode,
                 localizedMessage = error.localizedMessage,
                 httpStatusCode = response?.responseCode,
@@ -180,6 +268,16 @@ class AndroidMedia3PlaybackEngine(
         pool.onStreamUnavailableCode = null
         pool.onPlayerError = null
         listeners.clear()
+        synchronized(stateLock) {
+            handles.clear()
+            slotConfigs.clear()
+            lastRequests.clear()
+            decoderOverrides.clear()
+            cachedDiagnostics.clear()
+        }
+        _audioGainFeedbackDb.value = emptyMap()
+        _slots.value = emptyMap()
+        runOnMain { pool.releaseAll() }
     }
 
     override fun addListener(listener: PlaybackEngineListener) {
@@ -193,7 +291,11 @@ class AndroidMedia3PlaybackEngine(
     override fun acquireSlot(slotId: Int): PlayerSlotHandle = synchronized(stateLock) {
         val handle = handles.getOrPut(slotId) { AndroidMedia3SlotHandle(slotId) }
         if (slotId !in _slots.value) {
-            val initial = buildStateFromPool(slotId) ?: PlayerSlotState(slotId = slotId)
+            val initial = if (Looper.myLooper() == Looper.getMainLooper()) {
+                buildStateFromPool(slotId) ?: PlayerSlotState(slotId = slotId)
+            } else {
+                PlayerSlotState(slotId = slotId)
+            }
             _slots.update { it + (slotId to initial) }
         }
         handle
@@ -220,12 +322,44 @@ class AndroidMedia3PlaybackEngine(
     }
 
     override fun updateAudioSyncOffsetMs(offsetMs: Int) {
-        pool.updateAudioSyncOffsetMs(offsetMs)
+        val clamped = offsetMs.coerceIn(-1000, 1000)
+        synchronized(stateLock) {
+            for (slotId in slotConfigs.keys.toList()) {
+                slotConfigs[slotId]?.let { cfg ->
+                    slotConfigs[slotId] = cfg.copy(
+                        engineConfig = cfg.engineConfig.copy(audioSyncOffsetMs = clamped),
+                    )
+                }
+            }
+        }
+        pool.updateAudioSyncOffsetMs(clamped)
     }
 
     override fun updateBroadcastLoudnessMode(mode: BroadcastLoudnessMode) {
         pool.updateBroadcastLoudnessMode(mode)
     }
+
+    /** Returns the latest measured/applied local PCM gain in dB from [BroadcastLoudnessAudioProcessor]. */
+    fun getAppliedLoudnessGainDb(slotId: Int): Float = pool.getAppliedLoudnessGainDb(slotId)
+
+    /** Binds the active [AssOverlayController] for libass / ass-media subtitle overlay lifecycle. */
+    fun bindAssOverlayController(controller: AssOverlayController?) {
+        pool.bindAssOverlayController(controller)
+    }
+
+    /** Enables or disables ExoPlayer scrubbing optimization during seek-bar drags on [slotId]. */
+    fun setScrubbingModeEnabled(slotId: Int, enabled: Boolean) {
+        runOnMain { pool.setScrubbingModeEnabled(slotId, enabled) }
+    }
+
+    internal fun deviceCapabilitySnapshotOrNull(): DeviceCapabilitySnapshot? =
+        runCatching { DeviceMediaCapabilities.get(pool.appContext) }.getOrNull()
+
+    internal fun supportsH264Hi10pHardware(): Boolean =
+        runCatching { DeviceMediaCapabilities.supportsH264Hi10pHardware(pool.appContext) }.getOrDefault(false)
+
+    internal fun hasMediaTekVc1Quirk(): Boolean =
+        runCatching { DeviceMediaCapabilities.hasMediaTekVc1Quirk(pool.appContext) }.getOrDefault(false)
 
     override fun applyLiveSettings(slotId: Int, config: PlayerEngineConfig, aspectMode: VideoAspectMode) {
         runOnMain {
@@ -234,30 +368,51 @@ class AndroidMedia3PlaybackEngine(
     }
 
     override fun releaseSlot(slotId: Int) {
+        val token: Long
         synchronized(stateLock) {
             handles.remove(slotId)
             slotConfigs.remove(slotId)
             lastRequests.remove(slotId)
             decoderOverrides.remove(slotId)
             cachedDiagnostics.remove(slotId)
+            token = lifecycleCoordinator.beginReleaseSlot(slotId)
         }
         runOnMain {
-            pool.releaseSlot(slotId)
+            val shouldRelease = synchronized(stateLock) {
+                lifecycleCoordinator.shouldExecuteReleaseSlot(slotId, token)
+            }
+            if (shouldRelease) {
+                pool.releaseSlot(slotId)
+            }
         }
+        _audioGainFeedbackDb.update { it - slotId }
         _slots.update { it - slotId }
     }
 
     override fun releaseAll() {
+        val token: SlotLifecycleCoordinator.ReleaseAllToken
         synchronized(stateLock) {
             handles.clear()
             slotConfigs.clear()
             lastRequests.clear()
             decoderOverrides.clear()
             cachedDiagnostics.clear()
+            token = lifecycleCoordinator.beginReleaseAll()
         }
         runOnMain {
-            pool.releaseAll()
+            val releaseWholePool = synchronized(stateLock) {
+                lifecycleCoordinator.shouldExecuteReleaseAll(token)
+            }
+            if (releaseWholePool) {
+                pool.releaseAll()
+            } else {
+                val staleIds = synchronized(stateLock) {
+                    lifecycleCoordinator.staleSlotsAfterReleaseAll(pool.activeSlotIndices(), token)
+                }
+                staleIds.forEach { pool.releaseSlot(it) }
+            }
         }
+        _audioGainFeedbackDb.value = emptyMap()
         _slots.value = emptyMap()
     }
 
@@ -295,13 +450,30 @@ class AndroidMedia3PlaybackEngine(
         val playbackState = player.playbackState
         val hasError = player.playerError != null
         val status = toSlotPlaybackStatus(playbackState, hasError)
-        pool.captureDiagnostics(slotId)?.let { diag ->
+        val diag = pool.captureDiagnostics(slotId)?.also { captured ->
             synchronized(stateLock) {
-                cachedDiagnostics[slotId] = diag
+                cachedDiagnostics[slotId] = captured
             }
-        }
+        } ?: synchronized(stateLock) { cachedDiagnostics[slotId] }
+        val appliedGainDb = pool.getAppliedLoudnessGainDb(slotId)
+        _audioGainFeedbackDb.update { it + (slotId to appliedGainDb) }
         val prev = _slots.value[slotId]
-        val hdrFmt = player.videoFormat?.let { IptvPlayerPool.detectHdrFormat(it) } ?: "SDR"
+        val videoFormat = player.videoFormat
+        val audioFormat = player.audioFormat
+        val hdrFmt = diag?.hdrFormat?.takeIf { it.isNotBlank() }
+            ?: videoFormat?.let { IptvPlayerPool.detectHdrFormat(it) }
+            ?: "SDR"
+        val dvProfile = diag?.dolbyVisionProfile?.takeIf { it > 0 }
+            ?: IptvPlayerPool.extractDolbyVisionProfile(videoFormat)
+        val audioObjFmt = diag?.audioObjectFormat?.takeIf { it.isNotBlank() }
+            ?: IptvPlayerPool.extractAudioObjectFormat(audioFormat, managed.bitstreamPassthroughActive)
+        val imaxEnhanced = diag?.isImaxEnhanced ?: PremiumFormatFormatter.detectImaxEnhanced(
+            audioMime = audioFormat?.sampleMimeType.orEmpty(),
+            audioCodec = audioFormat?.codecs.orEmpty(),
+            audioObjectFormat = audioObjFmt,
+            title = videoFormat?.label ?: audioFormat?.label.orEmpty(),
+            aspectRatio = managed.displayAspectRatio,
+        )
         return PlayerSlotState(
             slotId = slotId,
             channelId = managed.currentChannelId,
@@ -322,7 +494,11 @@ class AndroidMedia3PlaybackEngine(
             audioTracks = pool.getAvailableTracks(slotId, C.TRACK_TYPE_AUDIO),
             subtitleTracks = pool.getAvailableTracks(slotId, C.TRACK_TYPE_TEXT),
             cues = prev?.cues.orEmpty(),
-            errorCode = if (hasError) IptvPlayerPool.classifyErrorCode(player.playerError) else PlaybackErrorCode.NONE,
+            errorCode = if (hasError) {
+                IptvPlayerPool.classifyErrorCode(player.playerError, isMultiView = managed.isMultiViewMode)
+            } else {
+                PlaybackErrorCode.NONE
+            },
             errorMessage = if (hasError) player.playerError?.localizedMessage else null,
             prepGen = managed.prepGen,
             currentStreamUrl = managed.currentStreamUrl,
@@ -336,6 +512,11 @@ class AndroidMedia3PlaybackEngine(
             jellyfinTranscodeFallbackAttempted = managed.jellyfinTranscodeFallbackAttempted,
             hdrFormat = hdrFmt,
             isConnecting = managed.portalJob?.isActive == true,
+            audioGainPercent = managed.audioGainPercent,
+            activeEngineBackend = BACKEND_NAME,
+            dolbyVisionProfile = dvProfile,
+            audioObjectFormat = audioObjFmt,
+            isImaxEnhanced = imaxEnhanced,
         )
     }
 
@@ -367,7 +548,14 @@ class AndroidMedia3PlaybackEngine(
     ) : PlayerSlotHandle {
 
         override suspend fun open(request: ResolvedPlaybackRequest, config: SlotPlaybackConfig) {
+            val openToken = synchronized(stateLock) {
+                lifecycleCoordinator.beginOpen(slotId)
+            }
             withContext(Dispatchers.Main.immediate) {
+                val stillCurrent = synchronized(stateLock) {
+                    lifecycleCoordinator.isOpenStillCurrent(slotId, openToken)
+                }
+                if (!stillCurrent) return@withContext
                 val decoderOverride = synchronized(stateLock) {
                     val prevCfg = slotConfigs[slotId]
                     val sameChannelRetry = prevCfg != null &&
@@ -433,7 +621,7 @@ class AndroidMedia3PlaybackEngine(
 
         override fun seekTo(positionMs: Long) {
             runOnMain {
-                pool.getSlot(slotId)?.player?.seekTo(positionMs)
+                pool.seekCoalesced(slotId, positionMs)
                 refreshSlotState(slotId)
             }
         }
@@ -463,8 +651,16 @@ class AndroidMedia3PlaybackEngine(
         }
 
         override fun setAudioDelayMs(delayMs: Long) {
+            val clamped = delayMs.coerceIn(-1000L, 1000L).toInt()
+            synchronized(stateLock) {
+                slotConfigs[slotId]?.let { cfg ->
+                    slotConfigs[slotId] = cfg.copy(
+                        engineConfig = cfg.engineConfig.copy(audioSyncOffsetMs = clamped),
+                    )
+                }
+            }
             runOnMain {
-                pool.updateAudioSyncOffsetMs(delayMs.toInt())
+                pool.updateAudioSyncOffsetMs(clamped)
             }
         }
 
@@ -476,6 +672,21 @@ class AndroidMedia3PlaybackEngine(
             }
             runOnMain {
                 pool.updateBroadcastLoudnessMode(mode)
+            }
+        }
+
+        override fun setAudioGainPercent(percent: Int) {
+            val clamped = PlaybackConstants.clampAudioGainPercent(percent)
+            synchronized(stateLock) {
+                slotConfigs[slotId]?.let { cfg ->
+                    slotConfigs[slotId] = cfg.copy(
+                        engineConfig = cfg.engineConfig.copy(audioGainPercent = clamped),
+                    )
+                }
+            }
+            runOnMain {
+                pool.setAudioGainPercent(slotId, clamped)
+                refreshSlotState(slotId)
             }
         }
 
@@ -509,6 +720,16 @@ class AndroidMedia3PlaybackEngine(
             }
             if (cfg != null) {
                 runOnMain {
+                    val existingSlot = pool.getSlot(slotId)
+                    val resumePositionMs = if (!cfg.isLive) {
+                        existingSlot?.player?.currentPosition?.takeIf { it > 0L }
+                            ?: existingSlot?.lastPositionMs?.takeIf { it != C.TIME_UNSET && it > 0L }
+                            ?: cfg.startPositionMs
+                            ?: C.TIME_UNSET
+                    } else {
+                        C.TIME_UNSET
+                    }
+                    val effectivePlayWhenReady = existingSlot?.player?.playWhenReady ?: cfg.playWhenReady
                     val effective = cfg.engineConfig.copy(
                         videoDecoderMode = mode ?: cfg.engineConfig.videoDecoderMode,
                         broadcastLoudnessMode = cfg.loudnessMode,
@@ -528,8 +749,8 @@ class AndroidMedia3PlaybackEngine(
                             request = req,
                             isLive = cfg.isLive,
                             forcedFormat = cfg.forcedFormat,
-                            playWhenReady = cfg.playWhenReady,
-                            startPositionMs = cfg.startPositionMs ?: C.TIME_UNSET,
+                            playWhenReady = effectivePlayWhenReady,
+                            startPositionMs = resumePositionMs,
                             isVodReplay = cfg.isVodReplay,
                             subtitleConfigurations = buildSubtitleConfigs(cfg),
                             bypassVodDiskCache = cfg.bypassVodDiskCache,
@@ -598,4 +819,66 @@ class AndroidMedia3PlaybackEngine(
             }
         }
     }
+
+    companion object {
+        const val BACKEND_NAME = "Media3"
+    }
+}
+
+/**
+ * Coordinates per-slot and pool-wide lifecycle epochs so an asynchronous `releaseSlot` /
+ * `releaseAll` posted from a background thread cannot clobber a newer `open` on the same slot,
+ * and a queued `open` superseded by `releaseSlot` / `releaseAll` aborts before touching [IptvPlayerPool].
+ */
+internal class SlotLifecycleCoordinator {
+    data class OpenToken(
+        val slotEpoch: Long,
+        val releaseAllEpoch: Long,
+    )
+
+    data class ReleaseAllToken(
+        val releaseAllEpoch: Long,
+        val capturedSlotEpochs: Map<Int, Long>,
+    )
+
+    private val slotEpochs = HashMap<Int, Long>()
+    private var releaseAllEpoch: Long = 0L
+
+    fun beginOpen(slotId: Int): OpenToken {
+        val next = (slotEpochs[slotId] ?: 0L) + 1L
+        slotEpochs[slotId] = next
+        return OpenToken(slotEpoch = next, releaseAllEpoch = releaseAllEpoch)
+    }
+
+    fun isOpenStillCurrent(slotId: Int, token: OpenToken): Boolean =
+        (slotEpochs[slotId] ?: 0L) == token.slotEpoch && releaseAllEpoch == token.releaseAllEpoch
+
+    fun beginReleaseSlot(slotId: Int): Long {
+        val next = (slotEpochs[slotId] ?: 0L) + 1L
+        slotEpochs[slotId] = next
+        return next
+    }
+
+    fun shouldExecuteReleaseSlot(slotId: Int, releaseToken: Long): Boolean =
+        (slotEpochs[slotId] ?: 0L) == releaseToken
+
+    fun beginReleaseAll(): ReleaseAllToken {
+        val nextAll = ++releaseAllEpoch
+        for (k in slotEpochs.keys.toList()) {
+            slotEpochs[k] = (slotEpochs[k] ?: 0L) + 1L
+        }
+        return ReleaseAllToken(
+            releaseAllEpoch = nextAll,
+            capturedSlotEpochs = HashMap(slotEpochs),
+        )
+    }
+
+    fun shouldExecuteReleaseAll(token: ReleaseAllToken): Boolean =
+        releaseAllEpoch == token.releaseAllEpoch &&
+            slotEpochs.none { (id, ep) -> ep != (token.capturedSlotEpochs[id] ?: 0L) }
+
+    fun staleSlotsAfterReleaseAll(activeSlotIds: Collection<Int>, token: ReleaseAllToken): List<Int> =
+        activeSlotIds.filter { id ->
+            (slotEpochs[id] ?: 0L) == (token.capturedSlotEpochs[id] ?: 0L)
+        }
 }
