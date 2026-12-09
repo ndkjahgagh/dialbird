@@ -99,7 +99,7 @@ The verifier opens nested runtime JARs, inspects native libraries for prohibited
 
 ### Windows LGPL companion source archive & MSIX release gate
 
-Every public Windows MSIX release publishes a companion LGPL corresponding-source archive (`DialbirdDesktop-<version>-windows-x86_64-lgpl-sources.zip`) alongside `DialbirdDesktop.msix` on `https://github.com/ndkjahgagh/dialbird/releases`.
+Every public Windows MSIX release publishes a companion LGPL corresponding-source archive (`DialbirdDesktop-<version>-windows-x86_64-lgpl-sources.zip`) alongside `DialbirdDesktop.msix` on `https://gitlab.com/dialbird-app/dialbird/-/releases`.
 
 - [`WINDOWS-NATIVE-INVENTORY.json`](../android/app-desktop/src/main/resources/licenses/WINDOWS-NATIVE-INVENTORY.json) pins the exact `libmpv-2.dll` size and SHA-256 digest, the `zhongfly/mpv-winbuild` LGPL build tag (`-Dgpl=false`), the embedded LGPL component versions/revisions (`libmpv`, `ffmpeg`, `libplacebo`, `libbluray`, `libudfread`, `fribidi`), and the required companion `MANIFEST.json` source archives (`mpv-winbuild-recipe`, `libmpv`, `ffmpeg`, `libplacebo`, `libplacebo-patches`, `libbluray`, `libudfread`, `fribidi`).
 - When building a public Windows MSIX release, pass `-RequireReleaseSourceMaterials` together with `-ReleaseSourceMaterialsZip`, `-ReleaseSourceMaterialsSha256`, and `-ReleaseSourceUrl` to [`windows/scripts/build-msix.ps1`](../windows/scripts/build-msix.ps1). Before `makeappx.exe` packs the layout, `build-msix.ps1` runs [`windows/scripts/verify_windows_lgpl_release.py`](../windows/scripts/verify_windows_lgpl_release.py) (`--verify-local` and `--verify-materials`) to verify `libmpv-2.dll`, `THIRD-PARTY-NOTICES.txt`, and every source tarball in `MANIFEST.json`, writes `licenses/WINDOWS-NATIVE-SOURCE-OFFER.txt` into the MSIX layout, and re-verifies the signed MSIX (`--msix` + `--require-msix-offer`) before atomic promotion:
@@ -111,14 +111,14 @@ powershell -ExecutionPolicy Bypass -File .\windows\scripts\build-msix.ps1 `
   -RequireReleaseSourceMaterials `
   -ReleaseSourceMaterialsZip .\windows\dist\DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip `
   -ReleaseSourceMaterialsSha256 <64-hex-sha256> `
-  -ReleaseSourceUrl https://github.com/ndkjahgagh/dialbird/releases/download/v3.4.0/DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip
+  -ReleaseSourceUrl https://gitlab.com/-/project/89566971/uploads/<upload-hash>/DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip
 ```
 
 - You can also run the Windows LGPL verifier standalone (locally with `windows/.tools/mpv-lgpl/libmpv-2.dll`, or in source-only CI with `--allow-missing-dll`):
 
 ```text
 python windows/scripts/verify_windows_lgpl_release.py --verify-local
-python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows/dist/DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip --expected-sha256 <64-hex-sha256> --source-url https://github.com/ndkjahgagh/dialbird/releases/download/v3.4.0/DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip --app-version 3.4.0 --msix windows/dist/DialbirdDesktop.msix --require-msix-offer
+python windows/scripts/verify_windows_lgpl_release.py --verify-materials windows/dist/DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip --expected-sha256 <64-hex-sha256> --source-url https://gitlab.com/-/project/89566971/uploads/<upload-hash>/DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip --app-version 3.4.0 --msix windows/dist/DialbirdDesktop.msix --require-msix-offer
 ```
 
 ### Continuous Integration

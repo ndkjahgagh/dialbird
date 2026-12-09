@@ -27,8 +27,8 @@ from verify_windows_lgpl_release import (
 
 
 SOURCE_URL = (
-    "https://github.com/ndkjahgagh/dialbird/releases/download/"
-    "v3.4.0/DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip"
+    "https://gitlab.com/-/project/89566971/uploads/"
+    "0123456789abcdef0123456789abcdef/DialbirdDesktop-3.4.0-windows-x86_64-lgpl-sources.zip"
 )
 
 

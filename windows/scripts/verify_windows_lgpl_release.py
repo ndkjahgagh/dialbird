@@ -18,7 +18,7 @@ FORBIDDEN_GPL_LICENSE_NAME = "GPL-3.0.txt"
 DEFAULT_INVENTORY_PATH = DEFAULT_LICENSES_DIR / INVENTORY_NAME
 DEFAULT_NOTICES_PATH = DEFAULT_LICENSES_DIR / NOTICES_NAME
 DEFAULT_DLL_PATH = REPO_ROOT / "windows/.tools/mpv-lgpl/libmpv-2.dll"
-EXPECTED_RELEASE_CHANNEL_URL = "https://github.com/ndkjahgagh/dialbird/releases"
+EXPECTED_RELEASE_CHANNEL_URL = "https://gitlab.com/dialbird-app/dialbird/-/releases"
 
 REQUIRED_BASE_NOTICES = (
     "Apache-2.0.txt",
