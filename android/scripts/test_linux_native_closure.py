@@ -229,6 +229,13 @@ class LinuxNativeClosureTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "libavcodec.so.61 requires unbundled libdav1d.so.7"):
                     closure.verify_stage(self.stage, {"libc6", "libfreetype6"})
 
+    def test_deb_depends_emits_single_whitespace_free_argfile_token(self):
+        val = closure.deb_depends_value()
+        self.assertFalse(any(ch.isspace() for ch in val), f"Unexpected whitespace in --deb-depends output: {val!r}")
+        self.assertIn("libc6", val.split(","))
+        self.assertIn("ca-certificates", val.split(","))
+        self.assertIn("xdg-utils", val.split(","))
+
 
 if __name__ == "__main__":
     unittest.main()

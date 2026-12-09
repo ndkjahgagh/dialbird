@@ -300,7 +300,7 @@ class DesktopSingleInstanceCoordinator private constructor(
 class DesktopTrayManager(
     private val prefs: PreferencesStore? = null,
     private val isTraySupportedProvider: () -> Boolean = {
-        !GraphicsEnvironment.isHeadless() && SystemTray.isSupported()
+        runCatching { !GraphicsEnvironment.isHeadless() && SystemTray.isSupported() }.getOrDefault(false)
     },
 ) {
     enum class CloseBehavior {
@@ -347,6 +347,7 @@ class DesktopTrayManager(
     fun setCloseToTrayEnabled(enabled: Boolean) {
         closeToTray = enabled
         preferenceWriter.queue(PREF_CLOSE_TO_TRAY) { prefs?.edit { putBoolean(PREF_CLOSE_TO_TRAY, enabled) } }
+        if (!isInstalled) return
         SwingUtilities.invokeLater {
             closeToTrayCheckbox?.state = enabled
         }
@@ -357,6 +358,7 @@ class DesktopTrayManager(
     fun setMinimizeToTrayEnabled(enabled: Boolean) {
         minimizeToTray = enabled
         preferenceWriter.queue(PREF_MINIMIZE_TO_TRAY) { prefs?.edit { putBoolean(PREF_MINIMIZE_TO_TRAY, enabled) } }
+        if (!isInstalled) return
         SwingUtilities.invokeLater {
             minimizeToTrayCheckbox?.state = enabled
         }
@@ -368,6 +370,7 @@ class DesktopTrayManager(
         val effective = Platform.isWindows() && enabled
         nativeHdr = effective
         preferenceWriter.queue(PREF_NATIVE_HDR_SURFACE) { prefs?.edit { putBoolean(PREF_NATIVE_HDR_SURFACE, effective) } }
+        if (!isInstalled) return
         SwingUtilities.invokeLater {
             nativeHdrCheckbox?.state = effective
         }

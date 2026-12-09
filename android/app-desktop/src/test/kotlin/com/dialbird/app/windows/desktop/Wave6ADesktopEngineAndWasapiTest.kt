@@ -46,6 +46,7 @@ class Wave6ADesktopEngineAndWasapiTest {
 
     @Test
     fun windowsDisplayHdrControllerStructSizesMatchWin32DisplayConfigAbi() {
+        assumeTrue("Win32 DisplayConfig WCHAR struct ABI applies to Windows", Platform.isWindows())
         assertEquals(8, WindowsDisplayHdrController.LUID().size())
         assertEquals(8, WindowsDisplayHdrController.DISPLAYCONFIG_RATIONAL().size())
         assertEquals(20, WindowsDisplayHdrController.DISPLAYCONFIG_PATH_SOURCE_INFO().size())

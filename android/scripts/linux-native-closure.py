@@ -4,8 +4,10 @@ from collections import deque
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 HOST_ABI_PACKAGES = {
@@ -50,7 +52,7 @@ HOST_ABI_PACKAGES = {
     "libsystemd0": ("libsystemd.so.",),
     "libudev1": ("libudev.so.",),
 }
-ADDITIONAL_DEB_DEPENDENCIES = ("ca-certificates", "libxtst6")
+ADDITIONAL_DEB_DEPENDENCIES = ("ca-certificates", "libxtst6", "xdg-utils")
 SYSTEM_DIRS = tuple(Path(path).resolve() for path in ("/lib", "/lib64", "/usr/lib", "/usr/lib64"))
 LOADER_PATH = re.compile(r"^(?:(?P<name>\S+)\s+=>\s+)?(?P<path>/.*?)\s+\(0x[0-9a-fA-F]+\)$")
 NEEDED_LIBRARY = re.compile(r"\(NEEDED\)\s+Shared library:\s*\[([^\]]+)\]")
@@ -163,12 +165,49 @@ def deb_package_dependencies(path):
             if "|" not in entry and (match := re.match(r"\s*([a-z0-9][a-z0-9+.-]+)", entry))}
 
 
+def deb_depends_value() -> str:
+    # No spaces: Compose Multiplatform writes freeArgs unquoted into jpackage @argfiles,
+    # where whitespace splits tokens and breaks --linux-package-deps.
+    return ",".join(sorted([*HOST_ABI_PACKAGES, *ADDITIONAL_DEB_DEPENDENCIES]))
+
+
+def normalize_deb_dependencies(deb_path: Path) -> None:
+    """Replace jpackage's builder-specific transitive ldd Depends (e.g. libflac8/libpcre3)
+    with the portable HOST_ABI_PACKAGES + ADDITIONAL_DEB_DEPENDENCIES set."""
+    deb_path = deb_path.resolve(strict=True)
+    clean_depends = ", ".join(sorted([*HOST_ABI_PACKAGES, *ADDITIONAL_DEB_DEPENDENCIES]))
+    with tempfile.TemporaryDirectory(prefix="dialbird-deb-norm-") as tmp:
+        unpack_dir = Path(tmp) / "pkg"
+        subprocess.run(["dpkg-deb", "-R", str(deb_path), str(unpack_dir)], check=True, timeout=120)
+        control_path = unpack_dir / "DEBIAN" / "control"
+        lines = control_path.read_text(encoding="utf-8").splitlines()
+        replaced = False
+        out_lines = []
+        for line in lines:
+            if line.startswith("Depends:"):
+                out_lines.append(f"Depends: {clean_depends}")
+                replaced = True
+            else:
+                out_lines.append(line)
+        if not replaced:
+            out_lines.append(f"Depends: {clean_depends}")
+        control_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+        staged_Out = Path(tmp) / deb_path.name
+        repack_cmd = ["dpkg-deb", "-b", str(unpack_dir), str(staged_Out)]
+        if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("fakeroot"):
+            repack_cmd = ["fakeroot", *repack_cmd]
+        subprocess.run(repack_cmd, check=True, stdout=subprocess.DEVNULL, timeout=180)
+        shutil.move(str(staged_Out), str(deb_path))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group(required=True)
     options.add_argument("--collect", type=Path, metavar="LIBMPV")
     options.add_argument("--verify", type=Path, metavar="DIRECTORY")
     options.add_argument("--deb-depends", action="store_true")
+    options.add_argument("--normalize-deb", type=Path, metavar="DEB")
     parser.add_argument("--bundled-only", action="store_true")
     parser.add_argument("--deb-package", type=Path, metavar="DEB")
     args = parser.parse_args()
@@ -176,7 +215,9 @@ def main():
         parser.error("--deb-package requires --verify")
     try:
         if args.deb_depends:
-            print(", ".join(sorted([*HOST_ABI_PACKAGES, *ADDITIONAL_DEB_DEPENDENCIES])))
+            print(deb_depends_value())
+        elif args.normalize_deb is not None:
+            normalize_deb_dependencies(args.normalize_deb)
         elif args.collect is not None:
             for path in collect(args.collect, bundled_only=args.bundled_only):
                 print(path)

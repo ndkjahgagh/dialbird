@@ -568,6 +568,13 @@ tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageT
         freeArgs.addAll(provider {
             listOf("--linux-package-deps", runLinuxNativeClosure("--deb-depends").single())
         })
+        doLast {
+            val debDir = destinationDir.asFile.get()
+            val debs = debDir.walkTopDown().filter { it.isFile && it.extension == "deb" }.toList()
+            for (deb in debs) {
+                runLinuxNativeClosure("--normalize-deb", deb.absolutePath)
+            }
+        }
     }
 }
 

@@ -61,7 +61,7 @@ class LanDvrCompanionServerSecurityAndMdnsTest {
         val tempDir = java.nio.file.Files.createTempDirectory("dialbird-companion-auth-").toFile()
         try {
             val paths = WindowsPlatformPaths.detect(tempDir).ensureDirectories()
-            val tlsStore = WindowsTlsKeyStore(paths)
+            val tlsStore = WindowsTlsKeyStore(paths.asDesktopPaths())
             tlsStore.upsertPairedClient(
                 PairedCompanionClient(
                     clientId = "bound-client",
