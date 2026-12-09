@@ -71894,109 +71894,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Preview Video Inside TV Guide"
+            "value": "Preview Video in Guide & Channel Lists"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vista previa de video en la Guía de TV"
+            "value": "Vista previa de video en Guía y Canales"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "在电视指南内预览视频"
+            "value": "在指南与频道列表内预览视频"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "टीवी गाइड के अंदर वीडियो पूर्वावलोकन"
+            "value": "गाइड और चैनल सूचियों में वीडियो पूर्वावलोकन"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "معاينة الفيديو داخل دليل التلفزيون"
+            "value": "معاينة الفيديو في الدليل وقوائم القنوات"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Prévia de vídeo no Guia de TV"
+            "value": "Prévia de vídeo no Guia e Canais"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aperçu vidéo dans le guide TV"
+            "value": "Aperçu vidéo dans le guide et les chaînes"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Videovorschau im TV-Programm"
+            "value": "Videovorschau in TV-Programm & Senderlisten"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Anteprima video nella Guida TV"
+            "value": "Anteprima video nella Guida e Liste Canali"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Videovoorbeeld in tv-gids"
+            "value": "Videovoorbeeld in tv-gids en zenderlijsten"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Podgląd wideo w Przewodniku TV"
+            "value": "Podgląd wideo w Przewodniku i Listach kanałów"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "TV Rehberi İçinde Video Önizleme"
+            "value": "TV Rehberi ve Kanal Listelerinde Video Önizleme"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "番組表内でのビデオプレビュー"
+            "value": "番組表とチャンネル一覧でのビデオプレビュー"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "TV 편성표 내 비디오 미리보기"
+            "value": "편성표 및 채널 목록 내 비디오 미리보기"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Перегляд відео в телегіді"
+            "value": "Перегляд відео в телегіді та списках каналів"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Förhandsgranska video i TV-guide"
+            "value": "Förhandsgranska video i TV-guide & kanallistor"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Προεπισκόπηση βίντεο μέσα στον οδηγό TV"
+            "value": "Προεπισκόπηση βίντεο στον Οδηγό και τις Λίστες Καναλιών"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Предпросмотр видео в телегиде"
+            "value": "Предпросмотр видео в телегиде и списках каналов"
           }
         }
       }
@@ -72007,109 +72007,109 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "First OK press plays a mini live preview inside the TV Guide banner; second press opens fullscreen"
+            "value": "First OK or tap plays a mini live preview in the TV Guide and Channel Lists; second press opens fullscreen"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Al pulsar OK por primera vez reproduce una minivista previa en la Guía de TV; la segunda abre pantalla completa"
+            "value": "Al pulsar OK o tocar por primera vez reproduce una minivista previa en la Guía de TV y las listas de canales; la segunda abre pantalla completa"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "首次按 OK 键在电视指南横幅中播放迷你直播预览；再次按下进入全屏"
+            "value": "首次按 OK 键或轻点会在电视指南与频道列表中播放迷你直播预览；再次按下进入全屏"
           }
         },
         "hi": {
           "stringUnit": {
             "state": "translated",
-            "value": "पहली बार OK दबाने पर टीवी गाइड बैनर में मिनी लाइव पूर्वावलोकन चलता है; दूसरी बार दबाने पर फ़ुलस्क्रीन खुलता है"
+            "value": "पहली बार OK दबाने या टैप करने पर टीवी गाइड और चैनल सूचियों में मिनी लाइव पूर्वावलोकन चलता है; दूसरी बार दबाने पर फ़ुलस्क्रीन खुलता है"
           }
         },
         "ar": {
           "stringUnit": {
             "state": "translated",
-            "value": "تشغّل الضغطة الأولى على OK معاينة مباشرة مصغّرة داخل شريط دليل التلفزيون؛ وتفتح الضغطة الثانية وضع ملء الشاشة"
+            "value": "تشغّل الضغطة أو النقرة الأولى معاينة مباشرة مصغّرة داخل دليل التلفزيون وقوائم القنوات؛ وتفتح الثانية وضع ملء الشاشة"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "O primeiro clique em OK reproduz uma miniprévia ao vivo no banner do Guia de TV; o segundo abre em tela cheia"
+            "value": "O primeiro toque ou OK reproduz uma miniprévia ao vivo no Guia de TV e nas listas de canais; o segundo abre em tela cheia"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Un premier appui sur OK lance un mini-aperçu dans la bannière du guide ; un second appui passe en plein écran"
+            "value": "Un premier appui lance un mini-aperçu dans le guide TV et les listes de chaînes ; un second appui passe en plein écran"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Erster OK-Druck spielt eine Mini-Livevorschau im TV-Programm-Banner; zweiter Druck öffnet Vollbild"
+            "value": "Erstes Drücken oder Tippen spielt eine Mini-Livevorschau im TV-Programm und in Senderlisten; zweites Mal öffnet Vollbild"
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "La prima pressione di OK avvia una mini anteprima live nella guida TV; la seconda apre a schermo intero"
+            "value": "La prima pressione o tocco avvia una mini anteprima live nella Guida TV e nelle liste canali; la seconda apre a schermo intero"
           }
         },
         "nl": {
           "stringUnit": {
             "state": "translated",
-            "value": "De eerste keer op OK drukken speelt een minivoorbeeld in de tv-gidsbanner; de tweede keer opent volledig scherm"
+            "value": "De eerste druk of tik speelt een minivoorbeeld in de tv-gids en zenderlijsten; de tweede keer opent volledig scherm"
           }
         },
         "pl": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pierwsze naciśnięcie OK odtwarza minipodgląd na żywo w banerze przewodnika TV; drugie otwiera pełny ekran"
+            "value": "Pierwsze naciśnięcie lub dotknięcie odtwarza minipodgląd na żywo w przewodniku TV i listach kanałów; drugie otwiera pełny ekran"
           }
         },
         "tr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tamam'a ilk basış TV Rehberi başlığında mini canlı önizleme oynatır; ikinci basış tam ekran açar"
+            "value": "İlk basış veya dokunuş TV Rehberi ve Kanal Listelerinde mini canlı önizleme oynatır; ikinci basış tam ekran açar"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "1回目のOKで番組表バナー内にミニライブプレビューを再生し、2回目で全画面表示を開きます"
+            "value": "最初のOKまたはタップで番組表やチャンネル一覧内にミニライブプレビューを再生し、2回目で全画面を開きます"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "첫 번째 확인(OK)을 누르면 TV 편성표 배너에서 미니 실시간 미리보기가 재생되고, 두 번째 누르면 전체 화면이 열립니다"
+            "value": "처음 확인(OK) 또는 탭하면 편성표와 채널 목록에서 미니 실시간 미리보기가 재생되고, 두 번째 누르면 전체 화면이 열립니다"
           }
         },
         "uk": {
           "stringUnit": {
             "state": "translated",
-            "value": "Перше натискання OK вмикає мініперегляд у банері телегіда, друге відкриває повний екран"
+            "value": "Перше натискання чи дотик вмикає мініперегляд у телегіді та списках каналів, друге відкриває повний екран"
           }
         },
         "sv": {
           "stringUnit": {
             "state": "translated",
-            "value": "Första trycket på OK spelar en miniliveförhandsvisning i TV-guidens banner; andra trycket öppnar helskärm"
+            "value": "Första trycket spelar en miniliveförhandsvisning i TV-guiden och kanallistor; andra trycket öppnar helskärm"
           }
         },
         "el": {
           "stringUnit": {
             "state": "translated",
-            "value": "Το πρώτο πάτημα OK παίζει μια μικρή ζωντανή προεπισκόπηση μέσα στο banner οδηγού TV· το δεύτερο ανοίγει πλήρη οθόνη"
+            "value": "Το πρώτο πάτημα ή άγγιγμα παίζει μια μικρή ζωντανή προεπισκόπηση στον Οδηγό TV και τις λίστες καναλιών· το δεύτερο ανοίγει πλήρη οθόνη"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Первое нажатие OK включает мини-предпросмотр в баннере телегида, второе открывает полный экран"
+            "value": "Первое нажатие или касание включает мини-предпросмотр в телегиде и списках каналов, второе открывает полный экран"
           }
         }
       }
@@ -212660,6 +212660,119 @@
           "stringUnit": {
             "state": "translated",
             "value": "Следующая часть (%1$lld из %2$lld)"
+          }
+        }
+      }
+    },
+    "a11y_stop_preview": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop preview"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detener vista previa"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止预览"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "पूर्वावलोकन रोकें"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "إيقاف المعاينة"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parar prévia"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arrêter l’aperçu"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vorschau beenden"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interrompi anteprima"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voorbeeld stoppen"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zatrzymaj podgląd"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Önizlemeyi durdur"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューを停止"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "미리보기 중지"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Зупинити перегляд"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stoppa förhandsvisning"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Διακοπή προεπισκόπησης"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Остановить предпросмотр"
           }
         }
       }

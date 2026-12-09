@@ -668,7 +668,7 @@ class JellyfinClient(
     }
 
     companion object : JellyfinClientCompanionBase() {
-        const val CLIENT_VERSION = "3.4.0"
+        const val CLIENT_VERSION = "3.4.1"
         const val DISCOVERY_PORT = 7359
         const val DISCOVERY_MESSAGE = "who is JellyfinServer?"
         const val DEFAULT_DISCOVERY_TIMEOUT_MS = 1_500L

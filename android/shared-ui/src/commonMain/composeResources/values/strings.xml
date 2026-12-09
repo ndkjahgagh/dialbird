@@ -768,8 +768,8 @@
     <string name="settings_global_audio_offset">Global Audio Sync Offset (%1$dms)</string>
     <string name="settings_guide_tz_mv_title">TV Guide, Timezone &amp; Multi-View</string>
     <string name="settings_guide_tz_mv_subtitle">Customize guide preview, clock display, remote direction, Multi-View decoder limits, and EPG refresh schedule.</string>
-    <string name="settings_preview_in_guide_title">Preview Video Inside TV Guide</string>
-    <string name="settings_preview_in_guide_subtitle">First OK press plays a mini live preview inside the TV Guide banner; second press opens fullscreen</string>
+    <string name="settings_preview_in_guide_title">Preview Video in Guide &amp; Channel Lists</string>
+    <string name="settings_preview_in_guide_subtitle">First OK or tap plays a mini live preview in the TV Guide and Channel Lists; second press opens fullscreen</string>
     <string name="settings_corner_clock_title">Permanent Corner Clock During Video</string>
     <string name="settings_corner_clock_subtitle">Show a minimal subtle clock in the top-right corner while watching streams</string>
     <string name="settings_invert_zap_title">Invert Up/Down Channel Zapping</string>
@@ -1120,6 +1120,7 @@
     <string name="a11y_setup_qr">Setup QR</string>
     <string name="a11y_previous_part">Previous part (%1$d of %2$d)</string>
     <string name="a11y_next_part">Next part (%1$d of %2$d)</string>
+    <string name="a11y_stop_preview">Stop preview</string>
 
     <!-- Errors, Toasts & Sync Status -->
     <string name="err_dvr_persist_folder">Could not persist write access to the selected folder.</string>

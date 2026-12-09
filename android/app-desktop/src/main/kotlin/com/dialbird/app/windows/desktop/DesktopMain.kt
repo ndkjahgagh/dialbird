@@ -954,7 +954,7 @@ fun main(args: Array<String>) {
                             aspectMode = aspectMode,
                             onBoundsChanged = onBoundsChanged,
                             modifier = modifier,
-                            preferNativeWid = preferNativeHdrSurface && slotId == 0,
+                            preferNativeWid = preferNativeHdrSurface && slotId == 0 && uiState.singlePlayer.isSinglePlayerOpen,
                         )
                     }
                 }

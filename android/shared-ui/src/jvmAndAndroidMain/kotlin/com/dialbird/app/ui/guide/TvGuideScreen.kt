@@ -198,7 +198,19 @@ fun TvGuideScreen(
     isPhoneCompact: Boolean = false,
 ) {
     val haptic = LocalHapticFeedback.current
-    val previewVisible = !isPhoneCompact && state.previewInGuide && state.tvGuideGridMode
+    val isCompactKeyboardOpen = com.dialbird.app.ui.browse.rememberIsCompactKeyboardOpen(isPhoneCompact)
+    val previewSurfaceMode = if (state.tvGuideGridMode) {
+        GuideAutoPreviewPolicy.PreviewSurfaceMode.GUIDE_TIME_GRID
+    } else {
+        GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST
+    }
+    val previewVisible = GuideAutoPreviewPolicy.canShowInlinePreview(
+        previewInGuideEnabled = state.previewInGuide,
+        surfaceMode = previewSurfaceMode,
+        isPhoneCompact = isPhoneCompact,
+        isCompactKeyboardOpen = isCompactKeyboardOpen,
+        isCastActive = state.cast.isConnectingOrConnected,
+    )
     LaunchedEffect(previewVisible) { if (!previewVisible) viewModel.stopGuidePreview() }
     if (!state.hasLoadedCatalog && state.visibleChannels.isEmpty()) {
         Column(
@@ -283,6 +295,13 @@ fun TvGuideScreen(
         }
     }
     val displayedChannels = replayFilterResult?.channels ?: baseDisplayedChannels
+
+    LaunchedEffect(displayedChannels, state.guidePreviewChannelId) {
+        val prevId = state.guidePreviewChannelId
+        if (prevId != null && displayedChannels.none { it.channelId == prevId }) {
+            viewModel.stopGuidePreview()
+        }
+    }
 
     val listState = rememberLazyListState()
     val targetChannelId = remember(state.lastReturnedChannelId, displayedChannels) {
@@ -737,6 +756,37 @@ fun TvGuideScreen(
                 },
             )
         } else {
+            val listPreviewController = remember { com.dialbird.app.ui.browse.ChannelListPreviewController() }
+            val canShowListPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
+                previewInGuideEnabled = state.previewInGuide,
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = isPhoneCompact,
+                isCompactKeyboardOpen = isCompactKeyboardOpen,
+                isCastActive = state.cast.isConnectingOrConnected,
+            )
+            com.dialbird.app.ui.browse.BindLazyListScrollPreviewEffect(
+                listState = listState,
+                channels = displayedChannels,
+                canShowPreview = canShowListPreview,
+                autoPreviewEnabled = state.autoPreviewInGuide,
+                isTvDevice = state.isTvDevice,
+                controller = listPreviewController,
+            )
+            com.dialbird.app.ui.browse.ChannelListPreviewSection(
+                state = state,
+                viewModel = viewModel,
+                previewableChannels = displayedChannels,
+                targetChannelId = targetChannelId,
+                nowSecState = nowSecState,
+                activeTimeZone = activeTimeZone,
+                isPhoneCompact = isPhoneCompact,
+                controller = listPreviewController,
+                onToggleFavorite = { ch ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.toggleFavorite(ch.channelId, ch.title)
+                },
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
             val listContent: @Composable () -> Unit = {
                 LazyColumn(
                     state = listState,
@@ -763,15 +813,33 @@ fun TvGuideScreen(
                             isPhoneCompact = isPhoneCompact,
                             isFavorite = ch.channelId in state.favoriteChannelIds,
                             isUnhealthy = ch.channelId in state.unhealthyChannelIds,
+                            isPreviewing = state.guidePreviewChannelId == ch.channelId,
                             isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                             verifiedBadge = verifiedBadge,
                             cardFocusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
+                            onFocused = { listPreviewController.onChannelFocused(ch.channelId) },
+                            onPointerEnter = {
+                                listPreviewController.onChannelPointerEnter(
+                                    channelId = ch.channelId,
+                                    autoPreviewEnabled = state.autoPreviewInGuide,
+                                    isTvDevice = state.isTvDevice,
+                                    isScrollInProgress = listState.isScrollInProgress,
+                                )
+                            },
                             onToggleFavorite = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 viewModel.toggleFavorite(ch.channelId, ch.title)
                             },
                             onLongClick = { contextChannel = ch },
-                            onClick = { viewModel.openChannelInSinglePlayer(ch) },
+                            onClick = {
+                                listPreviewController.activateChannel(
+                                    channel = ch,
+                                    canShowPreview = canShowListPreview,
+                                    autoPreviewEnabled = state.autoPreviewInGuide,
+                                    currentPreviewChannelId = state.guidePreviewChannelId,
+                                    viewModel = viewModel,
+                                )
+                            },
                         )
                     }
                 }
@@ -3085,13 +3153,17 @@ fun ChannelGuideRow(
     isPhoneCompact: Boolean = false,
     isFavorite: Boolean = false,
     isUnhealthy: Boolean = false,
+    isPreviewing: Boolean = false,
     isNowPlaying: Boolean = false,
     verifiedBadge: String? = null,
     cardFocusRequester: FocusRequester? = null,
+    onFocused: () -> Unit = {},
+    onPointerEnter: (() -> Unit)? = null,
     onToggleFavorite: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    val isTv = com.dialbird.app.ui.theme.LocalIsTvDevice.current
     val activeLocale = rememberActiveDialbirdLocale()
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
@@ -3115,13 +3187,36 @@ fun ChannelGuideRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val cardMod = Modifier.weight(1f).let {
-            if (cardFocusRequester != null) it.focusRequester(cardFocusRequester) else it
-        }
-        DialbirdDoubleRingCard(modifier = cardMod, onLongClick = onLongClick, onClick = onClick) {
+        val cardMod = Modifier.weight(1f)
+            .let {
+                if (cardFocusRequester != null) it.focusRequester(cardFocusRequester) else it
+            }
+            .let {
+                if (!isTv && onPointerEnter != null) {
+                    it.pointerInput(onPointerEnter) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                if (ev.type == PointerEventType.Enter) onPointerEnter()
+                            }
+                        }
+                    }
+                } else it
+            }
+    val previewRailColor = palette.liveGreen
+    DialbirdDoubleRingCard(modifier = cardMod, onFocused = onFocused, onLongClick = onLongClick, onClick = onClick) {
             if (isPhoneCompact) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .drawBehind {
+                            if (isPreviewing) {
+                                val rw = 3.dp.toPx()
+                                val rx = if (isRtl) size.width - rw else 0f
+                                drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
@@ -3135,7 +3230,7 @@ fun ChannelGuideRow(
                                 channel.channelNumber?.let { num ->
                                     Text(
                                         text = num.toString(),
-                                        color = DialbirdTextMuted,
+                                        color = if (isPreviewing) com.dialbird.app.ui.theme.DialbirdAccentText else DialbirdTextMuted,
                                         style = com.dialbird.app.ui.theme.TabularTextStyle,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -3144,7 +3239,7 @@ fun ChannelGuideRow(
                                 }
                                 Text(
                                     text = channel.title,
-                                    color = DialbirdWhite,
+                                    color = if (isPreviewing) com.dialbird.app.ui.theme.DialbirdAccentText else DialbirdWhite,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
@@ -3160,6 +3255,9 @@ fun ChannelGuideRow(
                                 verticalArrangement = Arrangement.spacedBy(3.dp),
                                 itemVerticalAlignment = Alignment.CenterVertically,
                             ) {
+                                if (isPreviewing) {
+                                    Box(Modifier.width(6.dp).height(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(DialbirdLiveGreen))
+                                }
                                 Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (isNowPlaying) DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
                                 if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)
@@ -3225,7 +3323,16 @@ fun ChannelGuideRow(
                 }
             } else {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .drawBehind {
+                            if (isPreviewing) {
+                                val rw = 3.dp.toPx()
+                                val rx = if (isRtl) size.width - rw else 0f
+                                drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ChannelBadgeOrLogo(channel = channel, size = 44.dp)
@@ -3235,7 +3342,7 @@ fun ChannelGuideRow(
                             channel.channelNumber?.let { num ->
                                 Text(
                                     text = num.toString(),
-                                    color = DialbirdTextMuted,
+                                    color = if (isPreviewing) com.dialbird.app.ui.theme.DialbirdAccentText else DialbirdTextMuted,
                                     style = com.dialbird.app.ui.theme.TabularTextStyle,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
@@ -3244,7 +3351,7 @@ fun ChannelGuideRow(
                             }
                             Text(
                                 text = channel.title,
-                                color = DialbirdWhite,
+                                color = if (isPreviewing) com.dialbird.app.ui.theme.DialbirdAccentText else DialbirdWhite,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -3260,6 +3367,9 @@ fun ChannelGuideRow(
                             verticalArrangement = Arrangement.spacedBy(3.dp),
                             itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
+                            if (isPreviewing) {
+                                Box(Modifier.width(6.dp).height(6.dp).clip(androidx.compose.foundation.shape.CircleShape).background(DialbirdLiveGreen))
+                            }
                             Text(DialbirdStringMappers.localizedBucketLabel(channel.bucket), color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (isNowPlaying) DialbirdMetadataTag(stringResource(Res.string.guide_now_playing_badge), DialbirdLiveGreen)
                             if (verifiedBadge != null) DialbirdMetadataTag(verifiedBadge, DialbirdLiveGreen)

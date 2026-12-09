@@ -398,7 +398,7 @@ class V320HardeningAndFeaturesTest {
     }
 
     @Test
-    fun `guide auto preview policy requires large-screen grid mode, both toggles, and pins header`() {
+    fun `guide auto preview policy supports guide grid and channel lists while gating compact grid, keyboard, and reorder`() {
         assertEquals(750L, GuideAutoPreviewPolicy.DWELL_DELAY_MS)
         assertEquals(
             "ch_202",
@@ -427,7 +427,22 @@ class V320HardeningAndFeaturesTest {
                 isHostForeground = true,
             )
         )
+        // 2D time-grid stays disabled on compact phones, while 1D channel lists (isGridMode = false) allow preview.
         assertNull(
+            GuideAutoPreviewPolicy.dwellTargetChannelId(
+                focusedChannelId = "ch_202",
+                currentPreviewChannelId = null,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                isGridMode = true,
+                isPhoneCompact = true,
+                isCastActive = false,
+                isSinglePlayerOpen = false,
+                isHostForeground = true,
+            )
+        )
+        assertEquals(
+            "ch_202",
             GuideAutoPreviewPolicy.dwellTargetChannelId(
                 focusedChannelId = "ch_202",
                 currentPreviewChannelId = null,
@@ -435,6 +450,49 @@ class V320HardeningAndFeaturesTest {
                 autoPreviewOnScrollEnabled = true,
                 isGridMode = false,
                 isPhoneCompact = false,
+                isCastActive = false,
+                isSinglePlayerOpen = false,
+                isHostForeground = true,
+            )
+        )
+        assertEquals(
+            "ch_202",
+            GuideAutoPreviewPolicy.dwellTargetChannelId(
+                focusedChannelId = "ch_202",
+                currentPreviewChannelId = null,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = true,
+                isCompactKeyboardOpen = false,
+                isCastActive = false,
+                isSinglePlayerOpen = false,
+                isHostForeground = true,
+            )
+        )
+        assertNull(
+            GuideAutoPreviewPolicy.dwellTargetChannelId(
+                focusedChannelId = "ch_202",
+                currentPreviewChannelId = null,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = true,
+                isCompactKeyboardOpen = true,
+                isCastActive = false,
+                isSinglePlayerOpen = false,
+                isHostForeground = true,
+            )
+        )
+        assertNull(
+            GuideAutoPreviewPolicy.dwellTargetChannelId(
+                focusedChannelId = "ch_202",
+                currentPreviewChannelId = null,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = false,
+                isReorderMode = true,
                 isCastActive = false,
                 isSinglePlayerOpen = false,
                 isHostForeground = true,
@@ -452,6 +510,34 @@ class V320HardeningAndFeaturesTest {
                 isPhoneCompact = true,
                 previewInGuideEnabled = true,
                 autoPreviewOnScrollEnabled = true,
+            )
+        )
+        assertTrue(
+            GuideAutoPreviewPolicy.shouldPinPreviewBannerPermanently(
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = true,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                isCompactKeyboardOpen = false,
+                isReorderMode = false,
+            )
+        )
+        assertFalse(
+            GuideAutoPreviewPolicy.shouldPinPreviewBannerPermanently(
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = false,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                isReorderMode = true,
+            )
+        )
+        assertFalse(
+            GuideAutoPreviewPolicy.shouldPinPreviewBannerPermanently(
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = true,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                isCompactKeyboardOpen = true,
             )
         )
     }

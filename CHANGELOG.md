@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [3.4.1] - 2026-12-09 (`versionCode 341`)
+
+Cross-platform live channel preview expansion across Android, Android TV, Windows Desktop (MSIX `3.4.1.0`), Linux Desktop (`3.4.1`), and Apple (`iOS`, `iPadOS`, `tvOS`).
+
+### Added
+- **Live Channel Video Previews in Channel Lists (`TV Guide -> List view`, `Favorites`, and `All Channels`):**
+  - Extended `GuideAutoPreviewPolicy` (`PreviewSurfaceMode.GUIDE_TIME_GRID` vs `CHANNEL_LIST`), `NavSection.supportsLiveChannelPreview`, `DialbirdStore`, and shared UI (`ChannelListPreviewBanner`, `TvGuideScreen`, `BrowseScreens`, and `LiveGuideView.swift`) to support both **`750ms` dwell Auto-Preview While Scrolling** and **1st-press Mini-Preview -> 2nd-press Fullscreen** in all 1D channel list surfaces across phones, tablets, TVs, and desktops (suppressing compact phone previews while the soft keyboard is open or while reordering favorites).
+  - Enabled compact `72dp`-scale pinned channel list preview bars on phones alongside standard/TV pinned preview banners on `slot 0`, fixed Apple `inspectorPane` `VideoSlotSurface` slot alignment (`0`), exposed live preview settings toggles in Apple `SettingsView.swift`, and updated unified preview labels across all 7 Compose locales and 18 Apple locales.
+- **Desktop Mini-Preview Surface Routing:** Gated `preferNativeWid` in `DesktopMain.kt` on `isSinglePlayerOpen` so Windows & Linux Desktop channel list previews render inside the inline Compose video surface.
+
+---
+
 ## [3.4.0] - 2026-12-05 (`versionCode 340`)
 
 Cross-platform Kotlin Multiplatform & LGPL playback release: unified `:core-model`, `:core-player-api`, `:core-data`, `:core-vm`, and `:shared-ui` modules powering Android, Windows Desktop (`:app-desktop`, MSIX `3.4.0.0`, `:dvr-agent`), and Apple (`iOS`, `iPadOS`, `tvOS`), Room schema `v10`, native Plex integration, and zero-GPL LGPL playback across all targets.

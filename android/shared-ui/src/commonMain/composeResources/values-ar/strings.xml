@@ -846,8 +846,8 @@
     <string name="settings_global_audio_offset">إزاحة مزامنة الصوت العامة (%1$d مللي ث)</string>
     <string name="settings_guide_tz_mv_title">دليل التلفزيون والمنطقة الزمنية والعرض المتعدد</string>
     <string name="settings_guide_tz_mv_subtitle">تخصيص معاينة الدليل وعرض الساعة واتجاه جهاز التحكم وحدود فك تشفير العرض المتعدد وجدول تحديث EPG.</string>
-    <string name="settings_preview_in_guide_title">معاينة الفيديو داخل دليل التلفزيون</string>
-    <string name="settings_preview_in_guide_subtitle">تشغّل الضغطة الأولى على OK معاينة مباشرة مصغّرة داخل شريط دليل التلفزيون؛ وتفتح الضغطة الثانية وضع ملء الشاشة</string>
+    <string name="settings_preview_in_guide_title">معاينة الفيديو في الدليل وقوائم القنوات</string>
+    <string name="settings_preview_in_guide_subtitle">تشغّل الضغطة أو النقرة الأولى معاينة مباشرة مصغّرة داخل دليل التلفزيون وقوائم القنوات؛ وتفتح الثانية وضع ملء الشاشة</string>
     <string name="settings_corner_clock_title">ساعة زاوية دائمة أثناء الفيديو</string>
     <string name="settings_corner_clock_subtitle">عرض ساعة خفيفة وبسيطة في الزاوية العلوية أثناء مشاهدة البث</string>
     <string name="settings_invert_zap_title">عكس اتجاه تبديل القنوات أعلى/أسفل</string>
@@ -1198,6 +1198,7 @@
     <string name="a11y_setup_qr">رمز QR للإعداد</string>
     <string name="a11y_previous_part">الجزء السابق (%1$d من %2$d)</string>
     <string name="a11y_next_part">الجزء التالي (%1$d من %2$d)</string>
+    <string name="a11y_stop_preview">إيقاف المعاينة</string>
 
     <!-- Errors, Toasts & Sync Status -->
     <string name="err_dvr_persist_folder">تعذر الاحتفاظ بإذن الكتابة للمجلد المحدد.</string>

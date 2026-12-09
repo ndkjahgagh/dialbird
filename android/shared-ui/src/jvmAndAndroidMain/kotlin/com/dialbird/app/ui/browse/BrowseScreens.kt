@@ -90,10 +90,14 @@ import com.dialbird.app.ui.RestoreFocusOnOverlayDismiss
 import com.dialbird.app.ui.isFKey
 import com.dialbird.shared.ui.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import com.dialbird.app.ui.guide.ChannelGuideRow
+import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.ProgramDetailDialog
 import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
+import com.dialbird.app.ui.theme.LocalIsTvDevice
 import androidx.compose.ui.focus.onFocusChanged
 import com.dialbird.app.ui.theme.ChannelContextMenuDialog
 import com.dialbird.app.ui.theme.ClubhouseFocus
@@ -171,6 +175,32 @@ fun FavoritesScreen(
     }
     val targetFocusRequester = remember { FocusRequester() }
     val searchBtnFocusRequester = remember { FocusRequester() }
+    val favPreviewController = remember { ChannelListPreviewController() }
+    val previewableFavorites = remember(favoriteChannels, recentChannels) {
+        (favoriteChannels + recentChannels).distinctBy { it.channelId }
+    }
+    val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
+    val canShowFavPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
+        previewInGuideEnabled = state.previewInGuide,
+        surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+        isPhoneCompact = isPhoneCompact,
+        isCompactKeyboardOpen = isCompactKeyboardOpen,
+        isReorderMode = reorderMode,
+        isCastActive = state.cast.isConnectingOrConnected,
+    )
+    val currentlyPlayingChannelId = when {
+        state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.activeChannelId.isNotBlank() -> state.singlePlayer.activeChannelId
+        !state.guidePreviewChannelId.isNullOrBlank() -> state.guidePreviewChannelId
+        else -> null
+    }
+    BindLazyListScrollPreviewEffect(
+        listState = listState,
+        channels = favoriteChannels,
+        canShowPreview = canShowFavPreview,
+        autoPreviewEnabled = state.autoPreviewInGuide,
+        isTvDevice = state.isTvDevice,
+        controller = favPreviewController,
+    )
 
     // UI-P0-13: Restore TV focus after closing ChannelContextMenuDialog.
     RestoreFocusOnOverlayDismiss(
@@ -212,14 +242,49 @@ fun FavoritesScreen(
                             derivedStateOf { EpgSelectionPolicy.selectCurrentAndNext(recProgs, nowSecState.value).first }
                         }
                         val recSub = recNowProg?.title?.takeIf { it.isNotBlank() } ?: DialbirdStringMappers.localizedBucketLabel(ch.bucket)
+                        val recPreviewing = state.guidePreviewChannelId == ch.channelId
+                        val isTvNow = LocalIsTvDevice.current
                         DialbirdDoubleRingCard(
+                            modifier = if (!isTvNow && state.autoPreviewInGuide && !reorderMode) {
+                                Modifier.pointerInput(ch.channelId, state.autoPreviewInGuide, reorderMode) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            if (ev.type == PointerEventType.Enter) {
+                                                favPreviewController.onChannelPointerEnter(
+                                                    channelId = ch.channelId,
+                                                    autoPreviewEnabled = state.autoPreviewInGuide,
+                                                    isTvDevice = isTvNow,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            },
+                            onFocused = { favPreviewController.onChannelFocused(ch.channelId) },
                             onLongClick = { contextChannel = ch },
-                            onClick = { viewModel.openChannelInSinglePlayer(ch) },
+                            onClick = {
+                                favPreviewController.activateChannel(
+                                    channel = ch,
+                                    canShowPreview = canShowFavPreview,
+                                    autoPreviewEnabled = state.autoPreviewInGuide,
+                                    currentPreviewChannelId = state.guidePreviewChannelId,
+                                    viewModel = viewModel,
+                                )
+                            },
                         ) {
+                            val previewRailColor = palette.liveGreen
                             Row(
                                 modifier = Modifier
                                     .widthIn(min = 176.dp, max = 248.dp)
                                     .drawBehind {
+                                        if (recPreviewing) {
+                                            val rw = 3.dp.toPx()
+                                            val rx = if (isRtl) size.width - rw else 0f
+                                            drawRect(previewRailColor, Offset(rx, 0f), Size(rw, size.height))
+                                        }
                                         val prog = recNowProg
                                         if (prog != null && prog.endEpochSec > prog.startEpochSec) {
                                             val dur = (prog.endEpochSec - prog.startEpochSec).coerceAtLeast(1L).toFloat()
@@ -238,7 +303,14 @@ fun FavoritesScreen(
                             ) {
                                 ChannelBadgeOrLogo(channel = ch, size = 32.dp)
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(ch.title, color = DialbirdWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        text = ch.title,
+                                        color = if (recPreviewing) com.dialbird.app.ui.theme.DialbirdAccentText else DialbirdWhite,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                     Text(recSub, color = DialbirdTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
@@ -280,6 +352,23 @@ fun FavoritesScreen(
                     )
                 }
             }
+
+            ChannelListPreviewSection(
+                state = state,
+                viewModel = viewModel,
+                previewableChannels = previewableFavorites,
+                defaultBannerChannels = favoriteChannels.ifEmpty { recentChannels },
+                targetChannelId = targetChannelId,
+                nowSecState = nowSecState,
+                activeTimeZone = activeTimeZone,
+                isPhoneCompact = isPhoneCompact,
+                controller = favPreviewController,
+                onToggleFavorite = { favCh ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.toggleFavorite(favCh.channelId, favCh.title)
+                },
+                isReorderMode = reorderMode,
+            )
 
             if (!state.hasLoadedCatalog && favoriteChannels.isEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -341,14 +430,33 @@ fun FavoritesScreen(
                                 isPhoneCompact = isPhoneCompact,
                                 isFavorite = true,
                                 isUnhealthy = ch.channelId in state.unhealthyChannelIds,
+                                isPreviewing = state.guidePreviewChannelId == ch.channelId,
+                                isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                                 verifiedBadge = verifiedBadge,
                                 cardFocusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
+                                onFocused = { favPreviewController.onChannelFocused(ch.channelId) },
+                                onPointerEnter = if (reorderMode) null else ({
+                                    favPreviewController.onChannelPointerEnter(
+                                        channelId = ch.channelId,
+                                        autoPreviewEnabled = state.autoPreviewInGuide,
+                                        isTvDevice = state.isTvDevice,
+                                        isScrollInProgress = listState.isScrollInProgress,
+                                    )
+                                }),
                                 onToggleFavorite = if (reorderMode) null else ({
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     viewModel.toggleFavorite(ch.channelId, ch.title)
                                 }),
                                 onLongClick = if (reorderMode) null else ({ contextChannel = ch }),
-                                onClick = { viewModel.openChannelInSinglePlayer(ch) },
+                                onClick = {
+                                    favPreviewController.activateChannel(
+                                        channel = ch,
+                                        canShowPreview = canShowFavPreview,
+                                        autoPreviewEnabled = state.autoPreviewInGuide,
+                                        currentPreviewChannelId = state.guidePreviewChannelId,
+                                        viewModel = viewModel,
+                                    )
+                                },
                             )
                             if (reorderMode) {
                                 val moveUpDesc = stringResource(Res.string.a11y_move_up, ch.title)
@@ -515,6 +623,28 @@ fun AllChannelsScreen(
     }
     val targetFocusRequester = remember { FocusRequester() }
     val filterPillFocusRequester = remember { FocusRequester() }
+    val allPreviewController = remember { ChannelListPreviewController() }
+    val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
+    val canShowAllPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
+        previewInGuideEnabled = state.previewInGuide,
+        surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+        isPhoneCompact = isPhoneCompact,
+        isCompactKeyboardOpen = isCompactKeyboardOpen,
+        isCastActive = state.cast.isConnectingOrConnected,
+    )
+    val currentlyPlayingChannelId = when {
+        state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.activeChannelId.isNotBlank() -> state.singlePlayer.activeChannelId
+        !state.guidePreviewChannelId.isNullOrBlank() -> state.guidePreviewChannelId
+        else -> null
+    }
+    BindLazyGridScrollPreviewEffect(
+        gridState = listState,
+        channels = filtered,
+        canShowPreview = canShowAllPreview,
+        autoPreviewEnabled = state.autoPreviewInGuide,
+        isTvDevice = state.isTvDevice,
+        controller = allPreviewController,
+    )
 
     RestoreChannelFocusEffect(
         pendingRestore = state.pendingDirectoryFocusRestore,
@@ -689,6 +819,21 @@ fun AllChannelsScreen(
                 }
             }
 
+            ChannelListPreviewSection(
+                state = state,
+                viewModel = viewModel,
+                previewableChannels = filtered,
+                targetChannelId = targetChannelId,
+                nowSecState = nowSecState,
+                activeTimeZone = activeTimeZone,
+                isPhoneCompact = isPhoneCompact,
+                controller = allPreviewController,
+                onToggleFavorite = { ch ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    viewModel.toggleFavorite(ch.channelId, ch.title)
+                },
+            )
+
             if (!state.hasLoadedCatalog && filtered.isEmpty() && state.epgSearchResults.isEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     repeat(6) {
@@ -764,14 +909,33 @@ fun AllChannelsScreen(
                             isPhoneCompact = isPhoneCompact,
                             isFavorite = ch.channelId in state.favoriteChannelIds,
                             isUnhealthy = ch.channelId in state.unhealthyChannelIds,
+                            isPreviewing = state.guidePreviewChannelId == ch.channelId,
+                            isNowPlaying = ch.channelId == currentlyPlayingChannelId,
                             verifiedBadge = verifiedBadge,
                             cardFocusRequester = if (ch.channelId == targetChannelId) targetFocusRequester else null,
+                            onFocused = { allPreviewController.onChannelFocused(ch.channelId) },
+                            onPointerEnter = {
+                                allPreviewController.onChannelPointerEnter(
+                                    channelId = ch.channelId,
+                                    autoPreviewEnabled = state.autoPreviewInGuide,
+                                    isTvDevice = state.isTvDevice,
+                                    isScrollInProgress = listState.isScrollInProgress,
+                                )
+                            },
                             onToggleFavorite = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 viewModel.toggleFavorite(ch.channelId, ch.title)
                             },
                             onLongClick = { contextChannel = ch },
-                            onClick = { viewModel.openChannelInSinglePlayer(ch) },
+                            onClick = {
+                                allPreviewController.activateChannel(
+                                    channel = ch,
+                                    canShowPreview = canShowAllPreview,
+                                    autoPreviewEnabled = state.autoPreviewInGuide,
+                                    currentPreviewChannelId = state.guidePreviewChannelId,
+                                    viewModel = viewModel,
+                                )
+                            },
                         )
                     }
                 }

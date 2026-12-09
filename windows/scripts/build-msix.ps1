@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Publisher = "CN=DialbirdDev",
-    [string]$Version = "3.4.0.0",
+    [string]$Version = "3.4.1.0",
     [string]$OutputMsixPath = "",
     [string]$CertPfxPath = "",
     [string]$CertPassword = "",

@@ -4887,7 +4887,7 @@ class DialbirdStore(
         if (prev == NavSection.MULTI_VIEW && effectiveSection != NavSection.MULTI_VIEW) {
             releaseMultiViewSlotsOnly()
         }
-        if (prev == NavSection.TV_GUIDE && effectiveSection != NavSection.TV_GUIDE) {
+        if (prev != effectiveSection && _uiState.value.guidePreviewChannelId != null) {
             stopGuidePreview()
         }
         _uiState.update {
@@ -4927,7 +4927,6 @@ class DialbirdStore(
     fun setTvGuideGridMode(gridMode: Boolean) {
         prefs.edit { putBoolean("tv_guide_grid_mode", gridMode) }
         _uiState.update { it.copy(tvGuideGridMode = gridMode) }
-        if (!gridMode) stopGuidePreview()
     }
 
     fun refreshGuideHealth() {
@@ -5963,6 +5962,8 @@ class DialbirdStore(
 
     private fun prepareLocalPlaybackTargetChange(preservePromotedMultiView: Boolean = false) {
         singlePlayerTargetSeq++
+        guidePreviewJob?.cancel()
+        guidePreviewJob = null
         cancelPendingSlot0Open()
         persistActiveNonLiveProgress(includeJellyfin = false)
         activePlaybackOwnerProfileId = null
@@ -7482,8 +7483,7 @@ class DialbirdStore(
             !isCasting &&
             isHostForeground &&
             stAfter.isTvDevice &&
-            stAfter.activeSection == NavSection.TV_GUIDE &&
-            stAfter.tvGuideGridMode &&
+            stAfter.activeSection.supportsLiveChannelPreview &&
             stAfter.previewInGuide &&
             !stAfter.effectiveParentRules.restricted
         ) {
@@ -11374,7 +11374,7 @@ class DialbirdStore(
             backgroundGuidePreviewChannelId = null
         } else if (mods.iptvLive && st.activeSection == NavSection.MULTI_VIEW && st.multiView.tileChannels.isNotEmpty()) {
             assignMultiViewChannels(st.multiView.tileChannels)
-        } else if (mods.iptvLive && st.activeSection == NavSection.TV_GUIDE && st.previewInGuide && backgroundGuidePreviewChannelId != null) {
+        } else if (mods.iptvLive && st.activeSection.supportsLiveChannelPreview && st.previewInGuide && backgroundGuidePreviewChannelId != null) {
             val prevId = backgroundGuidePreviewChannelId
             backgroundGuidePreviewChannelId = null
             val ch = st.allEnabledChannels.firstOrNull { it.channelId == prevId }

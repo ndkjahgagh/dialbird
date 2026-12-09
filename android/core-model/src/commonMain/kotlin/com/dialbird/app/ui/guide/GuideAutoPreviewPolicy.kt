@@ -1,9 +1,30 @@
 package com.dialbird.app.ui.guide
 
-/** Pure eligibility and settle-delay rules for TV Guide scroll auto-preview (unit-tested on JVM). */
+/** Pure eligibility and settle-delay rules for live channel previews (unit-tested on JVM). */
 object GuideAutoPreviewPolicy {
 
+    enum class PreviewSurfaceMode {
+        GUIDE_TIME_GRID,
+        CHANNEL_LIST,
+    }
+
     const val DWELL_DELAY_MS: Long = 750L
+
+    /** Returns true when inline mini-preview UI & manual click-to-preview are permitted on [surfaceMode]. */
+    fun canShowInlinePreview(
+        previewInGuideEnabled: Boolean,
+        surfaceMode: PreviewSurfaceMode,
+        isPhoneCompact: Boolean,
+        isCompactKeyboardOpen: Boolean = false,
+        isReorderMode: Boolean = false,
+        isCastActive: Boolean = false,
+    ): Boolean {
+        if (!previewInGuideEnabled || isReorderMode || isCastActive) return false
+        return when (surfaceMode) {
+            PreviewSurfaceMode.GUIDE_TIME_GRID -> !isPhoneCompact
+            PreviewSurfaceMode.CHANNEL_LIST -> !(isPhoneCompact && isCompactKeyboardOpen)
+        }
+    }
 
     /** Returns the channel ID that should begin dwell-previewing, or null if ineligible. */
     fun dwellTargetChannelId(
@@ -11,11 +32,14 @@ object GuideAutoPreviewPolicy {
         currentPreviewChannelId: String?,
         previewInGuideEnabled: Boolean,
         autoPreviewOnScrollEnabled: Boolean,
-        isGridMode: Boolean,
+        isGridMode: Boolean = true,
         isPhoneCompact: Boolean,
         isCastActive: Boolean,
         isSinglePlayerOpen: Boolean,
-        isHostForeground: Boolean,
+        isHostForeground: Boolean = true,
+        surfaceMode: PreviewSurfaceMode = if (isGridMode) PreviewSurfaceMode.GUIDE_TIME_GRID else PreviewSurfaceMode.CHANNEL_LIST,
+        isCompactKeyboardOpen: Boolean = false,
+        isReorderMode: Boolean = false,
     ): String? {
         if (!isEligible(
                 previewInGuideEnabled = previewInGuideEnabled,
@@ -25,6 +49,9 @@ object GuideAutoPreviewPolicy {
                 isCastActive = isCastActive,
                 isSinglePlayerOpen = isSinglePlayerOpen,
                 isHostForeground = isHostForeground,
+                surfaceMode = surfaceMode,
+                isCompactKeyboardOpen = isCompactKeyboardOpen,
+                isReorderMode = isReorderMode,
             )
         ) {
             return null
@@ -37,16 +64,23 @@ object GuideAutoPreviewPolicy {
     fun isEligible(
         previewInGuideEnabled: Boolean,
         autoPreviewOnScrollEnabled: Boolean,
-        isGridMode: Boolean,
+        isGridMode: Boolean = true,
         isPhoneCompact: Boolean,
         isCastActive: Boolean,
         isSinglePlayerOpen: Boolean,
         isHostForeground: Boolean = true,
-    ): Boolean = !isPhoneCompact &&
-        previewInGuideEnabled &&
+        surfaceMode: PreviewSurfaceMode = if (isGridMode) PreviewSurfaceMode.GUIDE_TIME_GRID else PreviewSurfaceMode.CHANNEL_LIST,
+        isCompactKeyboardOpen: Boolean = false,
+        isReorderMode: Boolean = false,
+    ): Boolean = canShowInlinePreview(
+        previewInGuideEnabled = previewInGuideEnabled,
+        surfaceMode = surfaceMode,
+        isPhoneCompact = isPhoneCompact,
+        isCompactKeyboardOpen = isCompactKeyboardOpen,
+        isReorderMode = isReorderMode,
+        isCastActive = isCastActive,
+    ) &&
         autoPreviewOnScrollEnabled &&
-        isGridMode &&
-        !isCastActive &&
         !isSinglePlayerOpen &&
         isHostForeground
 
@@ -58,5 +92,28 @@ object GuideAutoPreviewPolicy {
         isPhoneCompact: Boolean,
         previewInGuideEnabled: Boolean,
         autoPreviewOnScrollEnabled: Boolean,
-    ): Boolean = !isPhoneCompact && previewInGuideEnabled && autoPreviewOnScrollEnabled
+    ): Boolean = shouldPinPreviewBannerPermanently(
+        surfaceMode = PreviewSurfaceMode.GUIDE_TIME_GRID,
+        isPhoneCompact = isPhoneCompact,
+        previewInGuideEnabled = previewInGuideEnabled,
+        autoPreviewOnScrollEnabled = autoPreviewOnScrollEnabled,
+    )
+
+    /** Keeps the preview banner pinned whenever scroll auto-preview is eligible to avoid list jumps. */
+    fun shouldPinPreviewBannerPermanently(
+        surfaceMode: PreviewSurfaceMode,
+        isPhoneCompact: Boolean,
+        previewInGuideEnabled: Boolean,
+        autoPreviewOnScrollEnabled: Boolean,
+        isCompactKeyboardOpen: Boolean = false,
+        isReorderMode: Boolean = false,
+        isCastActive: Boolean = false,
+    ): Boolean = canShowInlinePreview(
+        previewInGuideEnabled = previewInGuideEnabled,
+        surfaceMode = surfaceMode,
+        isPhoneCompact = isPhoneCompact,
+        isCompactKeyboardOpen = isCompactKeyboardOpen,
+        isReorderMode = isReorderMode,
+        isCastActive = isCastActive,
+    ) && autoPreviewOnScrollEnabled
 }

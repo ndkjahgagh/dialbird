@@ -49,8 +49,8 @@ private data class AgentProbeResult(
  * Headless Windows background DVR & LAN Companion entry point (`dialbird-dvr-agent.exe`).
  *
  * Modes:
- * - `--probe`: Fast health probe outputting JSON (including `version = "3.4.0"`) and exiting 0.
- * - `--version`: Prints agent version (`3.4.0`) and exits 0.
+ * - `--probe`: Fast health probe outputting JSON (including `version = "3.4.1"`) and exiting 0.
+ * - `--version`: Prints agent version (`3.4.1`) and exits 0.
  * - `--record <recordingId>`: Captures scheduled DVR recording directly into shared Room KMP WAL
  *   database + local/SMB NAS without spawning any GUI/AWT window.
  * - `--recover`: Recovers orphaned active captures and reschedules due recordings on Windows logon.
@@ -64,7 +64,7 @@ fun main(args: Array<String>) {
 }
 
 object DvrAgentRunner {
-    const val AGENT_VERSION = "3.4.0"
+    const val AGENT_VERSION = "3.4.1"
     private val probeJson = Json {
         prettyPrint = false
         encodeDefaults = true

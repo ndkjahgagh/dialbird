@@ -754,8 +754,8 @@
     <string name="settings_global_audio_offset">Ajuste global de sincronia de áudio (%1$dms)</string>
     <string name="settings_guide_tz_mv_title">Guia de TV, fuso horário e Multitela</string>
     <string name="settings_guide_tz_mv_subtitle">Personalize a prévia no guia, relógio na tela, direção do controle, limites de decodificação da Multitela e atualização do EPG.</string>
-    <string name="settings_preview_in_guide_title">Prévia de vídeo no Guia de TV</string>
-    <string name="settings_preview_in_guide_subtitle">O primeiro clique em OK reproduz uma miniprévia ao vivo no banner do Guia de TV; o segundo abre em tela cheia</string>
+    <string name="settings_preview_in_guide_title">Prévia de vídeo no Guia e Canais</string>
+    <string name="settings_preview_in_guide_subtitle">O primeiro toque ou OK reproduz uma miniprévia ao vivo no Guia de TV e nas listas de canais; o segundo abre em tela cheia</string>
     <string name="settings_corner_clock_title">Relógio fixo no canto durante o vídeo</string>
     <string name="settings_corner_clock_subtitle">Exibe um relógio discreto no canto superior direito enquanto você assiste</string>
     <string name="settings_invert_zap_title">Inverter troca de canais (Cima/Baixo)</string>
@@ -1106,6 +1106,7 @@
     <string name="a11y_setup_qr">QR de configuração</string>
     <string name="a11y_previous_part">Parte anterior (%1$d de %2$d)</string>
     <string name="a11y_next_part">Próxima parte (%1$d de %2$d)</string>
+    <string name="a11y_stop_preview">Parar prévia</string>
 
     <!-- Errors, Toasts & Sync Status -->
     <string name="err_dvr_persist_folder">Não foi possível manter a permissão de gravação na pasta selecionada.</string>

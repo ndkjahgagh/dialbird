@@ -754,8 +754,8 @@
     <string name="settings_global_audio_offset">Décalage audio global (%1$dms)</string>
     <string name="settings_guide_tz_mv_title">Guide TV, fuseau horaire &amp; multi-vues</string>
     <string name="settings_guide_tz_mv_subtitle">Personnalisez l'aperçu du guide, l'horloge, le sens de zapping, les limites de décodeurs multi-vues et l'actualisation EPG.</string>
-    <string name="settings_preview_in_guide_title">Aperçu vidéo dans le guide TV</string>
-    <string name="settings_preview_in_guide_subtitle">Un premier appui sur OK lance un mini-aperçu dans la bannière du guide ; un second appui passe en plein écran</string>
+    <string name="settings_preview_in_guide_title">Aperçu vidéo dans le guide et les chaînes</string>
+    <string name="settings_preview_in_guide_subtitle">Un premier appui lance un mini-aperçu dans le guide TV et les listes de chaînes ; un second appui passe en plein écran</string>
     <string name="settings_corner_clock_title">Horloge permanente dans l'angle</string>
     <string name="settings_corner_clock_subtitle">Affiche une horloge discrète en haut à droite pendant la lecture des flux</string>
     <string name="settings_invert_zap_title">Inverser le zapping Haut/Bas</string>
@@ -1106,6 +1106,7 @@
     <string name="a11y_setup_qr">QR de configuration</string>
     <string name="a11y_previous_part">Partie précédente (%1$d sur %2$d)</string>
     <string name="a11y_next_part">Partie suivante (%1$d sur %2$d)</string>
+    <string name="a11y_stop_preview">Arrêter l’aperçu</string>
 
     <!-- Errors, Toasts & Sync Status -->
     <string name="err_dvr_persist_folder">Impossible de conserver l'accès en écriture au dossier sélectionné.</string>

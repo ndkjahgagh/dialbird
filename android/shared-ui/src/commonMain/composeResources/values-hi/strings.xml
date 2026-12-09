@@ -754,8 +754,8 @@
     <string name="settings_global_audio_offset">ग्लोबल ऑडियो सिंक ऑफ़सेट (%1$d ms)</string>
     <string name="settings_guide_tz_mv_title">टीवी गाइड, समय क्षेत्र और मल्टी-व्यू</string>
     <string name="settings_guide_tz_mv_subtitle">गाइड पूर्वावलोकन, घड़ी प्रदर्शन, रिमोट दिशा, मल्टी-व्यू डिकोडर सीमाएँ और EPG रीफ़्रेश शेड्यूल कस्टमाइज़ करें।</string>
-    <string name="settings_preview_in_guide_title">टीवी गाइड के अंदर वीडियो पूर्वावलोकन</string>
-    <string name="settings_preview_in_guide_subtitle">पहली बार OK दबाने पर टीवी गाइड बैनर में मिनी लाइव पूर्वावलोकन चलता है; दूसरी बार दबाने पर फ़ुलस्क्रीन खुलता है</string>
+    <string name="settings_preview_in_guide_title">गाइड और चैनल सूचियों में वीडियो पूर्वावलोकन</string>
+    <string name="settings_preview_in_guide_subtitle">पहली बार OK दबाने या टैप करने पर टीवी गाइड और चैनल सूचियों में मिनी लाइव पूर्वावलोकन चलता है; दूसरी बार दबाने पर फ़ुलस्क्रीन खुलता है</string>
     <string name="settings_corner_clock_title">वीडियो के दौरान स्थायी कोने की घड़ी</string>
     <string name="settings_corner_clock_subtitle">स्ट्रीम देखते समय ऊपर-दाएँ कोने में हल्की, छोटी घड़ी दिखाएँ</string>
     <string name="settings_invert_zap_title">ऊपर/नीचे चैनल ज़ैपिंग उलटें</string>
@@ -1106,6 +1106,7 @@
     <string name="a11y_setup_qr">सेटअप QR</string>
     <string name="a11y_previous_part">पिछला भाग (%2$d में से %1$d)</string>
     <string name="a11y_next_part">अगला भाग (%2$d में से %1$d)</string>
+    <string name="a11y_stop_preview">पूर्वावलोकन रोकें</string>
 
     <!-- Errors, Toasts & Sync Status -->
     <string name="err_dvr_persist_folder">चयनित फ़ोल्डर में लिखने की अनुमति स्थायी नहीं की जा सकी।</string>

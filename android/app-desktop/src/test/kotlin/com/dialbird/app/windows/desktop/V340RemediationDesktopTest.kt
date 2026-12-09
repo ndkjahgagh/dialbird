@@ -546,8 +546,8 @@ class V340RemediationDesktopTest {
                     initialDirProvider = { paths.recordingsDir },
                     prefs = prefs,
                 )
-                assertEquals("3.4.0", storeHost.appVersionName())
-                assertEquals("3.4.0", uiBridge.versionName)
+                assertEquals("3.4.1", storeHost.appVersionName())
+                assertEquals("3.4.1", uiBridge.versionName)
 
                 val tray = DesktopTrayManager(prefs = prefs, isTraySupportedProvider = { false })
                 assertFalse(tray.isNativeHdrSurfaceEnabled())

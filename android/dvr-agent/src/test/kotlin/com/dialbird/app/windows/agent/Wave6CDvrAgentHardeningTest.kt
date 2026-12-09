@@ -26,7 +26,7 @@ class Wave6CDvrAgentHardeningTest {
 
     @Test
     fun dvrAgentProbeAndVersionReport340() {
-        assertEquals("3.4.0", DvrAgentRunner.AGENT_VERSION)
+        assertEquals("3.4.1", DvrAgentRunner.AGENT_VERSION)
 
         val tempDir = Files.createTempDirectory("dialbird-wave6c-probe-").toFile()
         val origOut = System.out
@@ -40,14 +40,14 @@ class Wave6CDvrAgentHardeningTest {
             val obj = Json.parseToJsonElement(probeText).jsonObject
             assertTrue(obj["ok"]!!.jsonPrimitive.boolean)
             assertEquals("dialbird-dvr-agent", obj["app"]!!.jsonPrimitive.content)
-            assertEquals("3.4.0", obj["version"]!!.jsonPrimitive.content)
+            assertEquals("3.4.1", obj["version"]!!.jsonPrimitive.content)
 
             val verBuf = ByteArrayOutputStream()
             System.setOut(PrintStream(verBuf, true, Charsets.UTF_8))
             val verCode = DvrAgentRunner.runCli(arrayOf("--version"))
             assertEquals(0, verCode)
             val verText = verBuf.toString(Charsets.UTF_8).trim()
-            assertTrue("Expected 3.4.0 in --version output: $verText", verText.contains("3.4.0"))
+            assertTrue("Expected 3.4.1 in --version output: $verText", verText.contains("3.4.1"))
 
             assertEquals(2, DvrAgentRunner.runCli(arrayOf("--probe", "--version")))
         } finally {

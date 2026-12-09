@@ -731,8 +731,8 @@
     <string name="settings_global_audio_offset">全局音频同步偏移 (%1$dms)</string>
     <string name="settings_guide_tz_mv_title">电视指南、时区与多画面</string>
     <string name="settings_guide_tz_mv_subtitle">自定义指南内预览、角标时钟、遥控换台方向、多画面解码器上限及 EPG 刷新计划。</string>
-    <string name="settings_preview_in_guide_title">在电视指南内预览视频</string>
-    <string name="settings_preview_in_guide_subtitle">首次按 OK 键在电视指南横幅中播放迷你直播预览；再次按下进入全屏</string>
+    <string name="settings_preview_in_guide_title">在指南与频道列表内预览视频</string>
+    <string name="settings_preview_in_guide_subtitle">首次按 OK 键或轻点会在电视指南与频道列表中播放迷你直播预览；再次按下进入全屏</string>
     <string name="settings_corner_clock_title">播放视频时常显角标时钟</string>
     <string name="settings_corner_clock_subtitle">观看视频流时在右上角显示极简低干扰时钟</string>
     <string name="settings_invert_zap_title">反转上下键换台方向</string>
@@ -1083,6 +1083,7 @@
     <string name="a11y_setup_qr">配置二维码</string>
     <string name="a11y_previous_part">上一分段（第 %1$d/%2$d 段）</string>
     <string name="a11y_next_part">下一分段（第 %1$d/%2$d 段）</string>
+    <string name="a11y_stop_preview">停止预览</string>
 
     <!-- Errors, Toasts & Sync Status -->
     <string name="err_dvr_persist_folder">无法持久保留所选文件夹的写入权限。</string>

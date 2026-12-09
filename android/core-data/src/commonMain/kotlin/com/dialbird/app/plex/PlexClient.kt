@@ -787,7 +787,7 @@ class PlexClient(
     companion object {
         const val PLEX_TV_BASE = "https://plex.tv"
         const val PLEX_PRODUCT = "Dialbird"
-        const val PLEX_VERSION = "3.4.0"
+        const val PLEX_VERSION = "3.4.1"
         const val PLEX_PLATFORM = "Android"
         const val PLEX_PROVIDES = "player"
         const val PLEX_CLIENT_PROFILE_NAME = "Generic"

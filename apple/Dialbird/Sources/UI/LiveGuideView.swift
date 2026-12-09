@@ -35,6 +35,14 @@ private struct AppleGuideChannelListKey: Equatable {
     let ftsIds: Set<String>?
 }
 
+private struct ApplePreviewDwellKey: Equatable {
+    let targetChannelId: String?
+    let autoPreviewEnabled: Bool
+    let previewEnabled: Bool
+    let singlePlayerOpen: Bool
+    let castBusy: Bool
+}
+
 struct LiveGuideView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dialbirdTheme) private var theme
@@ -55,6 +63,7 @@ struct LiveGuideView: View {
     @State private var customGroupInput = ""
     @State private var cachedChannels: [ChannelEntity] = []
     @State private var lastFilterKey: AppleGuideChannelListKey?
+    @FocusState private var focusedChannelId: String?
 
     private var isInspectorSplit: Bool {
         #if os(tvOS)
@@ -77,6 +86,15 @@ struct LiveGuideView: View {
         let eligiblePrograms = Self.eligibleProgramResults(programSearchSnapshot?.results(for: searchKey) ?? [], state: st)
         let currentInspection = currentInspectedChannel(state: st, searchKey: searchKey)
         let selectedChannel = currentInspection ?? displayed.first
+        let dwellKey = ApplePreviewDwellKey(
+            targetChannelId: (st.previewInGuide && st.autoPreviewInGuide && !st.singlePlayer.isSinglePlayerOpen && !st.cast.isConnectingOrConnected)
+                ? (focusedChannelId ?? selectedChannel?.channelId)
+                : nil,
+            autoPreviewEnabled: st.autoPreviewInGuide,
+            previewEnabled: st.previewInGuide,
+            singlePlayerOpen: st.singlePlayer.isSinglePlayerOpen,
+            castBusy: st.cast.isConnectingOrConnected
+        )
 
         VStack(spacing: 0) {
             guideToolbar(st, query: query, displayedCount: displayed.count)
@@ -87,6 +105,18 @@ struct LiveGuideView: View {
 
             if !st.upcomingFollowedMatches.isEmpty {
                 followedMatchesStrip(st)
+            }
+
+            if !isInspectorSplit,
+               st.previewInGuide,
+               !st.cast.isConnectingOrConnected,
+               (st.autoPreviewInGuide || st.guidePreviewChannelId != nil),
+               !displayed.isEmpty,
+               !showCompactInspector,
+               !showChannelOptions,
+               !showKeypadSheet,
+               let compactPreviewCh = st.guidePreviewChannelId.flatMap({ pid in displayed.first { $0.channelId == pid } }) ?? selectedChannel ?? displayed.first {
+                compactChannelListPreviewBar(channel: compactPreviewCh, state: st)
             }
 
             if isInspectorSplit {
@@ -109,6 +139,58 @@ struct LiveGuideView: View {
             } else {
                 channelListPane(displayed, programMatches: eligiblePrograms, state: st, selectedId: selectedChannel?.channelId)
             }
+        }
+        .onChange(of: focusedChannelId) { _, fid in
+            let curSt = model.uiState
+            guard let fid,
+                  curSt.previewInGuide,
+                  curSt.autoPreviewInGuide,
+                  let ch = displayed.first(where: { $0.channelId == fid }) else {
+                return
+            }
+            let nowSec = Int64(Date().timeIntervalSince1970)
+            inspectedSearchKey = nil
+            inspectedChannel = ch
+            inspectedProgram = (curSt.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+        }
+        .task(id: dwellKey) {
+            guard let targetId = dwellKey.targetChannelId,
+                  dwellKey.previewEnabled,
+                  dwellKey.autoPreviewEnabled,
+                  !dwellKey.singlePlayerOpen,
+                  !dwellKey.castBusy,
+                  targetId != model.uiState.guidePreviewChannelId,
+                  let ch = displayed.first(where: { $0.channelId == targetId }) else {
+                return
+            }
+            do {
+                try await Task.sleep(nanoseconds: 750_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let cur = model.uiState
+            guard cur.previewInGuide,
+                  cur.autoPreviewInGuide,
+                  !cur.singlePlayer.isSinglePlayerOpen,
+                  !cur.cast.isConnectingOrConnected,
+                  cur.guidePreviewChannelId != ch.channelId else {
+                return
+            }
+            let nowSec = Int64(Date().timeIntervalSince1970)
+            inspectedSearchKey = nil
+            inspectedChannel = ch
+            inspectedProgram = (cur.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+            model.store.previewChannelInGuide(channel: ch)
+        }
+        .task(id: st.guidePreviewChannelId.map { "\($0)|\(displayed.count)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")" }) {
+            if let prevId = model.uiState.guidePreviewChannelId,
+               !displayed.contains(where: { $0.channelId == prevId }) {
+                model.store.stopGuidePreview()
+            }
+        }
+        .onDisappear {
+            model.store.stopGuidePreview()
         }
         .onChange(of: st.directorySearchQuery) { _, storedQuery in
             if pendingQuery == storedQuery { pendingQuery = nil }
@@ -396,23 +478,8 @@ struct LiveGuideView: View {
                             HStack(spacing: 8) {
                                 Button {
                                     let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
-                                    inspectedSearchKey = nil
-                                    inspectedChannel = ch
-                                    inspectedProgram = cur
-                                    if isSelected {
-                                        model.store.openChannelInSinglePlayer(
-                                            channel: ch,
-                                            feedOptions: [],
-                                            activeFeedIdx: 0,
-                                            gameId: nil,
-                                            originTeamKey: nil,
-                                            guideProgramStartSec: cur.map { KotlinLong(value: $0.startEpochSec) }
-                                        )
-                                    } else if st.previewInGuide {
-                                        model.store.previewChannelInGuide(channel: ch)
-                                    }
+                                    activateChannelRow(ch, currentProgram: cur, isSelected: isSelected, state: st)
                                 } label: {
-                                    HStack(spacing: 8) {
                                         ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
@@ -427,6 +494,7 @@ struct LiveGuideView: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .buttonStyle(.plain)
+                                .focused($focusedChannelId, equals: ch.channelId)
 
                                 Button {
                                     model.store.toggleFavorite(channelId: ch.channelId, channelTitle: ch.title)
@@ -575,21 +643,7 @@ struct LiveGuideView: View {
                         DialbirdSurfaceCard(isSelected: isSelected, padding: 12) {
                             HStack(spacing: 12) {
                                 Button {
-                                    inspectedSearchKey = nil
-                                    inspectedChannel = ch
-                                    inspectedProgram = cur
-                                    if !isInspectorSplit || isSelected {
-                                        model.store.openChannelInSinglePlayer(
-                                            channel: ch,
-                                            feedOptions: [],
-                                            activeFeedIdx: 0,
-                                            gameId: nil,
-                                            originTeamKey: nil,
-                                            guideProgramStartSec: cur.map { KotlinLong(value: $0.startEpochSec) }
-                                        )
-                                    } else if st.previewInGuide {
-                                        model.store.previewChannelInGuide(channel: ch)
-                                    }
+                                    activateChannelRow(ch, currentProgram: cur, isSelected: isSelected, state: st)
                                 } label: {
                                     HStack(spacing: 12) {
                                         ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 42)
@@ -644,6 +698,7 @@ struct LiveGuideView: View {
                                     }
                                 }
                                 .buttonStyle(.plain)
+                                .focused($focusedChannelId, equals: ch.channelId)
 
                                 Button {
                                     model.store.toggleFavorite(channelId: ch.channelId, channelTitle: ch.title)
@@ -686,9 +741,23 @@ struct LiveGuideView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if st.previewInGuide && st.guidePreviewChannelId == ch.channelId {
-                    VideoSlotSurface(slotId: 10, engine: model.playbackEngine, aspectMode: .fit)
-                        .frame(height: 175)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    ZStack(alignment: .topTrailing) {
+                        VideoSlotSurface(slotId: 0, engine: model.playbackEngine, aspectMode: .fit)
+                            .frame(height: 175)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        if !st.autoPreviewInGuide {
+                            Button {
+                                model.store.stopGuidePreview()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(8)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(model.loc("a11y_stop_preview"))
+                        }
+                    }
                 }
 
                 HStack(spacing: 10) {
@@ -1020,6 +1089,102 @@ struct LiveGuideView: View {
             }
         }
         return true
+    }
+
+    private func activateChannelRow(_ ch: ChannelEntity, currentProgram cur: EpgProgramEntity?, isSelected: Bool, state st: MainUiState) {
+        inspectedSearchKey = nil
+        inspectedChannel = ch
+        inspectedProgram = cur
+        if st.previewInGuide && !st.cast.isConnectingOrConnected {
+            if !st.autoPreviewInGuide && st.guidePreviewChannelId != ch.channelId {
+                model.store.previewChannelInGuide(channel: ch)
+            } else {
+                model.store.openChannelInSinglePlayer(
+                    channel: ch,
+                    feedOptions: [],
+                    activeFeedIdx: 0,
+                    gameId: nil,
+                    originTeamKey: nil,
+                    guideProgramStartSec: cur.map { KotlinLong(value: $0.startEpochSec) }
+                )
+            }
+        } else if !isInspectorSplit || isSelected {
+            model.store.openChannelInSinglePlayer(
+                channel: ch,
+                feedOptions: [],
+                activeFeedIdx: 0,
+                gameId: nil,
+                originTeamKey: nil,
+                guideProgramStartSec: cur.map { KotlinLong(value: $0.startEpochSec) }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func compactChannelListPreviewBar(channel ch: ChannelEntity, state st: MainUiState) -> some View {
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let progs = st.epgByChannelId[ch.channelId] ?? []
+        let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+        let isPreviewing = st.guidePreviewChannelId == ch.channelId
+
+        HStack(spacing: 10) {
+            ZStack {
+                if isPreviewing {
+                    VideoSlotSurface(slotId: 0, engine: model.playbackEngine, aspectMode: .fit)
+                } else {
+                    ZStack {
+                        theme.drawer
+                        ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
+                    }
+                }
+            }
+            .frame(width: 112, height: 63)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(isPreviewing ? theme.accentText : theme.borderSubtle, lineWidth: 1.5)
+            )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
+                    .font(DialbirdTheme.font(12, weight: .bold))
+                    .foregroundStyle(theme.accentText)
+                    .lineLimit(1)
+                Text(cur?.title ?? (ch.bucket.isEmpty ? model.loc("guide_live_broadcast_title") : ch.bucket))
+                    .font(DialbirdTheme.font(14, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button(model.loc("guide_watch_live")) {
+                model.store.openChannelInSinglePlayer(
+                    channel: ch,
+                    feedOptions: [],
+                    activeFeedIdx: 0,
+                    gameId: nil,
+                    originTeamKey: nil,
+                    guideProgramStartSec: cur.map { KotlinLong(value: $0.startEpochSec) }
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(theme.liveGreen)
+
+            if !st.autoPreviewInGuide && st.guidePreviewChannelId != nil {
+                Button {
+                    model.store.stopGuidePreview()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .padding(6)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel(model.loc("a11y_stop_preview"))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
     }
 
     private func currentInspectedChannel(state: MainUiState, searchKey: AppleGuideProgramSearchKey) -> ChannelEntity? {

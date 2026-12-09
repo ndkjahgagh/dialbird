@@ -168,7 +168,7 @@ compose.desktop {
                 targetFormats(*hostFormats.toTypedArray())
             }
             packageName = "DialbirdDesktop"
-            packageVersion = "3.4.0"
+            packageVersion = "3.4.1"
             vendor = "Dialbird"
             description = "Dialbird Live TV, Multi-View & DVR for Desktop"
             appResourcesRootDir.set(layout.buildDirectory.dir("desktop-app-resources"))

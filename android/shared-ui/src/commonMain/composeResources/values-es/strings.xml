@@ -754,8 +754,8 @@
     <string name="settings_global_audio_offset">Desfase global de sincronización de audio (%1$dms)</string>
     <string name="settings_guide_tz_mv_title">Guía de TV, zona horaria y Multivista</string>
     <string name="settings_guide_tz_mv_subtitle">Personaliza la vista previa de la guía, el reloj, la dirección del control, límites de decodificadores en Multivista y actualización EPG.</string>
-    <string name="settings_preview_in_guide_title">Vista previa de video en la Guía de TV</string>
-    <string name="settings_preview_in_guide_subtitle">Al pulsar OK por primera vez reproduce una minivista previa en la Guía de TV; la segunda abre pantalla completa</string>
+    <string name="settings_preview_in_guide_title">Vista previa de video en Guía y Canales</string>
+    <string name="settings_preview_in_guide_subtitle">Al pulsar OK o tocar por primera vez reproduce una minivista previa en la Guía de TV y las listas de canales; la segunda abre pantalla completa</string>
     <string name="settings_corner_clock_title">Reloj permanente en la esquina</string>
     <string name="settings_corner_clock_subtitle">Muestra un reloj discreto en la esquina superior derecha durante la reproducción</string>
     <string name="settings_invert_zap_title">Invertir cambio de canal arriba/abajo</string>
@@ -1106,6 +1106,7 @@
     <string name="a11y_setup_qr">QR de configuración</string>
     <string name="a11y_previous_part">Parte anterior (%1$d de %2$d)</string>
     <string name="a11y_next_part">Parte siguiente (%1$d de %2$d)</string>
+    <string name="a11y_stop_preview">Detener vista previa</string>
 
     <!-- Errors, Toasts & Sync Status -->
     <string name="err_dvr_persist_folder">No se pudo conservar el permiso de escritura en la carpeta seleccionada.</string>

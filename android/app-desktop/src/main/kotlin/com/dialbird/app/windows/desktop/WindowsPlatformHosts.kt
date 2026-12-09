@@ -132,7 +132,7 @@ class WindowsStorePlatformHost(
 
     override fun supportsHandheldPip(): Boolean = false
 
-    override fun appVersionName(): String = "3.4.0"
+    override fun appVersionName(): String = "3.4.1"
 
     override fun elapsedRealtimeMs(): Long = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
 

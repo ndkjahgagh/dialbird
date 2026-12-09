@@ -46,8 +46,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 29
         targetSdk = 36
-        versionCode = 340
-        versionName = "3.4.0"
+        versionCode = 341
+        versionName = "3.4.1"
         buildConfigField("boolean", "HAS_CUSTOM_SEED", customSeedFilePath.isNotEmpty().toString())
 
         if (!enableAbiSplits) {

@@ -88,6 +88,9 @@ import com.dialbird.app.vod.VodDetailInfo
 import com.dialbird.app.vod.VodEpisodeItem
 import com.dialbird.app.vod.VodKind
 
+val NavSection.supportsLiveChannelPreview: Boolean
+    get() = this == NavSection.TV_GUIDE || this == NavSection.ALL_CHANNELS || this == NavSection.FAVORITES
+
 /** Ordered onboarding wizard steps resolved dynamically from [EnabledAppModules]. */
 enum class OnboardingStepKind {
     WELCOME,

@@ -643,6 +643,25 @@ struct SettingsView: View {
                         }
                     }
 
+                    Toggle(model.loc("settings_preview_in_guide_title"), isOn: Binding(
+                        get: { st.previewInGuide },
+                        set: { model.store.setPreviewInGuide(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    Text(model.loc("settings_preview_in_guide_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
+                    Toggle(model.loc("settings_auto_preview_guide_title"), isOn: Binding(
+                        get: { st.autoPreviewInGuide },
+                        set: { model.store.setAutoPreviewInGuide(enabled: $0) }
+                    ))
+                    .foregroundStyle(theme.textPrimary)
+                    .disabled(!st.previewInGuide)
+                    Text(model.loc("settings_auto_preview_guide_subtitle"))
+                        .font(DialbirdTheme.font(11))
+                        .foregroundStyle(theme.textMuted)
+
                     Toggle(model.loc("settings_use_24h_title"), isOn: Binding(
                         get: { st.use24HourTime },
                         set: { model.store.setUse24HourTime(use24h: $0) }
@@ -787,7 +806,7 @@ struct SettingsView: View {
 
                     actionRow(
                         title: model.loc("settings_licenses_title"),
-                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.0") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
+                        subtitle: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.1") · MPVKit (LGPL), AMSMB2 (MIT/LGPL), KMP",
                         button: model.loc("settings_licenses_view_text")
                     ) { showLicensesSheet = true }
                 }

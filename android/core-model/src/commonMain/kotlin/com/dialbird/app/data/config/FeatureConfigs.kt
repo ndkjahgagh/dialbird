@@ -161,7 +161,7 @@ data class UserAgentPreset(
 
 /** Shared User-Agent presets for providers that gate streams by client User-Agent header. */
 object UserAgentPresets {
-    const val DIALBIRD = "Dialbird/3.4.0"
+    const val DIALBIRD = "Dialbird/3.4.1"
     const val TIVIMATE = "TiviMate/4.7.0"
     const val VLC = "VLC/3.0.20"
 

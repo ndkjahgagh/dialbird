@@ -32,6 +32,7 @@ import com.dialbird.app.player.api.SlotPlaybackStatus
 import com.dialbird.app.sports.EspnFetchSnapshot
 import com.dialbird.app.vm.core.EspnFetcher
 import com.dialbird.app.vm.core.JvmStorePlatformHost
+import com.dialbird.app.vm.core.StorePlatformHost
 import com.dialbird.app.vm.core.VmStringKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -54,6 +55,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
@@ -348,6 +350,7 @@ class DialbirdStoreJvmTest {
         ),
         maxConnections: Int = 4,
         includeSportsReplayVod: Boolean = false,
+        isTvDevice: Boolean = false,
         block: suspend (
             store: DialbirdStore,
             engine: FakePlaybackEngine,
@@ -386,6 +389,7 @@ class DialbirdStoreJvmTest {
             val noOpEspn = EspnFetcher { _, _, _, _, _ ->
                 EspnFetchSnapshot(emptyMap(), emptyMap(), emptyList(), false, 0.0)
             }
+            val tvMode = isTvDevice
             val createdStore = DialbirdStore(
                 parentScope = activeScope,
                 prefs = prefs,
@@ -393,7 +397,9 @@ class DialbirdStoreJvmTest {
                 secretStore = secretStore,
                 dbProvider = { openedDb },
                 playbackEngine = fakeEngine,
-                storePlatform = JvmStorePlatformHost(),
+                storePlatform = object : StorePlatformHost {
+                    override fun isTvDevice(): Boolean = tvMode
+                },
                 espnFetcher = noOpEspn,
                 mainImmediate = mainDispatcher,
             )
@@ -682,6 +688,51 @@ class DialbirdStoreJvmTest {
             store.toasts.showToast("Active toast")
             store.onCleared()
             assertEquals(null, store.toastState.value)
+        }
+    }
+
+    @Test
+    fun livePreviewPersistsAcrossGuideListToggleAndChannelSectionsAndResumesOnTvClose() {
+        val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "https://example.invalid/1.ts", title = "Ch 1", visibility = "visible")
+        val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src-1", streamRef = "https://example.invalid/2.ts", title = "Ch 2", visibility = "visible")
+        withStoreTestEnv(channels = listOf(ch1, ch2), isTvDevice = true) { store, _, _, _, _ ->
+            store.onForegroundStart()
+            store.setPreviewInGuide(true)
+
+            store.previewChannelInGuide(ch1)
+            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == "ch-1" } }
+
+            // Switching TV Guide from Grid to List view keeps preview running.
+            store.setTvGuideGridMode(false)
+            assertFalse(store.uiState.value.tvGuideGridMode)
+            assertEquals("ch-1", store.uiState.value.guidePreviewChannelId)
+
+            // Navigating to All Channels stops stale guide preview, and new previews work on All Channels.
+            store.selectSection(NavSection.ALL_CHANNELS)
+            assertEquals(NavSection.ALL_CHANNELS, store.uiState.value.activeSection)
+            assertNull(store.uiState.value.guidePreviewChannelId)
+            store.previewChannelInGuide(ch2)
+            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == "ch-2" } }
+
+            // Backing out of fullscreen Live TV on TV resumes preview in All Channels.
+            store.openChannelInSinglePlayer(ch2)
+            withTimeout(5_000) { store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-2" } }
+            store.closeSinglePlayer()
+            withTimeout(5_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == "ch-2" } }
+
+            // Navigating to Favorites works and resumes preview after fullscreen close as well.
+            store.selectSection(NavSection.FAVORITES)
+            assertNull(store.uiState.value.guidePreviewChannelId)
+            store.previewChannelInGuide(ch1)
+            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == "ch-1" } }
+            store.openChannelInSinglePlayer(ch1)
+            withTimeout(5_000) { store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-1" } }
+            store.closeSinglePlayer()
+            withTimeout(5_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == "ch-1" } }
+
+            // Switching away from preview-capable tabs stops active preview.
+            store.selectSection(NavSection.SETTINGS)
+            assertNull(store.uiState.value.guidePreviewChannelId)
         }
     }
 }

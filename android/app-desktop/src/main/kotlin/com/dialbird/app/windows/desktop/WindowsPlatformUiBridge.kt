@@ -190,7 +190,7 @@ class WindowsPlatformUiBridge(
         preferenceWriter.close()
     }
 
-    override val versionName: String = "3.4.0"
+    override val versionName: String = "3.4.1"
 
     @Volatile
     private var volumeFraction: Float =
