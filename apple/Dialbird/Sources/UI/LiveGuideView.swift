@@ -63,7 +63,9 @@ struct LiveGuideView: View {
     @State private var customGroupInput = ""
     @State private var cachedChannels: [ChannelEntity] = []
     @State private var lastFilterKey: AppleGuideChannelListKey?
+    @State private var manuallyStoppedPreviewId: String?
     @FocusState private var focusedChannelId: String?
+    @FocusState private var isSearchFieldFocused: Bool
 
     private var isInspectorSplit: Bool {
         #if os(tvOS)
@@ -84,14 +86,21 @@ struct LiveGuideView: View {
         )
         let displayed = (lastFilterKey == filterKey) ? cachedChannels : Self.computeFilteredChannels(st, key: filterKey)
         let eligiblePrograms = Self.eligibleProgramResults(programSearchSnapshot?.results(for: searchKey) ?? [], state: st)
-        let currentInspection = currentInspectedChannel(state: st, searchKey: searchKey)
+        let currentInspection = currentInspectedChannel(state: st, displayed: displayed, searchKey: searchKey)
         let selectedChannel = currentInspection ?? displayed.first
+        let canShowPreview = canShowInlinePreview(for: st)
+        let dwellTargetId: String? = (
+            canShowPreview &&
+            st.autoPreviewInGuide &&
+            !st.singlePlayer.isSinglePlayerOpen &&
+            !showCompactInspector &&
+            !showChannelOptions &&
+            !showKeypadSheet
+        ) ? focusedChannelId.flatMap({ $0 != manuallyStoppedPreviewId ? $0 : nil }) : nil
         let dwellKey = ApplePreviewDwellKey(
-            targetChannelId: (st.previewInGuide && st.autoPreviewInGuide && !st.singlePlayer.isSinglePlayerOpen && !st.cast.isConnectingOrConnected)
-                ? (focusedChannelId ?? selectedChannel?.channelId)
-                : nil,
+            targetChannelId: dwellTargetId,
             autoPreviewEnabled: st.autoPreviewInGuide,
-            previewEnabled: st.previewInGuide,
+            previewEnabled: canShowPreview,
             singlePlayerOpen: st.singlePlayer.isSinglePlayerOpen,
             castBusy: st.cast.isConnectingOrConnected
         )
@@ -108,9 +117,8 @@ struct LiveGuideView: View {
             }
 
             if !isInspectorSplit,
-               st.previewInGuide,
-               !st.cast.isConnectingOrConnected,
-               (st.autoPreviewInGuide || st.guidePreviewChannelId != nil),
+               canShowPreview,
+               ((st.autoPreviewInGuide && (st.isTvDevice || focusedChannelId != nil) && focusedChannelId != manuallyStoppedPreviewId) || st.guidePreviewChannelId != nil),
                !displayed.isEmpty,
                !showCompactInspector,
                !showChannelOptions,
@@ -141,17 +149,20 @@ struct LiveGuideView: View {
             }
         }
         .onChange(of: focusedChannelId) { _, fid in
+            if let fid, fid != manuallyStoppedPreviewId {
+                manuallyStoppedPreviewId = nil
+            }
             let curSt = model.uiState
             guard let fid,
-                  curSt.previewInGuide,
-                  curSt.autoPreviewInGuide,
                   let ch = displayed.first(where: { $0.channelId == fid }) else {
                 return
             }
-            let nowSec = Int64(Date().timeIntervalSince1970)
-            inspectedSearchKey = nil
-            inspectedChannel = ch
-            inspectedProgram = (curSt.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+            if curSt.isTvDevice || (curSt.previewInGuide && curSt.autoPreviewInGuide) {
+                let nowSec = Int64(Date().timeIntervalSince1970)
+                inspectedSearchKey = nil
+                inspectedChannel = ch
+                inspectedProgram = (curSt.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
+            }
         }
         .task(id: dwellKey) {
             guard let targetId = dwellKey.targetChannelId,
@@ -159,6 +170,7 @@ struct LiveGuideView: View {
                   dwellKey.autoPreviewEnabled,
                   !dwellKey.singlePlayerOpen,
                   !dwellKey.castBusy,
+                  targetId != manuallyStoppedPreviewId,
                   targetId != model.uiState.guidePreviewChannelId,
                   let ch = displayed.first(where: { $0.channelId == targetId }) else {
                 return
@@ -170,10 +182,14 @@ struct LiveGuideView: View {
             }
             guard !Task.isCancelled else { return }
             let cur = model.uiState
-            guard cur.previewInGuide,
+            guard canShowInlinePreview(for: cur),
                   cur.autoPreviewInGuide,
                   !cur.singlePlayer.isSinglePlayerOpen,
-                  !cur.cast.isConnectingOrConnected,
+                  !showCompactInspector,
+                  !showChannelOptions,
+                  !showKeypadSheet,
+                  focusedChannelId == ch.channelId,
+                  manuallyStoppedPreviewId != ch.channelId,
                   cur.guidePreviewChannelId != ch.channelId else {
                 return
             }
@@ -183,10 +199,32 @@ struct LiveGuideView: View {
             inspectedProgram = (cur.epgByChannelId[ch.channelId] ?? []).first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
             model.store.previewChannelInGuide(channel: ch)
         }
-        .task(id: st.guidePreviewChannelId.map { "\($0)|\(displayed.count)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")" }) {
+        .task(id: st.guidePreviewChannelId.map { "\($0)|\(canShowPreview)|\(displayed.count)|\(filterKey.query)|\(st.activeSection.name)|\(st.tvGuideFavoritesOnly)|\(st.tvGuideReplaysOnly)|\(st.selectedBucket ?? "")" }) {
             if let prevId = model.uiState.guidePreviewChannelId,
-               !displayed.contains(where: { $0.channelId == prevId }) {
+               (!canShowPreview || !displayed.contains(where: { $0.channelId == prevId })) {
                 model.store.stopGuidePreview()
+            }
+        }
+        .onChange(of: showKeypadSheet) { _, open in
+            if open {
+                model.store.stopGuidePreview()
+            }
+        }
+        .onChange(of: showChannelOptions) { _, open in
+            if open {
+                model.store.stopGuidePreview()
+            }
+        }
+        .onChange(of: showCompactInspector) { _, open in
+            if open,
+               let prevId = model.uiState.guidePreviewChannelId,
+               inspectedChannel?.channelId != prevId {
+                model.store.stopGuidePreview()
+            }
+        }
+        .onChange(of: st.isMutationRestricted) { _, restricted in
+            if restricted {
+                showChannelOptions = false
             }
         }
         .onDisappear {
@@ -239,7 +277,7 @@ struct LiveGuideView: View {
             }
         }
         .sheet(isPresented: $showChannelOptions) {
-            if let ch = currentInspection {
+            if !st.isMutationRestricted, let ch = currentInspection {
                 channelOptionsSheet(channel: ch, state: st)
             }
         }
@@ -311,6 +349,7 @@ struct LiveGuideView: View {
                         set: setSearchQuery
                     )
                 )
+                .focused($isSearchFieldFocused)
                 .dialbirdTextFieldStyle()
 
                 if !query.isEmpty {
@@ -480,6 +519,7 @@ struct LiveGuideView: View {
                                     let cur = progs.first { $0.startEpochSec <= nowSec && $0.endEpochSec > nowSec }
                                     activateChannelRow(ch, currentProgram: cur, isSelected: isSelected, state: st)
                                 } label: {
+                                    HStack(spacing: 8) {
                                         ChannelLogoBadge(logoUrl: ch.logoUrl, title: ch.title, size: 32)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(model.store.resolveDisplayChannelTitle(channel: ch, state: st))
@@ -512,6 +552,9 @@ struct LiveGuideView: View {
                             // Timeline cells
                             if progs.isEmpty {
                                 Button {
+                                    if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
+                                        model.store.stopGuidePreview()
+                                    }
                                     inspectedSearchKey = nil
                                     inspectedChannel = ch
                                     inspectedProgram = nil
@@ -533,6 +576,9 @@ struct LiveGuideView: View {
                                         let cellWidth = max(90, CGFloat(spanSec) / CGFloat(slotSeconds) * slotWidth - 4)
                                         let isLiveNow = prog.startEpochSec <= nowSec && prog.endEpochSec > nowSec
                                         Button {
+                                            if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
+                                                model.store.stopGuidePreview()
+                                            }
                                             inspectedSearchKey = nil
                                             inspectedChannel = ch
                                             inspectedProgram = prog
@@ -711,6 +757,9 @@ struct LiveGuideView: View {
 
                                 if !isInspectorSplit {
                                     Button {
+                                        if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
+                                            model.store.stopGuidePreview()
+                                        }
                                         inspectedSearchKey = nil
                                         inspectedChannel = ch
                                         inspectedProgram = cur
@@ -740,13 +789,14 @@ struct LiveGuideView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if st.previewInGuide && st.guidePreviewChannelId == ch.channelId {
+                if canShowInlinePreview(for: st) && st.guidePreviewChannelId == ch.channelId {
                     ZStack(alignment: .topTrailing) {
                         VideoSlotSurface(slotId: 0, engine: model.playbackEngine, aspectMode: .fit)
                             .frame(height: 175)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
-                        if !st.autoPreviewInGuide {
+                        if st.guidePreviewChannelId != nil {
                             Button {
+                                manuallyStoppedPreviewId = st.guidePreviewChannelId
                                 model.store.stopGuidePreview()
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -802,14 +852,16 @@ struct LiveGuideView: View {
                         .buttonStyle(.bordered)
                     }
 
-                    Button(model.loc("common_options")) {
-                        customTitleInput = ch.title
-                        customGroupInput = st.channelPrefs[ch.channelId]?.customGroup ?? ""
-                        inspectedChannel = ch
-                        showCompactInspector = false
-                        showChannelOptions = true
+                    if !st.isMutationRestricted {
+                        Button(model.loc("common_options")) {
+                            customTitleInput = ch.title
+                            customGroupInput = st.channelPrefs[ch.channelId]?.customGroup ?? ""
+                            inspectedChannel = ch
+                            showCompactInspector = false
+                            showChannelOptions = true
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
                 }
 
                 if let prog = targetProg {
@@ -840,7 +892,7 @@ struct LiveGuideView: View {
                                             channelName: ch.title,
                                             notifyBeforeMinutes: 10,
                                             notifyEnabled: true,
-                                            autoRecord: st.enabledModules.effectiveDvr && !st.parent.restricted
+                                            autoRecord: st.enabledModules.effectiveDvr && !st.isMutationRestricted
                                         )
                                     } label: {
                                         Label(
@@ -851,19 +903,21 @@ struct LiveGuideView: View {
                                     .buttonStyle(.bordered)
                                     .tint(isFollowed ? theme.accent : nil)
 
-                                    Button(model.loc("guide_record_program")) {
-                                        Task {
-                                            _ = try? await model.store.addRecording(
-                                                channel: ch,
-                                                title: prog.title,
-                                                startMs: prog.startEpochSec * 1000,
-                                                endMs: prog.endEpochSec * 1000,
-                                                prePaddingMin: st.dvrPrePaddingMin,
-                                                postPaddingMin: st.dvrPostPaddingMin
-                                            )
+                                    if st.enabledModules.effectiveDvr && !st.isMutationRestricted {
+                                        Button(model.loc("guide_record_program")) {
+                                            Task {
+                                                _ = try? await model.store.addRecording(
+                                                    channel: ch,
+                                                    title: prog.title,
+                                                    startMs: prog.startEpochSec * 1000,
+                                                    endMs: prog.endEpochSec * 1000,
+                                                    prePaddingMin: st.dvrPrePaddingMin,
+                                                    postPaddingMin: st.dvrPostPaddingMin
+                                                )
+                                            }
                                         }
+                                        .buttonStyle(.bordered)
                                     }
-                                    .buttonStyle(.bordered)
 
                                     if prog.startEpochSec > nowSec {
                                         Button(model.loc("guide_set_reminder")) {
@@ -1091,12 +1145,25 @@ struct LiveGuideView: View {
         return true
     }
 
+    private func canShowInlinePreview(for st: MainUiState) -> Bool {
+        GuideAutoPreviewPolicy.shared.canShowInlinePreview(
+            previewInGuideEnabled: st.previewInGuide,
+            surfaceMode: (isInspectorSplit && st.tvGuideGridMode && st.activeSection == .tvGuide) ? .guideTimeGrid : .channelList,
+            isPhoneCompact: !isInspectorSplit,
+            isCompactKeyboardOpen: isSearchFieldFocused,
+            isReorderMode: false,
+            isCastActive: st.cast.isConnectingOrConnected
+        )
+    }
+
     private func activateChannelRow(_ ch: ChannelEntity, currentProgram cur: EpgProgramEntity?, isSelected: Bool, state st: MainUiState) {
         inspectedSearchKey = nil
         inspectedChannel = ch
         inspectedProgram = cur
-        if st.previewInGuide && !st.cast.isConnectingOrConnected {
-            if !st.autoPreviewInGuide && st.guidePreviewChannelId != ch.channelId {
+        let canShowPreview = canShowInlinePreview(for: st)
+        if canShowPreview {
+            if st.guidePreviewChannelId != ch.channelId && (!st.autoPreviewInGuide || (!st.isTvDevice && focusedChannelId == nil)) {
+                manuallyStoppedPreviewId = nil
                 model.store.previewChannelInGuide(channel: ch)
             } else {
                 model.store.openChannelInSinglePlayer(
@@ -1109,6 +1176,9 @@ struct LiveGuideView: View {
                 )
             }
         } else if !isInspectorSplit || isSelected {
+            if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
+                model.store.stopGuidePreview()
+            }
             model.store.openChannelInSinglePlayer(
                 channel: ch,
                 feedOptions: [],
@@ -1117,6 +1187,8 @@ struct LiveGuideView: View {
                 originTeamKey: nil,
                 guideProgramStartSec: cur.map { KotlinLong(value: $0.startEpochSec) }
             )
+        } else if let prevId = st.guidePreviewChannelId, prevId != ch.channelId {
+            model.store.stopGuidePreview()
         }
     }
 
@@ -1170,8 +1242,9 @@ struct LiveGuideView: View {
             .buttonStyle(.borderedProminent)
             .tint(theme.liveGreen)
 
-            if !st.autoPreviewInGuide && st.guidePreviewChannelId != nil {
+            if st.guidePreviewChannelId != nil {
                 Button {
+                    manuallyStoppedPreviewId = st.guidePreviewChannelId
                     model.store.stopGuidePreview()
                 } label: {
                     Image(systemName: "xmark")
@@ -1187,9 +1260,10 @@ struct LiveGuideView: View {
         .background(theme.drawer.overlay(alignment: .bottom) { Divider().overlay(theme.cardDivider) })
     }
 
-    private func currentInspectedChannel(state: MainUiState, searchKey: AppleGuideProgramSearchKey) -> ChannelEntity? {
+    private func currentInspectedChannel(state: MainUiState, displayed: [ChannelEntity], searchKey: AppleGuideProgramSearchKey) -> ChannelEntity? {
+        _ = state
         guard inspectedSearchKey == nil || inspectedSearchKey == searchKey, let inspectedChannel else { return nil }
-        return state.visibleChannels.first {
+        return displayed.first {
             $0.channelId == inspectedChannel.channelId && $0.sourceId == inspectedChannel.sourceId
         }
     }
@@ -1218,7 +1292,12 @@ struct LiveGuideView: View {
                 guideProgramStartSec: isLiveNow ? nil : KotlinLong(value: hit.program.startEpochSec)
             )
         } else if !isInspectorSplit {
+            if let prevId = st.guidePreviewChannelId, prevId != hit.channel.channelId {
+                model.store.stopGuidePreview()
+            }
             showCompactInspector = true
+        } else if let prevId = st.guidePreviewChannelId, prevId != hit.channel.channelId {
+            model.store.stopGuidePreview()
         }
     }
 

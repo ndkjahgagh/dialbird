@@ -108,7 +108,11 @@ struct SettingsView: View {
                             title: model.loc("profile_manage_title"),
                             subtitle: model.loc("profile_manage_subtitle"),
                             button: model.loc("common_edit")
-                        ) { showProfilesManageSheet = true }
+                        ) {
+                            guard !model.uiState.isMutationRestricted else { return }
+                            showProfilesManageSheet = true
+                        }
+                        .disabled(st.isMutationRestricted)
 
                         if st.activeProfile.isKidsProfile {
                             Divider().overlay(theme.cardDivider)
@@ -245,7 +249,7 @@ struct SettingsView: View {
                     ))
                     .foregroundStyle(theme.textPrimary)
                 }
-                .disabled(st.isKidsModeRestricted)
+                .disabled(st.isMutationRestricted)
 
                 // Plex & High-Quality A/V
                 if mods.plex {
@@ -429,7 +433,7 @@ struct SettingsView: View {
                             .buttonStyle(.bordered)
                         }
                     }
-                    .disabled(st.isKidsModeRestricted)
+                    .disabled(st.isMutationRestricted)
                 }
 
                 // Sources & Country Filtering
@@ -474,7 +478,7 @@ struct SettingsView: View {
                             ) { showTmdbSheet = true }
                         }
                     }
-                    .disabled(st.isKidsModeRestricted)
+                    .disabled(st.isMutationRestricted)
                 }
 
                 // Self-Hosted Encrypted User Sync (Your SMB NAS or WebDAV)
@@ -523,7 +527,7 @@ struct SettingsView: View {
                         }
                     }
                 }
-                .disabled(st.isKidsModeRestricted)
+                .disabled(st.isMutationRestricted)
 
                 // DVR, SMB NAS & Windows Companion
                 if mods.effectiveDvr {
@@ -800,7 +804,11 @@ struct SettingsView: View {
                         title: model.loc("settings_backup_title"),
                         subtitle: model.loc("settings_backup_subtitle"),
                         button: model.loc("common_options")
-                    ) { showBackupSheet = true }
+                    ) {
+                        guard !model.uiState.isMutationRestricted else { return }
+                        showBackupSheet = true
+                    }
+                    .disabled(st.isMutationRestricted)
 
                     Divider().overlay(theme.cardDivider)
 
@@ -810,7 +818,6 @@ struct SettingsView: View {
                         button: model.loc("settings_licenses_view_text")
                     ) { showLicensesSheet = true }
                 }
-                .disabled(st.isKidsModeRestricted)
             }
             .padding(20)
         }
@@ -1228,6 +1235,7 @@ struct SourcesManagerSheet: View {
     }
 
     private func beginEditing(_ src: PlaylistSourceEntity) {
+        guard !model.uiState.isMutationRestricted else { return }
         let sec = model.container.secretStore.getSecrets(sourceId: src.id)
         editingId = src.id
         editingSource = src

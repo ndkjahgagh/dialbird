@@ -100,6 +100,12 @@ class CoreModelCommonTest {
         assertEquals(AppThemeMode.SCHEDULED, AppThemeMode.fromPref("scheduled", isTvDefault = true))
 
         assertEquals(UserAgentPresets.TIVIMATE, UserAgentPresets.matchingPreset("TiviMate/4.7.0")?.userAgent)
+        assertEquals("dialbird", UserAgentPresets.matchingPreset("Dialbird/3.4.0")?.id)
+        assertEquals(UserAgentPresets.DIALBIRD, UserAgentPresets.matchingPreset("Dialbird/3.4.0")?.userAgent)
+        assertEquals("dialbird", UserAgentPresets.matchingPreset(UserAgentPresets.DIALBIRD)?.id)
+        assertEquals(UserAgentPresets.DIALBIRD, UserAgentPresets.normalizeUpgradedUserAgent("Dialbird/3.4.0"))
+        assertNull(UserAgentPresets.matchingPreset("CustomAgent/1.0"))
+        assertNull(UserAgentPresets.matchingPreset("   "))
         assertEquals(120, LiveTimeshiftPolicy.clamp(500))
         assertTrue(PlayQualityPolicies.shouldFollowSystemCaptions(CaptionStylePrefs()))
         assertEquals(500_000L, CaptionStylePresets.textRendererLeadUs(-500L))

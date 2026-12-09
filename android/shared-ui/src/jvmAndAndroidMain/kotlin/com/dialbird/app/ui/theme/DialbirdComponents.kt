@@ -1105,9 +1105,10 @@ fun DialbirdDoubleRingCard(
             }
             .onPreviewKeyEvent { ev ->
                 if (currentOnLongClick != null && (ev.isMenuKey() || ev.isInfoKey())) {
+                    val repeatCount = ev.dialbirdRepeatCount
                     return@onPreviewKeyEvent when (ev.type) {
                         KeyEventType.KeyDown -> {
-                            if (ev.dialbirdRepeatCount == 0) keyHold.menuKeyArmed = true
+                            if (repeatCount == 0) keyHold.menuKeyArmed = true
                             true
                         }
                         KeyEventType.KeyUp -> {
@@ -1120,9 +1121,10 @@ fun DialbirdDoubleRingCard(
                     }
                 }
                 if (!ev.isConfirmKeyPress()) return@onPreviewKeyEvent false
+                val repeatCount = ev.dialbirdRepeatCount
                 when (ev.type) {
                     KeyEventType.KeyDown -> {
-                        if (ev.dialbirdRepeatCount == 0) {
+                        if (repeatCount == 0) {
                             keyHold.okDownArmed = true
                             keyHold.longPressConsumed = false
                             keyHold.longPressJob?.cancel()
@@ -1139,7 +1141,7 @@ fun DialbirdDoubleRingCard(
                                 null
                             }
                         } else if (currentOnLongClick != null && keyHold.okDownArmed && !keyHold.longPressConsumed &&
-                            (ev.dialbirdIsLongPress || ev.dialbirdRepeatCount >= 4)
+                            (ev.dialbirdIsLongPress || repeatCount >= 4)
                         ) {
                             keyHold.longPressJob?.cancel()
                             keyHold.longPressJob = null

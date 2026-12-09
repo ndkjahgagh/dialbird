@@ -44,6 +44,7 @@ HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 HEX_SHA256_ANYCASE = re.compile(r"[0-9a-fA-F]{64}")
 TODO_MARKER_RE = re.compile(r"\btodo\b|todo\s*[:(]|release\s+blocker", re.IGNORECASE)
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+MSIX_FOUR_PART_VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+)\.\d+$")
 
 
 def require(condition, message):
@@ -212,13 +213,17 @@ def verify_notices_directory(notices_path, inventory):
     verify_notices_text(notices_path.read_text(encoding="utf-8"), inventory, label=str(notices_path))
 
 
-def verify_dll_bytes(data, inventory, label="libmpv-2.dll"):
+def verify_no_forbidden_gpl_markers(data, label="libmpv-2.dll"):
     lower = data.lower()
     for marker in FORBIDDEN_GPL_MARKERS:
         require(
             marker.lower() not in lower,
             f"{label}: forbidden GPL/nonfree marker found: {marker.decode('ascii')}",
         )
+
+
+def verify_dll_bytes(data, inventory, label="libmpv-2.dll"):
+    verify_no_forbidden_gpl_markers(data, label=label)
     expected_size = inventory["binary_artifact"]["size_bytes"]
     require(len(data) == expected_size, f"{label}: DLL size mismatch ({len(data)} != {expected_size})")
     actual_sha = hashlib.sha256(data).hexdigest()
@@ -269,6 +274,13 @@ def verify_msix(msix_path, inventory, require_offer=False, expected_offer=None):
         dll_member = inventory["binary_artifact"]["filename"]
         require(dll_member in members, f"{msix_path.name}: missing {dll_member}")
         verify_dll_bytes(archive.read(dll_member), inventory, label=f"{msix_path.name}!/{dll_member}")
+        for member in sorted(members):
+            normalized = member.replace("\\", "/").lstrip("/")
+            lower_member = normalized.casefold()
+            if lower_member.endswith(".dll") and not lower_member.startswith("runtime/"):
+                if member == dll_member:
+                    continue
+                verify_no_forbidden_gpl_markers(archive.read(member), label=f"{msix_path.name}!/{member}")
 
         offer_member = f"licenses/{OFFER_NAME}"
         if require_offer:
@@ -291,6 +303,7 @@ def verify_local(
     allow_missing_dll=False,
     msix_path=None,
     default_dll_path=DEFAULT_DLL_PATH,
+    require_offer=False,
 ):
     require(inventory_path.is_file(), f"Missing Windows native inventory: {inventory_path}")
     inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
@@ -305,7 +318,7 @@ def verify_local(
         raise ValueError(f"Missing Windows LGPL DLL: {default_dll_path}")
 
     if msix_path is not None:
-        verify_msix(msix_path, inventory)
+        verify_msix(msix_path, inventory, require_offer=require_offer)
     return inventory
 
 
@@ -338,7 +351,8 @@ def verify_materials(
             and not any(ch.isspace() for ch in app_version),
             f"Invalid app_version: {app_version!r}",
         )
-        allowed_versions = {app_version, app_version.removesuffix(".0")} - {""}
+        normalized_version = MSIX_FOUR_PART_VERSION_RE.sub(r"\1", app_version)
+        allowed_versions = {app_version, normalized_version} - {""}
         allowed_names = {
             inventory["companion_source_archive_pattern"].format(version=ver) for ver in allowed_versions
         }
@@ -361,10 +375,11 @@ def verify_materials(
         require("MANIFEST.json" in members, "Companion materials ZIP missing MANIFEST.json")
         manifest = json.loads(archive.read("MANIFEST.json").decode("utf-8"))
         require(isinstance(manifest, dict), "MANIFEST.json root must be a JSON object")
-        if allowed_versions is not None and "app_version" in manifest:
+        if allowed_versions is not None:
+            manifest_app_version = manifest.get("app_version")
             require(
-                manifest["app_version"] in allowed_versions,
-                f"MANIFEST.json app_version {manifest['app_version']!r} does not match {sorted(allowed_versions)}",
+                isinstance(manifest_app_version, str) and manifest_app_version in allowed_versions,
+                f"MANIFEST.json app_version {manifest_app_version!r} does not match {sorted(allowed_versions)}",
             )
 
         manifest_bin_sha = manifest.get("binary_sha256")
@@ -485,6 +500,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not args.verify_local and args.verify_materials is None:
         parser.error("Specify --verify-local and/or --verify-materials <zip>")
+    if args.require_msix_offer and args.msix is None:
+        parser.error("--require-msix-offer requires --msix")
     if args.verify_materials is not None:
         if not args.expected_sha256 or not args.source_url:
             parser.error("--verify-materials requires --expected-sha256 and --source-url")
@@ -497,6 +514,7 @@ def main(argv=None):
                 dll_path=args.dll,
                 allow_missing_dll=args.allow_missing_dll,
                 msix_path=args.msix if args.verify_materials is None else None,
+                require_offer=args.require_msix_offer,
             )
             print(
                 f"Windows LGPL preflight passed: {len(inventory['lgpl_components'])} LGPL components, "

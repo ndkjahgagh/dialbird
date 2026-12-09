@@ -23,6 +23,8 @@ import com.sun.jna.ptr.IntByReference
 import com.sun.jna.win32.StdCallLibrary
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.awt.Desktop
+import java.awt.GraphicsEnvironment
+import java.awt.KeyboardFocusManager
 import java.awt.Toolkit
 import java.awt.Window
 import java.awt.datatransfer.DataFlavor
@@ -30,6 +32,8 @@ import java.awt.datatransfer.StringSelection
 import java.io.File
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.text.DateFormat
+import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
@@ -94,7 +98,9 @@ internal object Win32WindowStyle {
     fun pickDirectoryNative(
         initialDir: File?,
         dialogTitle: String = DesktopTrayAndDialogStrings.forLanguageTag("en").selectDvrFolderTitle,
+        owner: Window? = null,
     ): File? {
+        if (GraphicsEnvironment.isHeadless()) return null
         val effectiveTitle = dialogTitle.ifBlank {
             DesktopTrayAndDialogStrings.forLanguageTag("en").selectDvrFolderTitle
         }
@@ -163,14 +169,23 @@ internal object Win32WindowStyle {
             if (nativeDialogCompleted) return psRes
         }
         var chosen: File? = null
-        SwingUtilities.invokeAndWait {
+        val showChooser = {
+            val activeOwner = owner?.takeIf { it.isDisplayable }
+                ?: KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow?.takeIf { it.isDisplayable }
+                ?: Window.getWindows().firstOrNull { it.isShowing && it.isActive }
+                ?: Window.getWindows().firstOrNull { it.isShowing }
             val chooser = JFileChooser(initialDir).apply {
                 fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
                 setDialogTitle(effectiveTitle)
             }
-            if (chooser.showOpenDialog(null) == JFileChooser.APPROVE_OPTION) {
+            if (chooser.showOpenDialog(activeOwner) == JFileChooser.APPROVE_OPTION) {
                 chosen = chooser.selectedFile
             }
+        }
+        if (SwingUtilities.isEventDispatchThread()) {
+            showChooser()
+        } else {
+            SwingUtilities.invokeAndWait(showChooser)
         }
         return chosen
     }
@@ -262,15 +277,19 @@ class WindowsPlatformUiBridge(
         DialbirdLocales.resolveLocaleForTag(localeHost.activeLocaleTag())
 
     override fun is24HourFormat(): Boolean {
-        if (!Platform.isWindows()) return false
-        return runCatching {
-            val sTime = Advapi32Util.registryGetStringValue(
-                WinReg.HKEY_CURRENT_USER,
-                "Control Panel\\International",
-                "sShortTime",
-            )
-            sTime.contains('H')
-        }.getOrDefault(false)
+        if (Platform.isWindows()) {
+            val winResult = runCatching {
+                val sTime = Advapi32Util.registryGetStringValue(
+                    WinReg.HKEY_CURRENT_USER,
+                    "Control Panel\\International",
+                    "sShortTime",
+                )
+                sTime.takeIf { it.isNotBlank() }?.contains('H')
+            }.getOrNull()
+            if (winResult != null) return winResult
+        }
+        val fmt = DateFormat.getTimeInstance(DateFormat.SHORT, activeLocale()) as? SimpleDateFormat
+        return fmt?.toPattern()?.contains('H') == true
     }
 
     override fun copyToClipboard(label: String, text: String, sensitive: Boolean): Boolean = runCatching {
@@ -338,9 +357,10 @@ class WindowsPlatformUiBridge(
     override fun readAssetText(assetPath: String): String =
         readBundledResourceText(assetPath)
 
-    fun pickDvrFolder(): File? {
+    fun pickDvrFolder(owner: Window? = null): File? {
+        if (GraphicsEnvironment.isHeadless()) return null
         val title = DesktopTrayAndDialogStrings.forLanguageTag(activeLocale().toLanguageTag()).selectDvrFolderTitle
-        return Win32WindowStyle.pickDirectoryNative(initialDirProvider(), title)
+        return Win32WindowStyle.pickDirectoryNative(initialDirProvider(), title, owner)
     }
 
     companion object {

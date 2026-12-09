@@ -182,23 +182,27 @@ def normalize_deb_dependencies(deb_path: Path) -> None:
         control_path = unpack_dir / "DEBIAN" / "control"
         lines = control_path.read_text(encoding="utf-8").splitlines()
         replaced = False
+        skipping_depends_continuation = False
         out_lines = []
         for line in lines:
+            if skipping_depends_continuation:
+                if line.startswith((" ", "\t")):
+                    continue
+                skipping_depends_continuation = False
             if line.startswith("Depends:"):
                 out_lines.append(f"Depends: {clean_depends}")
                 replaced = True
+                skipping_depends_continuation = True
             else:
                 out_lines.append(line)
         if not replaced:
             out_lines.append(f"Depends: {clean_depends}")
         control_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
-        staged_Out = Path(tmp) / deb_path.name
-        repack_cmd = ["dpkg-deb", "-b", str(unpack_dir), str(staged_Out)]
-        if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("fakeroot"):
-            repack_cmd = ["fakeroot", *repack_cmd]
+        staged_out = Path(tmp) / deb_path.name
+        repack_cmd = ["dpkg-deb", "--root-owner-group", "-b", str(unpack_dir), str(staged_out)]
         subprocess.run(repack_cmd, check=True, stdout=subprocess.DEVNULL, timeout=180)
-        shutil.move(str(staged_Out), str(deb_path))
+        shutil.move(str(staged_out), str(deb_path))
 
 
 def main():

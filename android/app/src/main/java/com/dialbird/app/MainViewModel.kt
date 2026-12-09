@@ -582,6 +582,7 @@ class MainViewModel(
         limit: Int = 150,
     ): List<EpgSearchResult> = store.searchGuidePrograms(query, includeCatchupDays, limit)
     fun closeSinglePlayer() = store.closeSinglePlayer()
+    fun closeSinglePlayer(resumeGuidePreview: Boolean) = store.closeSinglePlayer(resumeGuidePreview)
     fun togglePauseSinglePlayer() = store.togglePauseSinglePlayer()
     fun seekToSinglePlayer(positionMs: Long) = store.seekToSinglePlayer(positionMs)
     fun shouldContinueBackgroundLiveAudio(): Boolean = store.shouldContinueBackgroundLiveAudio()

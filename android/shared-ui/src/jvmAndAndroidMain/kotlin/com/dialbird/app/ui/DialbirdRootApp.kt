@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,8 +25,11 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -339,11 +343,14 @@ fun DialbirdRootApp(
                 onVideoBoundsChange = onVideoBoundsChange,
             )
         } else {
+            // Measure window size classes before imePadding so opening the software keyboard on
+            // landscape tablets/foldables never shrinks maxHeight into shortWindow / isPhoneCompact.
+            val staticSafeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .let {
-                        if (state.isTvDevice) it else it.safeDrawingPadding().imePadding()
+                        if (state.isTvDevice) it else it.windowInsetsPadding(staticSafeInsets)
                     },
             ) {
                 val shortWindow = !state.isTvDevice && maxHeight < 480.dp
@@ -386,7 +393,12 @@ fun DialbirdRootApp(
                 }
 
                 val showTvRail = state.isTvDevice && !immersive
-                Box(Modifier.fillMaxSize().padding(horizontal = safeX, vertical = safeY)) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .let { if (state.isTvDevice) it else it.imePadding() }
+                        .padding(horizontal = safeX, vertical = safeY),
+                ) {
                     Row(Modifier.fillMaxSize().padding(start = if (showTvRail) TvRailGutter else 0.dp)) {
                         if (showRail) {
                             DialbirdNavigationRail(

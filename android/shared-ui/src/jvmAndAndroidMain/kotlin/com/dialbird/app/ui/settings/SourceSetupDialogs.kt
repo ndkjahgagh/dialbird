@@ -1970,6 +1970,7 @@ fun UserAgentPresetRow(
     onSelectUserAgent: (String) -> Unit,
 ) {
     val trimmed = currentUserAgent.trim()
+    val matchedId = UserAgentPresets.matchingPreset(trimmed)?.id
     FlowRow(
         modifier = Modifier.selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1989,7 +1990,7 @@ fun UserAgentPresetRow(
             val requester = if (!includeDefaultOption && idx == 0) firstChipFocusRequester else null
             DialbirdActionPill(
                 label = preset.label,
-                selected = trimmed == preset.userAgent,
+                selected = matchedId == preset.id,
                 selectable = true,
                 accentTint = DialbirdGold,
                 focusRequester = requester,

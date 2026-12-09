@@ -540,6 +540,36 @@ class V320HardeningAndFeaturesTest {
                 isCompactKeyboardOpen = true,
             )
         )
+        assertFalse(
+            GuideAutoPreviewPolicy.shouldPinSpotlightHeaderPermanently(
+                isPhoneCompact = false,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                isCastActive = true,
+            )
+        )
+        assertFalse(
+            GuideAutoPreviewPolicy.shouldPinPreviewBannerPermanently(
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = false,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                isCastActive = true,
+            )
+        )
+        assertNull(
+            GuideAutoPreviewPolicy.dwellTargetChannelId(
+                focusedChannelId = "ch_202",
+                currentPreviewChannelId = null,
+                previewInGuideEnabled = true,
+                autoPreviewOnScrollEnabled = true,
+                surfaceMode = GuideAutoPreviewPolicy.PreviewSurfaceMode.CHANNEL_LIST,
+                isPhoneCompact = false,
+                isCastActive = false,
+                isSinglePlayerOpen = false,
+                isHostForeground = false,
+            )
+        )
     }
 
     // ==================== PHASE 3: TIER-1 COMPETITOR FOLD-INS ====================

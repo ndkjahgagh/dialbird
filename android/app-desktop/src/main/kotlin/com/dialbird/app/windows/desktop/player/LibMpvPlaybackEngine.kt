@@ -50,11 +50,14 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.booleanOrNull
@@ -452,7 +455,6 @@ class LibMpvPlaybackEngine(
             flow.value = null
             leftover?.release()
         }
-        nativeWidPreferredFlows.remove(slotId)
         hdrWhiteLevelFlows.remove(slotId)
         displayHdrController.onSlotStoppedOrReleased(slotId)
         _slots.update { it - slotId }
@@ -575,6 +577,8 @@ class LibMpvPlaybackEngine(
         private val renderSignal = AtomicBoolean(false)
         private val openGeneration = AtomicLong(0L)
         @Volatile
+        private var externalPrepGen: Long = 0L
+        @Volatile
         private var loadedOpenGen: Long = 0L
 
         @Volatile
@@ -609,6 +613,7 @@ class LibMpvPlaybackEngine(
 
         @Volatile
         private var attachedNativeWid: Long = 0L
+        private val attachedNativeWidFlow = MutableStateFlow(0L)
 
         @Volatile
         private var currentConfig: SlotPlaybackConfig = SlotPlaybackConfig()
@@ -735,17 +740,18 @@ class LibMpvPlaybackEngine(
 
         private fun slotDiskCacheDir(): File = File(File(paths.cacheDir, cacheSubdirName), "slot-$slotId")
 
-        private fun shouldUseNativeWid(): Boolean =
+        private fun shouldUseNativeWid(isMultiView: Boolean = currentConfig.isMultiView): Boolean =
             detectDesktopOs() == DesktopOs.WINDOWS &&
                 useCustomGlRender &&
                 attachedNativeWid != 0L &&
-                !currentConfig.isMultiView
+                !isMultiView
 
         fun attachNativeWindow(hwnd: Long) {
             if (released.get() || hwnd == 0L) return
             val shouldReinit = synchronized(surfaceAttachLock) {
                 val changed = attachedNativeWid != hwnd
                 attachedNativeWid = hwnd
+                attachedNativeWidFlow.value = hwnd
                 mpvPtr != null && (changed || !initializedInWidMode) && shouldUseNativeWid()
             }
             if (shouldReinit) {
@@ -759,6 +765,7 @@ class LibMpvPlaybackEngine(
                 if (expectedHwnd != 0L && attachedNativeWid != expectedHwnd) return@synchronized false
                 if (attachedNativeWid == 0L) return@synchronized false
                 attachedNativeWid = 0L
+                attachedNativeWidFlow.value = 0L
                 mpvPtr != null && initializedInWidMode
             }
             if (expectedHwnd == 0L || attachedNativeWid == 0L) {
@@ -809,16 +816,16 @@ class LibMpvPlaybackEngine(
             }
         }
 
-        private fun ensureInitialized(): Pointer? {
+        private fun ensureInitialized(isMultiView: Boolean = currentConfig.isMultiView): Pointer? {
             if (released.get()) return null
-            val wantWid = shouldUseNativeWid()
+            val wantWid = shouldUseNativeWid(isMultiView)
             if (mpvPtr != null && wantWid == initializedInWidMode) {
                 return mpvPtr
             }
             synchronized(initLock) {
                 if (released.get()) return null
                 val (currentWantWid, widSnapshot) = synchronized(surfaceAttachLock) {
-                    shouldUseNativeWid() to attachedNativeWid
+                    shouldUseNativeWid(isMultiView) to attachedNativeWid
                 }
                 if (mpvPtr != null) {
                     if (currentWantWid == initializedInWidMode) return mpvPtr
@@ -907,7 +914,7 @@ class LibMpvPlaybackEngine(
                     }
                 }
                 val surfaceDrifted = synchronized(surfaceAttachLock) {
-                    shouldUseNativeWid() != useWid
+                    shouldUseNativeWid(isMultiView) != useWid
                 }
                 if (surfaceDrifted) {
                     reinitializeSurfaceModeAsync()
@@ -1979,7 +1986,9 @@ class LibMpvPlaybackEngine(
             val gen = synchronized(openGenerationLock) {
                 if (released.get()) return
                 if (expectedOpenGen == null) {
-                    openGeneration.incrementAndGet()
+                    val next = openGeneration.incrementAndGet()
+                    externalPrepGen = next
+                    next
                 } else {
                     if (!openGeneration.compareAndSet(expectedOpenGen, expectedOpenGen + 1L)) {
                         return
@@ -2119,7 +2128,20 @@ class LibMpvPlaybackEngine(
                     null
                 }
 
-                val mpv = withContext(Dispatchers.IO) { ensureInitialized() }
+                val widPrefFlow = nativeWidPreferredFlow(slotId)
+                if (useCustomGlRender &&
+                    widPrefFlow.value &&
+                    !config.isMultiView &&
+                    detectDesktopOs() == DesktopOs.WINDOWS &&
+                    attachedNativeWid == 0L
+                ) {
+                    withTimeoutOrNull(120L) {
+                        combine(attachedNativeWidFlow, widPrefFlow) { wid, pref -> wid != 0L || !pref }.first { it }
+                    }
+                    if (released.get() || openGeneration.get() != gen) return@withLock
+                }
+
+                val mpv = withContext(Dispatchers.IO) { ensureInitialized(isMultiView = config.isMultiView) }
                 if (released.get() || openGeneration.get() != gen || mpv == null) return@withLock
 
                 unregisterAllProxySessions()
@@ -2182,6 +2204,7 @@ class LibMpvPlaybackEngine(
                         offscreenGl?.setImmediateReadbackMode(isPausedState)
                         audioGainPercent = clampedGain
 
+                        val slotPrepGen = externalPrepGen
                         updateSlotState(slotId) {
                             PlayerSlotState(
                                 slotId = slotId,
@@ -2198,7 +2221,7 @@ class LibMpvPlaybackEngine(
                                 preferExtensionAudio = config.preferExtensionAudio,
                                 hasMediaItem = true,
                                 hasMediaSession = config.enableMediaSession,
-                                prepGen = gen,
+                                prepGen = slotPrepGen,
                                 backupDnsAttempted = config.backupDnsAttempted,
                                 audioGainPercent = clampedGain,
                                 activeEngineBackend = BACKEND_NAME,
@@ -2556,6 +2579,7 @@ class LibMpvPlaybackEngine(
             val stopGen: Long
             synchronized(openGenerationLock) {
                 stopGen = openGeneration.incrementAndGet()
+                externalPrepGen = stopGen
                 loadedOpenGen = 0L
                 currentRequest = null
                 pendingSmbFallbackUrl = null
@@ -2897,7 +2921,7 @@ class LibMpvPlaybackEngine(
             synchronized(initLock) {
                 if (!released.compareAndSet(false, true)) return
                 synchronized(openGenerationLock) {
-                    openGeneration.incrementAndGet()
+                    externalPrepGen = openGeneration.incrementAndGet()
                     currentRequest = null
                 }
                 commandDispatcher.close()

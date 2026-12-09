@@ -788,7 +788,7 @@ fun PlayerScreen(
             sp.upNextCountdownSec > 0 -> viewModel.cancelUpNextCountdown()
             !isCasting && showOsd -> showOsd = false
             state.activeReminderBanner != null -> viewModel.dismissReminderBanner()
-            else -> viewModel.closeSinglePlayer()
+            else -> viewModel.closeSinglePlayer(resumeGuidePreview = true)
         }
     }
 
@@ -2160,7 +2160,7 @@ fun PlayerScreen(
                         }
                         if (!state.isTvDevice) {
                             DialbirdActionPill(stringResource(Res.string.common_close), accentTint = PlayerRose) {
-                                viewModel.closeSinglePlayer()
+                                viewModel.closeSinglePlayer(resumeGuidePreview = true)
                             }
                         }
                     }

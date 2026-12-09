@@ -15,10 +15,11 @@ import Libmpv
 import MPVKit
 #endif
 
-/// Backing surface view hosted inside SwiftUI slots (`VideoSlotSurface`) so `MPVKit`
-/// (`vo=gpu-next` + `gpu-api=vulkan` + `gpu-context=moltenvk` -> `CAMetalLayer`) and `AVPlayer` (`AVPlayerLayer`)
-/// attach and resize cleanly on iOS, iPadOS, and tvOS.
-final class AppleVideoSurfaceView: UIView {
+/// Persistent per-slot render host owning the `CAMetalLayer` (`MPVKit` `vo=gpu-next` + `gpu-api=vulkan`
+/// + `gpu-context=moltenvk`) and `AVPlayerLayer`, so SwiftUI surface transitions (`LiveGuideView` <->
+/// `PlayerOverlayView`, compact preview <-> inspector sheet) re-parent this view without ever reallocating
+/// or invalidating the underlying `CAMetalLayer` pointer (`wid`) while the slot is active.
+final class AppleSlotRenderView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
     var metalLayer: CAMetalLayer {
@@ -28,12 +29,11 @@ final class AppleVideoSurfaceView: UIView {
     }
 
     let avPlayerLayer = AVPlayerLayer()
-    weak var attachedEngine: ApplePlaybackEngine?
-    var attachedSlotId: Int32 = -1
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
+        isUserInteractionEnabled = false
 
         avPlayerLayer.backgroundColor = UIColor.black.cgColor
         avPlayerLayer.videoGravity = .resizeAspect
@@ -61,6 +61,32 @@ final class AppleVideoSurfaceView: UIView {
             height: max(1, bounds.height * scale)
         )
         avPlayerLayer.frame = bounds
+    }
+}
+
+/// Backing container view hosted inside SwiftUI slots (`VideoSlotSurface`) onto which `ApplePlaybackEngine`
+/// re-parents the slot's persistent `AppleSlotRenderView` on iOS, iPadOS, and tvOS.
+final class AppleVideoSurfaceView: UIView {
+    weak var attachedEngine: ApplePlaybackEngine?
+    var attachedSlotId: Int32 = -1
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        for subview in subviews where subview is AppleSlotRenderView {
+            if subview.frame != bounds {
+                subview.frame = bounds
+            }
+        }
     }
 }
 
@@ -477,7 +503,7 @@ enum ApplePlexSmbPlaybackPlanner {
     }
 }
 
-/// SwiftUI view binding a concrete `ApplePlaybackEngine` slot ID (`0` = primary/fullscreen, `0...3` = Multi-View, `10` = Guide preview).
+/// SwiftUI view binding a concrete `ApplePlaybackEngine` slot ID (`0` = Primary / Guide preview, `0...3` = Multi-View).
 struct VideoSlotSurface: UIViewRepresentable {
     let slotId: Int
     let engine: ApplePlaybackEngine
@@ -490,11 +516,15 @@ struct VideoSlotSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: AppleVideoSurfaceView, context: Context) {
+        if let prevEngine = uiView.attachedEngine,
+           (prevEngine !== engine || uiView.attachedSlotId != Int32(slotId)),
+           uiView.attachedSlotId >= 0 {
+            prevEngine.detachSurface(uiView, forSlotId: uiView.attachedSlotId)
+        }
         engine.attachSurface(uiView, forSlotId: Int32(slotId), aspectMode: aspectMode)
     }
 
     static func dismantleUIView(_ uiView: AppleVideoSurfaceView, coordinator: ()) {
-        uiView.avPlayerLayer.player = nil
         uiView.attachedEngine?.detachSurface(uiView, forSlotId: uiView.attachedSlotId)
         uiView.attachedEngine = nil
         uiView.attachedSlotId = -1
@@ -508,9 +538,10 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase {
     private let handlesLock = NSLock()
     private var handles: [Int32: ApplePlayerSlotHandle] = [:]
     private var surfaceRefs: [Int32: AppleVideoSurfaceView] = [:]
+    private var slotRenderViews: [Int32: AppleSlotRenderView] = [:]
     private var surfaceLock = NSLock()
     private var focusedAudioSlotId: Int32 = 0
-    private var backgroundAudioOnly: Bool = false
+    fileprivate private(set) var backgroundAudioOnly: Bool = false
     private(set) var captionOffsetMs: Int64 = 0
     private var perTitleSubtitleOffsetsMs: [String: Int64] = [:]
     private(set) var subUseMargins: Bool = false
@@ -554,7 +585,24 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase {
 
         surfaceLock.lock()
         surfaceRefs.removeAll()
+        let renderViewsToRemove = Array(slotRenderViews.values)
+        slotRenderViews.removeAll()
         surfaceLock.unlock()
+
+        if !renderViewsToRemove.isEmpty {
+            let cleanup: () -> Void = {
+                for renderView in renderViewsToRemove {
+                    renderView.avPlayerLayer.player = nil
+                    renderView.avPlayerLayer.isHidden = true
+                    renderView.removeFromSuperview()
+                }
+            }
+            if Thread.isMainThread {
+                cleanup()
+            } else {
+                DispatchQueue.main.async(execute: cleanup)
+            }
+        }
     }
 
     override func acquireSlot(slotId: Int32) -> PlayerSlotHandle {
@@ -573,7 +621,26 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase {
         handlesLock.lock()
         let existing = handles.removeValue(forKey: slotId)
         handlesLock.unlock()
-        existing?.teardown()
+        existing?.teardown(syncMain: true)
+
+        surfaceLock.lock()
+        surfaceRefs.removeValue(forKey: slotId)
+        let renderViewToRemove = slotRenderViews.removeValue(forKey: slotId)
+        surfaceLock.unlock()
+
+        if let renderViewToRemove {
+            let cleanup: () -> Void = {
+                renderViewToRemove.avPlayerLayer.player = nil
+                renderViewToRemove.avPlayerLayer.isHidden = true
+                renderViewToRemove.removeFromSuperview()
+            }
+            if Thread.isMainThread {
+                cleanup()
+            } else {
+                DispatchQueue.main.async(execute: cleanup)
+            }
+        }
+
         telemetryLock.lock()
         formatTelemetryBySlot.removeValue(forKey: slotId)
         telemetryLock.unlock()
@@ -757,11 +824,45 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase {
         #endif
     }
 
+    fileprivate func slotRenderViewOnMain(forSlotId slotId: Int32) -> AppleSlotRenderView {
+        dispatchPrecondition(condition: .onQueue(.main))
+        surfaceLock.lock()
+        if let existing = slotRenderViews[slotId] {
+            surfaceLock.unlock()
+            return existing
+        }
+        surfaceLock.unlock()
+
+        let created = AppleSlotRenderView(frame: .zero)
+        created.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+
+        surfaceLock.lock()
+        if let raced = slotRenderViews[slotId] {
+            surfaceLock.unlock()
+            return raced
+        }
+        slotRenderViews[slotId] = created
+        surfaceLock.unlock()
+        return created
+    }
+
     func attachSurface(_ view: AppleVideoSurfaceView, forSlotId slotId: Int32, aspectMode: VideoAspectMode) {
         let apply: () -> Void = { [weak self] in
             guard let self else { return }
             view.attachedEngine = self
             view.attachedSlotId = slotId
+
+            let renderView = self.slotRenderViewOnMain(forSlotId: slotId)
+            if renderView.superview !== view {
+                renderView.removeFromSuperview()
+                renderView.frame = view.bounds
+                renderView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                view.addSubview(renderView)
+            } else if renderView.frame != view.bounds {
+                renderView.frame = view.bounds
+            }
+            renderView.setNeedsLayout()
+
             self.surfaceLock.lock()
             self.surfaceRefs[slotId] = view
             self.surfaceLock.unlock()
@@ -769,7 +870,7 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase {
             self.handlesLock.lock()
             let handle = self.handles[slotId]
             self.handlesLock.unlock()
-            handle?.bindSurface(view, aspectMode: aspectMode)
+            handle?.bindRenderView(renderView, aspectMode: aspectMode)
         }
         if Thread.isMainThread {
             apply()
@@ -779,22 +880,25 @@ final class ApplePlaybackEngine: ApplePlaybackEngineBase {
     }
 
     func detachSurface(_ view: AppleVideoSurfaceView, forSlotId slotId: Int32) {
-        surfaceLock.lock()
-        if surfaceRefs[slotId] === view {
-            surfaceRefs.removeValue(forKey: slotId)
+        guard slotId >= 0 else { return }
+        let apply: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.surfaceLock.lock()
+            if self.surfaceRefs[slotId] === view {
+                self.surfaceRefs.removeValue(forKey: slotId)
+            }
+            let renderView = self.slotRenderViews[slotId]
+            self.surfaceLock.unlock()
+
+            if let renderView, renderView.superview === view {
+                renderView.removeFromSuperview()
+            }
         }
-        surfaceLock.unlock()
-
-        handlesLock.lock()
-        let handle = handles[slotId]
-        handlesLock.unlock()
-        handle?.unbindSurface(view)
-    }
-
-    fileprivate func currentSurface(forSlotId slotId: Int32) -> AppleVideoSurfaceView? {
-        surfaceLock.lock()
-        defer { surfaceLock.unlock() }
-        return surfaceRefs[slotId]
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
 }
 
@@ -826,7 +930,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
     private var smbFallbackAttempted: Bool = false
     private var openGeneration: UInt64 = 0
     private var activeProxyRouteId: String?
-    private weak var boundSurface: AppleVideoSurfaceView?
+    private weak var boundRenderView: AppleSlotRenderView?
 
     // AVPlayer backend state
     private var avPlayer: AVPlayer?
@@ -965,12 +1069,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         let preferMpv = shouldUseMpvBackend(url: url, config: config)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let surface = self.boundSurface ?? self.engine?.currentSurface(forSlotId: self.slotId)
-            self.boundSurface = surface
+            let renderView = self.boundRenderView ?? self.engine?.slotRenderViewOnMain(forSlotId: self.slotId)
             if preferMpv {
-                self.startMpv(url: url, headers: headers, config: config, surface: surface)
+                self.startMpv(url: url, headers: headers, config: config, renderView: renderView)
             } else {
-                self.startAvPlayer(url: url, headers: headers, config: config, surface: surface)
+                self.startAvPlayer(url: url, headers: headers, config: config, renderView: renderView)
             }
         }
     }
@@ -1007,35 +1110,35 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         let preferMpv = shouldUseMpvBackend(url: fallbackUrl, config: effectiveConfig)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let surface = self.boundSurface ?? self.engine?.currentSurface(forSlotId: self.slotId)
-            self.boundSurface = surface
+            let renderView = self.boundRenderView ?? self.engine?.slotRenderViewOnMain(forSlotId: self.slotId)
             if preferMpv {
-                self.startMpv(url: fallbackUrl, headers: hdrSnapshot, config: effectiveConfig, surface: surface)
+                self.startMpv(url: fallbackUrl, headers: hdrSnapshot, config: effectiveConfig, renderView: renderView)
             } else {
-                self.startAvPlayer(url: fallbackUrl, headers: hdrSnapshot, config: effectiveConfig, surface: surface)
+                self.startAvPlayer(url: fallbackUrl, headers: hdrSnapshot, config: effectiveConfig, renderView: renderView)
             }
         }
         return true
     }
 
-    func bindSurface(_ surface: AppleVideoSurfaceView, aspectMode: VideoAspectMode) {
-        let hadSurface = (boundSurface === surface)
-        boundSurface = surface
+    func bindRenderView(_ renderView: AppleSlotRenderView, aspectMode: VideoAspectMode) {
+        let hadRenderView = (boundRenderView === renderView)
+        boundRenderView = renderView
         currentAspectMode = aspectMode
         switch backend {
         case .avPlayer:
-            surface.avPlayerLayer.isHidden = false
-            surface.avPlayerLayer.player = avPlayer
-            surface.avPlayerLayer.videoGravity = Self.videoGravity(for: aspectMode)
-            setupPipIfSupported(layer: surface.avPlayerLayer)
+            let bgOnly = (engine?.backgroundAudioOnly == true)
+            renderView.avPlayerLayer.isHidden = bgOnly
+            renderView.avPlayerLayer.player = bgOnly ? nil : avPlayer
+            renderView.avPlayerLayer.videoGravity = Self.videoGravity(for: aspectMode)
+            setupPipIfSupported(layer: renderView.avPlayerLayer)
         case .mpv:
-            surface.avPlayerLayer.isHidden = true
-            surface.avPlayerLayer.player = nil
-            surface.configureMetalLayerForHdr(enabled: currentConfig?.isMultiView != true)
+            renderView.avPlayerLayer.isHidden = true
+            renderView.avPlayerLayer.player = nil
+            renderView.configureMetalLayerForHdr(enabled: currentConfig?.isMultiView != true)
             #if canImport(Libmpv) || canImport(MPVKit)
             let needsRestart = mpvLifecycle.withActiveHandle { mpv -> Bool in
-                if !hadSurface {
-                    let layerAddress = Int(bitPattern: Unmanaged.passUnretained(surface.metalLayer).toOpaque())
+                if !hadRenderView {
+                    let layerAddress = Int(bitPattern: Unmanaged.passUnretained(renderView.metalLayer).toOpaque())
                     var wid = Int64(layerAddress)
                     let err = mpv_set_property(mpv, "wid", MPV_FORMAT_INT64, &wid)
                     if err < 0 {
@@ -1046,7 +1149,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
                 return false
             } ?? false
             if needsRestart, let url = URL(string: currentUrl), let cfg = currentConfig {
-                startMpv(url: url, headers: currentHeaders, config: cfg, surface: surface)
+                startMpv(url: url, headers: currentHeaders, config: cfg, renderView: renderView)
                 return
             }
             #endif
@@ -1055,27 +1158,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         }
     }
 
-    func unbindSurface(_ surface: AppleVideoSurfaceView) {
-        guard boundSurface === surface else { return }
-        boundSurface = nil
-        surface.avPlayerLayer.player = nil
-        #if !os(tvOS)
-        pipController = nil
-        #endif
-        #if canImport(Libmpv) || canImport(MPVKit)
-        mpvLifecycle.withActiveHandle { mpv in
-            var zero: Int64 = 0
-            mpv_set_property(mpv, "wid", MPV_FORMAT_INT64, &zero)
-        }
-        #endif
-    }
-
     func applyAspectMode(_ mode: VideoAspectMode) {
         currentAspectMode = mode
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let gravity = Self.videoGravity(for: mode)
-            self.boundSurface?.avPlayerLayer.videoGravity = gravity
+            self.boundRenderView?.avPlayerLayer.videoGravity = gravity
             #if canImport(Libmpv) || canImport(MPVKit)
             self.mpvLifecycle.withActiveHandle { mpv in
                 self.applyMpvAspect(mpv, aspectMode: mode)
@@ -1129,9 +1217,11 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if enabled {
-                self.boundSurface?.avPlayerLayer.player = nil
+                self.boundRenderView?.avPlayerLayer.player = nil
+                self.boundRenderView?.avPlayerLayer.isHidden = true
             } else if self.backend == .avPlayer {
-                self.boundSurface?.avPlayerLayer.player = self.avPlayer
+                self.boundRenderView?.avPlayerLayer.isHidden = false
+                self.boundRenderView?.avPlayerLayer.player = self.avPlayer
             }
         }
     }
@@ -1735,7 +1825,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         url: URL,
         headers: [String: String],
         config: SlotPlaybackConfig,
-        surface: AppleVideoSurfaceView?
+        renderView: AppleSlotRenderView?
     ) {
         guard AppleStreamSecurity.isAllowedPlaybackURL(url) else {
             engine?.emitSlotError(
@@ -1754,6 +1844,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
             return
         }
         teardownBackends(syncMain: true)
+        boundRenderView = renderView
         let needsAuthProxy = AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
         let loadUrl: URL
         let effectiveAvHeaders: [String: String]
@@ -1803,11 +1894,12 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         player.volume = effectiveVolume
         player.allowsExternalPlayback = !config.isMultiView
 
-        if let surface {
-            surface.avPlayerLayer.isHidden = false
-            surface.avPlayerLayer.player = player
-            surface.avPlayerLayer.videoGravity = Self.videoGravity(for: currentAspectMode)
-            setupPipIfSupported(layer: surface.avPlayerLayer)
+        if let renderView {
+            let bgOnly = (engine?.backgroundAudioOnly == true)
+            renderView.avPlayerLayer.isHidden = bgOnly
+            renderView.avPlayerLayer.player = bgOnly ? nil : player
+            renderView.avPlayerLayer.videoGravity = Self.videoGravity(for: currentAspectMode)
+            setupPipIfSupported(layer: renderView.avPlayerLayer)
         }
 
         statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -2120,7 +2212,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         url: URL,
         headers: [String: String],
         config: SlotPlaybackConfig,
-        surface: AppleVideoSurfaceView?
+        renderView: AppleSlotRenderView?
     ) {
         guard AppleStreamSecurity.isAllowedPlaybackURL(url) else {
             engine?.emitSlotError(
@@ -2139,6 +2231,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
             return
         }
         teardownBackends(syncMain: true)
+        boundRenderView = renderView
         #if canImport(Libmpv) || canImport(MPVKit)
         let needsAuthProxy = AppleOriginBoundAuthProxy.shouldProxy(url: url, headers: headers)
         let loadUrl: URL
@@ -2186,9 +2279,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
             subUseMargins: engine?.subUseMargins ?? false
         )
 
-        surface?.avPlayerLayer.isHidden = true
-        surface?.avPlayerLayer.player = nil
-        surface?.configureMetalLayerForHdr(enabled: !config.isMultiView)
+        renderView?.avPlayerLayer.isHidden = true
+        renderView?.avPlayerLayer.player = nil
+        renderView?.configureMetalLayerForHdr(enabled: !config.isMultiView)
 
         mpvStateLock.lock()
         lastObservedHttpStatus = nil
@@ -2221,8 +2314,8 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
             return
         }
 
-        if let surface {
-            let layerAddress = Int(bitPattern: Unmanaged.passUnretained(surface.metalLayer).toOpaque())
+        if let renderView {
+            let layerAddress = Int(bitPattern: Unmanaged.passUnretained(renderView.metalLayer).toOpaque())
             var wid = Int64(layerAddress)
             let widRc = mpv_set_option(mpv, "wid", MPV_FORMAT_INT64, &wid)
             if widRc < 0 {
@@ -2275,13 +2368,21 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
             return
         }
 
+        let keptRenderView = renderView
         let lifecycleGeneration = mpvLifecycle.attach(
             resources: AppleMpvLifecycleCoordinator.AttachedResources(
                 handle: mpv,
                 renderContext: nil,
                 wakeupHandle: { handle in mpv_wakeup(handle) },
                 freeRenderContext: nil,
-                destroyHandle: { handle in mpv_terminate_destroy(handle) }
+                destroyHandle: { handle in
+                    mpv_terminate_destroy(handle)
+                    if let keptRenderView {
+                        DispatchQueue.main.async {
+                            _ = keptRenderView
+                        }
+                    }
+                }
             )
         )
 
@@ -2305,7 +2406,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         }
         updateNowPlayingInfo(isPlaying: config.playWhenReady)
         #else
-        startAvPlayer(url: url, headers: headers, config: config, surface: surface)
+        startAvPlayer(url: url, headers: headers, config: config, renderView: renderView)
         #endif
     }
 
@@ -2552,7 +2653,7 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
                 )
                 if hdr != "SDR" {
                     DispatchQueue.main.async { [weak self] in
-                        self?.boundSurface?.configureMetalLayerForHdr(enabled: true)
+                        self?.boundRenderView?.configureMetalLayerForHdr(enabled: true)
                     }
                 }
                 applyDisplayCriteriaAfrIfNeeded(fps: fpsFloat, hdrFormat: hdr, width: Int32(w), height: Int32(h))
@@ -2952,13 +3053,13 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         }
 
         let playerToRelease = avPlayer
-        let surfaceToClear = boundSurface
+        let renderViewToClear = boundRenderView
         avPlayer = nil
         let clearAvOnMain: () -> Void = {
             playerToRelease?.pause()
             playerToRelease?.replaceCurrentItem(with: nil)
-            surfaceToClear?.avPlayerLayer.player = nil
-            surfaceToClear?.avPlayerLayer.isHidden = true
+            renderViewToClear?.avPlayerLayer.player = nil
+            renderViewToClear?.avPlayerLayer.isHidden = true
         }
         if syncMain {
             if Thread.isMainThread {
@@ -2976,6 +3077,9 @@ final class ApplePlayerSlotHandle: ApplePlayerSlotHandleBase {
         // Serialized teardown: waits for in-flight property/command/render accesses and event-loop
         // drain BEFORE freeing any render context and calling `mpv_terminate_destroy`.
         mpvLifecycle.teardown(waitForCompletion: syncMain)
+        if boundRenderView === renderViewToClear {
+            boundRenderView = nil
+        }
 
         if syncMain {
             clearDisplayCriteriaAfrIfNeeded()

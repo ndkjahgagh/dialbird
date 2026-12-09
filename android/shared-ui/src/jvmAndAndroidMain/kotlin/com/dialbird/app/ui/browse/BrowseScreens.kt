@@ -96,6 +96,7 @@ import com.dialbird.app.ui.guide.ChannelGuideRow
 import com.dialbird.app.ui.guide.GuideAutoPreviewPolicy
 import com.dialbird.app.ui.guide.ProgramDetailDialog
 import com.dialbird.app.ui.guide.RestoreChannelFocusEffect
+import com.dialbird.app.ui.guide.restoreChannelOrFallbackFocus
 import com.dialbird.app.ui.theme.ChannelBadgeOrLogo
 import com.dialbird.app.ui.theme.LocalIsTvDevice
 import androidx.compose.ui.focus.onFocusChanged
@@ -304,7 +305,7 @@ fun FavoritesScreen(
                                 ChannelBadgeOrLogo(channel = ch, size = 32.dp)
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = ch.title,
+                                        text = viewModel.resolveDisplayChannelTitle(ch, state),
                                         color = if (recPreviewing) com.dialbird.app.ui.theme.DialbirdAccentText else DialbirdWhite,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
@@ -368,6 +369,9 @@ fun FavoritesScreen(
                     viewModel.toggleFavorite(favCh.channelId, favCh.title)
                 },
                 isReorderMode = reorderMode,
+                onRestoreFocusAfterStop = {
+                    restoreChannelOrFallbackFocus(targetFocusRequester, searchBtnFocusRequester)
+                },
             )
 
             if (!state.hasLoadedCatalog && favoriteChannels.isEmpty()) {
@@ -584,33 +588,67 @@ fun AllChannelsScreen(
         if (state.showUnhealthyFeeds || state.unhealthyChannelIds.isEmpty()) state.visibleChannels
         else state.visibleChannels.filterNot { it.channelId in state.unhealthyChannelIds }
     }
-    val filtered by produceState(
-        initialValue = if (state.directorySearchQuery.isBlank() && !state.directoryFavoritesOnly) baseChannels else emptyList(),
+    val trimmedQuery = state.directorySearchQuery.trim()
+    val canFilterInitialSync = baseChannels.size <= 5_000 || trimmedQuery.isEmpty()
+    val filterKey = remember(
         baseChannels,
         state.directorySearchQuery,
         state.ftsSearchChannelIds,
         state.favoriteChannelIds,
         state.directoryFavoritesOnly,
     ) {
-        val q = state.directorySearchQuery.trim()
-        val ftsSet = state.ftsSearchChannelIds
-        if (q.isEmpty() && !state.directoryFavoritesOnly) {
-            value = baseChannels
+        DirectoryFilterKey(
+            baseChannels = baseChannels,
+            query = state.directorySearchQuery,
+            ftsSearchChannelIds = state.ftsSearchChannelIds,
+            favoriteIds = state.favoriteChannelIds,
+            favoritesOnly = state.directoryFavoritesOnly,
+        )
+    }
+    val filterState by produceState<Pair<List<ChannelEntity>, DirectoryFilterKey?>>(
+        initialValue = if (canFilterInitialSync) {
+            val initialList = if (trimmedQuery.isEmpty() && !state.directoryFavoritesOnly) {
+                baseChannels
+            } else {
+                filterDirectoryChannels(
+                    baseChannels = baseChannels,
+                    query = state.directorySearchQuery,
+                    ftsSearchChannelIds = state.ftsSearchChannelIds,
+                    favoriteIds = state.favoriteChannelIds,
+                    favoritesOnly = state.directoryFavoritesOnly,
+                )
+            }
+            initialList to filterKey
+        } else {
+            emptyList<ChannelEntity>() to null
+        },
+        filterKey,
+    ) {
+        val q = filterKey.query.trim()
+        val ftsSet = filterKey.ftsSearchChannelIds
+        if (q.isEmpty() && !filterKey.favoritesOnly) {
+            value = filterKey.baseChannels to filterKey
+            return@produceState
+        }
+        if (value.second == filterKey) {
             return@produceState
         }
         if (q.isNotEmpty()) {
             delay(90L)
         }
-        value = withContext(Dispatchers.Default) {
+        val result = withContext(Dispatchers.Default) {
             filterDirectoryChannels(
-                baseChannels = baseChannels,
-                query = state.directorySearchQuery,
+                baseChannels = filterKey.baseChannels,
+                query = filterKey.query,
                 ftsSearchChannelIds = ftsSet,
-                favoriteIds = state.favoriteChannelIds,
-                favoritesOnly = state.directoryFavoritesOnly,
+                favoriteIds = filterKey.favoriteIds,
+                favoritesOnly = filterKey.favoritesOnly,
             )
         }
+        value = result to filterKey
     }
+    val filtered = filterState.first
+    val isFilteringInFlight = filterState.second != filterKey
 
     val listState = rememberLazyGridState()
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
@@ -655,6 +693,7 @@ fun AllChannelsScreen(
         targetFocusRequester = targetFocusRequester,
         fallbackFocusRequester = filterPillFocusRequester,
         onConsumed = viewModel::consumePendingDirectoryFocusRestore,
+        deferRestore = isFilteringInFlight,
     )
 
     val searchFocus = remember { FocusRequester() }
@@ -831,6 +870,9 @@ fun AllChannelsScreen(
                 onToggleFavorite = { ch ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     viewModel.toggleFavorite(ch.channelId, ch.title)
+                },
+                onRestoreFocusAfterStop = {
+                    restoreChannelOrFallbackFocus(targetFocusRequester, filterPillFocusRequester)
                 },
             )
 
@@ -1271,6 +1313,31 @@ fun AllChannelsScreen(
                 }
             }
         }
+    }
+}
+
+private class DirectoryFilterKey(
+    val baseChannels: List<ChannelEntity>,
+    val query: String,
+    val ftsSearchChannelIds: Set<String>?,
+    val favoriteIds: Set<String>,
+    val favoritesOnly: Boolean,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is DirectoryFilterKey &&
+            baseChannels === other.baseChannels &&
+            query == other.query &&
+            ftsSearchChannelIds == other.ftsSearchChannelIds &&
+            favoriteIds == other.favoriteIds &&
+            favoritesOnly == other.favoritesOnly
+
+    override fun hashCode(): Int {
+        var result = System.identityHashCode(baseChannels)
+        result = 31 * result + query.hashCode()
+        result = 31 * result + (ftsSearchChannelIds?.hashCode() ?: 0)
+        result = 31 * result + favoriteIds.hashCode()
+        result = 31 * result + favoritesOnly.hashCode()
+        return result
     }
 }
 

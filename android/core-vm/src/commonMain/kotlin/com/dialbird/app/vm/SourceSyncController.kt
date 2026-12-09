@@ -974,6 +974,7 @@ class SourceSyncController(
             if (ui.value.singlePlayer.isSinglePlayerOpen && ui.value.singlePlayer.activeSourceId == sourceId) {
                 playback.closeSinglePlayer()
             }
+            playback.stopGuidePreviewIfMatches { ch -> ch == null || ch.sourceId == sourceId }
             playback.stopCastPlaybackIfMatches { targetMatchesSource(it, sourceId) }
             host.clearVodSourceCache(sourceId)
             lateinit var nextOffsets: Map<String, Int>
@@ -1029,6 +1030,7 @@ class SourceSyncController(
                 if (ui.value.singlePlayer.isSinglePlayerOpen && ui.value.singlePlayer.activeSourceId == source.id) {
                     playback.closeSinglePlayer()
                 }
+                playback.stopGuidePreviewIfMatches { ch -> ch == null || ch.sourceId == source.id }
                 playback.stopCastPlaybackIfMatches { targetMatchesSource(it, source.id) }
                 clearStartupCacheSilently()
             }

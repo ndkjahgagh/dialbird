@@ -5,9 +5,11 @@ import com.dialbird.app.data.config.InMemorySecretStore
 import com.dialbird.app.data.config.ParentRules
 import com.dialbird.app.data.config.ParentalControls
 import com.dialbird.app.data.config.ResolvedPlaybackRequest
+import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.db.ChannelEntity
 import com.dialbird.app.data.db.ClassificationMode
 import com.dialbird.app.data.db.DialbirdDatabase
+import com.dialbird.app.data.db.EpgProgramEntity
 import com.dialbird.app.data.db.FavoriteChannelEntity
 import com.dialbird.app.data.db.PlaylistSourceEntity
 import com.dialbird.app.data.db.SourceType
@@ -351,6 +353,7 @@ class DialbirdStoreJvmTest {
         maxConnections: Int = 4,
         includeSportsReplayVod: Boolean = false,
         isTvDevice: Boolean = false,
+        prePopulatePrefs: (InMemoryPreferencesStore) -> Unit = {},
         block: suspend (
             store: DialbirdStore,
             engine: FakePlaybackEngine,
@@ -385,6 +388,7 @@ class DialbirdStoreJvmTest {
                 openedDb.channelDao().insertBatch(channels)
             }
             val prefs = InMemoryPreferencesStore()
+            prePopulatePrefs(prefs)
             val secretStore = InMemorySecretStore()
             val noOpEspn = EspnFetcher { _, _, _, _, _ ->
                 EspnFetchSnapshot(emptyMap(), emptyMap(), emptyList(), false, 0.0)
@@ -695,44 +699,252 @@ class DialbirdStoreJvmTest {
     fun livePreviewPersistsAcrossGuideListToggleAndChannelSectionsAndResumesOnTvClose() {
         val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "https://example.invalid/1.ts", title = "Ch 1", visibility = "visible")
         val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src-1", streamRef = "https://example.invalid/2.ts", title = "Ch 2", visibility = "visible")
-        withStoreTestEnv(channels = listOf(ch1, ch2), isTvDevice = true) { store, _, _, _, _ ->
+        withStoreTestEnv(channels = listOf(ch1, ch2), isTvDevice = true) { store, engine, _, _, _ ->
+            store.finishOnboarding()
             store.onForegroundStart()
             store.setPreviewInGuide(true)
 
             store.previewChannelInGuide(ch1)
-            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == "ch-1" } }
+            withTimeout(5_000) {
+                store.uiState.first { it.guidePreviewChannelId == "ch-1" }
+                engine.slots.first { it[0]?.channelId == "ch-1" }
+            }
 
             // Switching TV Guide from Grid to List view keeps preview running.
             store.setTvGuideGridMode(false)
             assertFalse(store.uiState.value.tvGuideGridMode)
             assertEquals("ch-1", store.uiState.value.guidePreviewChannelId)
+            assertEquals("ch-1", engine.slots.value[0]?.channelId)
 
             // Navigating to All Channels stops stale guide preview, and new previews work on All Channels.
             store.selectSection(NavSection.ALL_CHANNELS)
             assertEquals(NavSection.ALL_CHANNELS, store.uiState.value.activeSection)
             assertNull(store.uiState.value.guidePreviewChannelId)
+            assertNull(engine.slots.value[0])
+            assertTrue(0 in engine.releasedSlots)
             store.previewChannelInGuide(ch2)
-            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == "ch-2" } }
+            withTimeout(5_000) {
+                store.uiState.first { it.guidePreviewChannelId == "ch-2" }
+                engine.slots.first { it[0]?.channelId == "ch-2" }
+            }
 
-            // Backing out of fullscreen Live TV on TV resumes preview in All Channels.
+            // Explicit user Back/close out of fullscreen Live TV on TV resumes preview in All Channels.
             store.openChannelInSinglePlayer(ch2)
             withTimeout(5_000) { store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-2" } }
-            store.closeSinglePlayer()
-            withTimeout(5_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == "ch-2" } }
+            store.closeSinglePlayer(resumeGuidePreview = true)
+            withTimeout(5_000) {
+                store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == "ch-2" }
+                engine.slots.first { it[0]?.channelId == "ch-2" }
+            }
 
-            // Navigating to Favorites works and resumes preview after fullscreen close as well.
+            // Navigating to Favorites works and resumes preview after explicit user fullscreen close as well.
             store.selectSection(NavSection.FAVORITES)
             assertNull(store.uiState.value.guidePreviewChannelId)
             store.previewChannelInGuide(ch1)
             withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == "ch-1" } }
             store.openChannelInSinglePlayer(ch1)
             withTimeout(5_000) { store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-1" } }
-            store.closeSinglePlayer()
-            withTimeout(5_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == "ch-1" } }
+            store.closeSinglePlayer(resumeGuidePreview = true)
+            withTimeout(5_000) {
+                store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == "ch-1" }
+                engine.slots.first { it[0]?.channelId == "ch-1" }
+            }
 
-            // Switching away from preview-capable tabs stops active preview.
+            // Switching away from preview-capable tabs stops active preview and releases slot 0.
             store.selectSection(NavSection.SETTINGS)
             assertNull(store.uiState.value.guidePreviewChannelId)
+            assertNull(engine.slots.value[0])
+        }
+    }
+
+    @Test
+    fun parentalLockAndProfileSwitchDoNotResurrectBlockedPreviewOnTv() {
+        val chRestricted = ChannelEntity(
+            channelId = "ch-restricted",
+            sourceId = "src-1",
+            streamRef = "https://example.invalid/restricted.ts",
+            title = "Restricted Ch",
+            rawGroup = "RestrictedGroup",
+            bucket = "RestrictedGroup",
+            visibility = "visible",
+        )
+        val chAllowed = ChannelEntity(
+            channelId = "ch-allowed",
+            sourceId = "src-1",
+            streamRef = "https://example.invalid/allowed.ts",
+            title = "Allowed Ch",
+            rawGroup = "Family",
+            bucket = "Family",
+            visibility = "visible",
+        )
+        withStoreTestEnv(channels = listOf(chRestricted, chAllowed), isTvDevice = true) { store, engine, _, _, _ ->
+            store.finishOnboarding()
+            store.onForegroundStart()
+            store.setPreviewInGuide(true)
+            assertEquals(null, store.submitParentPin("1234", create = true))
+            val kids = store.createProfile(name = "Kids", isKidsProfile = true)
+
+            // 1. Opening a soon-to-be-blocked channel in SinglePlayer and locking Parental Controls must NOT resurrect preview.
+            store.openChannelInSinglePlayer(chRestricted)
+            withTimeout(5_000) {
+                store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-restricted" }
+                engine.slots.first { it[0]?.channelId == "ch-restricted" }
+            }
+            store.changeParentRules(ParentRules(enabled = true, unlocked = true, groups = setOf("RestrictedGroup")))
+            store.lockParentalControls()
+            withTimeout(5_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == null } }
+            assertNull(engine.slots.value[0])
+
+            // 2. Allowed channel under locked Parental Controls STILL resumes preview on explicit user close.
+            store.previewChannelInGuide(chAllowed)
+            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == "ch-allowed" } }
+            store.openChannelInSinglePlayer(chAllowed)
+            withTimeout(5_000) { store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-allowed" } }
+            store.closeSinglePlayer(resumeGuidePreview = true)
+            withTimeout(5_000) {
+                store.uiState.first { !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == "ch-allowed" }
+                engine.slots.first { it[0]?.channelId == "ch-allowed" }
+            }
+
+            // 3. Switching to a Kids profile while SinglePlayer or preview is active clears preview and releases slot 0.
+            store.openChannelInSinglePlayer(chAllowed)
+            withTimeout(5_000) { store.uiState.first { it.singlePlayer.isSinglePlayerOpen } }
+            assertTrue(store.switchProfile(kids.id))
+            withTimeout(5_000) {
+                store.uiState.first { it.activeProfile.id == kids.id && !it.singlePlayer.isSinglePlayerOpen && it.guidePreviewChannelId == null }
+            }
+            assertNull(engine.slots.value[0])
+        }
+    }
+
+    @Test
+    fun programmaticCloseSourceDisableAndDeleteStopSlot0WithoutResumingPreview() {
+        val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src-1", streamRef = "https://example.invalid/1.ts", title = "Ch 1", visibility = "visible")
+        val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src-2", streamRef = "https://example.invalid/2.ts", title = "Ch 2", visibility = "visible")
+        withStoreTestEnv(channels = listOf(ch1), isTvDevice = true) { store, engine, db, _, _ ->
+            val src2 = PlaylistSourceEntity(
+                id = "src-2",
+                name = "Second Source",
+                sourceType = SourceType.M3U_PLAYLIST.name,
+                classificationMode = ClassificationMode.RAW_PROVIDER_SMART_FILTER.name,
+                maxConnections = 4,
+                enabled = true,
+            )
+            db.channelDao().insertBatch(listOf(ch2))
+            db.playlistSourceDao().upsert(src2)
+            withTimeout(5_000) {
+                store.uiState.first { it.sources.any { s -> s.id == "src-2" && s.enabled } && it.allEnabledChannels.any { c -> c.channelId == "ch-2" } }
+            }
+
+            store.finishOnboarding()
+            store.onForegroundStart()
+            store.setPreviewInGuide(true)
+
+            // Zero-arg closeSinglePlayer() (used by Sleep Timer / Cast / Deep links) must NOT resume preview on TV.
+            store.openChannelInSinglePlayer(ch2)
+            withTimeout(5_000) {
+                store.uiState.first { it.singlePlayer.isSinglePlayerOpen && it.singlePlayer.activeChannelId == "ch-2" }
+                engine.slots.first { it[0]?.channelId == "ch-2" }
+            }
+            store.closeSinglePlayer()
+            withTimeout(5_000) { store.uiState.first { !it.singlePlayer.isSinglePlayerOpen } }
+            assertNull(store.uiState.value.guidePreviewChannelId)
+            assertNull(engine.slots.value[0])
+
+            // Disabling the previewing source stops slot 0 and clears guidePreviewChannelId.
+            store.previewChannelInGuide(ch2)
+            withTimeout(5_000) {
+                store.uiState.first { it.guidePreviewChannelId == "ch-2" }
+                engine.slots.first { it[0]?.channelId == "ch-2" }
+            }
+            store.toggleSourceEnabled(src2, false)
+            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == null && it.sources.any { s -> s.id == "src-2" && !s.enabled } } }
+            assertNull(engine.slots.value[0])
+
+            // Re-enabling, previewing again, and deleting src-2 stops slot 0 cleanly.
+            store.toggleSourceEnabled(src2, true)
+            withTimeout(5_000) { store.uiState.first { it.sources.any { s -> s.id == "src-2" && s.enabled } && it.allEnabledChannels.any { c -> c.channelId == "ch-2" } } }
+            val rehydratedCh2 = store.uiState.value.allEnabledChannels.first { it.channelId == "ch-2" }
+            store.previewChannelInGuide(rehydratedCh2)
+            withTimeout(5_000) {
+                store.uiState.first { it.guidePreviewChannelId == "ch-2" }
+                engine.slots.first { it[0]?.channelId == "ch-2" }
+            }
+            store.deleteSource("src-2")
+            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == null && it.sources.none { s -> s.id == "src-2" } } }
+            assertNull(engine.slots.value[0])
+        }
+    }
+
+    @Test
+    fun dehydratedPreviewCancelledBySectionChangeAndEpgSearchBlockedWhenRestricted() {
+        val chDehydrated = ChannelEntity(
+            channelId = "ch-dehydrated",
+            sourceId = "src-1",
+            streamRef = "",
+            title = "Dehydrated Ch",
+            visibility = "visible",
+        )
+        withStoreTestEnv(channels = listOf(chDehydrated), isTvDevice = true) { store, engine, db, _, _ ->
+            store.finishOnboarding()
+            store.onForegroundStart()
+            store.setPreviewInGuide(true)
+
+            db.epgProgramDao().insertBatch(
+                listOf(
+                    EpgProgramEntity(
+                        sourceId = "src-1",
+                        tvgIdLower = "espn.us",
+                        startEpochSec = 1_000_000L,
+                        endEpochSec = 2_000_000L,
+                        title = "SportsCenter",
+                    ),
+                ),
+            )
+            assertEquals(1, store.searchEpgChannels("espn").size)
+
+            // Switch to Kids profile -> searchEpgChannels returns emptyList().
+            val defaultProfileId = store.uiState.value.activeProfile.id
+            val kids = store.createProfile(name = "Kids", isKidsProfile = true)
+            assertTrue(store.switchProfile(kids.id))
+            withTimeout(5_000) { store.uiState.first { it.activeProfile.id == kids.id && it.isMutationRestricted } }
+            assertTrue(store.searchEpgChannels("espn").isEmpty())
+
+            // Switch back to adult profile and seed a hydrated DB row for ch-dehydrated while raw cache has streamRef = "".
+            assertTrue(store.switchProfile(defaultProfileId))
+            withTimeout(5_000) { store.uiState.first { it.activeProfile.id == defaultProfileId && !it.isMutationRestricted } }
+            db.channelDao().insertBatch(listOf(chDehydrated.copy(streamRef = "https://example.invalid/hydrated.ts")))
+
+            // When not cancelled, dehydrated preview hydrates from DB and starts slot 0.
+            store.selectSection(NavSection.TV_GUIDE)
+            store.previewChannelInGuide(chDehydrated)
+            withTimeout(5_000) {
+                store.uiState.first { it.guidePreviewChannelId == "ch-dehydrated" }
+                engine.slots.first { it[0]?.channelId == "ch-dehydrated" }
+            }
+            store.stopGuidePreview()
+            withTimeout(5_000) { store.uiState.first { it.guidePreviewChannelId == null } }
+            assertNull(engine.slots.value[0])
+
+            // When interrupted immediately by selectSection(SETTINGS), dehydrated preview is cancelled cleanly with nothing playing.
+            store.selectSection(NavSection.TV_GUIDE)
+            store.previewChannelInGuide(chDehydrated)
+            store.selectSection(NavSection.SETTINGS)
+            kotlinx.coroutines.delay(100L)
+            assertNull(store.uiState.value.guidePreviewChannelId)
+            assertNull(engine.slots.value[0])
+        }
+    }
+
+    @Test
+    fun legacyDialbirdUserAgentNormalizesOnInitAndMatchesPreset() {
+        withStoreTestEnv(
+            prePopulatePrefs = { p -> p.edit { putString("default_user_agent", "Dialbird/3.4.0") } },
+        ) { store, _, _, prefs, _ ->
+            assertEquals(UserAgentPresets.DIALBIRD, store.uiState.value.defaultUserAgent)
+            assertEquals("dialbird", UserAgentPresets.matchingPreset("Dialbird/3.4.0")?.id)
+            store.setDefaultUserAgent("Dialbird/3.4.0")
+            assertEquals(UserAgentPresets.DIALBIRD, prefs.getString("default_user_agent"))
         }
     }
 }

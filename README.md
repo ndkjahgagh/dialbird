@@ -8,7 +8,7 @@ No companion server or user account is required. Playlist ingestion, XMLTV guide
 
 ---
 
-## Key Features (`v3.4.0`)
+## Key Features (`v3.4.1`)
 
 - **100% Standalone Play Store App (`com.dialbird.app`)**
   - On-device ingestion of all of these sources:
@@ -138,7 +138,7 @@ See [docs/DISPATCHARR.md](docs/DISPATCHARR.md) for setup and troubleshooting.
 
 ## Build & Release Output
 
-Dialbird `v3.4.0` builds as `com.dialbird.app` with `versionCode = 340`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v10` (Windows Desktop MSIX `3.4.0.0`).
+Dialbird `v3.4.1` builds as `com.dialbird.app` with `versionCode = 341`, `minSdk = 29`, `targetSdk = 36`, and Room schema `v10` (Windows Desktop MSIX `3.4.1.0`).
 - Builds use the checked-in Gradle wrapper (Gradle `8.11.1`, JDK 17).
 - [`android/build-local.ps1`](android/build-local.ps1) builds and verifies the release locally on Windows (requires Python 3, JDK 17, Android SDK 36 + build-tools + cmdline-tools, and NDK `30.0.16248370`).
 - GitHub Actions CI ([`.github/workflows/android.yml`](.github/workflows/android.yml)) and GitLab CI ([`.gitlab-ci.yml`](.gitlab-ci.yml)) share [`android/scripts/ci_guards.py`](android/scripts/ci_guards.py) and run credential-leak guards, LGPL/7-locale parity checks, multi-module JVM/Android/Windows Desktop unit tests (`ubuntu-latest` + `windows-latest`), lints, debug APK, R8 release minification, and instrumented-test compile.
@@ -149,8 +149,8 @@ Dialbird `v3.4.0` builds as `com.dialbird.app` with `versionCode = 340`, `minSdk
 
 | Artifact | Path | Purpose |
 | :--- | :--- | :--- |
-| **Play Store App Bundle** | `dist/dialbird-release.aab` (+ `dist/Dialbird-3.4.0.aab`) | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 unified locales) |
-| **Release APK** | `dist/dialbird-release.apk` (+ `dist/Dialbird-3.4.0.apk`) | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
+| **Play Store App Bundle** | `dist/dialbird-release.aab` (+ `dist/Dialbird-3.4.1.aab`) | Signed upload bundle for Google Play Console (with `SYMBOL_TABLE` native debug symbols & all 7 unified locales) |
+| **Release APK** | `dist/dialbird-release.apk` (+ `dist/Dialbird-3.4.1.apk`) | Signed, 16 KiB page-aligned universal APK (`arm64-v8a` + `armeabi-v7a`) for local testing |
 | **Per-ABI Sideload APKs** | `dist/dialbird-release-arm64-v8a.apk`, `dist/dialbird-release-armeabi-v7a.apk` | Smaller signed single-ABI APKs for sideloading |
 | **Windows Desktop MSIX** | `windows/dist/DialbirdDesktop.msix` | Signed/test MSIX installer bundling `DialbirdDesktop.exe`, `dialbird-dvr-agent.exe`, trimmed JDK 17 runtime, and LGPL `libmpv-2.dll` |
 

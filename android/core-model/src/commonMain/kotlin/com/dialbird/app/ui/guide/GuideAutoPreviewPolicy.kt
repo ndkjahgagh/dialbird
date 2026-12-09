@@ -92,11 +92,13 @@ object GuideAutoPreviewPolicy {
         isPhoneCompact: Boolean,
         previewInGuideEnabled: Boolean,
         autoPreviewOnScrollEnabled: Boolean,
+        isCastActive: Boolean = false,
     ): Boolean = shouldPinPreviewBannerPermanently(
         surfaceMode = PreviewSurfaceMode.GUIDE_TIME_GRID,
         isPhoneCompact = isPhoneCompact,
         previewInGuideEnabled = previewInGuideEnabled,
         autoPreviewOnScrollEnabled = autoPreviewOnScrollEnabled,
+        isCastActive = isCastActive,
     )
 
     /** Keeps the preview banner pinned whenever scroll auto-preview is eligible to avoid list jumps. */

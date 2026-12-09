@@ -99,6 +99,12 @@ class DesktopSingleInstanceCoordinator private constructor(
         runCatching { channel.close() }
     }
 
+    sealed interface AcquireResult {
+        data class Acquired(val coordinator: DesktopSingleInstanceCoordinator) : AcquireResult
+        data object SignaledExisting : AcquireResult
+        data class Failed(val reason: String, val cause: Throwable? = null) : AcquireResult
+    }
+
     companion object {
         private const val LOCK_FILE_NAME = "desktop-ui.lock"
         private const val WAKEUP_FILE_NAME = "desktop-ui.wakeup"
@@ -110,21 +116,30 @@ class DesktopSingleInstanceCoordinator private constructor(
             rootDir: File,
             onRaiseRequested: () -> Unit,
             wakeupTimeoutMs: Int = 800,
-        ): DesktopSingleInstanceCoordinator? {
-            if (!rootDir.exists()) {
-                rootDir.mkdirs()
+        ): DesktopSingleInstanceCoordinator? =
+            (acquireOrSignalExistingResult(rootDir, onRaiseRequested, wakeupTimeoutMs) as? AcquireResult.Acquired)?.coordinator
+
+        fun acquireOrSignalExistingResult(
+            rootDir: File,
+            onRaiseRequested: () -> Unit,
+            wakeupTimeoutMs: Int = 800,
+        ): AcquireResult {
+            if (!rootDir.exists() && !rootDir.mkdirs() && !rootDir.isDirectory) {
+                return AcquireResult.Failed("Failed to create single-instance directory ${rootDir.absolutePath}.")
             }
             val lockFile = File(rootDir, LOCK_FILE_NAME)
             val wakeupFile = File(rootDir, WAKEUP_FILE_NAME)
-            val ch = runCatching {
+            val ch = try {
                 FileChannel.open(
                     lockFile.toPath(),
                     StandardOpenOption.CREATE,
                     StandardOpenOption.WRITE,
                 )
-            }.getOrNull() ?: return null
+            } catch (t: Throwable) {
+                return AcquireResult.Failed("Failed to open single-instance lock file ${lockFile.absolutePath}.", t)
+            }
 
-            var lock = tryLockQuietly(ch)
+            var (lock, lastLockError) = tryLockWithError(ch)
             if (lock == null) {
                 val deadlineMs = System.currentTimeMillis() + STARTUP_SIGNAL_RETRY_BUDGET_MS
                 var signaled = false
@@ -133,7 +148,11 @@ class DesktopSingleInstanceCoordinator private constructor(
                         signaled = true
                         break
                     }
-                    lock = tryLockQuietly(ch)
+                    val attempt = tryLockWithError(ch)
+                    lock = attempt.first
+                    if (attempt.second != null) {
+                        lastLockError = attempt.second
+                    }
                     if (lock != null) {
                         break
                     }
@@ -150,53 +169,70 @@ class DesktopSingleInstanceCoordinator private constructor(
                 if (lock == null) {
                     runCatching { ch.close() }
                     if (!signaled) {
-                        signalExistingInstance(wakeupFile, wakeupTimeoutMs)
+                        signaled = signalExistingInstance(wakeupFile, wakeupTimeoutMs)
                     }
-                    return null
+                    return if (signaled) {
+                        AcquireResult.SignaledExisting
+                    } else {
+                        AcquireResult.Failed(
+                            "Could not acquire single-instance lock ${lockFile.absolutePath} and no running instance answered wakeup.",
+                            lastLockError,
+                        )
+                    }
                 }
             }
 
             val nonceBytes = ByteArray(16).also { secureRandom.nextBytes(it) }
             val nonce = nonceBytes.joinToString("") { "%02x".format(it) }
             val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
-            val server = bindLoopbackServerWithRetry(loopback) ?: run {
+            val (server, bindError) = bindLoopbackServerWithRetry(loopback)
+            if (server == null) {
                 runCatching { lock.release() }
                 runCatching { ch.close() }
-                return null
+                return AcquireResult.Failed(
+                    "Failed to bind single-instance loopback wakeup socket on 127.0.0.1.",
+                    bindError,
+                )
             }
             writeWakeupFileAtomically(wakeupFile, "${server.localPort}:$nonce")
-            return DesktopSingleInstanceCoordinator(
-                channel = ch,
-                lock = lock,
-                wakeupFile = wakeupFile,
-                serverSocket = server,
-                nonce = nonce,
-                onRaiseRequested = onRaiseRequested,
+            return AcquireResult.Acquired(
+                DesktopSingleInstanceCoordinator(
+                    channel = ch,
+                    lock = lock,
+                    wakeupFile = wakeupFile,
+                    serverSocket = server,
+                    nonce = nonce,
+                    onRaiseRequested = onRaiseRequested,
+                ),
             )
         }
 
-        private fun tryLockQuietly(ch: FileChannel): FileLock? = try {
-            ch.tryLock()
+        private fun tryLockWithError(ch: FileChannel): Pair<FileLock?, Throwable?> = try {
+            ch.tryLock() to null
         } catch (_: OverlappingFileLockException) {
-            null
-        } catch (_: Throwable) {
-            null
+            null to null
+        } catch (t: Throwable) {
+            null to t
         }
 
-        private fun bindLoopbackServerWithRetry(loopback: InetAddress): ServerSocket? {
+        private fun bindLoopbackServerWithRetry(loopback: InetAddress): Pair<ServerSocket?, Throwable?> {
+            var lastError: Throwable? = null
             repeat(3) { attempt ->
-                val bound = runCatching { ServerSocket(0, 4, loopback) }.getOrNull()
-                if (bound != null) return bound
+                try {
+                    return ServerSocket(0, 4, loopback) to null
+                } catch (t: Throwable) {
+                    lastError = t
+                }
                 if (attempt < 2) {
                     try {
                         Thread.sleep(40L)
-                    } catch (_: InterruptedException) {
+                    } catch (ie: InterruptedException) {
                         Thread.currentThread().interrupt()
-                        return null
+                        return null to ie
                     }
                 }
             }
-            return null
+            return null to lastError
         }
 
         private fun writeWakeupFileAtomically(wakeupFile: File, payload: String) {

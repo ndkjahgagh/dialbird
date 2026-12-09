@@ -212,6 +212,12 @@ fun TvGuideScreen(
         isCastActive = state.cast.isConnectingOrConnected,
     )
     LaunchedEffect(previewVisible) { if (!previewVisible) viewModel.stopGuidePreview() }
+    LaunchedEffect(state.visibleChannels, state.guidePreviewChannelId) {
+        val prevId = state.guidePreviewChannelId
+        if (prevId != null && state.visibleChannels.none { it.channelId == prevId }) {
+            viewModel.stopGuidePreview()
+        }
+    }
     if (!state.hasLoadedCatalog && state.visibleChannels.isEmpty()) {
         Column(
             modifier = Modifier.fillMaxSize().padding(vertical = 8.dp),
@@ -244,8 +250,6 @@ fun TvGuideScreen(
     }
 
     val platformUi = LocalDialbirdPlatformUi.current
-    val guideSlotsMap by viewModel.playbackEngine.slots.collectAsStateMultiplatform()
-    val hasPreviewSlot0 = guideSlotsMap.containsKey(0)
     val showFavoritesOnly = state.tvGuideFavoritesOnly
     val showReplaysOnly = state.tvGuideReplaysOnly
     val nowSecState = rememberEpgNowBucketSecState(state.epgSummaryEpochSec)
@@ -412,8 +416,8 @@ fun TvGuideScreen(
         isPhoneCompact,
         state.previewInGuide,
         state.autoPreviewInGuide,
+        state.cast.isConnectingOrConnected,
         state.guidePreviewChannelId,
-        hasPreviewSlot0,
     ) {
         val rowIdx = if (targetChannelId != null) displayedChannels.indexOfFirst { it.channelId == targetChannelId } else -1
         if (rowIdx < 0) {
@@ -421,7 +425,13 @@ fun TvGuideScreen(
         } else {
             val hasScrollableSpotlight = state.tvGuideGridMode &&
                 !isPhoneCompact &&
-                !(state.previewInGuide && (state.autoPreviewInGuide || (state.guidePreviewChannelId != null && hasPreviewSlot0)))
+                !shouldShowPinnedGuideSpotlight(
+                    isPhoneCompact = isPhoneCompact,
+                    previewInGuide = state.previewInGuide,
+                    autoPreviewInGuide = state.autoPreviewInGuide,
+                    isCastActive = state.cast.isConnectingOrConnected,
+                    guidePreviewChannelId = state.guidePreviewChannelId,
+                )
             rowIdx + if (hasScrollableSpotlight) 1 else 0
         }
     }
@@ -464,7 +474,7 @@ fun TvGuideScreen(
                 false
             },
     ) {
-        if (hasLiveTvBacking && !previewVisible) {
+        if (state.singlePlayer.isSinglePlayerOpen && state.singlePlayer.isLiveStream) {
             PlatformVideoSurface(
                 slotId = 0,
                 aspectMode = VideoAspectMode.FILL,
@@ -723,10 +733,12 @@ fun TvGuideScreen(
                 nowSecState = nowSecState,
                 activeTimeZone = activeTimeZone,
                 isPhoneCompact = isPhoneCompact,
+                previewVisible = previewVisible,
                 listState = listState,
                 targetChannelId = targetChannelId,
                 currentlyPlayingChannelId = currentlyPlayingChannelId,
                 targetFocusRequester = targetFocusRequester,
+                fallbackFocusRequester = favFilterFocusRequester,
                 windowStep = windowStep,
                 showDateJump = showDateJump,
                 onCloseDateJump = { showDateJump = false },
@@ -784,6 +796,9 @@ fun TvGuideScreen(
                 onToggleFavorite = { ch ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     viewModel.toggleFavorite(ch.channelId, ch.title)
+                },
+                onRestoreFocusAfterStop = {
+                    restoreChannelOrFallbackFocus(targetFocusRequester, favFilterFocusRequester)
                 },
                 modifier = Modifier.padding(bottom = 8.dp),
             )
@@ -1332,6 +1347,24 @@ private val GuideSpotlightShape = RoundedCornerShape(10.dp)
 private val GuidePreviewShape = RoundedCornerShape(8.dp)
 private val GuideCellShape = RoundedCornerShape(6.dp)
 
+private fun shouldShowPinnedGuideSpotlight(
+    isPhoneCompact: Boolean,
+    previewInGuide: Boolean,
+    autoPreviewInGuide: Boolean,
+    isCastActive: Boolean,
+    guidePreviewChannelId: String?,
+): Boolean {
+    if (isPhoneCompact) return false
+    val pinPermanently = GuideAutoPreviewPolicy.shouldPinSpotlightHeaderPermanently(
+        isPhoneCompact = false,
+        previewInGuideEnabled = previewInGuide,
+        autoPreviewOnScrollEnabled = autoPreviewInGuide,
+        isCastActive = isCastActive,
+    )
+    val hasActivePreview = previewInGuide && !isCastActive && guidePreviewChannelId != null
+    return hasActivePreview || pinPermanently
+}
+
 @Composable
 private fun GuideSpotlightBanner(
     spotlightState: GuideSpotlightFocusState,
@@ -1340,6 +1373,8 @@ private fun GuideSpotlightBanner(
     previewHasSlot: Boolean,
     previewRenderedChannelId: String?,
     guidePreviewChannelId: String?,
+    autoPreviewEnabled: Boolean,
+    pinSpotlightPermanently: Boolean,
     reservePreviewFrame: Boolean,
     lazyProgramSlot: (String) -> MutableState<List<EpgProgramEntity>?>,
     epgByChannelId: Map<String, List<EpgProgramEntity>>,
@@ -1350,6 +1385,7 @@ private fun GuideSpotlightBanner(
     isPhoneCompact: Boolean,
     viewModel: DialbirdStore,
     onToggleFavorite: (ChannelEntity) -> Unit,
+    onRestoreFocusAfterStop: (() -> Unit)? = null,
 ) {
     val isTv = com.dialbird.app.ui.theme.LocalIsTvDevice.current
     val palette = com.dialbird.app.ui.theme.LocalDialbirdColors.current
@@ -1358,12 +1394,15 @@ private fun GuideSpotlightBanner(
     val focusedId = spotlightState.focusedChannelId
     val focusedStart = spotlightState.focusedProgramStart
     val focusedRowIdx = spotlightState.focusedRowIndex
-    val focusedChannel = remember(channels, focusedId, focusedRowIdx) {
-        channels.getOrNull(focusedRowIdx)?.takeIf { it.channelId == focusedId }
-            ?: channels.firstOrNull { it.channelId == focusedId }
-            ?: channels.firstOrNull()
+    val explicitFocused = remember(channels, focusedId, focusedRowIdx) {
+        if (focusedId == null) {
+            null
+        } else {
+            channels.getOrNull(focusedRowIdx)?.takeIf { it.channelId == focusedId }
+                ?: channels.firstOrNull { it.channelId == focusedId }
+        }
     }
-    val fCh = focusedChannel ?: activePreview
+    val fCh = explicitFocused ?: activePreview ?: channels.firstOrNull()
     val bannerId = fCh?.channelId
     val bannerLazyPrograms = bannerId?.let { lazyProgramSlot(it).value }
     val fProg by remember(bannerId, focusedId, focusedStart, bannerLazyPrograms, epgByChannelId[bannerId], nowSecState) {
@@ -1571,6 +1610,19 @@ private fun GuideSpotlightBanner(
                     isFavorite = fCh.channelId in favoriteChannelIds,
                     onClick = { onToggleFavorite(fCh) },
                 )
+                if (!autoPreviewEnabled && guidePreviewChannelId != null) {
+                    DialbirdActionPill(
+                        label = "✕",
+                        maxLines = 1,
+                        contentDescription = stringResource(Res.string.a11y_stop_preview),
+                        onClick = {
+                            if (isTv && !viewModel.uiState.value.isTvDevice) {
+                                onRestoreFocusAfterStop?.invoke()
+                            }
+                            viewModel.stopGuidePreview(restoreDirectoryFocus = isTv)
+                        },
+                    )
+                }
             }
         }
         if (isTv) preview()
@@ -1586,10 +1638,12 @@ private fun VirtualizedTimelineEpgView(
     nowSecState: State<Long>,
     activeTimeZone: TimeZone,
     isPhoneCompact: Boolean,
+    previewVisible: Boolean,
     listState: LazyListState,
     targetChannelId: String?,
     currentlyPlayingChannelId: String? = null,
     targetFocusRequester: FocusRequester,
+    fallbackFocusRequester: FocusRequester,
     windowStep: MutableIntState,
     showDateJump: Boolean,
     onCloseDateJump: () -> Unit,
@@ -1612,7 +1666,73 @@ private fun VirtualizedTimelineEpgView(
     val windowEndSec = windowStartSec + (slotCount * 1800L)
 
     // Isolate spotlight focus state so D-pad navigation recomposes ONLY GuideSpotlightBanner, not the grid rows.
-    val spotlightState = remember { GuideSpotlightFocusState(initialAnchorEpoch = slotFloorSec) }
+    val spotlightState = remember {
+        val initialId = state.guidePreviewChannelId?.takeIf { id -> channels.any { it.channelId == id } }
+            ?: targetChannelId?.takeIf { id -> channels.any { it.channelId == id } }
+            ?: channels.firstOrNull()?.channelId
+        val initialRow = if (initialId != null) {
+            channels.indexOfFirst { it.channelId == initialId }.coerceAtLeast(0)
+        } else {
+            0
+        }
+        GuideSpotlightFocusState(
+            initialChannelId = initialId,
+            initialAnchorEpoch = slotFloorSec,
+        ).apply { focusedRowIndex = initialRow }
+    }
+    LaunchedEffect(channels, targetChannelId, state.guidePreviewChannelId) {
+        val currentId = spotlightState.focusedChannelId
+        if (currentId == null || channels.none { it.channelId == currentId }) {
+            val seededId = state.guidePreviewChannelId?.takeIf { id -> channels.any { it.channelId == id } }
+                ?: targetChannelId?.takeIf { id -> channels.any { it.channelId == id } }
+                ?: channels.firstOrNull()?.channelId
+            spotlightState.focusedChannelId = seededId
+            spotlightState.focusedRowIndex = if (seededId != null) {
+                channels.indexOfFirst { it.channelId == seededId }.coerceAtLeast(0)
+            } else {
+                0
+            }
+        }
+    }
+    val eligibleForGridScrollSettle = !state.isTvDevice && !isPhoneCompact && previewVisible && state.autoPreviewInGuide && channels.isNotEmpty()
+    val gridScrollEntriesById = remember(channels, eligibleForGridScrollSettle) {
+        if (eligibleForGridScrollSettle) {
+            HashMap<String, Pair<Int, ChannelEntity>>(channels.size).apply {
+                channels.forEachIndexed { idx, ch -> put(ch.channelId, idx to ch) }
+            }
+        } else {
+            emptyMap()
+        }
+    }
+    LaunchedEffect(listState, channels, eligibleForGridScrollSettle) {
+        if (!eligibleForGridScrollSettle) return@LaunchedEffect
+        var wasScrolling = listState.isScrollInProgress
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (wasScrolling && !scrolling) {
+                val info = listState.layoutInfo
+                val minBottom = info.viewportStartOffset
+                var fallbackEntry: Pair<Int, ChannelEntity>? = null
+                var settledEntry: Pair<Int, ChannelEntity>? = null
+                for (item in info.visibleItemsInfo) {
+                    val keyStr = item.key?.toString()
+                    if (keyStr == null || keyStr == "guide_spotlight_header") continue
+                    val entry = gridScrollEntriesById[keyStr] ?: continue
+                    if (fallbackEntry == null) fallbackEntry = entry
+                    if (item.offset + item.size / 2 >= minBottom) {
+                        settledEntry = entry
+                        break
+                    }
+                }
+                val chosen = settledEntry ?: fallbackEntry
+                if (chosen != null) {
+                    spotlightState.focusedRowIndex = chosen.first
+                    spotlightState.focusedChannelId = chosen.second.channelId
+                    spotlightState.focusedProgramStart = null
+                }
+            }
+            wasScrolling = scrolling
+        }
+    }
     var activeProgramRestoreStart by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(windowStepOffset) {
         if (spotlightState.anchorTimeEpoch < windowStartSec || spotlightState.anchorTimeEpoch >= windowEndSec) {
@@ -1741,7 +1861,7 @@ private fun VirtualizedTimelineEpgView(
         }
         val slotsMap by viewModel.playbackEngine.slots.collectAsStateMultiplatform()
         val slot0 = slotsMap[0]
-        val previewHasSlot = !isPhoneCompact && state.previewInGuide && state.guidePreviewChannelId != null && slot0 != null
+        val previewHasSlot = !isPhoneCompact && state.previewInGuide && !state.cast.isConnectingOrConnected && state.guidePreviewChannelId != null && slot0 != null
         val previewRenderedChannelId = slot0?.channelId?.takeIf {
             slot0.status != SlotPlaybackStatus.ERROR && slot0.firstFrameRendered
         }
@@ -1755,7 +1875,7 @@ private fun VirtualizedTimelineEpgView(
             isPhoneCompact = isPhoneCompact,
             isCastActive = state.cast.isConnectingOrConnected,
             isSinglePlayerOpen = state.singlePlayer.isSinglePlayerOpen,
-            isHostForeground = true,
+            isHostForeground = state.isHostForeground,
         )
         LaunchedEffect(dwellTargetChannelId, channels) {
             val id = dwellTargetChannelId ?: return@LaunchedEffect
@@ -1771,8 +1891,19 @@ private fun VirtualizedTimelineEpgView(
             isPhoneCompact = isPhoneCompact,
             previewInGuideEnabled = state.previewInGuide,
             autoPreviewOnScrollEnabled = state.autoPreviewInGuide,
+            isCastActive = state.cast.isConnectingOrConnected,
         )
-        val showPinnedSpotlight = !isPhoneCompact && (previewHasSlot || pinSpotlightPermanently)
+        val hasActiveGuidePreview = !isPhoneCompact &&
+            state.previewInGuide &&
+            !state.cast.isConnectingOrConnected &&
+            state.guidePreviewChannelId != null
+        val showPinnedSpotlight = shouldShowPinnedGuideSpotlight(
+            isPhoneCompact = isPhoneCompact,
+            previewInGuide = state.previewInGuide,
+            autoPreviewInGuide = state.autoPreviewInGuide,
+            isCastActive = state.cast.isConnectingOrConnected,
+            guidePreviewChannelId = state.guidePreviewChannelId,
+        )
         val showScrollableSpotlight = !isPhoneCompact && !showPinnedSpotlight
 
         if (showPinnedSpotlight) {
@@ -1783,7 +1914,9 @@ private fun VirtualizedTimelineEpgView(
                 previewHasSlot = previewHasSlot,
                 previewRenderedChannelId = previewRenderedChannelId,
                 guidePreviewChannelId = state.guidePreviewChannelId,
-                reservePreviewFrame = pinSpotlightPermanently,
+                autoPreviewEnabled = state.autoPreviewInGuide,
+                pinSpotlightPermanently = pinSpotlightPermanently,
+                reservePreviewFrame = pinSpotlightPermanently || hasActiveGuidePreview,
                 lazyProgramSlot = lazyProgramSlot,
                 epgByChannelId = state.epgByChannelId,
                 favoriteChannelIds = state.favoriteChannelIds,
@@ -1793,6 +1926,9 @@ private fun VirtualizedTimelineEpgView(
                 isPhoneCompact = isPhoneCompact,
                 viewModel = viewModel,
                 onToggleFavorite = onToggleFavorite,
+                onRestoreFocusAfterStop = {
+                    restoreChannelOrFallbackFocus(targetFocusRequester, fallbackFocusRequester)
+                },
             )
         }
 
@@ -2104,6 +2240,8 @@ private fun VirtualizedTimelineEpgView(
                             previewHasSlot = previewHasSlot,
                             previewRenderedChannelId = previewRenderedChannelId,
                             guidePreviewChannelId = state.guidePreviewChannelId,
+                            autoPreviewEnabled = state.autoPreviewInGuide,
+                            pinSpotlightPermanently = false,
                             lazyProgramSlot = lazyProgramSlot,
                             epgByChannelId = state.epgByChannelId,
                             favoriteChannelIds = state.favoriteChannelIds,
@@ -2114,6 +2252,9 @@ private fun VirtualizedTimelineEpgView(
                             reservePreviewFrame = false,
                             viewModel = viewModel,
                             onToggleFavorite = onToggleFavorite,
+                            onRestoreFocusAfterStop = {
+                                restoreChannelOrFallbackFocus(targetFocusRequester, fallbackFocusRequester)
+                            },
                         )
                     }
                 }
@@ -2212,7 +2353,12 @@ private fun VirtualizedTimelineEpgView(
                                 spotlightState.anchorTimeEpoch = cellMidSec
                             }
                         },
-                        onOpenLive = { onOpenLive(ch) },
+                        onOpenLive = {
+                            spotlightState.focusedRowIndex = rowIdx
+                            spotlightState.focusedChannelId = ch.channelId
+                            spotlightState.focusedProgramStart = null
+                            onOpenLive(ch)
+                        },
                         onOpenProgramDetail = { prog, focus -> onOpenProgramDetail(ch, prog, focus) },
                         onLongClickChannel = { onChannelLongClick(ch) },
                     )
@@ -2894,9 +3040,10 @@ private fun TimelineProgramCell(
                     }
                 }
                 if (ev.isMenuKey() || ev.isInfoKey()) {
+                    val repeatCount = ev.dialbirdRepeatCount
                     return@onPreviewKeyEvent when (ev.type) {
                         KeyEventType.KeyDown -> {
-                            if (ev.dialbirdRepeatCount == 0) keyHold.menuKeyArmed = true
+                            if (repeatCount == 0) keyHold.menuKeyArmed = true
                             true
                         }
                         KeyEventType.KeyUp -> {
@@ -2909,9 +3056,10 @@ private fun TimelineProgramCell(
                     }
                 }
                 if (!ev.isConfirmKeyPress()) return@onPreviewKeyEvent false
+                val repeatCount = ev.dialbirdRepeatCount
                 when (ev.type) {
                     KeyEventType.KeyDown -> {
-                        if (ev.dialbirdRepeatCount == 0) {
+                        if (repeatCount == 0) {
                             keyHold.okDownArmed = true
                             keyHold.longConsumed = false
                             keyHold.longPressJob?.cancel()
@@ -2924,7 +3072,7 @@ private fun TimelineProgramCell(
                                 }
                             }
                         } else if (keyHold.okDownArmed && !keyHold.longConsumed &&
-                            (ev.dialbirdIsLongPress || ev.dialbirdRepeatCount >= 4)
+                            (ev.dialbirdIsLongPress || repeatCount >= 4)
                         ) {
                             keyHold.longPressJob?.cancel()
                             keyHold.longPressJob = null
@@ -3187,17 +3335,19 @@ fun ChannelGuideRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val currentOnPointerEnter by rememberUpdatedState(onPointerEnter)
+        val hasPointerEnter = onPointerEnter != null
         val cardMod = Modifier.weight(1f)
             .let {
                 if (cardFocusRequester != null) it.focusRequester(cardFocusRequester) else it
             }
             .let {
-                if (!isTv && onPointerEnter != null) {
-                    it.pointerInput(onPointerEnter) {
+                if (!isTv && hasPointerEnter) {
+                    it.pointerInput(hasPointerEnter) {
                         awaitPointerEventScope {
                             while (true) {
                                 val ev = awaitPointerEvent()
-                                if (ev.type == PointerEventType.Enter) onPointerEnter()
+                                if (ev.type == PointerEventType.Enter) currentOnPointerEnter?.invoke()
                             }
                         }
                     }
@@ -3456,6 +3606,16 @@ fun ChannelGuideRow(
     }
 }
 
+internal fun restoreChannelOrFallbackFocus(
+    targetFocusRequester: FocusRequester,
+    fallbackFocusRequester: FocusRequester,
+) {
+    val restored = runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
+    if (!restored) {
+        runCatching { fallbackFocusRequester.requestFocus() }
+    }
+}
+
 @Composable
 fun RestoreChannelFocusEffect(
     pendingRestore: Boolean,
@@ -3466,21 +3626,23 @@ fun RestoreChannelFocusEffect(
     targetFocusRequester: FocusRequester,
     fallbackFocusRequester: FocusRequester,
     onConsumed: () -> Unit,
+    deferRestore: Boolean = false,
 ) {
-    LaunchedEffect(pendingRestore, focusSeq, targetChannelId) {
-        if (!pendingRestore || focusSeq <= 0) return@LaunchedEffect
+    val currentListItemIndex by rememberUpdatedState(listItemIndex)
+    val currentScrollToItem by rememberUpdatedState(scrollToItem)
+    val currentOnConsumed by rememberUpdatedState(onConsumed)
+    LaunchedEffect(pendingRestore, focusSeq, targetChannelId, deferRestore) {
+        if (!pendingRestore || focusSeq <= 0 || deferRestore) return@LaunchedEffect
         delay(24L)
-        if (listItemIndex >= 0) {
-            scrollToItem(listItemIndex)
+        val idx = currentListItemIndex
+        if (idx >= 0) {
+            currentScrollToItem(idx)
             delay(24L)
-            val restored = runCatching { targetFocusRequester.requestFocus() }.getOrDefault(false)
-            if (!restored) {
-                runCatching { fallbackFocusRequester.requestFocus() }
-            }
+            restoreChannelOrFallbackFocus(targetFocusRequester, fallbackFocusRequester)
         } else {
             runCatching { fallbackFocusRequester.requestFocus() }
         }
-        onConsumed()
+        currentOnConsumed()
     }
 }
 

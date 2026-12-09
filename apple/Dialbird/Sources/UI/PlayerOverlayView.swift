@@ -325,7 +325,7 @@ struct PlayerOverlayView: View {
             } else if st.canReturnToMultiView {
                 model.store.returnToMultiView()
             } else {
-                model.store.closeSinglePlayer()
+                model.store.closeSinglePlayer(resumeGuidePreview: true)
             }
         }
         #endif
@@ -340,7 +340,7 @@ struct PlayerOverlayView: View {
                     if st.canReturnToMultiView {
                         model.store.returnToMultiView()
                     } else {
-                        model.store.closeSinglePlayer()
+                        model.store.closeSinglePlayer(resumeGuidePreview: true)
                     }
                 } label: {
                     Image(systemName: "chevron.left.circle.fill")
@@ -753,7 +753,7 @@ struct PlayerOverlayView: View {
                     #endif
 
                     Button(model.loc("common_close")) {
-                        model.store.closeSinglePlayer()
+                        model.store.closeSinglePlayer(resumeGuidePreview: true)
                     }
                     .buttonStyle(.bordered)
                 }

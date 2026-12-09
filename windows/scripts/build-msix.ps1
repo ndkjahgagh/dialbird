@@ -74,7 +74,7 @@ function Find-ForbiddenMarkersInFile([string]$filePath, [string[]]$markers) {
     if (-not $markers.Count) { return }
     $encoding = [Text.Encoding]::GetEncoding(28591) # One character per byte, including bytes above 0x7f.
     $overlap = ($markers | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum - 1
-    $found = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $found = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $buffer = New-Object byte[] (256 * 1024)
     $tail = ""
     $stream = [IO.File]::OpenRead($filePath)
@@ -82,7 +82,7 @@ function Find-ForbiddenMarkersInFile([string]$filePath, [string[]]$markers) {
         while (($count = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
             $window = $tail + $encoding.GetString($buffer, 0, $count)
             foreach ($marker in $markers) {
-                if ($window.IndexOf($marker, [StringComparison]::Ordinal) -ge 0) {
+                if ($window.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
                     [void]$found.Add($marker)
                 }
             }
@@ -215,7 +215,7 @@ $iconFile = Join-Path $windowsDir "packaging\Assets\DialbirdDesktop.ico"
 $jpkgArgs = @(
     "--type", "app-image",
     "--name", "DialbirdDesktop",
-    "--app-version", ($Version -replace "\.0$", ""),
+    "--app-version", ($Version -replace '^(\d+\.\d+\.\d+)\.\d+$', '$1'),
     "--vendor", "Dialbird",
     "--input", $jpackageInputDir,
     "--main-jar", $mainJar,
@@ -321,7 +321,7 @@ Copy-Item "$assetsSrc\*.png" -Destination $assetsDst -Force
 $verifyWindowsLgplPy = Join-Path $scriptDir "verify_windows_lgpl_release.py"
 $stagedInventoryPath = Join-Path $dstLicenses "WINDOWS-NATIVE-INVENTORY.json"
 $stagedNoticesPath = Join-Path $dstLicenses "THIRD-PARTY-NOTICES.txt"
-$appVersionShort = $Version -replace "\.0$", ""
+$appVersionShort = $Version -replace '^(\d+\.\d+\.\d+)\.\d+$', '$1'
 if ($RequireReleaseSourceMaterials -and -not $hasAllReleaseSourceParams) {
     throw "REFUSING TO PACKAGE: -RequireReleaseSourceMaterials requires non-empty -ReleaseSourceMaterialsZip, -ReleaseSourceMaterialsSha256, and -ReleaseSourceUrl."
 }

@@ -165,6 +165,7 @@ class ProfileController(
             unifiedContinueWatching = emptyList(), continueWatching = emptyList(), progressByKey = emptyMap(),
             favoriteChannelIds = emptySet(), favoriteOrderIds = emptyList(), recentChannelIds = emptyList(),
             epgSearchResults = emptyList(), epgByChannelId = emptyMap(), ftsSearchChannelIds = null,
+            guidePreviewChannelId = null,
         )
     }
 

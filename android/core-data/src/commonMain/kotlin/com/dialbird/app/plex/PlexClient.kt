@@ -9,6 +9,7 @@ import com.dialbird.app.data.ingest.HttpRequestSpec
 import com.dialbird.app.data.ingest.IptvHttpClient
 import com.dialbird.app.data.net.DialbirdIpUtils
 import com.dialbird.app.data.net.LanHostAddressPolicy
+import com.dialbird.app.data.net.ParsedHttpUrl
 import com.dialbird.app.data.net.toParsedHttpUrlOrNull
 import com.dialbird.app.data.net.urlEncodeFormUtf8
 import com.dialbird.app.player.DeviceCapabilitySnapshot
@@ -936,7 +937,7 @@ class PlexClient(
 
         fun normalizeServerBaseUrl(
             raw: String,
-            requireHttps: Boolean = false,
+            requireHttps: Boolean = StreamUrlResolver.isStrictHttpsCredentialsEnabled(),
         ): String {
             var trimmed = raw.trim()
             if (trimmed.isEmpty()) throw IllegalArgumentException("Enter a Plex server URL")
@@ -1017,8 +1018,40 @@ class PlexClient(
             val cleanBase = baseUrl.trim().trimEnd('/')
             val cleanRel = relativePath.trim()
             if (cleanBase.isEmpty() || cleanRel.isEmpty()) return ""
-            val normalizedRel = if (cleanRel.startsWith("/")) cleanRel else "/$cleanRel"
-            return "$cleanBase$normalizedRel"
+            if ('\r' in cleanRel || '\n' in cleanRel) return ""
+            val baseParsed = cleanBase.toParsedHttpUrlOrNull() ?: return ""
+            val resolved: ParsedHttpUrl = if (
+                cleanRel.startsWith("http://", ignoreCase = true) ||
+                cleanRel.startsWith("https://", ignoreCase = true)
+            ) {
+                cleanRel.toParsedHttpUrlOrNull() ?: return ""
+            } else {
+                val basePath = baseParsed.encodedPath.trimEnd('/')
+                val normalizedRel = if (cleanRel.startsWith("/")) cleanRel else "/$cleanRel"
+                val adjustedRelative = if (
+                    basePath.isNotEmpty() &&
+                    normalizedRel.startsWith("/") &&
+                    !normalizedRel.startsWith("//") &&
+                    normalizedRel != basePath &&
+                    !normalizedRel.startsWith("$basePath/") &&
+                    !normalizedRel.startsWith("$basePath?")
+                ) {
+                    "$basePath$normalizedRel"
+                } else {
+                    normalizedRel
+                }
+                baseParsed.resolve(adjustedRelative) ?: return ""
+            }
+            if (!resolved.scheme.equals(baseParsed.scheme, ignoreCase = true) ||
+                !resolved.host.equals(baseParsed.host, ignoreCase = true) ||
+                resolved.port != baseParsed.port
+            ) {
+                return ""
+            }
+            return resolved.newBuilder()
+                .fragment(null)
+                .build()
+                .toString()
         }
 
         fun buildDirectFileUrl(
@@ -1066,7 +1099,16 @@ class PlexClient(
             val cleanPath = thumbOrArtPath.trim()
             if (cleanBase.isEmpty() || cleanPath.isEmpty()) return ""
             if (cleanPath.startsWith("http://", ignoreCase = true) || cleanPath.startsWith("https://", ignoreCase = true)) {
-                return cleanPath
+                val parsedImage = cleanPath.toParsedHttpUrlOrNull() ?: return ""
+                if (!StreamUrlResolver.isSafeHttpUrl(parsedImage.toString())) return ""
+                val baseHost = cleanBase.toParsedHttpUrlOrNull()?.host.orEmpty()
+                if (baseHost.isNotEmpty() &&
+                    !StreamUrlResolver.isPrivateLanHostString(baseHost) &&
+                    StreamUrlResolver.isPrivateLanHostString(parsedImage.host)
+                ) {
+                    return ""
+                }
+                return parsedImage.newBuilder().fragment(null).build().toString()
             }
             val w = maxWidth.coerceIn(120, 1920)
             val h = maxHeight.coerceIn(120, 1080)

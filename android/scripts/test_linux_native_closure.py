@@ -236,6 +236,54 @@ class LinuxNativeClosureTest(unittest.TestCase):
         self.assertIn("ca-certificates", val.split(","))
         self.assertIn("xdg-utils", val.split(","))
 
+    def test_normalize_deb_dependencies_strips_folded_depends_and_uses_root_owner_group(self):
+        deb_path = self.stage / "dialbird-desktop.deb"
+        deb_path.write_bytes(b"original-deb")
+        control_text = (
+            "Package: dialbird-desktop\n"
+            "Version: 3.4.1\n"
+            "Architecture: amd64\n"
+            "Depends: libc6 (>= 2.34),\n"
+            " libflac8,\n"
+            "\tlibpcre3\n"
+            "Maintainer: Dialbird\n"
+            "Description: Dialbird Desktop\n"
+            " Multiline description continuation must be preserved.\n"
+        )
+        observed_cmds = []
+        written_control = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            observed_cmds.append(cmd)
+            if cmd[:2] == ["dpkg-deb", "-R"]:
+                unpack_dir = Path(cmd[3])
+                control_file = unpack_dir / "DEBIAN" / "control"
+                control_file.parent.mkdir(parents=True, exist_ok=True)
+                control_file.write_text(control_text, encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+            if cmd[:3] == ["dpkg-deb", "--root-owner-group", "-b"]:
+                unpack_dir = Path(cmd[3])
+                staged_out = Path(cmd[4])
+                written_control["text"] = (unpack_dir / "DEBIAN" / "control").read_text(encoding="utf-8")
+                staged_out.write_bytes(b"repacked-deb")
+                return subprocess.CompletedProcess(cmd, 0)
+            raise AssertionError(f"Unexpected subprocess command: {cmd}")
+
+        with patch.object(closure.subprocess, "run", side_effect=fake_run):
+            with patch.object(closure.shutil, "which", return_value=None):
+                closure.normalize_deb_dependencies(deb_path)
+
+        self.assertEqual(deb_path.read_bytes(), b"repacked-deb")
+        self.assertEqual(len(observed_cmds), 2)
+        self.assertEqual(observed_cmds[1][:3], ["dpkg-deb", "--root-owner-group", "-b"])
+        self.assertNotIn("fakeroot", observed_cmds[1])
+        out_lines = written_control["text"].splitlines()
+        depends_lines = [line for line in out_lines if line.startswith("Depends:")]
+        self.assertEqual(len(depends_lines), 1)
+        self.assertNotIn("libflac8", written_control["text"])
+        self.assertNotIn("libpcre3", written_control["text"])
+        self.assertIn(" Multiline description continuation must be preserved.", out_lines)
+
 
 if __name__ == "__main__":
     unittest.main()

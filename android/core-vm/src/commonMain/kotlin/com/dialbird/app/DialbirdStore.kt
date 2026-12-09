@@ -58,6 +58,7 @@ import com.dialbird.app.data.config.StartupCacheStats
 import com.dialbird.app.data.config.StartupCatalogCache
 import com.dialbird.app.data.config.StreamUrlResolver
 import com.dialbird.app.data.config.TmdbConfig
+import com.dialbird.app.data.config.UserAgentPresets
 import com.dialbird.app.data.config.TmdbSecretStore
 import com.dialbird.app.data.config.UserSyncConfig
 import com.dialbird.app.data.config.UserSyncResult
@@ -655,8 +656,10 @@ class DialbirdStore(
                 manualTimezoneId = prefs.getString("manual_timezone_id", "").orEmpty(),
                 use24HourTime = prefs.getBoolean("use_24h_time", false),
                 autoResumeLastChannel = prefs.getBoolean("auto_resume_last_channel", false),
-                defaultUserAgent = prefs.getString("default_user_agent", StreamUrlResolver.DEFAULT_USER_AGENT)
-                    ?: StreamUrlResolver.DEFAULT_USER_AGENT,
+                defaultUserAgent = UserAgentPresets.normalizeUpgradedUserAgent(
+                    prefs.getString("default_user_agent", StreamUrlResolver.DEFAULT_USER_AGENT)
+                        ?: StreamUrlResolver.DEFAULT_USER_AGENT,
+                ).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT },
                 multiViewDecoderCap = savedCap,
                 bgSyncEnabled = prefs.getBoolean(SyncPreferenceKeys.PREF_BG_SYNC_ENABLED, true),
                 bgSyncScope = BackgroundSyncScope.fromString(prefs.getString(SyncPreferenceKeys.PREF_BG_SYNC_SCOPE, null)),
@@ -887,12 +890,10 @@ class DialbirdStore(
                 withContext(mainImmediate) {
                     castBridge.cancelPendingCastLoad()
                     val outgoingCastTarget = castBridge.activeCastTarget
-                    if (_uiState.value.guidePreviewChannelId != null) {
-                        stopGuidePreview()
-                    }
                     if (activeTarget != null || activeOfflineDownload != null || _uiState.value.singlePlayer.isSinglePlayerOpen) {
-                        closeSinglePlayer()
+                        closeSinglePlayer(resumeGuidePreview = false)
                     }
+                    stopGuidePreview()
                     if (outgoingCastTarget != null) {
                         castBridge.persistNonLiveProgress(includeJellyfin = true)
                         if (outgoingCastTarget is ActivePlaybackTarget.JellyfinItemTarget ||
@@ -1097,6 +1098,8 @@ class DialbirdStore(
             override val activeTarget: ActivePlaybackTarget? get() = this@DialbirdStore.activeTarget
             override fun isSinglePlayerOpen(): Boolean = _uiState.value.singlePlayer.isSinglePlayerOpen
             override fun closeSinglePlayer() = this@DialbirdStore.closeSinglePlayer()
+            override fun stopGuidePreviewIfMatches(predicate: (ChannelEntity?) -> Boolean) =
+                this@DialbirdStore.stopGuidePreviewIfMatchesInternal(predicate)
             override fun openChannelInSinglePlayer(channel: ChannelEntity, gameId: String?) =
                 this@DialbirdStore.openChannelInSinglePlayer(channel, gameId = gameId)
             override fun slot0PositionMs(): Long? =
@@ -1174,6 +1177,8 @@ class DialbirdStore(
         override val activeTarget: ActivePlaybackTarget? get() = this@DialbirdStore.activeTarget
         override fun isSinglePlayerOpen(): Boolean = _uiState.value.singlePlayer.isSinglePlayerOpen
         override fun closeSinglePlayer() = this@DialbirdStore.closeSinglePlayer()
+        override fun stopGuidePreviewIfMatches(predicate: (ChannelEntity?) -> Boolean) =
+            this@DialbirdStore.stopGuidePreviewIfMatchesInternal(predicate)
         override fun openChannelInSinglePlayer(channel: ChannelEntity, gameId: String?) {
             this@DialbirdStore.openChannelInSinglePlayer(channel, gameId = gameId)
         }
@@ -3535,6 +3540,7 @@ class DialbirdStore(
 
     fun setSavedRecordingOpen(open: Boolean) {
         savedRecordingOpen = open
+        if (open) stopGuidePreview()
         syncLocalPlaybackActivityGate()
         reminders.syncForegroundReminderHandler()
         if (open && _uiState.value.activeReminderBanner != null) {
@@ -4178,6 +4184,7 @@ class DialbirdStore(
 
     fun openOnboardingWizard(startStep: Int = 0) {
         if (_uiState.value.isMutationRestricted) return selectSection(NavSection.SETTINGS)
+        stopGuidePreview()
         _uiState.update {
             it.copy(
                 showOnboardingOverlay = true,
@@ -4191,6 +4198,7 @@ class DialbirdStore(
     fun openOnboardingWizard(step: OnboardingStepKind) {
         val st = _uiState.value
         if (st.isMutationRestricted) return selectSection(NavSection.SETTINGS)
+        stopGuidePreview()
         val steps = resolveOnboardingSteps(st.enabledModules)
         val resolvedIdx = steps.indexOf(step).let { if (it >= 0) it else 0 }
         _uiState.update {
@@ -4635,10 +4643,13 @@ class DialbirdStore(
                     !canAccessOfflineDownload(it, curSnap.copy(parent = rules))
                 } == true
                 if (!isTargetAllowedByRules(activeTarget, rules, curSnap.channelPrefs, curSnap.activeProfile) || activeOfflineDisallowed) {
-                    closeSinglePlayer()
+                    closeSinglePlayer(resumeGuidePreview = false)
                 }
-                val previewId = curSnap.guidePreviewChannelId
-                if (previewId != null && !allowsChannelIdWithPrefs(previewId, effRules, curSnap.channelPrefs, curSnap.activeProfile)) {
+                val previewId = _uiState.value.guidePreviewChannelId
+                val curAfterClose = _uiState.value
+                if (guidePreviewJob != null ||
+                    (previewId != null && !allowsChannelIdWithPrefs(previewId, effRules, curAfterClose.channelPrefs, curAfterClose.activeProfile))
+                ) {
                     stopGuidePreview()
                 }
                 if (curSnap.multiView.tileChannels.any { !allowsChannelWithPrefs(it, effRules, curSnap.channelPrefs, curSnap.activeProfile) }) {
@@ -4887,7 +4898,7 @@ class DialbirdStore(
         if (prev == NavSection.MULTI_VIEW && effectiveSection != NavSection.MULTI_VIEW) {
             releaseMultiViewSlotsOnly()
         }
-        if (prev != effectiveSection && _uiState.value.guidePreviewChannelId != null) {
+        if (prev != effectiveSection) {
             stopGuidePreview()
         }
         _uiState.update {
@@ -5209,7 +5220,8 @@ class DialbirdStore(
     }
 
     suspend fun searchEpgChannels(query: String, limit: Int = 80): List<EpgChannelOption> {
-        if (_uiState.value.parent.restricted) return emptyList()
+        val st = _uiState.value
+        if (st.isMutationRestricted || st.effectiveParentRules.restricted) return emptyList()
         return withContext(ioDispatcher) {
             runSuspendCatching {
                 db.epgProgramDao().searchDistinctEpgChannels(query.trim(), limit.coerceIn(1, 200))
@@ -5864,23 +5876,33 @@ class DialbirdStore(
             )
         }
 
+    private fun canRunGuidePreview(st: MainUiState): Boolean =
+        isHostForeground &&
+            !savedRecordingOpen &&
+            st.enabledModules.iptvLive &&
+            !st.showOnboardingOverlay &&
+            st.activeSection.supportsLiveChannelPreview &&
+            !st.singlePlayer.isSinglePlayerOpen &&
+            st.previewInGuide &&
+            !st.cast.isConnectingOrConnected
+
     fun previewChannelInGuide(channel: ChannelEntity) {
-        if (!allowsChannelWithPrefs(channel)) return
+        if (!canRunGuidePreview(_uiState.value)) return
+        val rawChannel = resolveAuthoritativeChannel(channel)
+        if (!allowsChannelWithPrefs(channel) || !allowsChannelWithPrefs(rawChannel)) return
         val st = _uiState.value
-        if (!isHostForeground || st.singlePlayer.isSinglePlayerOpen || !st.previewInGuide || st.cast.isConnectingOrConnected) return
-        if (st.guidePreviewChannelId == channel.channelId && slotState0()?.channelId == channel.channelId) {
+        if (st.guidePreviewChannelId == rawChannel.channelId && slotState0()?.channelId == rawChannel.channelId) {
             return
         }
         guidePreviewJob?.cancel()
         guidePreviewJob = null
-        val rawChannel = resolveAuthoritativeChannel(channel)
         if (rawChannel.streamRef.isEmpty()) {
             val targetId = rawChannel.channelId
             guidePreviewJob = parentScope.launch {
                 val hydrated = withContext(ioDispatcher) { db.channelDao().getById(targetId) } ?: return@launch
                 val cur = _uiState.value
-                if (!isHostForeground || cur.singlePlayer.isSinglePlayerOpen || !cur.previewInGuide || cur.cast.isConnectingOrConnected) return@launch
-                if (!allowsChannelWithPrefs(hydrated, cur.parent, cur.channelPrefs)) return@launch
+                if (!canRunGuidePreview(cur)) return@launch
+                if (!allowsChannelWithPrefs(hydrated, cur.parent, cur.channelPrefs, cur.activeProfile)) return@launch
                 startGuidePreviewPlayback(hydrated)
             }
             return
@@ -5889,6 +5911,12 @@ class DialbirdStore(
     }
 
     private fun startGuidePreviewPlayback(channel: ChannelEntity) {
+        val stNow = _uiState.value
+        if (!canRunGuidePreview(stNow) ||
+            !allowsChannelWithPrefs(channel, stNow.parent, stNow.channelPrefs, stNow.activeProfile)
+        ) {
+            return
+        }
         val req = liveRequest(channel) ?: return
         _uiState.update { it.copy(guidePreviewChannelId = channel.channelId) }
         val cfg = currentEngineConfig(channel.channelId).copy(
@@ -5921,14 +5949,40 @@ class DialbirdStore(
         openSlot0Job = null
     }
 
-    fun stopGuidePreview() {
+    fun stopGuidePreview() = stopGuidePreview(restoreDirectoryFocus = false)
+
+    fun stopGuidePreview(restoreDirectoryFocus: Boolean) {
         guidePreviewJob?.cancel()
         guidePreviewJob = null
         if (_uiState.value.guidePreviewChannelId == null) return
         cancelPendingSlot0Open()
-        _uiState.update { it.copy(guidePreviewChannelId = null) }
+        _uiState.update { cur ->
+            val stoppedId = cur.guidePreviewChannelId
+            val restoreDir = restoreDirectoryFocus &&
+                cur.isTvDevice &&
+                cur.activeSection in setOf(NavSection.TV_GUIDE, NavSection.FAVORITES, NavSection.ALL_CHANNELS)
+            cur.copy(
+                guidePreviewChannelId = null,
+                lastReturnedChannelId = if (restoreDir && !stoppedId.isNullOrBlank()) stoppedId else cur.lastReturnedChannelId,
+                lastReturnedProgramStartSec = if (restoreDir) null else cur.lastReturnedProgramStartSec,
+                pendingDirectoryFocusRestore = if (restoreDir) true else cur.pendingDirectoryFocusRestore,
+                returnToDirectoryFocusSeq = if (restoreDir) cur.returnToDirectoryFocusSeq + 1 else cur.returnToDirectoryFocusSeq,
+            )
+        }
         if (!_uiState.value.singlePlayer.isSinglePlayerOpen && _uiState.value.activeSection != NavSection.MULTI_VIEW) {
             playbackEngine.releaseSlot(0)
+        }
+    }
+
+    private fun stopGuidePreviewIfMatchesInternal(predicate: (ChannelEntity?) -> Boolean) {
+        val st = _uiState.value
+        val activeId = st.guidePreviewChannelId
+        if (activeId == null && guidePreviewJob == null) return
+        val ch = activeId?.let { id ->
+            rawEnabledChannelsById[id] ?: st.allEnabledChannels.firstOrNull { it.channelId == id }
+        }
+        if (activeId == null || predicate(ch)) {
+            stopGuidePreview()
         }
     }
 
@@ -7412,7 +7466,9 @@ class DialbirdStore(
         )
     }
 
-    fun closeSinglePlayer() {
+    fun closeSinglePlayer() = closeSinglePlayer(resumeGuidePreview = false)
+
+    fun closeSinglePlayer(resumeGuidePreview: Boolean) {
         val snapBeforeClose = _uiState.value
         val isCasting = snapBeforeClose.cast.isConnected
         val closingTarget = activeTarget
@@ -7478,14 +7534,15 @@ class DialbirdStore(
             )
         }
         val stAfter = _uiState.value
-        if (closedLiveChannel != null &&
+        if (resumeGuidePreview &&
+            closedLiveChannel != null &&
             closedCleanly &&
             !isCasting &&
             isHostForeground &&
             stAfter.isTvDevice &&
-            stAfter.activeSection.supportsLiveChannelPreview &&
-            stAfter.previewInGuide &&
-            !stAfter.effectiveParentRules.restricted
+            canRunGuidePreview(stAfter) &&
+            allowsChannelWithPrefs(closedLiveChannel, stAfter.parent, stAfter.channelPrefs, stAfter.activeProfile) &&
+            stAfter.visibleChannels.any { it.channelId == closedLiveChannel.channelId }
         ) {
             startGuidePreviewPlayback(closedLiveChannel)
         }
@@ -9247,7 +9304,12 @@ class DialbirdStore(
     }
 
     fun setDefaultUserAgent(ua: String) {
-        val clean = StreamUrlResolver.sanitizeHeaderValue(ua).trim().ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+        val sanitized = StreamUrlResolver.sanitizeHeaderValue(ua).trim()
+        val clean = if (sanitized.isBlank()) {
+            StreamUrlResolver.DEFAULT_USER_AGENT
+        } else {
+            UserAgentPresets.normalizeUpgradedUserAgent(sanitized)
+        }
         prefs.edit { putString("default_user_agent", clean) }
         _uiState.update { it.copy(defaultUserAgent = clean) }
         showToast(str(VmStringKey.ERR_DEFAULT_UA_UPDATED))
@@ -10685,7 +10747,12 @@ class DialbirdStore(
                         storePlatform.clearStartupCatalogCache()
                         val st = payload.settings
                         val curState = _uiState.value
-                        val safeUa = StreamUrlResolver.sanitizeHeaderValue(st.defaultUserAgent).ifBlank { StreamUrlResolver.DEFAULT_USER_AGENT }
+                        val sanitizedUa = StreamUrlResolver.sanitizeHeaderValue(st.defaultUserAgent)
+                        val safeUa = if (sanitizedUa.isBlank()) {
+                            StreamUrlResolver.DEFAULT_USER_AGENT
+                        } else {
+                            UserAgentPresets.normalizeUpgradedUserAgent(sanitizedUa)
+                        }
                         val safeCap = st.multiViewDecoderCap.coerceIn(1, 4)
                         val safeRefresh = BackgroundSyncPolicy.clampIntervalHours(st.epgRefreshIntervalHours)
                         val safeScope = BackgroundSyncScope.fromString(st.bgSyncScope)
@@ -11300,8 +11367,12 @@ class DialbirdStore(
         activeBgHandoffAttemptId = 0L
         val effectiveLang = localeHost.readEffectiveLanguageTag()
         val langChanged = effectiveLang != _uiState.value.appLanguageTag
-        if (langChanged) {
-            _uiState.update { cur -> cur.copy(appLanguageTag = effectiveLang) }
+        _uiState.update { cur ->
+            if (!cur.isHostForeground || langChanged) {
+                cur.copy(isHostForeground = true, appLanguageTag = effectiveLang)
+            } else {
+                cur
+            }
         }
         lan.setDefaultLanguage(effectiveLang.ifEmpty { localeHost.activeLocaleTag() })
         if (isGatedByCustomSeedBootstrap()) {
@@ -11393,6 +11464,7 @@ class DialbirdStore(
         parentSession++
         isHostForeground = false
         deferredForegroundStartPending = false
+        _uiState.update { cur -> if (cur.isHostForeground) cur.copy(isHostForeground = false) else cur }
         sync.stopDispatcharrWatcher()
         reminders.syncForegroundReminderHandler()
         persistActiveNonLiveProgress(includeJellyfin = _uiState.value.cast.isConnected)

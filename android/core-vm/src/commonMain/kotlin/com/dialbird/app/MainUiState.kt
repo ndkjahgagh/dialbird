@@ -816,6 +816,7 @@ data class MainUiState(
     val speedTest: SpeedTestUiState = SpeedTestUiState(),
     val channelDiagnostics30s: ChannelDiagnostics30sState = ChannelDiagnostics30sState(),
     val sports: SportsHubUiState = SportsHubUiState(),
+    val isHostForeground: Boolean = true,
 ) {
     val effectiveParentRules: ParentRules get() = ParentalGate.effectiveRules(parent, activeProfile)
 

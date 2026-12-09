@@ -134,10 +134,32 @@ private fun resolveVisibleChannel(
     val raw = rawKey?.toString()
     if (raw != null) {
         byId[raw]?.let { return it }
-        val stripped = raw.removePrefix("fav_").removePrefix("all_")
-        byId[stripped]?.let { return it }
+        val stripped = when {
+            raw.startsWith("fav_") -> raw.removePrefix("fav_")
+            raw.startsWith("all_") -> raw.removePrefix("all_")
+            else -> raw
+        }
+        return byId[stripped]
     }
     return channels.getOrNull(itemIndex)
+}
+
+private inline fun <T> pickSettledVisibleChannel(
+    visibleItems: List<T>,
+    channels: List<ChannelEntity>,
+    channelsById: Map<String, ChannelEntity>,
+    keyOf: (T) -> Any?,
+    indexOf: (T) -> Int,
+    midpointOf: (T) -> Int,
+    minBottom: Int,
+): ChannelEntity? {
+    var fallback: ChannelEntity? = null
+    for (item in visibleItems) {
+        val ch = resolveVisibleChannel(keyOf(item), indexOf(item), channels, channelsById) ?: continue
+        if (fallback == null) fallback = ch
+        if (midpointOf(item) >= minBottom) return ch
+    }
+    return fallback
 }
 
 @Composable
@@ -159,13 +181,15 @@ fun BindLazyListScrollPreviewEffect(
         snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
             if (wasScrolling && !scrolling) {
                 val info = listState.layoutInfo
-                val minBottom = info.viewportStartOffset
-                val candidate = info.visibleItemsInfo.firstOrNull { item ->
-                    item.offset + item.size / 2 >= minBottom
-                } ?: info.visibleItemsInfo.firstOrNull()
-                val settled = candidate?.let { item ->
-                    resolveVisibleChannel(item.key, item.index, channels, channelsById)
-                }
+                val settled = pickSettledVisibleChannel(
+                    visibleItems = info.visibleItemsInfo,
+                    channels = channels,
+                    channelsById = channelsById,
+                    keyOf = { it.key },
+                    indexOf = { it.index },
+                    midpointOf = { it.offset + it.size / 2 },
+                    minBottom = info.viewportStartOffset,
+                )
                 if (settled != null) {
                     controller.onChannelFocused(settled.channelId)
                 }
@@ -194,13 +218,15 @@ fun BindLazyGridScrollPreviewEffect(
         snapshotFlow { gridState.isScrollInProgress }.collect { scrolling ->
             if (wasScrolling && !scrolling) {
                 val info = gridState.layoutInfo
-                val minBottom = info.viewportStartOffset
-                val candidate = info.visibleItemsInfo.firstOrNull { item ->
-                    item.offset.y + item.size.height / 2 >= minBottom
-                } ?: info.visibleItemsInfo.firstOrNull()
-                val settled = candidate?.let { item ->
-                    resolveVisibleChannel(item.key, item.index, channels, channelsById)
-                }
+                val settled = pickSettledVisibleChannel(
+                    visibleItems = info.visibleItemsInfo,
+                    channels = channels,
+                    channelsById = channelsById,
+                    keyOf = { it.key },
+                    indexOf = { it.index },
+                    midpointOf = { it.offset.y + it.size.height / 2 },
+                    minBottom = info.viewportStartOffset,
+                )
                 if (settled != null) {
                     controller.onChannelFocused(settled.channelId)
                 }
@@ -234,8 +260,10 @@ fun ChannelListPreviewSection(
     controller: ChannelListPreviewController,
     onToggleFavorite: (ChannelEntity) -> Unit,
     isReorderMode: Boolean = false,
+    onRestoreFocusAfterStop: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val isTv = state.isTvDevice || LocalIsTvDevice.current
     val isCompactKeyboardOpen = rememberIsCompactKeyboardOpen(isPhoneCompact)
     val canShowPreview = GuideAutoPreviewPolicy.canShowInlinePreview(
         previewInGuideEnabled = state.previewInGuide,
@@ -278,7 +306,7 @@ fun ChannelListPreviewSection(
         isPhoneCompact = isPhoneCompact,
         isCastActive = state.cast.isConnectingOrConnected,
         isSinglePlayerOpen = state.singlePlayer.isSinglePlayerOpen,
-        isHostForeground = true,
+        isHostForeground = state.isHostForeground,
         isCompactKeyboardOpen = isCompactKeyboardOpen,
         isReorderMode = isReorderMode,
     )
@@ -325,6 +353,7 @@ fun ChannelListPreviewSection(
 
     ChannelListPreviewBanner(
         channel = bannerChannel,
+        channelTitle = viewModel.resolveDisplayChannelTitle(bannerChannel, state),
         programs = state.epgByChannelId[bannerChannel.channelId].orEmpty(),
         isFavorite = bannerChannel.channelId in state.favoriteChannelIds,
         guidePreviewChannelId = state.guidePreviewChannelId,
@@ -339,7 +368,12 @@ fun ChannelListPreviewSection(
             viewModel.openChannelInSinglePlayer(bannerChannel, guideProgramStartSec = progStartSec)
         },
         onToggleFavorite = { onToggleFavorite(bannerChannel) },
-        onStopPreview = viewModel::stopGuidePreview,
+        onStopPreview = {
+            if (!state.isTvDevice && isTv) {
+                onRestoreFocusAfterStop?.invoke()
+            }
+            viewModel.stopGuidePreview(restoreDirectoryFocus = isTv)
+        },
         modifier = modifier,
     )
 }
@@ -347,6 +381,7 @@ fun ChannelListPreviewSection(
 @Composable
 private fun ChannelListPreviewBanner(
     channel: ChannelEntity,
+    channelTitle: String = channel.title,
     programs: List<com.dialbird.app.data.db.EpgProgramEntity>,
     isFavorite: Boolean,
     guidePreviewChannelId: String?,
@@ -468,7 +503,7 @@ private fun ChannelListPreviewBanner(
                     )
                 }
                 Text(
-                    text = channel.title,
+                    text = channelTitle,
                     modifier = Modifier.weight(1f, fill = false),
                     color = DialbirdAccentText,
                     fontSize = 12.sp,

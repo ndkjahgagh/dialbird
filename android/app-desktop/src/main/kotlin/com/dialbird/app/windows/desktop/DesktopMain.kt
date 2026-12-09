@@ -198,20 +198,32 @@ fun main(args: Array<String>) {
 
     val pendingRaiseBeforeUiReady = AtomicBoolean(false)
     val raiseExistingWindowCallback = AtomicReference<(() -> Unit)?>(null)
-    val singleInstanceLock = DesktopSingleInstanceCoordinator.acquireOrSignalExisting(
-        rootDir = paths.rootDir,
-        onRaiseRequested = {
-            val cb = raiseExistingWindowCallback.get()
-            if (cb != null) {
-                cb.invoke()
-            } else {
-                pendingRaiseBeforeUiReady.set(true)
-            }
-        },
-    )
-    if (singleInstanceLock == null) {
-        System.err.println("DialbirdDesktop is already running for ${paths.rootDir.absolutePath}; raised existing window.")
-        return
+    val singleInstanceLock = when (
+        val instanceResult = DesktopSingleInstanceCoordinator.acquireOrSignalExistingResult(
+            rootDir = paths.rootDir,
+            onRaiseRequested = {
+                val cb = raiseExistingWindowCallback.get()
+                if (cb != null) {
+                    cb.invoke()
+                } else {
+                    pendingRaiseBeforeUiReady.set(true)
+                }
+            },
+        )
+    ) {
+        is DesktopSingleInstanceCoordinator.AcquireResult.Acquired -> instanceResult.coordinator
+        DesktopSingleInstanceCoordinator.AcquireResult.SignaledExisting -> {
+            System.err.println("DialbirdDesktop is already running for ${paths.rootDir.absolutePath}; raised existing window.")
+            return
+        }
+        is DesktopSingleInstanceCoordinator.AcquireResult.Failed -> {
+            val detail = instanceResult.cause?.let { " (${it.javaClass.simpleName}: ${it.message})" }.orEmpty()
+            System.err.println(
+                "DialbirdDesktop failed to initialize single-instance lock for ${paths.rootDir.absolutePath}: " +
+                    "${instanceResult.reason}$detail",
+            )
+            exitProcess(1)
+        }
     }
     Runtime.getRuntime().addShutdownHook(
         Thread { runCatching { singleInstanceLock.close() } }.apply {
@@ -256,7 +268,6 @@ fun main(args: Array<String>) {
     )
     val initialNativeHdrSurface = Platform.isWindows() &&
         prefs.getBoolean(DesktopTrayManager.PREF_NATIVE_HDR_SURFACE, false)
-    rawPlaybackEngine.setNativeWidPreferred(0, initialNativeHdrSurface)
     val playbackEngine = DesktopPlaybackEngine(rawPlaybackEngine)
     val httpClient = IptvHttpClient()
 
@@ -407,6 +418,27 @@ fun main(args: Array<String>) {
         var volumeOsdSeq by remember { mutableIntStateOf(0) }
         var preferNativeHdrSurface by remember { mutableStateOf(initialNativeHdrSurface) }
 
+        LaunchedEffect(preferNativeHdrSurface, uiState.singlePlayer.isSinglePlayerOpen) {
+            rawPlaybackEngine.setNativeWidPreferred(
+                0,
+                Platform.isWindows() && preferNativeHdrSurface && uiState.singlePlayer.isSinglePlayerOpen,
+            )
+        }
+
+        LaunchedEffect(isVisible, popOutMultiViewWorkspace, poppedOutTileIndices) {
+            if (isVisible) {
+                rawPlaybackEngine.setBackgroundAudioOnly(false)
+            } else {
+                store.stopGuidePreview()
+                if (store.uiState.value.parent.unlocked) {
+                    store.lockParentalControls()
+                }
+                rawPlaybackEngine.setBackgroundAudioOnly(
+                    !popOutMultiViewWorkspace && poppedOutTileIndices.isEmpty(),
+                )
+            }
+        }
+
         val powerInhibitor = remember { DesktopPowerInhibitor() }
         val afrManager = remember { WindowsDisplayAfrManager() }
         val mediaAndTaskbarBridge = remember { WindowsMediaAndTaskbarBridge() }
@@ -426,6 +458,7 @@ fun main(args: Array<String>) {
         }
 
         fun raiseMainWindow() {
+            windowState.isMinimized = false
             isVisible = true
             DesktopSingleInstanceCoordinator.raiseAwtWindow(trayManager.windowRef)
         }
@@ -710,9 +743,7 @@ fun main(args: Array<String>) {
                 onPopOutMultiView = { togglePopOutMultiViewWorkspace() },
                 onQuit = { shutdownUiKeepDvrActive() },
                 onToggleNativeHdrSurface = { enabled ->
-                    val effective = Platform.isWindows() && enabled
-                    preferNativeHdrSurface = effective
-                    rawPlaybackEngine.setNativeWidPreferred(0, effective)
+                    preferNativeHdrSurface = Platform.isWindows() && enabled
                 },
                 onCopyPairingSecret = if (companionPairingSecret != null) {
                     { DesktopTrayManager.copyTextToClipboard(companionPairingSecret) }
@@ -924,6 +955,7 @@ fun main(args: Array<String>) {
                         uiState.multiView.tileChannels.isNotEmpty()
                 }
             }
+            val currentDesktopStrings by rememberUpdatedState(activeDesktopStrings)
             val videoSurfaceRenderer = remember {
                 @Composable { slotId: Int,
                               aspectMode: VideoAspectMode,
@@ -937,7 +969,7 @@ fun main(args: Array<String>) {
                         onBoundsChanged?.invoke(null)
                         DesktopPoppedOutSlotPlaceholder(
                             slotId = slotId,
-                            desktopStrings = activeDesktopStrings,
+                            desktopStrings = currentDesktopStrings,
                             onReturnToGrid = {
                                 if (popOutMultiViewWorkspace && slotId !in poppedOutTileIndices) {
                                     popOutMultiViewWorkspace = false
@@ -967,7 +999,7 @@ fun main(args: Array<String>) {
             val folderPickerLauncher: ((String?) -> Unit) -> Unit = remember {
                 { callback ->
                     ioScope.launch(Dispatchers.IO) {
-                        val picked = uiBridge.pickDvrFolder()
+                        val picked = uiBridge.pickDvrFolder(window)
                         val uriString = picked?.toURI()?.toString()
                         withContext(Dispatchers.Main) {
                             if (uriString != null) {

@@ -99,10 +99,11 @@ actual fun Modifier.dialbirdPlatformBackDispatch(): Modifier = composed {
         var backArmed by remember { mutableStateOf(false) }
         onPreviewKeyEvent { ev ->
             if (!ev.isBackOrEscapeKey()) return@onPreviewKeyEvent false
+            val repeatCount = ev.dialbirdRepeatCount
             when (ev.type) {
                 KeyEventType.KeyDown -> {
                     if (registry.hasEnabled()) {
-                        if (ev.dialbirdRepeatCount == 0) backArmed = true
+                        if (repeatCount == 0) backArmed = true
                         true
                     } else {
                         backArmed = false

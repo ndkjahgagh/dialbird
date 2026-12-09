@@ -11,6 +11,7 @@ interface PlaybackHost {
     val activeTarget: ActivePlaybackTarget?
     fun isSinglePlayerOpen(): Boolean
     fun closeSinglePlayer()
+    fun stopGuidePreviewIfMatches(predicate: (ChannelEntity?) -> Boolean) {}
     fun openChannelInSinglePlayer(channel: ChannelEntity, gameId: String?)
     /** Raw slot-0 playback position in ms, or null without an active slot-0 player. */
     fun slot0PositionMs(): Long?

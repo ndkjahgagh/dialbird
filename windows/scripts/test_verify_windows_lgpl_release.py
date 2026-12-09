@@ -468,6 +468,122 @@ class WindowsLgplReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Materials file SHA-256 mismatch"):
             verify_materials(bad_inner_zip, inventory, bad_inner_sha, SOURCE_URL)
 
+    def test_require_msix_offer_requires_msix_and_forwards_in_verify_local(self):
+        inventory, inventory_path, notices_path, dll_path = self.make_fixture()
+        msix_without_offer = self.make_msix(notices_path.parent, dll_path)
+
+        with self.assertRaises(SystemExit) as ctx:
+            main(["--verify-local", "--require-msix-offer"])
+        self.assertNotEqual(ctx.exception.code, 0)
+
+        with self.assertRaises(SystemExit) as ctx:
+            main(
+                [
+                    "--verify-local",
+                    "--inventory",
+                    str(inventory_path),
+                    "--notices",
+                    str(notices_path),
+                    "--dll",
+                    str(dll_path),
+                    "--msix",
+                    str(msix_without_offer),
+                    "--require-msix-offer",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 1)
+
+        (notices_path.parent / OFFER_NAME).write_text("source offer\n", encoding="utf-8")
+        msix_with_offer = self.make_msix(notices_path.parent, dll_path)
+        rc = main(
+            [
+                "--verify-local",
+                "--inventory",
+                str(inventory_path),
+                "--notices",
+                str(notices_path),
+                "--dll",
+                str(dll_path),
+                "--msix",
+                str(msix_with_offer),
+                "--require-msix-offer",
+            ]
+        )
+        self.assertEqual(rc, 0)
+
+    def test_verify_msix_scans_all_non_runtime_dlls_case_insensitively(self):
+        inventory, _, notices_path, dll_path = self.make_fixture()
+
+        msix_runtime_dll = self.make_msix(
+            notices_path.parent,
+            dll_path,
+            extra_members={"runtime/bin/awt.dll": b"ignored --enable-gpl marker inside runtime"},
+        )
+        verify_msix(msix_runtime_dll, inventory)
+
+        msix_bad_companion = self.make_msix(
+            notices_path.parent,
+            dll_path,
+            extra_members={"app/companion-extra.DLL": b"PE\x00LIBX264\x00"},
+        )
+        with self.assertRaisesRegex(ValueError, r"app/companion-extra\.DLL: forbidden GPL/nonfree marker"):
+            verify_msix(msix_bad_companion, inventory)
+
+    def test_verify_materials_requires_manifest_app_version_and_normalizes_four_part_msix_version(self):
+        inventory, _, _, _ = self.make_fixture()
+
+        zip_path, zip_sha = self.make_materials_zip(inventory)
+        offer = verify_materials(
+            materials_path=zip_path,
+            inventory=inventory,
+            expected_sha=zip_sha,
+            source_url=SOURCE_URL,
+            app_version="3.4.0.2",
+        )
+        self.assertIn(SOURCE_URL, offer)
+
+        with self.assertRaisesRegex(ValueError, "Materials URL filename"):
+            verify_materials(
+                materials_path=zip_path,
+                inventory=inventory,
+                expected_sha=zip_sha,
+                source_url=SOURCE_URL,
+                app_version="3.4.1.2",
+            )
+
+        zip_missing_ver, sha_missing_ver = self.make_materials_zip(
+            inventory,
+            manifest_overrides={"app_version": None},
+        )
+        with self.assertRaisesRegex(ValueError, "MANIFEST.json app_version"):
+            verify_materials(
+                materials_path=zip_missing_ver,
+                inventory=inventory,
+                expected_sha=sha_missing_ver,
+                source_url=SOURCE_URL,
+                app_version="3.4.0.0",
+            )
+
+        # Explicitly omit the app_version key from MANIFEST.json and verify it fails when app_version is provided.
+        zip_omitted_ver = self.root / "DialbirdDesktop-3.4.0-omitted-ver.zip"
+        with ZipFile(zip_path, "r") as src_zip, ZipFile(zip_omitted_ver, "w") as dst_zip:
+            for item in src_zip.infolist():
+                if item.filename == "MANIFEST.json":
+                    manifest_data = json.loads(src_zip.read(item.filename).decode("utf-8"))
+                    manifest_data.pop("app_version", None)
+                    dst_zip.writestr("MANIFEST.json", json.dumps(manifest_data, indent=2))
+                else:
+                    dst_zip.writestr(item.filename, src_zip.read(item.filename))
+        sha_omitted_ver = hashlib.sha256(zip_omitted_ver.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "MANIFEST.json app_version"):
+            verify_materials(
+                materials_path=zip_omitted_ver,
+                inventory=inventory,
+                expected_sha=sha_omitted_ver,
+                source_url=SOURCE_URL,
+                app_version="3.4.0",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

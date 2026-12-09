@@ -6,14 +6,18 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocusable
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
@@ -231,7 +235,7 @@ class ChannelListPreviewUiTest {
             ChannelEntity(channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts", title = "Alpha Sports HD", visibility = "visible"),
             ChannelEntity(channelId = "ch-2", sourceId = "src-ui", streamRef = "https://example.invalid/2.ts", title = "Bravo News HD", visibility = "visible"),
         )
-        withChannelListUiEnv(channels = channels, isTvDevice = false, initialSection = NavSection.ALL_CHANNELS) { store, _ ->
+        withChannelListUiEnv(channels = channels, isTvDevice = false, initialSection = NavSection.ALL_CHANNELS) { store, engine ->
             store.setPreviewInGuide(true)
             store.setAutoPreviewInGuide(false)
 
@@ -261,9 +265,12 @@ class ChannelListPreviewUiTest {
             onNodeWithText("Watch live").assertIsDisplayed()
             onNodeWithContentDescription("Stop preview").assertIsDisplayed()
 
-            // Clicking Stop preview closes mini-preview; clicking the channel row again re-previews, and 2nd click opens fullscreen.
+            // Clicking Stop preview closes mini-preview and releases slot 0; clicking the channel row again re-previews, and 2nd click opens fullscreen.
             onNodeWithContentDescription("Stop preview").performClick()
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.guidePreviewChannelId == null }
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.guidePreviewChannelId == null && engine.slots.value[0] == null
+            }
+            assertNull(engine.slots.value[0])
 
             onNode(hasText("Bravo News HD") and hasClickAction()).performClick()
             waitUntil(timeoutMillis = 5_000) { store.uiState.value.guidePreviewChannelId == "ch-2" }
@@ -285,7 +292,7 @@ class ChannelListPreviewUiTest {
             favorites = listOf("ch-1", "ch-2"),
             isTvDevice = false,
             initialSection = NavSection.FAVORITES,
-        ) { store, _ ->
+        ) { store, engine ->
             store.setPreviewInGuide(true)
             store.setAutoPreviewInGuide(false)
 
@@ -311,8 +318,11 @@ class ChannelListPreviewUiTest {
             waitUntil(timeoutMillis = 5_000) { store.uiState.value.guidePreviewChannelId == "ch-2" }
 
             onNodeWithText("Reorder").performClick()
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.guidePreviewChannelId == null }
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.guidePreviewChannelId == null && engine.slots.value[0] == null
+            }
             assertNull(store.uiState.value.guidePreviewChannelId)
+            assertNull(engine.slots.value[0])
         }
     }
 
@@ -357,9 +367,220 @@ class ChannelListPreviewUiTest {
 
             assertFalse("Transient ch-2 must be debounced", engine.openedChannelIds.contains("ch-2"))
 
-            waitUntil(timeoutMillis = 5_000) { store.uiState.value.guidePreviewChannelId == "ch-3" }
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.guidePreviewChannelId == "ch-3" && engine.slots.value[0]?.channelId == "ch-3"
+            }
             assertFalse("Transient ch-2 must not have opened during rapid focus", engine.openedChannelIds.contains("ch-2"))
             assertTrue(engine.openedChannelIds.contains("ch-3"))
+            assertEquals("ch-3", engine.slots.value[0]?.channelId)
+        }
+    }
+
+    @Test
+    fun allChannelsAutoPreviewDebouncesRapidFocusBeforeDwellSettles() = runComposeUiTest {
+        val channels = listOf(
+            ChannelEntity(channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts", title = "Rapid One", visibility = "visible"),
+            ChannelEntity(channelId = "ch-2", sourceId = "src-ui", streamRef = "https://example.invalid/2.ts", title = "Rapid Two", visibility = "visible"),
+            ChannelEntity(channelId = "ch-3", sourceId = "src-ui", streamRef = "https://example.invalid/3.ts", title = "Rapid Three", visibility = "visible"),
+        )
+        withChannelListUiEnv(channels = channels, isTvDevice = true, initialSection = NavSection.ALL_CHANNELS) { store, engine ->
+            store.setPreviewInGuide(true)
+            store.setAutoPreviewInGuide(true)
+
+            setContent {
+                val st by store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            AllChannelsScreen(state = st, viewModel = store)
+                        }
+                    }
+                }
+            }
+
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasText("Rapid Three") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
+            }
+
+            onNode(hasText("Rapid One") and isFocusable()).requestFocus()
+            waitForIdle()
+            onNode(hasText("Rapid Two") and isFocusable()).requestFocus()
+            waitForIdle()
+            onNode(hasText("Rapid Three") and isFocusable()).requestFocus()
+            waitForIdle()
+
+            assertFalse("Transient ch-2 must be debounced on AllChannelsScreen", engine.openedChannelIds.contains("ch-2"))
+
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.guidePreviewChannelId == "ch-3" && engine.slots.value[0]?.channelId == "ch-3"
+            }
+            assertFalse("Transient ch-2 must not have opened during rapid focus", engine.openedChannelIds.contains("ch-2"))
+            assertTrue(engine.openedChannelIds.contains("ch-3"))
+            assertEquals("ch-3", engine.slots.value[0]?.channelId)
+        }
+    }
+
+    @Test
+    fun allChannelsSearchFilteredTvFocusRestoreAndResumeGuidePreview() = runComposeUiTest {
+        val ch1 = ChannelEntity(channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts", title = "Alpha One", visibility = "visible")
+        val ch2 = ChannelEntity(channelId = "ch-2", sourceId = "src-ui", streamRef = "https://example.invalid/2.ts", title = "Bravo Match", visibility = "visible")
+        val ch3 = ChannelEntity(channelId = "ch-3", sourceId = "src-ui", streamRef = "https://example.invalid/3.ts", title = "Charlie Match", visibility = "visible")
+        withChannelListUiEnv(
+            channels = listOf(ch1, ch2, ch3),
+            isTvDevice = true,
+            initialSection = NavSection.ALL_CHANNELS,
+        ) { store, engine ->
+            store.setPreviewInGuide(true)
+            store.setAutoPreviewInGuide(false)
+            store.setDirectorySearchQuery("Match")
+
+            setContent {
+                val st by store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            if (!st.singlePlayer.isSinglePlayerOpen) {
+                                AllChannelsScreen(state = st, viewModel = store)
+                            }
+                        }
+                    }
+                }
+            }
+
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasText("Charlie Match") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
+            }
+            onNodeWithText("Alpha One").assertDoesNotExist()
+
+            // Open ch-3 fullscreen (unmounts AllChannelsScreen while SinglePlayer is open).
+            store.openChannelInSinglePlayer(ch3)
+            waitUntil(timeoutMillis = 5_000) { store.uiState.value.singlePlayer.isSinglePlayerOpen }
+
+            // User-initiated Back/Close from SinglePlayer resumes preview and restores TV focus to Charlie Match.
+            store.closeSinglePlayer(resumeGuidePreview = true)
+            waitUntil(timeoutMillis = 5_000) {
+                !store.uiState.value.singlePlayer.isSinglePlayerOpen &&
+                    !store.uiState.value.pendingDirectoryFocusRestore &&
+                    store.uiState.value.guidePreviewChannelId == "ch-3" &&
+                    engine.slots.value[0]?.channelId == "ch-3"
+            }
+
+            onNode(hasText("Charlie Match") and isFocusable()).assertIsFocused()
+            assertEquals("ch-3", store.uiState.value.guidePreviewChannelId)
+            assertEquals("ch-3", engine.slots.value[0]?.channelId)
+        }
+    }
+
+    @Test
+    fun allChannelsTvStopPreviewRetainsFocusAndReleasesSlot0() = runComposeUiTest {
+        val channels = listOf(
+            ChannelEntity(channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts", title = "Alpha Sports HD", visibility = "visible"),
+            ChannelEntity(channelId = "ch-2", sourceId = "src-ui", streamRef = "https://example.invalid/2.ts", title = "Bravo News HD", visibility = "visible"),
+        )
+        withChannelListUiEnv(channels = channels, isTvDevice = true, initialSection = NavSection.ALL_CHANNELS) { store, engine ->
+            store.setPreviewInGuide(true)
+            store.setAutoPreviewInGuide(false)
+
+            setContent {
+                val st by store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            AllChannelsScreen(state = st, viewModel = store)
+                        }
+                    }
+                }
+            }
+
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasText("Bravo News HD") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
+            }
+
+            onNode(hasText("Bravo News HD") and isFocusable()).requestFocus()
+            waitForIdle()
+            onNode(hasText("Bravo News HD") and isFocusable()).performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.guidePreviewChannelId == "ch-2" && engine.slots.value[0]?.channelId == "ch-2"
+            }
+
+            onNodeWithContentDescription("Stop preview").requestFocus()
+            waitForIdle()
+            onNodeWithContentDescription("Stop preview").assertIsFocused()
+
+            onNodeWithContentDescription("Stop preview").performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.guidePreviewChannelId == null &&
+                    !store.uiState.value.pendingDirectoryFocusRestore &&
+                    engine.slots.value[0] == null
+            }
+            waitForIdle()
+            assertNull(engine.slots.value[0])
+            onNode(hasText("Bravo News HD") and isFocusable()).assertIsFocused()
+        }
+    }
+
+    @Test
+    fun tvGuideGridModeStopPreviewRetainsFocusAndReleasesSlot0() = runComposeUiTest {
+        val channels = listOf(
+            ChannelEntity(channelId = "ch-1", sourceId = "src-ui", streamRef = "https://example.invalid/1.ts", title = "Alpha Sports HD", visibility = "visible"),
+            ChannelEntity(channelId = "ch-2", sourceId = "src-ui", streamRef = "https://example.invalid/2.ts", title = "Bravo News HD", visibility = "visible"),
+        )
+        withChannelListUiEnv(channels = channels, isTvDevice = true, initialSection = NavSection.TV_GUIDE) { store, engine ->
+            store.setTvGuideGridMode(true)
+            store.setPreviewInGuide(true)
+            store.setAutoPreviewInGuide(false)
+
+            setContent {
+                val st by store.uiState.collectAsStateMultiplatform()
+                val bridge = remember { object : PlatformUiBridge {} }
+                CompositionLocalProvider(
+                    LocalIsTvDevice provides true,
+                    LocalDialbirdPlatformUi provides bridge,
+                ) {
+                    DialbirdAppTheme(palette = HybridTvOledPalette, locale = Locale.ENGLISH) {
+                        Box(Modifier.size(width = 1280.dp, height = 720.dp)) {
+                            TvGuideScreen(state = st, viewModel = store)
+                        }
+                    }
+                }
+            }
+
+            waitUntil(timeoutMillis = 5_000) {
+                onAllNodes(hasText("Bravo News HD") and isFocusable()).fetchSemanticsNodes().isNotEmpty()
+            }
+
+            onNode(hasText("Bravo News HD") and isFocusable()).requestFocus()
+            waitForIdle()
+            onNode(hasText("Bravo News HD") and isFocusable()).performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.guidePreviewChannelId == "ch-2" && engine.slots.value[0]?.channelId == "ch-2"
+            }
+
+            onNodeWithContentDescription("Stop preview").requestFocus()
+            waitForIdle()
+            onNodeWithContentDescription("Stop preview").assertIsFocused()
+
+            onNodeWithContentDescription("Stop preview").performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 5_000) {
+                store.uiState.value.guidePreviewChannelId == null &&
+                    !store.uiState.value.pendingDirectoryFocusRestore &&
+                    engine.slots.value[0] == null
+            }
+            waitForIdle()
+            assertNull(engine.slots.value[0])
+            onNode(hasText("Bravo News HD") and isFocusable()).assertIsFocused()
         }
     }
 }

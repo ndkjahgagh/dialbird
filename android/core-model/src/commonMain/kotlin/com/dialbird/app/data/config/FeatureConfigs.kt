@@ -164,6 +164,7 @@ object UserAgentPresets {
     const val DIALBIRD = "Dialbird/3.4.1"
     const val TIVIMATE = "TiviMate/4.7.0"
     const val VLC = "VLC/3.0.20"
+    private val LEGACY_DIALBIRD_UA_RE = Regex("^Dialbird/\\d+\\.\\d+(?:\\.\\d+)?$")
 
     val PRESETS: List<UserAgentPreset> = listOf(
         UserAgentPreset(id = "dialbird", label = "Dialbird", userAgent = DIALBIRD),
@@ -171,9 +172,20 @@ object UserAgentPresets {
         UserAgentPreset(id = "vlc", label = "VLC", userAgent = VLC),
     )
 
+    fun isDialbirdDefaultOrLegacy(userAgent: String): Boolean =
+        LEGACY_DIALBIRD_UA_RE.matches(userAgent.trim())
+
+    fun normalizeUpgradedUserAgent(userAgent: String): String {
+        val clean = userAgent.trim()
+        return if (isDialbirdDefaultOrLegacy(clean)) DIALBIRD else clean
+    }
+
     fun matchingPreset(userAgent: String): UserAgentPreset? {
         val clean = userAgent.trim()
         if (clean.isEmpty()) return null
+        if (isDialbirdDefaultOrLegacy(clean)) {
+            return PRESETS.firstOrNull { it.id == "dialbird" }
+        }
         return PRESETS.firstOrNull { it.userAgent == clean }
     }
 }

@@ -1,4 +1,6 @@
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Paths
 import java.util.concurrent.TimeUnit
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
@@ -234,11 +236,39 @@ fun isSharedSystemLibraryDir(dir: File?, os: org.gradle.internal.os.OperatingSys
     }
 }
 
+val linuxNativeClosureScript: File = rootProject.file("scripts/linux-native-closure.py")
+
 fun runLinuxNativeClosure(vararg args: String): List<String> {
-    val script = rootProject.file("scripts/linux-native-closure.py")
-    return providers.exec {
-        commandLine("python3", script.absolutePath, *args)
-    }.standardOutput.asText.get().lineSequence().filter { it.isNotBlank() }.toList()
+    val cmd = listOf("python3", linuxNativeClosureScript.absolutePath, *args)
+    val output = Files.createTempFile("dialbird-linux-closure-", ".log")
+    try {
+        val proc = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .redirectOutput(output.toFile())
+            .start()
+        proc.outputStream.close()
+        val finished = proc.waitFor(180L, TimeUnit.SECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            val detail = runCatching { output.toFile().readText(Charsets.UTF_8).trim() }.getOrDefault("")
+            throw GradleException(
+                "Timed out running ${cmd.joinToString(" ")}" +
+                    if (detail.isNotEmpty()) "\n$detail" else "",
+            )
+        }
+        val lines = Files.readAllLines(output, Charsets.UTF_8)
+        val exitCode = proc.exitValue()
+        if (exitCode != 0) {
+            val detail = lines.joinToString("\n").trim()
+            throw GradleException(
+                "linux-native-closure.py failed (exit $exitCode) for [${args.joinToString(" ")}]" +
+                    if (detail.isNotEmpty()) ":\n$detail" else "",
+            )
+        }
+        return lines.filter { it.isNotBlank() }
+    } finally {
+        Files.deleteIfExists(output)
+    }
 }
 
 fun isCompanionMpvOrFfmpegLib(file: File): Boolean {
@@ -457,12 +487,10 @@ fun packagedMpvLibraries(os: org.gradle.internal.os.OperatingSystem): List<File>
         val mainCanon = runCatching { main.canonicalFile }.getOrDefault(main)
         resolveNativeDependencyClosure(main, os).filter { it == mainCanon || !isSharedSystemLibraryDir(it.parentFile, os) }
     }
-    // Keep SONAME links beside the real library for the dynamic loader.
-    val canonicalFiles = libraries.toSet()
-    val aliases = libraries.mapNotNull { it.parentFile }.distinct().flatMap { dir ->
-        dir.listFiles().orEmpty().filter { Files.isSymbolicLink(it.toPath()) && it.canonicalFile in canonicalFiles }
-    }
-    return (listOf(main) + libraries + aliases).distinctBy { it.absolutePath }
+    return libraries
+        .map { runCatching { it.canonicalFile }.getOrDefault(it) }
+        .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
+        .distinctBy { it.path }
 }
 
 fun finalizeStagedLinuxMpvDir(dir: File) {
@@ -477,6 +505,7 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
         val patchelfAvailable = runBoundedToolOutput(listOf("patchelf", "--version")) != null
         for (stagedFile in stagedSoFiles) {
             if (patchelfAvailable) {
+                stagedFile.setWritable(true, true)
                 val res = runBoundedToolOutput(listOf("patchelf", "--set-rpath", "\$ORIGIN", stagedFile.absolutePath))
                 if (res == null) {
                     throw GradleException("patchelf --set-rpath '\$ORIGIN' failed for ${stagedFile.absolutePath}")
@@ -503,7 +532,15 @@ fun finalizeStagedLinuxMpvDir(dir: File) {
             throw GradleException("Invalid SONAME in ${stagedFile.name}: $soname")
         }
         val aliasFile = File(dir, soname)
-        if (!aliasFile.exists()) stagedFile.copyTo(aliasFile, overwrite = false)
+        if (aliasFile.name == stagedFile.name) continue
+        val aliasPath = aliasFile.toPath()
+        if (Files.isSymbolicLink(aliasPath)) {
+            if (Files.readSymbolicLink(aliasPath).toString() == stagedFile.name) continue
+            Files.delete(aliasPath)
+        } else if (Files.exists(aliasPath, LinkOption.NOFOLLOW_LINKS)) {
+            continue
+        }
+        Files.createSymbolicLink(aliasPath, Paths.get(stagedFile.name))
     }
     runLinuxNativeClosure("--verify", dir.absolutePath)
 }
